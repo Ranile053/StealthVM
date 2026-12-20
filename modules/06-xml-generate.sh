@@ -13,6 +13,38 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
 
+# ── R6 D1: TSC/ARAT/HPET env (모듈 16 산출물) ───────────────
+# NOTE: must come AFTER lib/common.sh so die/log_warn exist
+TSC_ENV_FILE="${TSC_ENV_FILE:-/opt/stealthvm/tsc-env}"
+if [[ -r "$TSC_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$TSC_ENV_FILE"
+    log_info "TSC env 로드: HOST_TSC_HZ=${HOST_TSC_HZ:-?}, ARAT_PRESENT=${ARAT_PRESENT:-?}, HPET_PRESENT=${HPET_PRESENT:-?}"
+else
+    log_warn "TSC env 없음 — 16-timing-hardening.sh 를 먼저 실행하세요"
+fi
+: "${HOST_TSC_HZ:=${CPUID_TSC_FREQ:-2304000000}}"
+: "${ARAT_PRESENT:=1}"
+: "${HPET_PRESENT:=no}"
+
+# ── R6 D3: IOMMU env (모듈 18 산출물) ───────────────────────
+IOMMU_ENV_FILE="${IOMMU_ENV_FILE:-/opt/stealthvm/iommu-env}"
+if [[ -r "$IOMMU_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$IOMMU_ENV_FILE"
+    log_info "IOMMU env 로드: STEALTHVM_IOMMU_VENDOR=${STEALTHVM_IOMMU_VENDOR:-?}"
+else
+    log_warn "IOMMU env 없음 — 18-iommu-acpi.sh 를 먼저 실행하세요 (IOMMU 기능 생략)"
+fi
+: "${STEALTHVM_IOMMU_MODEL:=}"
+: "${STEALTHVM_IOMMU_VENDOR:=}"
+: "${STEALTHVM_IOMMU_IOAPIC_DRIVER:=kvm}"
+: "${STEALTHVM_IOMMU_INTREMAP:=off}"
+: "${STEALTHVM_IOMMU_CACHING_MODE:=off}"
+: "${STEALTHVM_IOMMU_EIM:=off}"
+: "${STEALTHVM_IOMMU_DEV_IOTLB:=off}"
+: "${STEALTHVM_RMRR_RANGES:=}"
+
 # ── R4 D1: SMBIOS overrides (모듈 10 산출물) ────────────────
 SMBIOS_ENV="/opt/stealthvm/smbios-overrides.env"
 SMBIOS_EXTRA_ARGS="/opt/stealthvm/smbios-extra-args.xml"
@@ -307,6 +339,7 @@ ${cpupin_xml}  </cputune>
     <feature policy='disable' name='hypervisor'/>
     <feature policy='require' name='invtsc'/>
     <feature policy='require' name='x2apic'/>
+    <feature policy='$( [[ "${ARAT_PRESENT:-1}" == "1" ]] && echo require || echo disable )' name='arat'/>
 ${vendor_feature_frag}
   </cpu>
 
@@ -339,16 +372,24 @@ ${vendor_feature_frag}
     </kvm>
     <vmport state='off'/>
     <smm state='on'/>
-    <ioapic driver='kvm'/>
+    <ioapic driver='${STEALTHVM_IOMMU_IOAPIC_DRIVER:-kvm}'/>
     <pmu state='on'/>
+$( if [[ -n "${STEALTHVM_IOMMU_MODEL}" ]]; then
+cat <<IOMMU
+    <iommu model='${STEALTHVM_IOMMU_MODEL}'>
+      <driver intremap='${STEALTHVM_IOMMU_INTREMAP}' caching_mode='${STEALTHVM_IOMMU_CACHING_MODE}' eim='${STEALTHVM_IOMMU_EIM}' iotlb='${STEALTHVM_IOMMU_DEV_IOTLB}'/>
+    </iommu>
+IOMMU
+fi )
   </features>
 
   <clock offset='localtime'>
     <timer name='rtc' tickpolicy='catchup'/>
     <timer name='pit' tickpolicy='delay'/>
-    <timer name='hpet' present='no'/>
+    <timer name='hpet' present='${HPET_PRESENT:-no}'/>
     <timer name='hypervclock' present='yes'/>
-    <timer name='tsc' present='yes' mode='native' frequency='${CPUID_TSC_FREQ:-2304000000}'/>
+    <timer name='tsc' present='yes' mode='native' frequency='${HOST_TSC_HZ}'/>
+    <timer name='kvmclock' present='no'/>
   </clock>
 
   <on_poweroff>destroy</on_poweroff>

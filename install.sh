@@ -49,6 +49,10 @@ show_menu() {
     echo -e "  ${GREEN}f)${NC}  R5 메모리/MTRR/PMU/LBR 하드닝 — E820 overlay + ECAM 랜덤화 +"
     echo -e "         SMM 지연 + MSR 0x345/0xCE/0x1AD shaping (D1+D2+D3+D4)"
     echo ""
+    echo -e "  ${BOLD}═══ R6 — 타이밍 / HV MSR / IOMMU ACPI ═══${NC}"
+    echo -e "  ${GREEN}g)${NC}  R6.1 타이밍 + HV MSR + IOMMU/ACPI — TSC/LAPIC/HPET 일관성 +"
+    echo -e "         Hyper-V MSR shaping + DMAR/IVRS (D1+D2+D3)"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -159,7 +163,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-f/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-g/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -180,6 +184,19 @@ main() {
             f|F)
                 run_module "14-memory-layout-hardening.sh"
                 run_module "15-pmu-lbr-hardening.sh"
+                ;;
+            g|G)
+                run_module "16-timing-hardening.sh"
+                run_module "17-hv-msr-hardening.sh"
+                run_module "18-iommu-acpi.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치는 모듈 08 실행 시 적용 (option 9)"
+                fi
+                if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
+                    log_info "QEMU 패치는 모듈 09 재실행 필요 (option a)"
+                fi
+                run_module "06-xml-generate.sh"
+                log_ok "R6.1 번들 완료 — 타이밍/HV/IOMMU 일관성 달성"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;

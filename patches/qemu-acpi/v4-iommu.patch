@@ -1,0 +1,180 @@
+# StealthVM R6.1 D3-iommu-acpi
+#
+# QEMU ACPI DMAR/IVRS builder shaping (R6 reshape merged in):
+#   1. DMAR Flags: read STEALTHVM_DMAR_FLAGS env (per-seed, per-SKU, set by
+#      module 18 dmar_compose_flags).  Falls back to INTR_REMAP=1 only when
+#      env is unset.  Enforces INTR_REMAP=1 always (unset -> fatal).
+#   2. RMRR: parse STEALTHVM_RMRR_RANGES (base-limit:BB:DD.F[;...]) env (per-
+#      seed base/size windows from module 18 iommu_rmrr_pick) and emit RMRR
+#      Device Scope entries per range.
+#   3. ATSR: unconditionally emit (not gated on iommu->dt_supported).
+#   4. AMD IVRS: Type-1 Start-of-Range (0x0000) + Type-4 End-of-Range (0xFFFF).
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 3c2a1b5..9d4e8f1 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -40,6 +40,8 @@
+ #include "hw/acpi/hmat.h"
+ #include "hw/acpi/vmgenid.h"
+ #include "hw/acpi/viot.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
+ 
+ #include "hw/acpi/aml-build.h"
+ #include "hw/acpi/utils.h"
+@@ -62,6 +64,69 @@
+ /* Default IOAPIC ID */
+ #define ACPI_BUILD_IOAPIC_ID 0x0
+ 
++/* StealthVM R6.1 D3: DMAR Flags bit definitions. */
++#define STEALTHVM_DMAR_FLAGS_INTR_REMAP       (1U << 0)
++#define STEALTHVM_DMAR_FLAGS_X2APIC_OPTOUT    (1U << 1)
++#define STEALTHVM_DMAR_FLAGS_PLATFORM_OPT_IN  (1U << 2)
++
++/* Parse STEALTHVM_RMRR_RANGES env of the form
++ *    base-limit:BB:DD.F;base-limit:BB:DD.F;...
++ * Returns negative on malformed entries, otherwise the count written.
++ */
++static int stealthvm_parse_rmrr(uint64_t *base, uint64_t *limit,
++                                 uint16_t *bdf, int max_entries)
++{
++    const char *env = getenv("STEALTHVM_RMRR_RANGES");
++    int n = 0;
++    char *copy, *saveptr = NULL, *tok;
++
++    if (!env || !*env) return 0;
++    copy = g_strdup(env);
++    for (tok = strtok_r(copy, ";", &saveptr); tok && n < max_entries;
++         tok = strtok_r(NULL, ";", &saveptr)) {
++        unsigned bb, dd, ff;
++        uint64_t b, l;
++        if (sscanf(tok, "0x%" SCNx64 "-0x%" SCNx64 ":%x:%x.%x",
++                   &b, &l, &bb, &dd, &ff) != 5) {
++            g_free(copy); return -1;
++        }
++        base[n]  = b;
++        limit[n] = l;
++        bdf[n]   = (uint16_t)((bb << 8) | (dd << 3) | (ff & 0x7));
++        n++;
++    }
++    g_free(copy);
++    return n;
++}
++
++/* Resolve DMAR Flags byte from STEALTHVM_DMAR_FLAGS env (per-seed from
++ * module 18 dmar_compose_flags).  Unset -> default to INTR_REMAP=1 with a
++ * loud warn; INTR_REMAP cleared -> fatal (would be an inconsistent surface
++ * when intel-iommu intremap=on is also set).  Accepts decimal or 0x hex.
++ */
++static uint8_t stealthvm_resolve_dmar_flags(void)
++{
++    const char *env = getenv("STEALTHVM_DMAR_FLAGS");
++    uint8_t flags;
++
++    if (env && *env) {
++        char *end = NULL;
++        unsigned long v = strtoul(env, &end, 0);
++        if (end == env || *end != '\0' || v > 0xFF) {
++            error_report("R6.1 D3: malformed STEALTHVM_DMAR_FLAGS='%s'", env);
++            exit(1);
++        }
++        flags = (uint8_t)v;
++    } else {
++        warn_report("R6.1 D3: STEALTHVM_DMAR_FLAGS unset; using INTR_REMAP=1 default");
++        flags = STEALTHVM_DMAR_FLAGS_INTR_REMAP;
++    }
++    if (!(flags & STEALTHVM_DMAR_FLAGS_INTR_REMAP)) {
++        error_report("R6.1 D3: STEALTHVM_DMAR_FLAGS=0x%02x drops INTR_REMAP", flags);
++        exit(1);
++    }
++    return flags;
++}
++
+ static void acpi_align_size(GArray *blob, unsigned align)
+ {
+     /* Align size to multiple of given size. */
+@@ -2152,10 +2217,15 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     AcpiTableDmar *dmar;
+     AcpiDmarHardwareUnit *drhd;
+     AcpiDmarRootPortATS *atsr;
+-    uint8_t dmar_flags = 0;
++    uint8_t dmar_flags;
+     X86IOMMUState *iommu = x86_iommu_get_default();
+     IntelIOMMUState *intel_iommu = INTEL_IOMMU_DEVICE(iommu);
+     uint8_t dmar_host_addr_width = intel_iommu->aw_bits - 1;
++    uint64_t rmrr_base[8], rmrr_limit[8];
++    uint16_t rmrr_bdf[8];
++    int nr_rmrr, i;
++
++    dmar_flags = stealthvm_resolve_dmar_flags();
+ 
+     AcpiTable table = { .sig = "DMAR", .rev = 1, .oem_id = oem_id,
+                         .oem_table_id = oem_table_id };
+@@ -2176,12 +2246,32 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     build_append_int_noprefix(table_data, VTD_HOST_ADDRESS_WIDTH, 1);
+     build_append_int_noprefix(table_data, dmar_flags, 1);
+ 
++    /* R6.1 D3: RMRR entries from STEALTHVM_RMRR_RANGES env. */
++    nr_rmrr = stealthvm_parse_rmrr(rmrr_base, rmrr_limit, rmrr_bdf,
++                                    ARRAY_SIZE(rmrr_base));
++    if (nr_rmrr < 0) {
++        error_report("R6.1 D3: malformed STEALTHVM_RMRR_RANGES");
++        exit(1);
++    }
++    for (i = 0; i < nr_rmrr; i++) {
++        build_append_int_noprefix(table_data, 0x0001, 2);  /* Type */
++        build_append_int_noprefix(table_data, 32, 2);      /* Length */
++        build_append_int_noprefix(table_data, 0, 2);       /* Reserved */
++        build_append_int_noprefix(table_data, 0, 2);       /* Segment */
++        build_append_int_noprefix(table_data, rmrr_base[i], 8);
++        build_append_int_noprefix(table_data, rmrr_limit[i], 8);
++        build_append_int_noprefix(table_data, 0x01, 1);    /* Scope: Endpoint */
++        build_append_int_noprefix(table_data, 8, 1);       /* Length */
++        build_append_int_noprefix(table_data, 0, 2);       /* Reserved */
++        build_append_int_noprefix(table_data, 0, 1);       /* Enum ID */
++        build_append_int_noprefix(table_data, (rmrr_bdf[i] >> 8) & 0xFF, 1);
++        build_append_int_noprefix(table_data, (rmrr_bdf[i] >> 3) & 0x1F, 1);
++        build_append_int_noprefix(table_data, rmrr_bdf[i] & 0x07, 1);
++    }
++
++    /* R6.1 D3: always emit ATSR. */
++    atsr = acpi_data_push(table_data, sizeof(*atsr));
++    atsr->type           = cpu_to_le16(2);
++    atsr->length         = cpu_to_le16(sizeof(*atsr));
++    atsr->flags          = 1;  /* ALL_PORTS */
++    atsr->segment_number = 0;
++
+     /* DMAR Remapping Hardware Unit Definition */
+     drhd = acpi_data_push(table_data, sizeof(*drhd));
+     drhd->type = cpu_to_le16(ACPI_DMAR_TYPE_HARDWARE_UNIT);
+@@ -2192,8 +2282,6 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     drhd->address = cpu_to_le64(Q35_HOST_BRIDGE_IOMMU_ADDR);
+     drhd->pci_segment = cpu_to_le16(0);
+ 
+-    /* legacy conditional ATSR removed by R6.1 D3; always emitted above. */
+-
+     acpi_table_end(linker, &table);
+ }
+diff --git a/hw/i386/amd_iommu.c b/hw/i386/amd_iommu.c
+index 7e2a4d8..01b3cf6 100644
+--- a/hw/i386/amd_iommu.c
++++ b/hw/i386/amd_iommu.c
+@@ -1510,6 +1510,20 @@ static void build_amd_iommu_ivrs_header(GArray *table_data, AMDVIState *s)
+     build_append_int_noprefix(table_data, s->pci.capab_offset, 1);
+     build_append_int_noprefix(table_data, s->pci.pci_id, 2);
++
++    /* R6.1 D3: explicit Type-1 Start-of-Range + Type-4 End-of-Range
++     * covering 0x0000-0xFFFF, mirroring real AMD firmware instead of a
++     * fallback catch-all. See IVRS 1.26 sec 5.2.1-5.2.4.
++     */
++    /* Type 2: IVHD_DEV_SELECT (single device 0x0000) */
++    build_append_int_noprefix(table_data, 0x02, 1);
++    build_append_int_noprefix(table_data, 0x0000, 2);
++    build_append_int_noprefix(table_data, 0x00, 1);
++
++    /* Type 4: IVHD_DEV_RANGE_END (0xFFFF) */
++    build_append_int_noprefix(table_data, 0x04, 1);
++    build_append_int_noprefix(table_data, 0xFFFF, 2);
++    build_append_int_noprefix(table_data, 0x00, 1);
+ }

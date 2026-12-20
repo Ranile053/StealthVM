@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/stealthvm-hv-salt-apply
+# Installed mode 0700 root:root by modules/17-hv-msr-hardening.sh.
+#
+# Reads /etc/stealthvm/hv-salt (and optional hv-seed) and writes them into
+# the kvm module's sysfs parameter files.  Validates format before write;
+# refuses on malformed input so a tampered salt file cannot become a
+# low-entropy value that silently degrades VP_INDEX shaping.
+#
+# This script never prints the salt (log line shows byte length only).
+
+set -euo pipefail
+
+SALT_FILE=/etc/stealthvm/hv-salt
+SEED_FILE=/etc/stealthvm/hv-seed
+PARAM_DIR=/sys/module/kvm/parameters
+
+log()  { printf 'stealthvm-hv-salt-apply: %s\n' "$*" >&2; }
+die()  { log "FATAL $*"; exit 1; }
+
+[[ -d "${PARAM_DIR}" ]] || die "kvm module not loaded (${PARAM_DIR} missing)"
+[[ -r "${SALT_FILE}" ]] || die "${SALT_FILE} missing or unreadable"
+
+SALT=$(tr -d '[:space:]' <"${SALT_FILE}")
+[[ "${SALT}" =~ ^0x[0-9a-fA-F]{1,16}$ ]] \
+    || die "${SALT_FILE} must match ^0x[0-9a-fA-F]{1,16}$ (got ${#SALT} bytes)"
+
+if [[ -w "${PARAM_DIR}/stealthvm_hv_partition_salt" ]]; then
+    printf '%s' "${SALT}" >"${PARAM_DIR}/stealthvm_hv_partition_salt"
+    log "wrote stealthvm_hv_partition_salt (${#SALT} bytes)"
+else
+    die "${PARAM_DIR}/stealthvm_hv_partition_salt not writable; kernel patch not applied?"
+fi
+
+if [[ -r "${SEED_FILE}" && -w "${PARAM_DIR}/stealthvm_hv_seed" ]]; then
+    SEED=$(tr -d '\r\n' <"${SEED_FILE}")
+    # Printable-ASCII only, cap at 127 bytes to fit the kernel buffer.
+    [[ "${SEED}" =~ ^[[:print:]]{1,127}$ ]] \
+        || die "${SEED_FILE} must be 1..127 printable-ASCII bytes"
+    printf '%s' "${SEED}" >"${PARAM_DIR}/stealthvm_hv_seed"
+    log "wrote stealthvm_hv_seed (${#SEED} bytes)"
+fi
+
+exit 0
