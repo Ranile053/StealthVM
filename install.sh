@@ -39,9 +39,15 @@ show_menu() {
     echo -e "  ${GREEN}9)${NC}  KVM 소스 패치 (고급)"
     echo -e "  ${GREEN}a)${NC}  QEMU ACPI 하드닝 — AML 랜덤화·누락 테이블·host OEM 이식 (고급)"
     echo ""
-    echo -e "  ${YELLOW}t)${NC}  IOMMU 그룹 확인"
-    echo -e "  ${YELLOW}c)${NC}  CPU 토폴로지 확인"
-    echo -e "  ${YELLOW}d)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
+    echo -e "  ${BOLD}═══ R4 — 심화 하드닝 ═══${NC}"
+    echo -e "  ${GREEN}b)${NC}  SMBIOS 완전 하드닝 — Types 0/1/2/3/4/11/17/22 + 월별 프로필 로테이션 (D1)"
+    echo -e "  ${GREEN}c)${NC}  CPUID 심화 은닉 — 벤더/토폴로지/brand 교차검증 + PV-MSR enforce (D2)"
+    echo -e "  ${GREEN}d)${NC}  NIC 하드닝 — OUI 풀 + macvtap passthrough + virtio 블랙리스트 (D3)"
+    echo -e "  ${GREEN}e)${NC}  TPM/타이밍 심화 — libtpms 재빌드 + EK 인증서 + PCR0 + 응답 지연 + GRUB (D4)"
+    echo ""
+    echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
+    echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
+    echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
     echo ""
     echo -e "  ${RED}q)${NC}  종료"
     echo ""
@@ -149,7 +155,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/t/c/d/q]: " choice
+        read -rp "  선택 [1-9/a-e/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -162,11 +168,15 @@ main() {
             7) run_module "06-xml-generate.sh" ;;
             8) run_module "07-deploy.sh" ;;
             9) run_module "08-kvm-patch.sh" ;;
-            a|A) run_module "09-qemu-acpi-hardening.sh" ;;
-            t) detect_cpu; list_iommu_groups ;;
-            c) lscpu -e 2>/dev/null || lscpu ;;
-            d) dump_smbios ;;
-            q) echo "  종료"; exit 0 ;;
+            a) run_module "09-qemu-acpi-hardening.sh" ;;
+            b) run_module "10-smbios-hardening.sh" ;;
+            c) run_module "11-cpuid-hardening.sh" ;;
+            d) run_module "12-nic-hardening.sh" ;;
+            e) run_module "13-tpm-timing-deep.sh" ;;
+            T) detect_cpu; list_iommu_groups ;;
+            C) lscpu -e 2>/dev/null || lscpu ;;
+            D) dump_smbios ;;
+            q|Q) echo "  종료"; exit 0 ;;
             *) log_warn "잘못된 선택: $choice" ;;
         esac
 

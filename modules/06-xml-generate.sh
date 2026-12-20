@@ -2,16 +2,47 @@
 # ═══════════════════════════════════════════════════════════════
 #  모듈 06: 안티디텍트 libvirt XML 생성기 (핵심 모듈)
 #  모든 VM 탐지 벡터를 차단하는 완전한 도메인 XML 생성
+#
+#  R4 통합:
+#   • D1-smbios-full    : /opt/stealthvm/smbios-overrides.env + smbios-extra-args.xml
+#   • D2-cpuid-deep     : 11-cpuid-hardening preflight + <cpu> + qemu:commandline
+#   • D3-mac-virtio     : /opt/stealthvm/nic-hardening.conf + virtio 블랙리스트
+#   • D4-tpm-timing     : TPM PCR banks (SHA1+SHA256+SHA384) + overcommit cpu-pm=on
 # ═══════════════════════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
 
+# ── R4 D1: SMBIOS overrides (모듈 10 산출물) ────────────────
+SMBIOS_ENV="/opt/stealthvm/smbios-overrides.env"
+SMBIOS_EXTRA_ARGS="/opt/stealthvm/smbios-extra-args.xml"
+if [[ -r "$SMBIOS_ENV" ]]; then
+    # shellcheck disable=SC1090
+    source "$SMBIOS_ENV"
+    log_info "SMBIOS overrides 로드: ${SMBIOS_PROFILE_ACTIVE:-?}"
+else
+    log_warn "SMBIOS overrides 없음 — 10-smbios-hardening.sh 를 먼저 실행하세요"
+fi
+
+# ── R4 D3: NIC hardening overrides (모듈 12 산출물) ─────────
+NIC_HARDENING_CONF="/opt/stealthvm/nic-hardening.conf"
+if [[ -f "$NIC_HARDENING_CONF" ]]; then
+    # shellcheck disable=SC1090
+    source "$NIC_HARDENING_CONF"
+fi
+
 OUTPUT_XML="/opt/stealthvm/${VM_NAME}.xml"
 
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
-    detect_cpu
+
+    # ── R4 D2: CPUID preflight (벤더/토폴로지/brand 교차검증) ─
+    if [[ -x "$SCRIPT_DIR/modules/11-cpuid-hardening.sh" ]]; then
+        bash "$SCRIPT_DIR/modules/11-cpuid-hardening.sh" || die "11-cpuid-hardening preflight 실패"
+    else
+        log_warn "11-cpuid-hardening.sh 없음 — vendor/topology 교차검증 생략 (권장 X)"
+        detect_cpu
+    fi
 
     local ovmf_code="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE.fd}"
     local ovmf_vars="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
@@ -32,11 +63,11 @@ generate_xml() {
         if [[ -n "${vars_template:-}" ]]; then
             sudo mkdir -p "$(dirname "$ovmf_vars")"
             sudo cp "$vars_template" "$ovmf_vars"
-            log_ok "OVMF VARS 복사: $vars_template → $ovmf_vars"
+            log_ok "OVMF VARS 복사: $vars_template -> $ovmf_vars"
         fi
     fi
 
-    # ── CPU 핀닝 XML 생성 ───────────────────────────────────
+    # ── CPU 핀닝 XML ───────────────────────────────────────
     local cpupin_xml=""
     if [[ -n "${GUEST_CPUS:-}" ]]; then
         local start end
@@ -51,6 +82,18 @@ generate_xml() {
             cpupin_xml+="    <emulatorpin cpuset='${HOST_CPUS}'/>"$'\n'
             cpupin_xml+="    <iothreadpin iothread='1' cpuset='${HOST_CPUS}'/>"$'\n'
         fi
+    fi
+
+    # ── R4 D2: 벤더 종속 feature fragment (AMD topoext 전용) ─
+    local vendor_feature_frag=""
+    if [[ -r "/opt/stealthvm/cpuid/topoext-feature.xml" ]]; then
+        vendor_feature_frag="$(cat /opt/stealthvm/cpuid/topoext-feature.xml)"
+    fi
+
+    # ── R4 D1: SMBIOS extra qemu:arg 라인 (Types 0/1/2/3/4/11/17/22) ─
+    local smbios_extra=""
+    if [[ -r "$SMBIOS_EXTRA_ARGS" ]]; then
+        smbios_extra="$(cat "$SMBIOS_EXTRA_ARGS")"
     fi
 
     # ── Passthrough 디바이스 XML ─────────────────────────────
@@ -95,7 +138,7 @@ generate_xml() {
     </hostdev>"
     fi
 
-    # NIC
+    # NIC — R4 D3: OUI 풀 MAC + macvtap passthrough / e1000e 폴백
     if [[ -n "${NIC_PCI:-}" ]]; then
         local nic_bus nic_slot nic_func
         IFS=':.' read -r nic_bus nic_slot nic_func <<< "${NIC_PCI}"
@@ -107,16 +150,39 @@ generate_xml() {
       </source>
     </hostdev>"
     else
-        # virtio 사용 금지 — e1000e 또는 rtl8139
-        local mac
-        mac=$(gen_mac "${NIC_MAC_OUI:-00:1B:21}")
-        devices_xml+="
-    <!-- 에뮬레이션 NIC (virtio 사용 금지) -->
+        local mac="${NIC_HARDENING_MAC:-}"
+        local net_model="${NIC_HARDENING_MODEL:-${NET_MODEL:-e1000e}}"
+        local nic_mode="${NIC_HARDENING_MODE:-network}"
+        local nic_dev="${NIC_HARDENING_DEV:-}"
+
+        case "$net_model" in
+            virtio|virtio-net|virtio-net-pci|virtio-net-device)
+                log_warn "NET_MODEL='${net_model}' (virtio) 차단 — e1000e 강제"
+                net_model="e1000e"
+                ;;
+        esac
+
+        if [[ -z "$mac" ]]; then
+            mac=$(gen_mac "${NIC_MAC_OUI:-E8:9A:8F}")
+        fi
+
+        if [[ "$nic_mode" == "direct" && -n "$nic_dev" ]]; then
+            devices_xml+="
+    <!-- macvtap passthrough NIC (host dev=${nic_dev}, OUI 풀 MAC) -->
+    <interface type='direct'>
+      <mac address='${mac}'/>
+      <source dev='${nic_dev}' mode='passthrough'/>
+      <model type='${net_model}'/>
+    </interface>"
+        else
+            devices_xml+="
+    <!-- 에뮬레이션 NIC (virtio 금지 / ${net_model} / OUI 풀 MAC) -->
     <interface type='network'>
       <mac address='${mac}'/>
       <source network='default'/>
-      <model type='${NET_MODEL:-e1000e}'/>
+      <model type='${net_model}'/>
     </interface>"
+        fi
     fi
 
     # USB 컨트롤러
@@ -131,7 +197,6 @@ generate_xml() {
       </source>
     </hostdev>"
     else
-        # 개별 USB 디바이스
         for usb_dev in "${USB_DEVICES[@]}"; do
             [[ -n "$usb_dev" ]] || continue
             local vid pid
@@ -168,6 +233,7 @@ generate_xml() {
   <metadata>
     <stealthvm:config xmlns:stealthvm="http://stealthvm.local/">
       <stealthvm:version>1.0</stealthvm:version>
+      <stealthvm:r4>D1+D2+D3+D4</stealthvm:r4>
     </stealthvm:config>
   </metadata>
 
@@ -182,7 +248,7 @@ generate_xml() {
     <nosharepages/>
   </memoryBacking>
 
-  <vcpu placement='static'>${VM_VCPUS:-8}</vcpu>
+  <vcpu placement='static'>${VM_VCPUS:-16}</vcpu>
   <iothreads>2</iothreads>
 
   <cputune>
@@ -200,42 +266,48 @@ ${cpupin_xml}  </cputune>
     <smbios mode='sysinfo'/>
   </os>
 
-  <!-- ═══ SMBIOS 위조 (안티치트 WMI 쿼리 대응) ═══ -->
+  <!-- ═══ SMBIOS 위조 (R4 D1: libvirt sysinfo + qemu:arg 보완) ═══ -->
   <sysinfo type='smbios'>
     <bios>
-      <entry name='vendor'>${SMBIOS_BIOS_VENDOR:-American Megatrends Inc.}</entry>
-      <entry name='version'>${SMBIOS_BIOS_VERSION:-3401}</entry>
-      <entry name='date'>${SMBIOS_BIOS_DATE:-12/06/2023}</entry>
+      <entry name='vendor'>${SMBIOS_BIOS_VENDOR:-Dell Inc.}</entry>
+      <entry name='version'>${SMBIOS_BIOS_VERSION:-1.26.0}</entry>
+      <entry name='date'>${SMBIOS_BIOS_DATE:-09/14/2024}</entry>
     </bios>
     <system>
-      <entry name='manufacturer'>${SMBIOS_SYS_MANUFACTURER:-ASUSTeK COMPUTER INC.}</entry>
-      <entry name='product'>${SMBIOS_SYS_PRODUCT:-ROG STRIX B550-F GAMING}</entry>
-      <entry name='version'>${SMBIOS_SYS_VERSION:-Rev 1.xx}</entry>
-      <entry name='serial'>${SMBIOS_SYS_SERIAL:-M80000000000001}</entry>
+      <entry name='manufacturer'>${SMBIOS_SYS_MANUFACTURER:-Dell Inc.}</entry>
+      <entry name='product'>${SMBIOS_SYS_PRODUCT:-XPS 15 9510}</entry>
+      <entry name='version'>${SMBIOS_SYS_VERSION:-1.0.0}</entry>
+      <entry name='serial'>${SMBIOS_SYS_SERIAL:-UNKNOWN}</entry>
       <entry name='uuid'>${vm_uuid}</entry>
-      <entry name='family'>${SMBIOS_SYS_FAMILY:-To be filled by O.E.M.}</entry>
+      <entry name='family'>${SMBIOS_SYS_FAMILY:-XPS}</entry>
+      <entry name='sku'>${SMBIOS_SYS_SKU:-0A62}</entry>
     </system>
     <baseBoard>
-      <entry name='manufacturer'>${SMBIOS_BOARD_MANUFACTURER:-ASUSTeK COMPUTER INC.}</entry>
-      <entry name='product'>${SMBIOS_BOARD_PRODUCT:-ROG STRIX B550-F GAMING}</entry>
-      <entry name='version'>${SMBIOS_BOARD_VERSION:-Rev 1.xx}</entry>
-      <entry name='serial'>${SMBIOS_BOARD_SERIAL:-200000000000001}</entry>
+      <entry name='manufacturer'>${SMBIOS_BOARD_MANUFACTURER:-Dell Inc.}</entry>
+      <entry name='product'>${SMBIOS_BOARD_PRODUCT:-0DXP1F}</entry>
+      <entry name='version'>${SMBIOS_BOARD_VERSION:-A00}</entry>
+      <entry name='serial'>${SMBIOS_BOARD_SERIAL:-UNKNOWN}</entry>
+      <entry name='asset'>${SMBIOS_BOARD_ASSET:-Not Specified}</entry>
+      <entry name='location'>${SMBIOS_BOARD_LOCATION:-Part Component}</entry>
     </baseBoard>
     <chassis>
-      <entry name='manufacturer'>${SMBIOS_CHASSIS_MANUFACTURER:-Default string}</entry>
-      <entry name='version'>${SMBIOS_CHASSIS_VERSION:-Default string}</entry>
-      <entry name='serial'>${SMBIOS_CHASSIS_SERIAL:-Default string}</entry>
+      <entry name='manufacturer'>${SMBIOS_CHASSIS_MANUFACTURER:-Dell Inc.}</entry>
+      <entry name='version'>${SMBIOS_CHASSIS_VERSION:-Not Specified}</entry>
+      <entry name='serial'>${SMBIOS_CHASSIS_SERIAL:-UNKNOWN}</entry>
+      <entry name='asset'>${SMBIOS_CHASSIS_ASSET:-Not Specified}</entry>
+      <entry name='sku'>${SMBIOS_SYS_SKU:-0A62}</entry>
     </chassis>
   </sysinfo>
 
-  <!-- ═══ CPU + Hyper-V Enlightenment + KVM 숨김 ═══ -->
-  <cpu mode='host-passthrough' check='none' migratable='off'>
-    <topology sockets='${VM_SOCKETS:-1}' dies='1' cores='${VM_CORES:-4}' threads='${VM_THREADS:-2}'/>
+  <!-- ═══ CPU (R4 D2-cpuid-deep) + Hyper-V Enlightenment + KVM 숨김 ═══ -->
+  <cpu mode='host-passthrough' check='partial' migratable='off'>
+    <topology sockets='${VM_SOCKETS:-1}' dies='1' cores='${VM_CORES:-8}' threads='${VM_THREADS:-2}'/>
     <cache mode='passthrough'/>
+    <vendor>${CPUID_VENDOR:-GenuineIntel}</vendor>
     <feature policy='disable' name='hypervisor'/>
     <feature policy='require' name='invtsc'/>
-    <feature policy='require' name='topoext'/>
-    <feature policy='require' name='svm'/>
+    <feature policy='require' name='x2apic'/>
+${vendor_feature_frag}
   </cpu>
 
   <features>
@@ -252,18 +324,23 @@ ${cpupin_xml}  </cputune>
         <direct state='${HV_STIMER_DIRECT:-on}'/>
       </stimer>
       <reset state='${HV_RESET:-on}'/>
-      <vendor_id state='on' value='${HV_VENDOR_ID:-AuthenticAMD}'/>
+      <vendor_id state='on' value='${HV_VENDOR_ID:-GenuineIntel}'/>
       <frequencies state='${HV_FREQUENCIES:-on}'/>
       <reenlightenment state='${HV_REENLIGHTENMENT:-on}'/>
       <tlbflush state='${HV_TLBFLUSH:-on}'/>
       <ipi state='${HV_IPI:-on}'/>
+      <evmcs state='${HV_EVMCS:-on}'/>
+      <no-nonarch-coresharing state='${HV_NO_NONARCH_CORESHARING:-on}'/>
     </hyperv>
     <kvm>
       <hidden state='on'/>
+      <hint-dedicated state='on'/>
+      <poll-control state='on'/>
     </kvm>
     <vmport state='off'/>
     <smm state='on'/>
     <ioapic driver='kvm'/>
+    <pmu state='on'/>
   </features>
 
   <clock offset='localtime'>
@@ -271,7 +348,7 @@ ${cpupin_xml}  </cputune>
     <timer name='pit' tickpolicy='delay'/>
     <timer name='hpet' present='no'/>
     <timer name='hypervclock' present='yes'/>
-    <timer name='tsc' present='yes' mode='native'/>
+    <timer name='tsc' present='yes' mode='native' frequency='${CPUID_TSC_FREQ:-2304000000}'/>
   </clock>
 
   <on_poweroff>destroy</on_poweroff>
@@ -297,13 +374,15 @@ cat <<DISK
 DISK
 fi)
 
-    <!-- ═══ TPM 2.0 ═══ -->
+    <!-- ═══ TPM 2.0 (R4 D4: SHA1+SHA256+SHA384 뱅크) ═══ -->
 $(if [[ "${TPM_TYPE:-swtpm}" == "swtpm" ]]; then
 cat <<TPM
     <tpm model='tpm-tis'>
       <backend type='emulator' version='2.0'>
         <active_pcr_banks>
+          <sha1/>
           <sha256/>
+          <sha384/>
         </active_pcr_banks>
       </backend>
     </tpm>
@@ -337,7 +416,7 @@ ${devices_xml}
     <input type='mouse' bus='ps2'/>
     <input type='keyboard' bus='ps2'/>
 
-    <!-- virtio 디바이스 사용 금지 — 모든 balloon/rng/channel 제거 -->
+    <!-- virtio 디바이스 완전 금지 (R4 D3 블랙리스트에서 재확인) -->
     <memballoon model='none'/>
 
     <!-- 직렬/병렬 포트 비활성 -->
@@ -346,25 +425,49 @@ ${devices_xml}
 
   </devices>
 
-  <!-- ═══ QEMU 커맨드라인 추가 인자 ═══ -->
+  <!-- ═══ QEMU 커맨드라인 추가 인자 (R4 D2 + D4) ═══ -->
   <qemu:commandline>
     <!-- 에뮬레이션 디바이스 최소화 -->
     <qemu:arg value='-nodefaults'/>
+
+    <!-- ═══ R4 D2-cpuid-deep: CPU 심화 은닉 ═══
+         libvirt 는 이미 -cpu host,<hv features>,kvm=off 를 생성.
+         QEMU cpu opts 는 merge_lists=true 이므로 추가 -cpu 는 property 를 병합.
+          • enforce=on                 : 광고되지 않은 feature 요청 시 #UD
+          • kvm-pv-enforce-cpuid=on    : 광고되지 않은 KVM PV MSR 접근 시 #GP
+          • host-cache-info=on         : L1/L2/L3 cache CPUID 호스트 값
+          • model-id=<brand>           : CPUID 0x80000002..4 brand string
+          • tsc-frequency=<hz>         : CPUID 0x15/0x16 + invtsc
+          • -kvmclock,-kvm-asyncpf,
+            -kvm-steal-time,-kvm-pv-eoi,
+            -kvm-pv-unhalt,-kvm-pv-tlb-flush,
+            -kvm-pv-ipi,-kvm-poll-control
+                                       : 각 KVM PV feature 를 CPUID 에서 삭제 -->
+    <qemu:arg value='-cpu'/>
+    <qemu:arg value='host,enforce=on,host-cache-info=on,kvm-pv-enforce-cpuid=on,model-id=${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz},tsc-frequency=${CPUID_TSC_FREQ:-2304000000},-kvmclock,-kvm-asyncpf,-kvm-steal-time,-kvm-pv-eoi,-kvm-pv-unhalt,-kvm-pv-tlb-flush,-kvm-pv-ipi,-kvm-poll-control'/>
+
+    <!-- R4 D2+D4: CPU power management passthrough.
+         KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE 를 한 번에 활성화.
+         RDTSC;CPUID;RDTSC 지터 ~1000 cycle -> ~100-300 cycle.
+         APERF/MPERF 읽기를 호스트 카운터로 직통. -->
+    <qemu:arg value='-overcommit'/>
+    <qemu:arg value='cpu-pm=on'/>
+
+    <!-- R4 D4: KVM halt-poll 축소 — 핀닝된 vCPU 가 즉시 반응 -->
+    <qemu:arg value='-global'/>
+    <qemu:arg value='kvm.halt-poll-ns=200000'/>
 
     <!-- RTC 안정화 -->
     <qemu:arg value='-rtc'/>
     <qemu:arg value='base=localtime,clock=host,driftfix=slew'/>
 
-    <!-- HPET 비활성 -->
+    <!-- HPET 비활성 (별도 R4 그룹이 ACPI HPET 테이블로 보완 예정) -->
     <qemu:arg value='-no-hpet'/>
 
-    <!-- SMBIOS 추가 (libvirt sysinfo 보완) -->
-    <qemu:arg value='-smbios'/>
-    <qemu:arg value='type=4,manufacturer=${SMBIOS_CPU_MANUFACTURER:-Advanced Micro Devices, Inc.},version=${SMBIOS_CPU_VERSION:-AMD Ryzen 9 5900X 12-Core Processor}'/>
-    <qemu:arg value='-smbios'/>
-    <qemu:arg value='type=17,manufacturer=${SMBIOS_RAM_MANUFACTURER:-G.Skill},speed=${SMBIOS_RAM_SPEED:-3600},part=${SMBIOS_RAM_PART:-F4-3600C16-16GTZNC},serial=${SMBIOS_RAM_SERIAL:-00000000}'/>
+    <!-- ═══ R4 D1: SMBIOS 추가 (모듈 10 산출물 — Types 0/1/2/3/4/11/17/22) ═══ -->
+${smbios_extra}
 
-    <!-- KVM PV enforce CPUID (광고하지 않은 PV MSR 접근 시 #GP) -->
+    <!-- PIT lost-tick 정책 (원본의 mis-labeled 줄 분리) -->
     <qemu:arg value='-global'/>
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
 
@@ -388,6 +491,17 @@ validate_xml() {
     else
         log_info "virt-xml-validate 미설치 — 검증 건너뜀"
     fi
+
+    # ── R4 D3: virtio-* 디바이스 블랙리스트 (XML 전수 검사) ─
+    local virtio_hits
+    virtio_hits=$(grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$OUTPUT_XML" || true)
+    if [[ -n "$virtio_hits" ]]; then
+        log_warn "virtio 디바이스 감지 — 매치: ${virtio_hits//$'\n'/ | }"
+        echo "[FAIL] virtio 블랙리스트 위반 — $OUTPUT_XML 폐기" >&2
+        sudo rm -f "$OUTPUT_XML"
+        exit 1
+    fi
+    log_ok "virtio 블랙리스트 통과 (e1000e / ich9-ahci / qemu-xhci / nvme-passthrough 만 사용)"
 }
 
 main() {

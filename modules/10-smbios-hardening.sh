@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════
+#  모듈 10: SMBIOS 완전 하드닝 (R4 D1-smbios-full)
+#  Types 0/1/2/3/4/11/17/22 전부 — 월별 노트북 프로필 로테이션
+#
+#  산출물:
+#    /opt/stealthvm/smbios-overrides.env   (bash source — 모듈 06 가 로드)
+#    /opt/stealthvm/smbios-extra-args.xml  (qemu:arg 블록 — 모듈 06 가 cat)
+#    /opt/stealthvm/smbios-dmidecode.txt   (dmidecode 스타일 검증 덤프)
+# ═══════════════════════════════════════════════════════════════
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$SCRIPT_DIR/lib/common.sh"
+load_config "$SCRIPT_DIR/stealthvm.conf"
+
+OUT_DIR="/opt/stealthvm"
+OUT_ENV="$OUT_DIR/smbios-overrides.env"
+OUT_ARGS="$OUT_DIR/smbios-extra-args.xml"
+OUT_DMI="$OUT_DIR/smbios-dmidecode.txt"
+
+# ── 유틸: 시드 기반 결정론적 난수 ──────────────────────────
+smbios_seed() {
+    if [[ -z "${SMBIOS_SEED:-}" ]]; then
+        SMBIOS_SEED="$(printf '%s' "${VM_NAME:-stealthvm}" | sha256sum | cut -c1-16)"
+    fi
+    echo "$SMBIOS_SEED"
+}
+
+seed_hex() {
+    local label="$1" bytes="$2" seed
+    seed=$(smbios_seed)
+    printf '%s' "${seed}:${label}" | sha256sum | cut -c1-$((bytes*2)) | tr '[:lower:]' '[:upper:]'
+}
+
+# ── 월별 프로필 선택 (SMBIOS_PROFILE 명시 시 우선) ──────────
+pick_profile() {
+    if [[ -n "${SMBIOS_PROFILE:-}" ]]; then
+        echo "$SMBIOS_PROFILE"; return
+    fi
+    local month idx
+    month=$(date -u +%Y%m)
+    idx=$(( 10#$month % 4 ))
+    case "$idx" in
+        0) echo "dell_xps_15_9510" ;;
+        1) echo "lenovo_thinkpad_t14_g3" ;;
+        2) echo "hp_elitebook_840_g9" ;;
+        3) echo "samsung_galaxybook3_pro" ;;
+    esac
+}
+
+# ── 프로필 데이터 적용 ─────────────────────────────────────
+apply_profile() {
+    local p="$1"
+    case "$p" in
+    dell_xps_15_9510)
+        PROF_OEM="Dell Inc."
+        PROF_BIOS_VENDOR="Dell Inc."
+        PROF_BIOS_VERSION="1.26.0"
+        PROF_BIOS_DATE="09/14/2024"
+        PROF_BIOS_SIZE="32768"
+        PROF_BIOS_REL_MAJOR="1"; PROF_BIOS_REL_MINOR="26"
+        PROF_EC_MAJOR="1"; PROF_EC_MINOR="4"
+        PROF_SYS_MFG="Dell Inc."
+        PROF_SYS_PRODUCT="XPS 15 9510"
+        PROF_SYS_VERSION="1.0.0"
+        PROF_SYS_FAMILY="XPS"
+        PROF_SYS_SKU="0A62"
+        PROF_BOARD_MFG="Dell Inc."
+        PROF_BOARD_PRODUCT="0DXP1F"
+        PROF_BOARD_VERSION="A00"
+        PROF_BOARD_ASSET="Not Specified"
+        PROF_BOARD_LOC="Part Component"
+        PROF_CHASSIS_MFG="Dell Inc."
+        PROF_CHASSIS_VERSION="Not Specified"
+        PROF_CHASSIS_TYPE="10"
+        PROF_CHASSIS_ASSET="Not Specified"
+        PROF_CPU_SOCKET="U3E1"
+        PROF_CPU_MFG="Intel(R) Corporation"
+        PROF_CPU_VERSION="11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz"
+        PROF_CPU_MAX_MHZ="4600"
+        PROF_CPU_CUR_MHZ="2300"
+        PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_CORE_COUNT="8"
+        PROF_CPU_CORE_EN="8"
+        PROF_CPU_THREAD_COUNT="16"
+        PROF_CPU_PART="i7-11800H"
+        PROF_RAM_MFG="Samsung"
+        PROF_RAM_TYPE="26"
+        PROF_RAM_FORM="13"
+        PROF_RAM_SPEED="3200"
+        PROF_RAM_PART="M471A2K43EB1-CWE"
+        PROF_RAM_BANK_BASE="BANK"; PROF_RAM_LOC_BASE="ChannelA-DIMM"
+        PROF_RAM_VOLT="1200"
+        PROF_BATT_MFG="SMP"
+        PROF_BATT_LOC="Primary"
+        PROF_BATT_CHEM="LION"
+        PROF_BATT_CAP_MWH="86000"
+        PROF_BATT_DESIGN_V="11400"
+        PROF_BATT_MFG_DATE="2024/03/14"
+        PROF_OEM_STRINGS=("Dell System" "1[0A62]" "3[1.0]" "12[www.dell.com]" "14[1]" "15[0]")
+        PROF_SN_PREFIX="$(seed_hex sn 4)"
+        ;;
+    lenovo_thinkpad_t14_g3)
+        PROF_OEM="LENOVO"
+        PROF_BIOS_VENDOR="LENOVO"
+        PROF_BIOS_VERSION="R23ET75W (1.50 )"
+        PROF_BIOS_DATE="06/18/2024"
+        PROF_BIOS_SIZE="16384"
+        PROF_BIOS_REL_MAJOR="1"; PROF_BIOS_REL_MINOR="50"
+        PROF_EC_MAJOR="1"; PROF_EC_MINOR="23"
+        PROF_SYS_MFG="LENOVO"
+        PROF_SYS_PRODUCT="21CF002WKR"
+        PROF_SYS_VERSION="ThinkPad T14 Gen 3"
+        PROF_SYS_FAMILY="ThinkPad T14 Gen 3"
+        PROF_SYS_SKU="LENOVO_MT_21CF_BU_Think_FM_ThinkPad T14 Gen 3"
+        PROF_BOARD_MFG="LENOVO"
+        PROF_BOARD_PRODUCT="21CF002WKR"
+        PROF_BOARD_VERSION="SDK0T76463 WIN"
+        PROF_BOARD_ASSET="Not Available"
+        PROF_BOARD_LOC="Not Available"
+        PROF_CHASSIS_MFG="LENOVO"
+        PROF_CHASSIS_VERSION="None"
+        PROF_CHASSIS_TYPE="10"
+        PROF_CHASSIS_ASSET="No Asset Information"
+        PROF_CPU_SOCKET="U3E1"
+        PROF_CPU_MFG="Intel(R) Corporation"
+        PROF_CPU_VERSION="12th Gen Intel(R) Core(TM) i7-1260P"
+        PROF_CPU_MAX_MHZ="4700"
+        PROF_CPU_CUR_MHZ="2100"
+        PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_CORE_COUNT="12"
+        PROF_CPU_CORE_EN="12"
+        PROF_CPU_THREAD_COUNT="16"
+        PROF_CPU_PART="i7-1260P"
+        PROF_RAM_MFG="Micron Technology"
+        PROF_RAM_TYPE="26"
+        PROF_RAM_FORM="13"
+        PROF_RAM_SPEED="3200"
+        PROF_RAM_PART="8ATF2G64HZ-3G2E1"
+        PROF_RAM_BANK_BASE="BANK"; PROF_RAM_LOC_BASE="Controller0-ChannelA-DIMM"
+        PROF_RAM_VOLT="1200"
+        PROF_BATT_MFG="Celxpert"
+        PROF_BATT_LOC="Rear"
+        PROF_BATT_CHEM="LION"
+        PROF_BATT_CAP_MWH="52500"
+        PROF_BATT_DESIGN_V="15440"
+        PROF_BATT_MFG_DATE="2024/01/22"
+        PROF_OEM_STRINGS=("TP-N2P" "TP-C9X" "TP-N2N" "TP-7HM")
+        PROF_SN_PREFIX="PF$(seed_hex sn 3)"
+        ;;
+    hp_elitebook_840_g9)
+        PROF_OEM="HP"
+        PROF_BIOS_VENDOR="HP"
+        PROF_BIOS_VERSION="U70 Ver. 01.15.00"
+        PROF_BIOS_DATE="07/22/2024"
+        PROF_BIOS_SIZE="32768"
+        PROF_BIOS_REL_MAJOR="1"; PROF_BIOS_REL_MINOR="15"
+        PROF_EC_MAJOR="72"; PROF_EC_MINOR="43"
+        PROF_SYS_MFG="HP"
+        PROF_SYS_PRODUCT="HP EliteBook 840 G9 Notebook PC"
+        PROF_SYS_VERSION=""
+        PROF_SYS_FAMILY="103C_5336AN HP EliteBook 840"
+        PROF_SYS_SKU="6T1N4EA#ABN"
+        PROF_BOARD_MFG="HP"
+        PROF_BOARD_PRODUCT="8993"
+        PROF_BOARD_VERSION="KBC Version 72.43.00"
+        PROF_BOARD_ASSET="PGUVW34YZ8E0JL"
+        PROF_BOARD_LOC="Base Board"
+        PROF_CHASSIS_MFG="HP"
+        PROF_CHASSIS_VERSION="Chassis Version"
+        PROF_CHASSIS_TYPE="10"
+        PROF_CHASSIS_ASSET="PGUVW34YZ8E0JL"
+        PROF_CPU_SOCKET="U3E1"
+        PROF_CPU_MFG="Intel(R) Corporation"
+        PROF_CPU_VERSION="12th Gen Intel(R) Core(TM) i5-1245U"
+        PROF_CPU_MAX_MHZ="4400"
+        PROF_CPU_CUR_MHZ="1600"
+        PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_CORE_COUNT="10"
+        PROF_CPU_CORE_EN="10"
+        PROF_CPU_THREAD_COUNT="12"
+        PROF_CPU_PART="i5-1245U"
+        PROF_RAM_MFG="Hynix/Hyundai"
+        PROF_RAM_TYPE="26"
+        PROF_RAM_FORM="13"
+        PROF_RAM_SPEED="3200"
+        PROF_RAM_PART="HMAA2GS6AJR8N-XN"
+        PROF_RAM_BANK_BASE="BANK"; PROF_RAM_LOC_BASE="Controller0-ChannelA-DIMM"
+        PROF_RAM_VOLT="1200"
+        PROF_BATT_MFG="333-57-H5-A"
+        PROF_BATT_LOC="Primary"
+        PROF_BATT_CHEM="LION"
+        PROF_BATT_CAP_MWH="51000"
+        PROF_BATT_DESIGN_V="11580"
+        PROF_BATT_MFG_DATE="2024/02/05"
+        PROF_OEM_STRINGS=("ABS 70/71 77 78" "CheckPoint" "HP ProtectTools")
+        PROF_SN_PREFIX="5CD$(date -u +%y%j)"
+        ;;
+    samsung_galaxybook3_pro|*)
+        PROF_OEM="Samsung Electronics Co., Ltd."
+        PROF_BIOS_VENDOR="American Megatrends International, LLC."
+        PROF_BIOS_VERSION="P15AAB.054.240620.SK"
+        PROF_BIOS_DATE="06/20/2024"
+        PROF_BIOS_SIZE="16384"
+        PROF_BIOS_REL_MAJOR="5"; PROF_BIOS_REL_MINOR="29"
+        PROF_EC_MAJOR="5"; PROF_EC_MINOR="4"
+        PROF_SYS_MFG="SAMSUNG ELECTRONICS CO., LTD."
+        PROF_SYS_PRODUCT="960XFG"
+        PROF_SYS_VERSION="P15AAB"
+        PROF_SYS_FAMILY="Galaxy Book3 Pro"
+        PROF_SYS_SKU="SCAI-M-SN-A5F"
+        PROF_BOARD_MFG="SAMSUNG ELECTRONICS CO., LTD."
+        PROF_BOARD_PRODUCT="960XFG"
+        PROF_BOARD_VERSION="SGL"
+        PROF_BOARD_ASSET="Base Board Asset Tag"
+        PROF_BOARD_LOC="Base Board"
+        PROF_CHASSIS_MFG="SAMSUNG ELECTRONICS CO., LTD."
+        PROF_CHASSIS_VERSION="P15AAB"
+        PROF_CHASSIS_TYPE="10"
+        PROF_CHASSIS_ASSET="No Asset Tag"
+        PROF_CPU_SOCKET="U3E1"
+        PROF_CPU_MFG="Intel(R) Corporation"
+        PROF_CPU_VERSION="13th Gen Intel(R) Core(TM) i7-1360P"
+        PROF_CPU_MAX_MHZ="5000"
+        PROF_CPU_CUR_MHZ="2200"
+        PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_CORE_COUNT="12"
+        PROF_CPU_CORE_EN="12"
+        PROF_CPU_THREAD_COUNT="16"
+        PROF_CPU_PART="i7-1360P"
+        PROF_RAM_MFG="Samsung"
+        PROF_RAM_TYPE="34"
+        PROF_RAM_FORM="13"
+        PROF_RAM_SPEED="5200"
+        PROF_RAM_PART="M425R2GA3BB0-CQKOD"
+        PROF_RAM_BANK_BASE="BANK"; PROF_RAM_LOC_BASE="Controller0-ChannelA"
+        PROF_RAM_VOLT="1100"
+        PROF_BATT_MFG="SDI"
+        PROF_BATT_LOC="Primary"
+        PROF_BATT_CHEM="LION"
+        PROF_BATT_CAP_MWH="76000"
+        PROF_BATT_DESIGN_V="15440"
+        PROF_BATT_MFG_DATE="2024/04/02"
+        PROF_OEM_STRINGS=("SECAB" "SCAI-M" "CSB-$(seed_hex csb 2)" "P15AAB")
+        PROF_SN_PREFIX="$(seed_hex sn 4)"
+        ;;
+    esac
+    PROF_ID="$p"
+}
+
+# ── UUID / 시리얼 생성 (한 시드에서 전부) ──────────────────
+gen_identity() {
+    SN_SYSTEM="${PROF_SN_PREFIX}$(seed_hex sys 3)"
+    SN_BOARD="${PROF_SN_PREFIX}$(seed_hex brd 3)"
+    SN_CHASSIS="${PROF_SN_PREFIX}$(seed_hex chs 3)"
+    PROC_ID="$(seed_hex proc 8)"
+    DIMM_SN_A="$(seed_hex dimm_a 4)"
+    DIMM_SN_B="$(seed_hex dimm_b 4)"
+    BATT_SN="$(seed_hex batt 3)"
+    if [[ -z "${SMBIOS_SYS_UUID:-}" ]]; then
+        local h; h=$(printf '%s' "$(smbios_seed):uuid" | sha256sum | cut -c1-32)
+        SMBIOS_SYS_UUID="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"
+    fi
+}
+
+# ── overrides.env — 모듈 06 이 source ──────────────────────
+write_env() {
+    sudo mkdir -p "$OUT_DIR"
+    sudo tee "$OUT_ENV" >/dev/null <<ENV
+# Auto-generated by 10-smbios-hardening.sh — profile: $PROF_ID
+SMBIOS_BIOS_VENDOR="$PROF_BIOS_VENDOR"
+SMBIOS_BIOS_VERSION="$PROF_BIOS_VERSION"
+SMBIOS_BIOS_DATE="$PROF_BIOS_DATE"
+SMBIOS_SYS_MANUFACTURER="$PROF_SYS_MFG"
+SMBIOS_SYS_PRODUCT="$PROF_SYS_PRODUCT"
+SMBIOS_SYS_VERSION="$PROF_SYS_VERSION"
+SMBIOS_SYS_SERIAL="$SN_SYSTEM"
+SMBIOS_SYS_UUID="$SMBIOS_SYS_UUID"
+SMBIOS_SYS_FAMILY="$PROF_SYS_FAMILY"
+SMBIOS_SYS_SKU="$PROF_SYS_SKU"
+SMBIOS_BOARD_MANUFACTURER="$PROF_BOARD_MFG"
+SMBIOS_BOARD_PRODUCT="$PROF_BOARD_PRODUCT"
+SMBIOS_BOARD_VERSION="$PROF_BOARD_VERSION"
+SMBIOS_BOARD_SERIAL="$SN_BOARD"
+SMBIOS_BOARD_ASSET="$PROF_BOARD_ASSET"
+SMBIOS_BOARD_LOCATION="$PROF_BOARD_LOC"
+SMBIOS_CHASSIS_MANUFACTURER="$PROF_CHASSIS_MFG"
+SMBIOS_CHASSIS_VERSION="$PROF_CHASSIS_VERSION"
+SMBIOS_CHASSIS_SERIAL="$SN_CHASSIS"
+SMBIOS_CHASSIS_TYPE="$PROF_CHASSIS_TYPE"
+SMBIOS_CHASSIS_ASSET="$PROF_CHASSIS_ASSET"
+SMBIOS_CPU_MANUFACTURER="$PROF_CPU_MFG"
+SMBIOS_CPU_VERSION="$PROF_CPU_VERSION"
+SMBIOS_PROFILE_ACTIVE="$PROF_ID"
+ENV
+    log_ok "env 생성: $OUT_ENV"
+}
+
+# ── Type 별 -smbios qemu:arg XML 조각 ──────────────────────
+xml_arg() { echo "      <qemu:arg value='-smbios'/>"; echo "      <qemu:arg value='$1'/>"; }
+
+write_args() {
+    sudo mkdir -p "$OUT_DIR"
+    local ram_gib="${VM_RAM:-16}"
+    local dimm_count=2 dimm_size=$(( ram_gib / 2 ))
+    if [[ "$ram_gib" -le 8 ]]; then dimm_count=1; dimm_size="$ram_gib"; fi
+
+    {
+    # Type 0 — libvirt sysinfo 가 vendor/version/date 처리하므로 release 만 보완
+    xml_arg "type=0,vendor=${PROF_BIOS_VENDOR},version=${PROF_BIOS_VERSION},date=${PROF_BIOS_DATE},release=${PROF_BIOS_REL_MAJOR}.${PROF_BIOS_REL_MINOR}"
+    # Type 1 — SKU 추가
+    xml_arg "type=1,manufacturer=${PROF_SYS_MFG},product=${PROF_SYS_PRODUCT},version=${PROF_SYS_VERSION},serial=${SN_SYSTEM},uuid=${SMBIOS_SYS_UUID},sku=${PROF_SYS_SKU},family=${PROF_SYS_FAMILY}"
+    # Type 2 — Asset/Location 보완
+    xml_arg "type=2,manufacturer=${PROF_BOARD_MFG},product=${PROF_BOARD_PRODUCT},version=${PROF_BOARD_VERSION},serial=${SN_BOARD},asset=${PROF_BOARD_ASSET},location=${PROF_BOARD_LOC}"
+    # Type 3 — Chassis Type enum 반드시 (10=Notebook)
+    xml_arg "type=3,manufacturer=${PROF_CHASSIS_MFG},version=${PROF_CHASSIS_VERSION},serial=${SN_CHASSIS},asset=${PROF_CHASSIS_ASSET},sku=${PROF_SYS_SKU}"
+    # Type 4 — full population
+    xml_arg "type=4,sock_pfx=${PROF_CPU_SOCKET},manufacturer=${PROF_CPU_MFG},version=${PROF_CPU_VERSION},serial=To Be Filled By O.E.M.,asset=To Be Filled By O.E.M.,part=${PROF_CPU_PART},max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}"
+    # Type 11 — OEM Strings (벤더별 문자열 묶음, 쉼표 포함 값은 피함)
+    local oem_val
+    for oem_val in "${PROF_OEM_STRINGS[@]}"; do
+        # QEMU -smbios type=11 는 value= 하나당 문자열 하나만. 콤마가 들어있으면 삭제.
+        local clean="${oem_val//,/ }"
+        xml_arg "type=11,value=${clean}"
+    done
+    # Type 17 — DIMM 당 1개
+    local i
+    for ((i=0; i<dimm_count; i++)); do
+        local loc bank sn
+        loc="${PROF_RAM_LOC_BASE}-${i}"
+        bank="${PROF_RAM_BANK_BASE}-${i}"
+        if (( i == 0 )); then sn="$DIMM_SN_A"; else sn="$DIMM_SN_B"; fi
+        xml_arg "type=17,loc_pfx=${loc},bank=${bank},manufacturer=${PROF_RAM_MFG},serial=${sn},asset=${PROF_RAM_PART},part=${PROF_RAM_PART},speed=${PROF_RAM_SPEED}"
+    done
+    # Type 22 — Chassis Type ∈ {9,10,14} 이면 반드시
+    if [[ "$PROF_CHASSIS_TYPE" == "10" || "$PROF_CHASSIS_TYPE" == "9" || "$PROF_CHASSIS_TYPE" == "14" ]]; then
+        xml_arg "type=22,manufacturer=${PROF_BATT_MFG},location=${PROF_BATT_LOC},serial=${BATT_SN},part=Primary,oem-string=0"
+    fi
+    # Type 7/8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
+    echo "      <!-- R4 note: Type 7/8/9 는 QEMU -smbios 미지원. OVMF SMBIOS 제너레이터 패치 필요 -->"
+    } | sudo tee "$OUT_ARGS" >/dev/null
+    log_ok "qemu:arg 조각 생성: $OUT_ARGS"
+}
+
+# ── dmidecode 스타일 검증 덤프 ─────────────────────────────
+write_dmi_dump() {
+    sudo tee "$OUT_DMI" >/dev/null <<DMI
+# dmidecode-style emulated dump — profile: $PROF_ID
+Handle 0x0000, DMI type 0, BIOS Information
+    Vendor: $PROF_BIOS_VENDOR
+    Version: $PROF_BIOS_VERSION
+    Release Date: $PROF_BIOS_DATE
+    ROM Size: $PROF_BIOS_SIZE kB
+    BIOS Revision: ${PROF_BIOS_REL_MAJOR}.${PROF_BIOS_REL_MINOR}
+    Firmware Revision: ${PROF_EC_MAJOR}.${PROF_EC_MINOR}
+
+Handle 0x0001, DMI type 1, System Information
+    Manufacturer: $PROF_SYS_MFG
+    Product Name: $PROF_SYS_PRODUCT
+    Version: $PROF_SYS_VERSION
+    Serial Number: $SN_SYSTEM
+    UUID: $SMBIOS_SYS_UUID
+    SKU Number: $PROF_SYS_SKU
+    Family: $PROF_SYS_FAMILY
+
+Handle 0x0002, DMI type 2, Base Board Information
+    Manufacturer: $PROF_BOARD_MFG
+    Product Name: $PROF_BOARD_PRODUCT
+    Version: $PROF_BOARD_VERSION
+    Serial Number: $SN_BOARD
+    Asset Tag: $PROF_BOARD_ASSET
+    Location In Chassis: $PROF_BOARD_LOC
+
+Handle 0x0003, DMI type 3, Chassis Information
+    Manufacturer: $PROF_CHASSIS_MFG
+    Type: $PROF_CHASSIS_TYPE (10=Notebook, 9=Laptop, 14=Sub-Notebook)
+    Version: $PROF_CHASSIS_VERSION
+    Serial Number: $SN_CHASSIS
+    Asset Tag: $PROF_CHASSIS_ASSET
+
+Handle 0x0004, DMI type 4, Processor Information
+    Socket Designation: $PROF_CPU_SOCKET
+    Manufacturer: $PROF_CPU_MFG
+    Version: $PROF_CPU_VERSION
+    Max Speed: $PROF_CPU_MAX_MHZ MHz
+    Current Speed: $PROF_CPU_CUR_MHZ MHz
+    External Clock: $PROF_CPU_EXT_CLOCK MHz
+    Core Count: $PROF_CPU_CORE_COUNT
+    Thread Count: $PROF_CPU_THREAD_COUNT
+    Part Number: $PROF_CPU_PART
+    Processor ID: $PROC_ID
+
+Handle 0x0011, DMI type 17, Memory Device (slot 0)
+    Manufacturer: $PROF_RAM_MFG
+    Part Number: $PROF_RAM_PART
+    Speed: $PROF_RAM_SPEED MT/s
+    Serial Number: $DIMM_SN_A
+    Form Factor: $PROF_RAM_FORM (13=SODIMM)
+    Memory Type: $PROF_RAM_TYPE (26=DDR4, 34=DDR5)
+
+Handle 0x0022, DMI type 22, Portable Battery
+    Location: $PROF_BATT_LOC
+    Manufacturer: $PROF_BATT_MFG
+    Manufacture Date: $PROF_BATT_MFG_DATE
+    Serial Number: $BATT_SN
+    Design Capacity: $PROF_BATT_CAP_MWH mWh
+    Design Voltage: $PROF_BATT_DESIGN_V mV
+    Chemistry: $PROF_BATT_CHEM
+DMI
+    log_ok "dmidecode 스타일 덤프: $OUT_DMI"
+}
+
+# ── 검증 (placeholder 스캔 + 필수 필드 확인) ──────────────
+validate_smbios() {
+    log_step "SMBIOS 검증"
+    local fail=0
+    local blocklist=("Default string" "To be filled by O.E.M." "System manufacturer" "System Product Name" "00000000" "QEMU" "Bochs" "OVMF" "SeaBIOS" "innotek")
+    for pat in "${blocklist[@]}"; do
+        # To Be Filled By O.E.M. (대소문자 다름) 은 Dell/Lenovo Type 4 기본값이라 허용
+        if [[ "$pat" == "To be filled by O.E.M." ]]; then continue; fi
+        if sudo grep -E "$pat" "$OUT_ENV" "$OUT_ARGS" 2>/dev/null | grep -v '^#' | grep -q .; then
+            log_warn "placeholder 발견: $pat"
+            fail=1
+        fi
+    done
+    [[ "$PROF_CHASSIS_TYPE" =~ ^(9|10|14)$ ]] || { log_err "Chassis Type 비노트북: $PROF_CHASSIS_TYPE"; fail=1; }
+    [[ -n "$SN_SYSTEM" && -n "$SN_BOARD" && -n "$SN_CHASSIS" ]] || { log_err "serial 비어 있음"; fail=1; }
+    if [[ "${SN_SYSTEM:0:3}" == "${SN_BOARD:0:3}" ]]; then
+        log_ok "serial prefix 일치: ${SN_SYSTEM:0:3}"
+    else
+        log_warn "serial prefix 불일치 — OEM 추적 시 의심"
+    fi
+    if [[ "$PROF_CPU_CUR_MHZ" == "2000" ]]; then
+        log_err "CPU current-speed=2000 — QEMU 기본값, 교정 필요"; fail=1
+    fi
+    if [[ $fail -eq 0 ]]; then
+        log_ok "SMBIOS 검증 통과"
+    else
+        log_warn "SMBIOS 검증 경고 — 상단 로그 확인"
+    fi
+    return $fail
+}
+
+main() {
+    log_step "SMBIOS 완전 하드닝 (R4 D1-smbios-full)"
+    local profile; profile=$(pick_profile)
+    log_info "프로필: $profile"
+    apply_profile "$profile"
+    gen_identity
+    write_env
+    write_args
+    write_dmi_dump
+    validate_smbios || true
+    echo
+    log_info "다음 단계: 06-xml-generate.sh (overrides.env + extra-args.xml 자동 반영)"
+}
+
+main "$@"
