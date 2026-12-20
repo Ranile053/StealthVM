@@ -45,6 +45,10 @@ show_menu() {
     echo -e "  ${GREEN}d)${NC}  NIC 하드닝 — OUI 풀 + macvtap passthrough + virtio 블랙리스트 (D3)"
     echo -e "  ${GREEN}e)${NC}  TPM/타이밍 심화 — libtpms 재빌드 + EK 인증서 + PCR0 + 응답 지연 + GRUB (D4)"
     echo ""
+    echo -e "  ${BOLD}═══ R5 — 메모리 레이아웃 / MTRR / PMU/LBR ═══${NC}"
+    echo -e "  ${GREEN}f)${NC}  R5 메모리/MTRR/PMU/LBR 하드닝 — E820 overlay + ECAM 랜덤화 +"
+    echo -e "         SMM 지연 + MSR 0x345/0xCE/0x1AD shaping (D1+D2+D3+D4)"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -155,7 +159,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-e/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-f/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -173,6 +177,10 @@ main() {
             c) run_module "11-cpuid-hardening.sh" ;;
             d) run_module "12-nic-hardening.sh" ;;
             e) run_module "13-tpm-timing-deep.sh" ;;
+            f|F)
+                run_module "14-memory-layout-hardening.sh"
+                run_module "15-pmu-lbr-hardening.sh"
+                ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;
             D) dump_smbios ;;

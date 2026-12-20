@@ -225,3 +225,134 @@ KERNEL_CMDLINE_EXTRA=""      # ex: "mitigations=off transparent_hugepage=never"
 #   -global kvm.halt-poll-ns=200000 -> vCPU 응답성 증가
 OVERCOMMIT_CPU_PM="on"
 KVM_PV_ENFORCE_CPUID="on"
+
+# ═══════════════════════════════════════════════════════════════
+#  R5 — 메모리 레이아웃 + MTRR/PAT + SMM/PMU/LBR
+# ═══════════════════════════════════════════════════════════════
+
+# ── R5 글로벌 스위치 ────────────────────────────────────────
+# true 시 14-memory-layout-hardening.sh 가 patches/qemu-memory/*.patch
+# 를 QEMU 소스(09가 세팅)에 적용하고 /opt/stealthvm/memlayout.env 생성.
+MEMLAYOUT_HARDENING="false"
+
+# true 시 15-pmu-lbr-hardening.sh 가 /etc/modprobe.d/kvm-stealthvm-r5.conf
+# 와 /opt/stealthvm/r5/qemu-cpu-props.xml 을 생성. patches/kvm/*.patch 는
+# 08-kvm-patch.sh 가 KVM_PATCH=true 일 때 함께 적용.
+PMU_LBR_HARDENING="false"
+
+# ── R5 D1-e820: 메모리 레이아웃 정규화 ─────────────────────
+# 16자 hex 시드 — 비우면 VM_NAME+machine-id+YYYYMM 에서 유도 (월별 로테이션).
+# 0 이면 패치가 no-op (스톡 QEMU 와 동일).
+STEALTHVM_MEMLAYOUT_SEED=""
+# CSM/BIOS shadow (0xC0000-0xDFFFF option_rom) 노출. "off" (기본) → UEFI-only.
+STEALTHVM_MEMLAYOUT_CSM="off"
+# fw_cfg "etc/reserved-memory-end" 서명 억제. "on" (기본, UEFI 모드) → 숨김.
+STEALTHVM_MEMLAYOUT_NO_RESMEM_END="on"
+# 매 실행 재추첨 — true 로 바꾸면 월 중간에도 memlayout 재생성.
+STEALTHVM_MEMLAYOUT_REROLL="false"
+
+# ── R5 D3-pci-hole-mcfg: ECAM / PCI MMIO hole ──────────────
+# 전부 비우면 14 가 시드로부터 자동 유도.
+#   STEALTHVM_ECAM_BASE : 0x6000_0000..0xD000_0000 중 256MiB 정렬 (0xB0000000 제외)
+#   STEALTHVM_ECAM_SIZE : 0x04000000 | 0x08000000 | 0x10000000
+#   STEALTHVM_MAX_RAM_BELOW_4G : < ECAM_BASE, ≥ 1 GiB
+#   STEALTHVM_PCI_HOLE64_SIZE  : GiB-aligned (32..128 GiB 추천)
+STEALTHVM_ECAM_BASE=""
+STEALTHVM_ECAM_SIZE=""
+STEALTHVM_MAX_RAM_BELOW_4G=""
+STEALTHVM_PCI_HOLE64_SIZE=""
+
+# ── R5 D2-mtrr-pat: MTRR / PAT / SMRR MSR shaping ──────────
+# kvm.ko (KVM_PATCH=true 로 빌드된) 가 modprobe 시 읽는 파라미터.
+#   STEALTHVM_MTRR_VCNT      MTRRCAP[7:0] — Intel SKL+/TGL/ADL=10, AMD=8.
+#                            비우면 15 가 CPUID_BRAND 에서 유도.
+#   STEALTHVM_MTRR_SMRR      MTRRCAP[11] — Intel Core 5xxx+ = 1, AMD = 0.
+#   STEALTHVM_MTRR_WC_FORCE  MTRRCAP[10] — "auto" (벤더 유도) | "0" | "1".
+#   STEALTHVM_PAT_DEFAULT    MSR 0x277 reset.
+#                              windows = 0x0007050600070106
+#                              linux   = 0x0007040600070406
+#                              auto    = GUEST_OS_PROFILE 로부터 유도
+#   STEALTHVM_SMRR_BASE      MSR 0x1F2 (TSEG-shaped).
+#   STEALTHVM_SMRR_MASK      MSR 0x1F3 (V=1).
+#   STEALTHVM_MTRR_PROBE     부팅 시 scripts/probe/mtrr-pat-check 실행 (oneshot).
+STEALTHVM_MTRR_VCNT=""
+STEALTHVM_MTRR_SMRR="1"
+STEALTHVM_MTRR_WC_FORCE="auto"
+STEALTHVM_PAT_DEFAULT="auto"
+STEALTHVM_SMRR_BASE="0xAB800000"
+STEALTHVM_SMRR_MASK="0xFF800000"
+STEALTHVM_MTRR_PROBE="false"
+
+# ── R5 D4-smm-pmu-lbr: SMM / PMU / LBR / PERF_CAPS ─────────
+# SMI 진입/복귀 지연 (usleep_range 범위, 마이크로초). 0/0 = 비활성 (비권장).
+STEALTHVM_SMM_JITTER_MIN_US="20"
+STEALTHVM_SMM_JITTER_MAX_US="50"
+
+# MSR_IA32_PERF_CAPABILITIES (0x345) 상수.
+# 0x6C7FA83 = SKL+ 기본 (LBR_FMT=3, PEBS_TRAP/SAVE_ARCH_REGS, SMM_FREEZE,
+#                         FULL_WIDTH_WRITES, PEBS_BASELINE).
+STEALTHVM_PERF_CAPS="0x6C7FA83"
+
+# MSR_PLATFORM_INFO (0xCE). 비우면 CPUID_BRAND → SKU 표에서 유도.
+#   bits 15:8  = Max Non-Turbo Ratio, 47:40 = Max Eff, 55:48 = Min Op.
+STEALTHVM_PLATFORM_INFO=""
+
+# MSR_TURBO_RATIO_LIMIT (0x1AD) — Intel 전용. 비우면 SKU 표에서 유도.
+STEALTHVM_TURBO_RATIO_LIMIT=""
+
+# PMU 버전 (CPUID 0xA.EAX[7:0]). 3 = SKL+ 아키텍처 PMU.
+STEALTHVM_PMU_VERSION="3"
+
+# LBR 광고. "on" → kvm_intel.enable_lbrv=1 + -cpu lbr=on.
+#            "off" → CPUID.1:EDX[21](DS) 비트 제거해서 DS/LBR 선언 숨김.
+STEALTHVM_LBR_ENABLE="on"
+
+# STEALTHVM_LBR_ENABLE=off 일 때 CPUID.1:EDX[21](DS) 를 숨길지. true 권장.
+STEALTHVM_HIDE_DS_WITHOUT_LBR="true"
+
+# 게스트에서 MSR 0x345/0xCE/0x1AD 쓰기 금지 (BIOS lock 시뮬). true 권장.
+STEALTHVM_LOCK_PERF_MSRS="true"
+
+# ── R5 공용: 게스트 OS 프로파일 ────────────────────────────
+# PAT 기본값, 클럭 모델링, EventLog 해시 등 R5 전 영역에서 참조.
+#   windows | linux | auto
+GUEST_OS_PROFILE="windows"
+
+# ============================================================
+#  R5.1 — hardening pass (vendor/SKU-matched, blocker fixes)
+# ============================================================
+# ─── R5.1 신규 설정 ──────────────────────────────────────
+
+# 호스트 CPU 벤더 강제 지정 (자동 감지를 override).
+# ECAM 풀 선택 (14) 과 modprobe.d 조각 선택 (15) 에 영향.
+# 미설정 시 /proc/cpuinfo vendor_id 파싱, 실패 시 Intel 폴백.
+#STEALTHVM_HOST_VENDOR="Intel"   # or "AMD"
+
+# SMRR/ECAM/E820 공통 루트 시드. 미설정 시 VM_NAME+machine-id+YYYYMM
+# 을 자동 도출. 모듈 14/15 는 각각 "memlayout"/"smrr" salt 로 분리.
+#STEALTHVM_SEED="your-build-secret"
+
+# etc/reserved-memory-end 억제 정책 (tri-state).
+#   auto (기본) — pc.c 패치가 res_mem_end != 0 일 때만 fw_cfg 노출 (= 스톡)
+#   on          — 항상 억제 (스톡 q35+reserved 와 불일치 → 지문 위험)
+#   off         — 명시적으로 스톡 동작
+STEALTHVM_MEMLAYOUT_NO_RESMEM_END="auto"
+
+# SMRR 풀 override (설정 시 두 값을 함께).
+#STEALTHVM_SMRR_BASE="0xAB800000"
+#STEALTHVM_SMRR_MASK="0xFF800000"
+
+# PERF_CAPABILITIES (MSR 0x345) override. 미설정 시 CPUID_BRAND 로 분기:
+#   SKL/KBL/CFL/CML  → 0x6C70405
+#   ICL/TGL/RKL      → 0x6C70485
+#   ADL/RPL/MTL/RPR  → 0x6870517
+#STEALTHVM_PERF_CAPS="0x6870517"
+
+# SMI 지연 (R5.1 D4 heavy-tail mixture 와 정합).
+# 과거 R5 기본값 20/50 은 mixture 의 fast bucket (5-15us) 과 slow bucket
+# (500-2000us) 을 clamp 로 뭉개므로 반드시 갱신. 0/0 로 두면 clamp 비활성.
+STEALTHVM_SMM_JITTER_MIN_US=5
+STEALTHVM_SMM_JITTER_MAX_US=2000
+
+# memlayout 강제 재롤 (월별 재사용을 깨고 즉시 재뽑기).
+#STEALTHVM_MEMLAYOUT_REROLL="true"
