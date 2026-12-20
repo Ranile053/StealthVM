@@ -37,6 +37,7 @@ show_menu() {
     echo -e "  ${GREEN}7)${NC}  안티디텍트 XML 생성"
     echo -e "  ${GREEN}8)${NC}  VM 배포 (디스크 생성 + 시작)"
     echo -e "  ${GREEN}9)${NC}  KVM 소스 패치 (고급)"
+    echo -e "  ${GREEN}a)${NC}  QEMU ACPI 하드닝 — AML 랜덤화·누락 테이블·host OEM 이식 (고급)"
     echo ""
     echo -e "  ${YELLOW}t)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}c)${NC}  CPU 토폴로지 확인"
@@ -161,6 +162,7 @@ main() {
             7) run_module "06-xml-generate.sh" ;;
             8) run_module "07-deploy.sh" ;;
             9) run_module "08-kvm-patch.sh" ;;
+            a|A) run_module "09-qemu-acpi-hardening.sh" ;;
             t) detect_cpu; list_iommu_groups ;;
             c) lscpu -e 2>/dev/null || lscpu ;;
             d) dump_smbios ;;

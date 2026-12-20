@@ -1,0 +1,183 @@
+/*
+ * AutoVirt R2 - SSDT: thermal zone, fan, lid, power & sleep buttons
+ *
+ * Load order unchanged: fake_battery.aml MUST precede this.
+ *
+ * Sentinel tokens (sed-replaced by spoof_acpi before iasl):
+ *   __OEMID__          -> up to 6 chars of host FACP OEMID.  Shared
+ *                         with fake_battery.dsl.
+ *   __OEMTABLEID__     -> up to 8 chars of OEMTableID.  Same as
+ *                         fake_battery.dsl's is fine -- the triple
+ *                         is kept unique by __SSDT_REV__ below.
+ *   __SSDT_REV__       -> 32-bit hex literal (BARE TOKEN, no quotes),
+ *                         computed as host_oem_rev XOR 'DEV\0' so this
+ *                         value DIFFERS from fake_battery.dsl's.
+ *
+ * R2 changes from R1:
+ *   - Revision is now a sentinel, not a hardcoded 0x00000001.
+ *   - External (\_PR.CPUn) declarations REMOVED.  CPUs are declared in
+ *     DSDT by build_cpu_scopes_with_cst() in hw/i386/acpi-build.c; the
+ *     Externals in this file would otherwise dangle after R1's removal
+ *     of build_cpus_aml.  _PSL below is empty: OSPM falls back to
+ *     active cooling, which the AC-aware FAN0 model can satisfy.
+ *   - TZ0._TMP drifts in 44.80..47.95 C via a BCNT-derived LFSR-lite
+ *     stir instead of constant 0x0C6E.
+ *   - FAN0._FST is AC-aware: idle (0 RPM) on battery, 4000 RPM on AC
+ *     above the _AC0 threshold; previously a constant {0, 1, 4000}.
+ *
+ * Coordination: the shared __OEMID__ and __OEMTABLEID__ with
+ * fake_battery.dsl is deliberate (same OEM identity across sibling
+ * SSDTs), and the (OEMID, OEMTableID, Revision) triple stays unique
+ * per SSDT because __SSDT_REV__ is per-file.  R2-C also XOR-stirs the
+ * revision with the table signature in acpi_table_begin(), providing
+ * a second layer of uniqueness.
+ */
+
+DefinitionBlock ("spoofed_devices.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__", __SSDT_REV__)
+{
+    External (\_SB.PCI0.LPCB.EC0,      DeviceObj)
+    External (\_SB.PCI0.LPCB.EC0.BAT0, DeviceObj)
+
+    /* Fan: child of EC0 (real Intel laptop firmware layout). */
+    Scope (\_SB.PCI0.LPCB.EC0)
+    {
+        Device (FAN0)
+        {
+            Name (_HID, EisaId ("PNP0C0B"))
+            Name (_UID, Zero)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            Name (FSPD, One)
+
+            /*
+             * AC-aware fan state:
+             *   on battery (ACS == 0): idle, 0 RPM (plausible laptop
+             *     fanless/idle behaviour; also removes the Round-1
+             *     "constant {0,1,4000}" tell).
+             *   on AC, cool (_TMP < _AC0): 2000 RPM.
+             *   on AC, warm (_TMP >= _AC0): 4000 RPM.
+             */
+            Method (_FST, 0, Serialized)
+            {
+                Store (^BAT0.ACS, Local0)
+                If (LEqual (Local0, Zero))
+                {
+                    Return (Package (0x03) { Zero, Zero, Zero })
+                }
+                Store (\_TZ.TZ0._TMP (), Local1)
+                If (LLess (Local1, 0x0DCC))              /* < 80.20 C */
+                {
+                    Return (Package (0x03) { Zero, One, 0x000007D0 })  /* 2000 RPM */
+                }
+                Return (Package (0x03) { Zero, FSPD, 0x00000FA0 })     /* 4000 RPM */
+            }
+        }
+    }
+
+    /* Thermal zone (CPU). */
+    Scope (\_TZ)
+    {
+        ThermalZone (TZ0)
+        {
+            Name (_UID, Zero)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            /*
+             * _TMP drifts in a 44.80 C .. 47.95 C band using
+             * BAT0.BCNT (the monotonically-incrementing _BST call
+             * counter) as a cheap stream source.  Knuth multiplicative
+             * hash (0x9E3779B1) spreads the low bits; a 6-bit mask
+             * keeps the drift small so OSPM thermal daemons don't
+             * spin up aggressively.
+             *
+             * The constant 0x0C6E of R1 is gone.
+             */
+            Method (_TMP, 0, Serialized)
+            {
+                Store (\_SB.PCI0.LPCB.EC0.BAT0.BCNT, Local0)
+                Multiply (Local0, 0x9E3779B1, Local0)
+                And (Local0, 0x3F, Local0)
+                Add (0x0C40, Local0, Local0)        /* 44.80 .. 47.95 C */
+                Return (Local0)
+            }
+
+            Name (_CRT, 0x0E94)                     /* 100.20 C critical */
+            Name (_HOT, 0x0E76)                     /*  97.20 C hot      */
+            Name (_PSV, 0x0E30)                     /*  90.20 C passive  */
+            Name (_TC1, 0x02)
+            Name (_TC2, 0x03)
+            Name (_TSP, 0x96)
+
+            /*
+             * _PSL is empty here.  Static CPU processor objects live
+             * in DSDT (build_cpu_scopes_with_cst); we don't duplicate
+             * them, and we don't reference them from a static SSDT
+             * because QEMU's ms->smp.cpus is dynamic.  OSPM falls back
+             * to active cooling through _AL0/FAN0 when _PSL is empty.
+             */
+            Name (_PSL, Package (0x00) { })
+
+            Name (_AC0, 0x0DCC)                     /*  80.20 C active   */
+            Name (_AL0, Package (0x01)
+            {
+                \_SB.PCI0.LPCB.EC0.FAN0
+            })
+        }
+    }
+
+    /* Lid switch, power button, sleep button. */
+    Scope (\_SB)
+    {
+        Device (LID0)
+        {
+            Name (_HID, EisaId ("PNP0C0D"))
+            Name (_UID, Zero)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            Method (_LID, 0, NotSerialized)
+            {
+                Return (One)
+            }
+
+            Name (_PRW, Package (0x02) { 0x0B, 0x03 })
+        }
+
+        Device (PWRB)
+        {
+            Name (_HID, EisaId ("PNP0C0C"))
+            Name (_UID, Zero)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0B)
+            }
+
+            Name (_PRW, Package (0x02) { 0x0B, 0x04 })
+        }
+
+        Device (SLPB)
+        {
+            Name (_HID, EisaId ("PNP0C0E"))
+            Name (_UID, Zero)
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0B)
+            }
+
+            Name (_PRW, Package (0x02) { 0x0B, 0x04 })
+        }
+    }
+}

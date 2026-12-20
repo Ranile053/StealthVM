@@ -1,0 +1,293 @@
+/*
+ * AutoVirt R2 - SSDT: Fake Battery / EC / AC Adapter
+ *
+ * Loaded by QEMU with: -acpitable file=fake_battery.aml
+ *
+ * Template file.  spoof_acpi() in modules/qemu.sh sed-replaces the
+ * sentinel tokens below before `iasl -oa` compilation:
+ *
+ *   __OEMID__          -> up to 6 chars of host FACP OEMID
+ *                         (space-trimmed).  Shared with spoofed_devices.dsl
+ *                         so the two SSDTs present one OEM identity.
+ *   __OEMTABLEID__     -> up to 8 chars of a plausible OEMTableID.
+ *                         Spoof_acpi may give the two shipped SSDTs
+ *                         the SAME OEMTableID; the (OEMID, OEMTableID,
+ *                         Revision) triple is kept unique by the
+ *                         distinct __SSDT_REV__ below.
+ *   __SSDT_REV__       -> 32-bit hex literal (BARE TOKEN, no quotes),
+ *                         computed as host_oem_rev XOR 'BAT\0'.  MUST
+ *                         differ from spoofed_devices.dsl's value
+ *                         (that one uses 'DEV\0').
+ *   __BATT_MODEL__     -> battery model (e.g. "DELL XPS159510")
+ *   __BATT_SERIAL__    -> battery serial (8-hex random)
+ *   __BATT_OEM__       -> cell OEM ("SMP", "SDI", "LGC", ...)
+ *   __BATT_DESIGN__    -> design capacity mWh   (0x hex int)
+ *   __BATT_LFC__       -> last-full-charge mWh  (0x hex int)
+ *   __BATT_DVOLT__     -> design voltage mV     (0x hex int)
+ *   __BATT_DWARN__     -> design warning mWh    (0x hex int)
+ *   __BATT_DLOW__      -> design low mWh        (0x hex int)
+ *   __BATT_CYCLES__    -> cycle count           (0x hex int)
+ *   __BATT_RATE_D__    -> discharge rate mW     (0x hex int)
+ *   __BATT_VOLT_D__    -> discharge voltage mV  (0x hex int)
+ *   __BATT_RATE_C__    -> charge rate mW        (0x hex int)
+ *   __BATT_VOLT_C__    -> charge voltage mV     (0x hex int)
+ *   __BATT_START_RMC__ -> initial BRMC mWh      (0x hex int)
+ *
+ * Coordination notes (reviewers):
+ *   - OSYS/\_OSI ladder and \_PR.CPUn objects live in DSDT, not here;
+ *     this SSDT no longer attempts module-level-code _OSI blocks and
+ *     never wraps declarations in Scope(\).
+ *   - GPE0._L1F is a correct, idempotent stub.  Whether it fires at
+ *     all is a QEMU acpi-gpe (C) concern; if it never fires, OSPM
+ *     still polls _BST on its own timer (standard Linux/Windows).
+ *   - _BST / _PSR are cross-method consistent under QEMU open-bus
+ *     (ECSB == 0xFF): both see the persisted ACS bit, so a detector
+ *     that samples both objects cannot trip on AC/battery contradiction.
+ */
+
+DefinitionBlock ("fake_battery.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__", __SSDT_REV__)
+{
+    External (\_SB, DeviceObj)
+    External (\_SB.PCI0, DeviceObj)
+    External (\_SB.PCI0.LPCB, DeviceObj)
+    External (\_GPE, DeviceObj)
+
+    Scope (\_SB.PCI0.LPCB)
+    {
+        /* Embedded Controller stub (PNP0C09).  Claims IO 0x62/0x66 so
+         * _BST/_PSR reads produce real QEMU IO-handler latency.  On
+         * bare QEMU with no EC backing those ports return 0xFF
+         * (open-bus); _BST below treats that as "state unchanged"
+         * rather than flipping charging/discharging every tick. */
+        Device (EC0)
+        {
+            Name (_HID, EisaId ("PNP0C09"))
+            Name (_UID, 0x00)
+            Name (_GPE, 0x1F)
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                IO (Decode16, 0x0062, 0x0062, 0x01, 0x01)
+                IO (Decode16, 0x0066, 0x0066, 0x01, 0x01)
+            })
+
+            OperationRegion (ECDR, SystemIO, 0x62, 0x01)
+            Field (ECDR, ByteAcc, NoLock, Preserve)
+            {
+                ECDB, 8
+            }
+
+            OperationRegion (ECSR, SystemIO, 0x66, 0x01)
+            Field (ECSR, ByteAcc, NoLock, Preserve)
+            {
+                ECSB, 8
+            }
+
+            /*
+             * EC is "present + enabled + decoded + functional" = 0x0F.
+             * Bit 4 (battery-present) is defined only for PNP0C0A, never
+             * for PNP0C09; returning 0x1F here was the Round-1 giveaway.
+             */
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            Method (_REG, 2, NotSerialized)
+            {
+                Store (Arg0, Local0)
+                Store (Arg1, Local1)
+            }
+
+            /* --- BAT0 under its EC parent ---------------------------- */
+            Device (BAT0)
+            {
+                Name (_HID, EisaId ("PNP0C0A"))
+                Name (_UID, 0x00)
+                Name (_PCL, Package (0x01) { \_SB })
+
+                /*
+                 * Mutable state.  ACS persists the AC-present bit
+                 * through 0xFF open-bus reads so AC0._PSR and
+                 * BAT0._BST can never disagree.  BRMC starts at the
+                 * sentinel initial-remaining-capacity value and
+                 * advances toward BLFC on AC, decrements on battery.
+                 */
+                Name (BRMC, __BATT_START_RMC__)
+                Name (BLFC, __BATT_LFC__)
+                Name (BCNT, 0x00000000)
+                Name (ACS,  One)              /* seeded "on AC" */
+
+                Method (_STA, 0, Serialized)
+                {
+                    Return (0x1F)
+                }
+
+                Method (_BIF, 0, NotSerialized)
+                {
+                    Return (Package (0x0D)
+                    {
+                        0x00000000,            /*  0 Power Unit (mWh)      */
+                        __BATT_DESIGN__,       /*  1 Design Capacity       */
+                        __BATT_LFC__,          /*  2 Last Full Charge      */
+                        0x00000001,            /*  3 Technology (secondary)*/
+                        __BATT_DVOLT__,        /*  4 Design Voltage        */
+                        __BATT_DWARN__,        /*  5 Design Warning        */
+                        __BATT_DLOW__,         /*  6 Design Low            */
+                        0x00000001,            /*  7 Granularity 1         */
+                        0x00000001,            /*  8 Granularity 2         */
+                        "__BATT_MODEL__",      /*  9 Model Number          */
+                        "__BATT_SERIAL__",     /* 10 Serial Number         */
+                        "LION",                /* 11 Battery Type          */
+                        "__BATT_OEM__"         /* 12 OEM Information       */
+                    })
+                }
+
+                Method (_BIX, 0, NotSerialized)
+                {
+                    Return (Package (0x14)
+                    {
+                        0x00000000,            /*  0 Revision              */
+                        0x00000000,            /*  1 Power Unit (mWh)      */
+                        __BATT_DESIGN__,       /*  2 Design Capacity       */
+                        __BATT_LFC__,          /*  3 Last Full Charge      */
+                        0x00000001,            /*  4 Technology            */
+                        __BATT_DVOLT__,        /*  5 Design Voltage        */
+                        __BATT_DWARN__,        /*  6 Design Warning        */
+                        __BATT_DLOW__,         /*  7 Design Low            */
+                        __BATT_CYCLES__,       /*  8 Cycle Count           */
+                        0x00013880,            /*  9 Measurement Accuracy  */
+                        0x00002710,            /* 10 Max Sampling Time ms  */
+                        0x000003E8,            /* 11 Min Sampling Time ms  */
+                        0x00000E10,            /* 12 Max Averaging ms      */
+                        0x0000003C,            /* 13 Min Averaging ms      */
+                        0x00000001,            /* 14 Granularity 1         */
+                        0x00000001,            /* 15 Granularity 2         */
+                        "__BATT_MODEL__",      /* 16 Model Number          */
+                        "__BATT_SERIAL__",     /* 17 Serial Number         */
+                        "LION",                /* 18 Battery Type          */
+                        "__BATT_OEM__"         /* 19 OEM Information       */
+                    })
+                }
+
+                /*
+                 * _BST physics (cross-method-consistent with AC0._PSR):
+                 *   ECSB != 0xFF  -> refresh ACS from bit 0.
+                 *   ECSB == 0xFF  -> keep last ACS (open-bus; QEMU EC
+                 *                    not backed by any real device).
+                 *
+                 *   ACS == 1 (AC)   -> charging:    BRMC increments
+                 *                    toward BLFC, then "full" state.
+                 *   ACS == 0 (BATT) -> discharging: BRMC decrements
+                 *                    toward 3% of BLFC, voltage sags.
+                 */
+                Method (_BST, 0, Serialized)
+                {
+                    Increment (BCNT)
+                    Store (^ECSB, Local3)
+                    If (LNotEqual (Local3, 0xFF))
+                    {
+                        And (Local3, 0x01, ACS)
+                    }
+
+                    If (LEqual (ACS, Zero))
+                    {
+                        /* On battery -> drain toward 3% of BLFC. */
+                        Multiply (BLFC, 0x03, Local4)
+                        Divide   (Local4, 0x64, Local5, Local4)
+                        If (LGreater (BRMC, Local4))
+                        {
+                            Decrement (BRMC)
+                        }
+                        Return (Package (0x04)
+                        {
+                            0x00000001,       /* State: discharging        */
+                            __BATT_RATE_D__,  /* Present Rate mW           */
+                            BRMC,             /* Remaining Capacity (mWh)  */
+                            __BATT_VOLT_D__   /* Present Voltage mV        */
+                        })
+                    }
+
+                    /* On AC */
+                    If (LLess (BRMC, BLFC))
+                    {
+                        Increment (BRMC)
+                        Return (Package (0x04)
+                        {
+                            0x00000002,       /* State: charging           */
+                            __BATT_RATE_C__,  /* Present Rate mW           */
+                            BRMC,
+                            __BATT_VOLT_C__   /* Present Voltage mV        */
+                        })
+                    }
+                    /* Full */
+                    Return (Package (0x04)
+                    {
+                        0x00000000,           /* State: fully charged      */
+                        0x00000000,           /* Present Rate: 0 mW        */
+                        BLFC,                 /* Remaining = last full chg */
+                        __BATT_VOLT_C__
+                    })
+                }
+
+                Method (_BTP, 1, NotSerialized)
+                {
+                    Store (Arg0, Local0)
+                }
+            }
+        }
+
+        /* --- AC adapter (ACPI0003) ---------------------------------- */
+        Device (AC0)
+        {
+            Name (_HID, "ACPI0003")
+            Name (_UID, 0x00)
+            Name (_PCL, Package (0x01) { \_SB })
+
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+
+            /*
+             * Mirror the BAT0.ACS bit that BAT0._BST persists so the
+             * two objects can never disagree on open-bus runs.  OSPM
+             * sees one consistent power-source story.
+             */
+            Method (_PSR, 0, NotSerialized)
+            {
+                Return (^EC0.BAT0.ACS)
+            }
+
+            Method (_PIF, 0, NotSerialized)
+            {
+                Return (Package (0x06)
+                {
+                    0x00000001,
+                    0xFFFFFFFF,
+                    0xFFFFFFFF,
+                    "__BATT_MODEL__",
+                    "__BATT_SERIAL__",
+                    "__BATT_OEM__"
+                })
+            }
+        }
+    }
+
+    /*
+     * EC SCI wake stub.  Body is idempotent and side-effect-free
+     * beyond the three Notify()s, so a kernel that fires it
+     * repeatedly cannot corrupt state.  Whether it fires at all is a
+     * QEMU acpi-gpe (C) concern; if it never fires, OSPM still polls
+     * _BST on its own timer.
+     */
+    Scope (\_GPE)
+    {
+        Method (_L1F, 0, NotSerialized)
+        {
+            Notify (\_SB.PCI0.LPCB.EC0.BAT0, 0x80)
+            Notify (\_SB.PCI0.LPCB.EC0.BAT0, 0x81)
+            Notify (\_SB.PCI0.LPCB.AC0,     0x80)
+        }
+    }
+}
