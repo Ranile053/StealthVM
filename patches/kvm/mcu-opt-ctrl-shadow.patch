@@ -1,0 +1,148 @@
+# StealthVM R10 D2 - mcu-opt-ctrl-shadow
+#
+# Depends on patches/kvm/sidechan-msrs.patch (R9 D4).
+#
+# IA32_ARCH_CAPABILITIES bit 9 (MCU_CONTROL_MSR) is set in the ADL and SPR
+# corpora and advertises the presence of MSR 0x123 (IA32_MCU_OPT_CTRL).
+# Upstream v6.6 kvm_get_msr_common does not case on 0x123, so the default
+# path #GPs (or silent-zeros under ignore_msrs=1). A guest that sees bit 9
+# but gets #GP on 0x123 has a one-MSR shim fingerprint.
+#
+# Add a feature-gated shadow:
+#   - If guest ARCH_CAP bit 9 is clear, behave as upstream (#GP).
+#   - Otherwise a per-vCPU u64 shadow stores bit [0:0] (RNGDS_MITG_DIS),
+#     the sole sticky bit public silicon permits on ICX+.
+#   - Reset-path seeds the shadow from stealthvm_mcu_opt_ctrl_reset_value.
+#
+# Gated on stealthvm_sidechan_mcu_opt_ctrl_shape (default 0). Host-initiated
+# reads/writes bypass.
+#
+# Target: Linux v6.6..v6.12. Applied by modules/28-sidechan-msrs.sh.
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 2bbbbbb..3ccccccc 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -876,6 +876,10 @@ struct kvm_vcpu_arch {
+ 	/* StealthVM R10 D2: write-shadow for IA32_TSX_CTRL (MSR 0x122). */
+ 	u32 stealthvm_tsx_ctrl_last_written;
+ 	bool stealthvm_tsx_ctrl_shadow_valid;
++
++	/* StealthVM R10 D2: write-shadow for IA32_MCU_OPT_CTRL (MSR 0x123). */
++	u64 stealthvm_mcu_opt_ctrl_last_written;
++	bool stealthvm_mcu_opt_ctrl_shadow_valid;
+ 
+ 	u64 perf_capabilities;
+ 
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 4fa0a21..5ab1b32 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -92,6 +92,22 @@ MODULE_PARM_DESC(stealthvm_tsx_ctrl_reset_value,
+ 	"R10 D2: cold-reset value for the IA32_TSX_CTRL write-shadow (default 0x0 for ADL/SPR; 0x3 for pre-SKL legacy).");
+ 
++/* ---- StealthVM R10 D2: IA32_MCU_OPT_CTRL write-shadow ---- */
++#define MSR_IA32_MCU_OPT_CTRL 0x00000123
++#define STEALTHVM_MCU_OPT_CTRL_HW_MASK 0x1ULL  /* bit [0]: RNGDS_MITG_DIS */
++
++static bool stealthvm_sidechan_mcu_opt_ctrl_shape __read_mostly;
++module_param_named(stealthvm_sidechan_mcu_opt_ctrl_shape,
++		   stealthvm_sidechan_mcu_opt_ctrl_shape, bool, 0644);
++MODULE_PARM_DESC(stealthvm_sidechan_mcu_opt_ctrl_shape,
++	"R10 D2: feature-gated shadow for IA32_MCU_OPT_CTRL (MSR 0x123). 0=off (upstream behavior), 1=shadow.");
++
++static unsigned long stealthvm_mcu_opt_ctrl_reset_value __read_mostly;
++module_param_named(stealthvm_mcu_opt_ctrl_reset_value,
++		   stealthvm_mcu_opt_ctrl_reset_value, ulong, 0644);
++MODULE_PARM_DESC(stealthvm_mcu_opt_ctrl_reset_value,
++	"R10 D2: cold-reset value for the IA32_MCU_OPT_CTRL shadow (default 0x0).");
++
++static inline bool stealthvm_mcu_opt_ctrl_feature_on(struct kvm_vcpu *vcpu)
++{
++	return !!(vcpu->arch.arch_capabilities & ARCH_CAP_MCU_CONTROL_MSR);
++}
++
++bool stealthvm_sidechan_mcu_opt_ctrl_get(struct kvm_vcpu *vcpu,
++					 struct msr_data *msr_info)
++{
++	u64 reset;
++
++	if (msr_info->host_initiated)
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_msrs_enable))
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_mcu_opt_ctrl_shape))
++		return false;
++	if (msr_info->index != MSR_IA32_MCU_OPT_CTRL)
++		return false;
++	if (!stealthvm_mcu_opt_ctrl_feature_on(vcpu))
++		return false; /* ARCH_CAP bit 9 clear -> caller returns #GP */
++
++	if (!vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid) {
++		reset = READ_ONCE(stealthvm_mcu_opt_ctrl_reset_value) & STEALTHVM_MCU_OPT_CTRL_HW_MASK;
++		vcpu->arch.stealthvm_mcu_opt_ctrl_last_written = reset;
++		vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid = true;
++	}
++	msr_info->data = vcpu->arch.stealthvm_mcu_opt_ctrl_last_written;
++	return true;
++}
++EXPORT_SYMBOL_GPL(stealthvm_sidechan_mcu_opt_ctrl_get);
++
++bool stealthvm_sidechan_mcu_opt_ctrl_set(struct kvm_vcpu *vcpu,
++					 struct msr_data *msr_info)
++{
++	u64 masked;
++
++	if (msr_info->host_initiated)
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_msrs_enable))
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_mcu_opt_ctrl_shape))
++		return false;
++	if (msr_info->index != MSR_IA32_MCU_OPT_CTRL)
++		return false;
++	if (!stealthvm_mcu_opt_ctrl_feature_on(vcpu))
++		return false; /* caller returns #GP */
++
++	masked = msr_info->data & STEALTHVM_MCU_OPT_CTRL_HW_MASK;
++	if (msr_info->data & ~STEALTHVM_MCU_OPT_CTRL_HW_MASK)
++		return false; /* reserved bits -> #GP, matches real HW */
++	vcpu->arch.stealthvm_mcu_opt_ctrl_last_written = masked;
++	vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid = true;
++	return true;
++}
++EXPORT_SYMBOL_GPL(stealthvm_sidechan_mcu_opt_ctrl_set);
+@@ -2360,6 +2456,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		break;
++	case MSR_IA32_MCU_OPT_CTRL:
++		if (!msr_info->host_initiated &&
++		    !(vcpu->arch.arch_capabilities & ARCH_CAP_MCU_CONTROL_MSR))
++			return 1;
++		if (stealthvm_sidechan_mcu_opt_ctrl_get(vcpu, msr_info))
++			return 0;
++		msr_info->data = vcpu->arch.stealthvm_mcu_opt_ctrl_last_written;
++		break;
+ 	case MSR_IA32_PERF_CAPABILITIES:
+@@ -4060,6 +4163,17 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		vcpu->arch.ia32_tsx_ctrl = data;
+ 		break;
++	case MSR_IA32_MCU_OPT_CTRL:
++		if (!msr_info->host_initiated &&
++		    !(vcpu->arch.arch_capabilities & ARCH_CAP_MCU_CONTROL_MSR))
++			return 1;
++		if (data & ~STEALTHVM_MCU_OPT_CTRL_HW_MASK)
++			return 1; /* reserved bits: #GP, real HW */
++		if (stealthvm_sidechan_mcu_opt_ctrl_set(vcpu, msr_info))
++			return 0;
++		vcpu->arch.stealthvm_mcu_opt_ctrl_last_written = data;
++		vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid = true;
++		break;
+@@ -11860,6 +11974,10 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+ 	vcpu->arch.stealthvm_tsx_ctrl_last_written =
+ 		(u32)(READ_ONCE(stealthvm_tsx_ctrl_reset_value) & STEALTHVM_TSX_CTRL_HW_MASK);
+ 	vcpu->arch.stealthvm_tsx_ctrl_shadow_valid = true;
++
++	vcpu->arch.stealthvm_mcu_opt_ctrl_last_written =
++		READ_ONCE(stealthvm_mcu_opt_ctrl_reset_value) & STEALTHVM_MCU_OPT_CTRL_HW_MASK;
++	vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid = true;
+ }

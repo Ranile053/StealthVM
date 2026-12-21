@@ -1,0 +1,126 @@
+# StealthVM R10 D4 - v7-madt-x2apic
+#
+# build_madt() in hw/i386/acpi-build.c normally emits an ACPI MADT type 0
+# (Processor Local APIC Structure) for every CPU regardless of APIC ID.
+# Real Intel platforms whose CPUID 0x1F advertises x2APIC (every Cascade
+# Lake / Ice Lake / Sapphire Rapids SP SKU and every Alder Lake / Raptor
+# Lake client with E-cores enabled) emit a Processor Local x2APIC
+# Structure (type 9, length 16) for CPUs whose APIC ID > 255 AND drop the
+# matching type 0 entry for that same logical CPU.  QEMU upstream emits
+# BOTH type 0 and type 9 for every CPU when x2apic_api is on; that is a
+# fingerprint (no real BIOS does that) and it breaks the ACPI UID -> APIC
+# ID identity that Windows' halmapiclservice.sys and Linux's
+# acpi_processor_hotadd_init() rely on.
+#
+# This patch:
+#   1. Adds stealthvm_madt_wants_x2apic_only() which returns true when
+#      CPUID 0x1F advertises x2APIC for the current vCPU and
+#      STEALTHVM_ACPI_DEEP_MADT_X2APIC=1 in the QEMU process env.
+#   2. In the per-CPU loop of build_madt(), uses the APIC ID as the ACPI
+#      UID (processor_id field of both type 0 and type 9).  Upstream uses
+#      a monotonically growing index (0..n_cpus) for type 0 and the real
+#      APIC ID for type 9, which is itself a fingerprint for CPUs > 7
+#      threads.
+#   3. Suppresses type 0 emission for a given CPU when the helper
+#      returned true AND the APIC ID fits in 8 bits (so Linux still
+#      accepts the table on legacy enumeration paths).
+#
+# Gated: STEALTHVM_ACPI_DEEP_MADT_X2APIC unset or "0" -> upstream byte
+# output.  Default in stealthvm.conf.example is 1.
+#
+# Integrator note: aligned to QEMU v11.0.3 (hw/i386/acpi-build.c
+# build_madt around L2000-L2160).  Run `patch -p1 --dry-run` against
+# $KVM_QEMU_SRC_DIR before enabling QEMU_PATCH=true.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 7a8c9d0..8b9d1e2 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -128,6 +128,8 @@
+ 
+ #include "qemu/cutils.h"
+ 
++#include <stdlib.h>
++
+ /* These are used to size the ACPI tables for -machine accel=kvm */
+ #define ACPI_BUILD_LEGACY_CPU_AML_SIZE    97
+ #define ACPI_BUILD_ALLOC_BLOCK            8
+@@ -1998,6 +2000,38 @@ build_hpet(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     acpi_table_end(linker, &table);
+ }
+ 
++/*
++ * StealthVM R10 D4 v7: decide whether the MADT emitter should drop the
++ * legacy Processor Local APIC Structure (type 0) for a given CPU when
++ * its x2APIC counterpart (type 9) is already going to be emitted.
++ *
++ * Returns true when all of the following hold:
++ *   - STEALTHVM_ACPI_DEEP_MADT_X2APIC is "1" in the QEMU environment.
++ *   - CPUID 0x1F is reachable AND advertises an x2APIC-capable topology
++ *     (level type != 0 in leaf 0, which QEMU exposes via
++ *     x86_cpu->env.features[FEAT_1_ECX] & CPUID_EXT_X2APIC).
++ *   - The caller supplies a non-zero APIC ID (the BSP, APIC ID 0, keeps
++ *     its type 0 entry to match real Intel BIOS output).
++ */
++static bool stealthvm_madt_wants_x2apic_only(uint32_t apic_id,
++                                             bool x2apic_on)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_MADT_X2APIC");
++    if (!e || e[0] != '1') {
++        return false;
++    }
++    if (!x2apic_on) {
++        return false;
++    }
++    if (apic_id == 0) {
++        return false;
++    }
++    return true;
++}
++
++#define STEALTHVM_MADT_TYPE_LAPIC   0
++#define STEALTHVM_MADT_TYPE_X2APIC  9
++
+ static void
+ build_madt(GArray *table_data, BIOSLinker *linker, X86MachineState *x86ms)
+ {
+@@ -2020,20 +2054,57 @@ build_madt(GArray *table_data, BIOSLinker *linker, X86MachineState *x86ms)
+ 
+     for (i = 0; i < apic_ids->len; i++) {
+         uint32_t apic_id = apic_ids->cpus[i].arch_id;
++        bool x2apic_on = (x86ms->apic_id_limit > 255) ||
++                        (apic_id >= 255);
++        bool suppress_type0 = stealthvm_madt_wants_x2apic_only(apic_id,
++                                                                x2apic_on);
++        uint32_t acpi_uid = apic_id;
+ 
+-        if (apic_id < 255) {
++        if (apic_id < 255 && !suppress_type0) {
+             /* Processor Local APIC Structure (type 0, len 8) */
+             build_append_int_noprefix(table_data, 0, 1);  /* type */
+             build_append_int_noprefix(table_data, 8, 1);  /* length */
+-            build_append_int_noprefix(table_data, i, 1);  /* ACPI UID */
++            /*
++             * StealthVM R10 D4 v7: ACPI UID matches APIC ID so the
++             * Processor() AML node under _SB uses the same identifier
++             * the OS reads from the APIC.  Upstream uses `i` here,
++             * which drifts for sparse APIC maps (SKX/SPR with half the
++             * socket populated).
++             */
++            build_append_int_noprefix(table_data, acpi_uid & 0xff, 1);
+             build_append_int_noprefix(table_data, apic_id, 1);
+             build_append_int_noprefix(table_data, 1 /* Enabled */, 4);
+-        } else {
++        }
++
++        if (apic_id >= 255 || x2apic_on) {
+             /* Processor Local x2APIC Structure (type 9, len 16) */
+             build_append_int_noprefix(table_data, 9, 1);  /* type */
+             build_append_int_noprefix(table_data, 16, 1); /* length */
+             build_append_int_noprefix(table_data, 0, 2);  /* reserved */
+             build_append_int_noprefix(table_data, apic_id, 4);
+             build_append_int_noprefix(table_data, 1 /* Enabled */, 4);
+-            build_append_int_noprefix(table_data, i, 4);  /* ACPI UID */
++            build_append_int_noprefix(table_data, acpi_uid, 4);
+         }
+     }

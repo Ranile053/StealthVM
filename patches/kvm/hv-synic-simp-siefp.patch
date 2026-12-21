@@ -1,0 +1,104 @@
+# StealthVM R10 D3 (c) -- hv-synic-simp-siefp
+#
+# Apply AFTER patches/kvm/hv-persona-full.patch.
+#
+# TLFS v9 section 11.4: when a guest WRMSRs HV_X64_MSR_SIMP (0x40000083)
+# or HV_X64_MSR_SIEFP (0x40000082) with bit 0 (ENABLE) set, the
+# hypervisor is REQUIRED to zero-fill the entire 4 KiB backing page
+# before the first SINTx delivery. The SIMP page is then structured as
+# 16 x 256-byte HV_MESSAGE slots (one per SINTx 0..15); SIEFP is 16 x
+# 256-byte HV_FLUSH_PENDING_EVENT_FLAGS slots.
+#
+# Stock KVM only tracks the gfn/enable state (synic->msg_page,
+# synic->evt_page) and never touches the page contents on enable. A
+# probe that WRMSRs SIMP|=1 and immediately reads the first 16 bytes
+# (before any SINTx fires) reads whatever the guest previously wrote;
+# a real Hyper-V reads zero. This patch zero-fills on enable.
+#
+# Module param:
+#   stealthvm_hv_synic_simp_v9 (0444 bool, default true)
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -155,6 +155,17 @@ MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
+ 	"R10 D3: STIMERx reset defaults. 0=real HV (enable=0, sintx=0), 1=strict (full zero).");
+ 
++static bool stealthvm_hv_synic_simp_v9 __read_mostly = true;
++module_param_named(stealthvm_hv_synic_simp_v9, stealthvm_hv_synic_simp_v9, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_synic_simp_v9,
++	"R10 D3: zero-fill SIMP/SIEFP backing page on ENABLE and lay out 16x256B slots per TLFS v9.");
++
++#define STEALTHVM_HV_SYNIC_SIMP_ENABLE		(1ULL << 0)
++#define STEALTHVM_HV_SYNIC_SIEFP_ENABLE		(1ULL << 0)
++#define STEALTHVM_HV_SYNIC_NR_SINT		16
++#define STEALTHVM_HV_SYNIC_MSG_SLOT_LEN		256
++#define STEALTHVM_HV_SYNIC_EVT_SLOT_LEN		256
++
++static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data);
+ static unsigned int stealthvm_hv_stimer_persona __read_mostly;
+@@ -1072,6 +1083,11 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic, u32 msr, u64 data,
+ 	synic->version = data;
+ 		break;
+ 	case HV_X64_MSR_SIEFP:
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
++		    (data & STEALTHVM_HV_SYNIC_SIEFP_ENABLE)) {
++			(void)stealthvm_hv_synic_wipe_page(vcpu_from_synic(synic), data);
++		}
+ 		if (data & HV_SYNIC_SIEFP_ENABLE)
+ 			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
+ 					    PAGE_SIZE)) {
+@@ -1094,6 +1110,11 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic, u32 msr, u64 data,
+ 		synic->evt_page = data;
+ 		break;
+ 	case HV_X64_MSR_SIMP:
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
++		    (data & STEALTHVM_HV_SYNIC_SIMP_ENABLE)) {
++			(void)stealthvm_hv_synic_wipe_page(vcpu_from_synic(synic), data);
++		}
+ 		if (data & HV_SYNIC_SIMP_ENABLE)
+ 			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
+ 					    PAGE_SIZE)) {
+@@ -2700,3 +2721,43 @@ void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm)
+ 	(void)stealthvm_hv_write_ref_tsc_v9(kvm, true);
+ }
+ EXPORT_SYMBOL_GPL(stealthvm_hv_ref_tsc_vm_resume);
++
++/*
++ * R10 D3 (c): zero-fill the SIMP/SIEFP backing page AND lay out the
++ * 16 fixed-size slots (SIMP: 16x256-byte HV_MESSAGE; SIEFP: 16x256-byte
++ * flush-pending event). Real Hyper-V initializes all slots to zero and
++ * sets no header bytes - the guest driver is expected to see
++ * MessageType=0 (HvMessageTypeNone) on every slot after enable.
++ *
++ * kvm_clear_guest() already runs for the HV_SYNIC_*_ENABLE case in the
++ * stock path; this helper is a defensive re-wipe that fires BEFORE the
++ * stock path (so the stock path's own kvm_clear_guest becomes a no-op
++ * second write and both paths converge on identical bytes).
++ */
++static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data)
++{
++	u64 gpa = msr_data & PAGE_MASK;
++	u8 slot[STEALTHVM_HV_SYNIC_MSG_SLOT_LEN];
++	int i, rc;
++
++	memset(slot, 0, sizeof(slot));
++
++	/* Zero the whole 4 KiB first (spec compliance). */
++	rc = kvm_clear_guest(vcpu->kvm, gpa, PAGE_SIZE);
++	if (rc) return rc;
++
++	/* Then write 16 slot-sized zero blobs so the guest-observable
++	 * byte pattern for each SINT message header is deterministic
++	 * even if a future upstream rev of kvm_clear_guest changes to a
++	 * partial-page fast path. */
++	for (i = 0; i < STEALTHVM_HV_SYNIC_NR_SINT; ++i) {
++		rc = kvm_vcpu_write_guest(vcpu,
++			gpa + ((u64)i * STEALTHVM_HV_SYNIC_MSG_SLOT_LEN),
++			slot, STEALTHVM_HV_SYNIC_MSG_SLOT_LEN);
++		if (rc) return rc;
++	}
++	return 0;
++}

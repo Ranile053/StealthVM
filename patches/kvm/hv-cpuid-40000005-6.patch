@@ -1,0 +1,152 @@
+# StealthVM R10 D3 (d) -- hv-cpuid-40000005-6
+#
+# Apply AFTER patches/kvm/hv-persona-full.patch.
+#
+# TLFS v9 CPUID leaves not yet covered by R6.1/R7.1:
+#
+#   0x40000005 (Hypervisor implementation limits):
+#     EAX = Maximum virtual processor index (MaxVpIndex = N-1 for N VPs)
+#     EBX = Maximum logical processor index
+#     ECX = Maximum physical interrupt vectors available for interrupt
+#           remapping (0 means not reported)
+#     EDX = Reserved
+#
+#   Stock KVM reports EAX = NR_CPUS (which is a build-time constant
+#   that commonly equals 8192 or 64) - a dead giveaway because a real
+#   4 vCPU VM on Hyper-V reports EAX = 3, not 8191.
+#
+#   0x40000006 (Implementation recommendations / hardware features):
+#     EAX bitmap:
+#       bit 0  MWAIT_AVAILABLE                   (reference: 1)
+#       bit 1  GUEST_DEBUGGING_AVAILABLE         (reference: 1)
+#       bit 2  PERFORMANCE_MONITOR_AVAILABLE     (reference: 0)
+#       bit 3  CPU_DYNAMIC_PARTITIONING          (reference: 0)
+#       bit 4  XMM_REGS_FOR_FAST_HYPERCALL       (reference: 1 on R8+)
+#       bit 5  GUEST_IDLE_AVAILABLE              (reference: 1)
+#       bit 6  HYPERVISOR_SLEEP_STATE            (reference: 0)
+#       bit 7  NUMA_DISTANCE_QUERY               (reference: 0)
+#       bit 8  TIMER_FREQUENCIES_QUERY           (reference: 1)
+#       bit 9  SYNTHETIC_MACHINE_CHECK           (reference: 0)
+#       bit 10 GUEST_CRASH_MSR_AVAILABLE         (reference: 1)
+#       bit 11 DEBUG_MSR_AVAILABLE               (reference: 0)
+#       bit 12 NPIEP_AVAILABLE                   (reference: 0)
+#       bit 13 DISABLE_HYPERVISOR_AVAILABLE      (reference: 0)
+#     EBX = Reserved (0)
+#
+#   The task-stated reference persona mask corresponds to:
+#     MWAIT_AVAILABLE | GUEST_DEBUGGING_AVAILABLE |
+#     USE_HYPERCALL_FOR_REMOTE_FLUSH (bit 0 of recommendations leaf
+#     0x40000004 - already handled upstream; included here only for
+#     the comment trace) | USE_MSR_FOR_APIC_ACCESS |
+#     USE_RELAXED_TIMING
+#
+#   Concretely: EAX = (1<<0)|(1<<1)|(1<<4)|(1<<5)|(1<<8)|(1<<10) = 0x533.
+#
+# Module params (0444 bool):
+#   stealthvm_hv_cpuid_40000005 (default true)
+#   stealthvm_hv_cpuid_40000006 (default true)
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -166,6 +166,16 @@ MODULE_PARM_DESC(stealthvm_hv_synic_simp_v9,
+ 	"R10 D3: zero-fill SIMP/SIEFP backing page on ENABLE and lay out 16x256B slots per TLFS v9.");
+ 
++static bool stealthvm_hv_cpuid_40000005 __read_mostly = true;
++module_param_named(stealthvm_hv_cpuid_40000005, stealthvm_hv_cpuid_40000005, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_cpuid_40000005,
++	"R10 D3: CPUID 0x40000005.EAX = MaxVpIndex (online_vcpus - 1).");
++
++static bool stealthvm_hv_cpuid_40000006 __read_mostly = true;
++module_param_named(stealthvm_hv_cpuid_40000006, stealthvm_hv_cpuid_40000006, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_cpuid_40000006,
++	"R10 D3: CPUID 0x40000006.EAX = reference HV implementation-features mask (0x533).");
++
++#define STEALTHVM_HV_CPUID_40000006_EAX_REF	\
++	((1u<<0) | (1u<<1) | (1u<<4) | (1u<<5) | (1u<<8) | (1u<<10))
++
++static void stealthvm_hv_fill_cpuid_impl_limits(struct kvm *kvm,
++		struct kvm_cpuid_entry2 *entries, int *nent, int maxnent);
++static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entries,
++		int *nent, int maxnent);
++
+ #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
+@@ -2459,6 +2478,13 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
+ 		stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
+ 
++	/* R10 D3 (d): canonicalize 0x40000005 / 0x40000006. */
++	if (stealthvm_hv_is_active() && READ_ONCE(stealthvm_hv_cpuid_40000005))
++		stealthvm_hv_fill_cpuid_impl_limits(vcpu->kvm, entries,
++			&cpuid->nent, cpuid->nent + 2);
++	if (stealthvm_hv_is_active() && READ_ONCE(stealthvm_hv_cpuid_40000006))
++		stealthvm_hv_fill_cpuid_impl_features(entries,
++			&cpuid->nent, cpuid->nent + 2);
++
+ 	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
+ 	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
+ 		stealthvm_hv_fill_tlfs_v8(entries, &cpuid->nent, cpuid->nent + 6);
+@@ -2820,3 +2846,66 @@ static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data)
+ 	}
+ 	return 0;
+ }
++
++/* ==== R10 D3 (d) helpers ==== */
++
++static struct kvm_cpuid_entry2 *stealthvm_hv_find_or_append(
++	struct kvm_cpuid_entry2 *entries, int *nent, int maxnent, u32 leaf)
++{
++	struct kvm_cpuid_entry2 *e;
++	int i;
++
++	for (i = 0; i < *nent; ++i) {
++		if (entries[i].function == leaf && entries[i].index == 0)
++			return &entries[i];
++	}
++	if (*nent >= maxnent) return NULL;
++	e = &entries[(*nent)++];
++	memset(e, 0, sizeof(*e));
++	e->function = leaf;
++	return e;
++}
++
++static void stealthvm_hv_fill_cpuid_impl_limits(struct kvm *kvm,
++	struct kvm_cpuid_entry2 *entries, int *nent, int maxnent)
++{
++	struct kvm_cpuid_entry2 *e;
++	unsigned long online;
++
++	e = stealthvm_hv_find_or_append(entries, nent, maxnent, 0x40000005);
++	if (!e) return;
++
++	/* online_vcpus starts at 1 when the first vCPU is created, and
++	 * is final by the time userspace calls KVM_GET_SUPPORTED_HV_CPUID
++	 * on a running VM. If online==0 (edge case during setup), fall
++	 * back to 1 so MaxVpIndex = 0 (a 1-VP persona), never the stock
++	 * NR_CPUS leak. */
++	online = atomic_read(&kvm->online_vcpus);
++	if (!online) online = 1;
++
++	e->eax = (u32)(online - 1);   /* MaxVpIndex = N - 1 */
++	e->ebx = (u32)(online - 1);   /* MaxLpIndex = N - 1 (1 LP/VP) */
++	e->ecx = 0;                   /* Max remapped interrupt vectors - not reported */
++	e->edx = 0;
++}
++
++static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entries,
++	int *nent, int maxnent)
++{
++	struct kvm_cpuid_entry2 *e;
++
++	e = stealthvm_hv_find_or_append(entries, nent, maxnent, 0x40000006);
++	if (!e) return;
++
++	/* Reference HV implementation-features bitmap. See patch header
++	 * for bit decomposition; value 0x533 =
++	 *   MWAIT_AVAILABLE                | GUEST_DEBUGGING_AVAILABLE |
++	 *   XMM_REGS_FOR_FAST_HYPERCALL    | GUEST_IDLE_AVAILABLE      |
++	 *   TIMER_FREQUENCIES_QUERY        | GUEST_CRASH_MSR_AVAILABLE */
++	e->eax = STEALTHVM_HV_CPUID_40000006_EAX_REF;
++	e->ebx = 0;
++	e->ecx = 0;
++	e->edx = 0;
++}

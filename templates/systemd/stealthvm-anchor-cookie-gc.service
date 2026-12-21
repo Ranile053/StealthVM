@@ -1,0 +1,39 @@
+[Unit]
+Description=StealthVM R10 D1 anchor-cookie TTL GC
+ConditionPathExists=/opt/stealthvm/anchor-migration-env
+DefaultDependencies=no
+After=local-fs.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/stealthvm/anchor-migration-env
+# Clean two classes of stale file in the anchor-cookie tmpfs:
+#
+#   1. Deterministic cookies: anchor-<pid>.bin
+#      Written by stealthvm-anchor-helper's write_cookie() under
+#      ${COOKIE_DIR}/{send,recv}/. TTL is STEALTHVM_ANCHOR_COOKIE_TTL_SEC
+#      (seconds), converted to -mmin (minutes, ceil).
+#
+#   2. mkstemp(3) orphans: *.<6 random alphanumeric>
+#      An atomic writer that crashes between mkstemp() and rename() leaves
+#      a file whose suffix matches [A-Za-z0-9]{6}. The earlier version of
+#      this unit matched these with `-name "*.XXXXXX"`, which is WRONG:
+#      in a glob, the six X's are LITERAL characters, not wildcards, and
+#      mkstemp replaces them with random alphanumerics, so no file ever
+#      matched and the cleanup was silently a no-op. Use `-regex` with a
+#      real POSIX-extended regex instead. `[.]` sidesteps the systemd /
+#      sh double-escape trap that affects `\.`.
+#
+# Both finds are wrapped in `|| true` and an explicit `exit 0` terminates
+# the shell, so neither a transient find error (stale file we cannot stat,
+# cookie dir replaced mid-sweep) nor a `-delete` failure marks the oneshot
+# unit as failed. `find` returns 0 on no-match on its own; the `|| true`
+# only covers the error cases.
+ExecStart=/bin/sh -c 'd="$${STEALTHVM_ANCHOR_COOKIE_DIR:-/run/stealthvm/anchor-cookies}"; ttl="$${STEALTHVM_ANCHOR_COOKIE_TTL_SEC:-300}"; mmin=$$(( (ttl + 59) / 60 )); [ -d "$$d" ] || exit 0; find "$$d" -mindepth 2 -maxdepth 2 -type f -name "*.bin" -mmin +"$$mmin" -delete 2>/dev/null || true; find "$$d" -mindepth 2 -maxdepth 2 -type f -regextype posix-extended -regex ".*[.][A-Za-z0-9]{6}$$" -mmin +5 -delete 2>/dev/null || true; exit 0'
+ProtectSystem=strict
+ReadWritePaths=/run/stealthvm/anchor-cookies
+ReadOnlyPaths=/opt/stealthvm/anchor-migration-env
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077

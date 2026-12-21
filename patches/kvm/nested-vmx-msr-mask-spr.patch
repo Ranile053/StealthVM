@@ -1,0 +1,115 @@
+# StealthVM R10 D2 - nested-vmx-msr-mask SPR extension (supplementary)
+#
+# Supplementary patch; applies ON TOP OF patches/kvm/nested-vmx-msr-mask.patch
+# (R9 D1). Extends the per-profile clear-mask table in
+# stealthvm_nested_procbased_ctls2_clear_mask() with a Sapphire Rapids
+# (SPR / SPR-SP) entry (profile=4) and bumps STEALTHVM_NESTED_PROFILE_MAX
+# from 3 to 4 so the apply path no longer silently discards profile=4.
+#
+# Baseline from the R9 D1 patch (recap, unchanged):
+#
+#     adl (1):  PRESERVE bit 11 RDRAND_EXITING, bit 16 RDSEED_EXITING,
+#               bit 25 USE_TSC_SCALING, bit 30 BUS_LOCK_DETECTION.
+#               CLEAR    bit 31 NOTIFY_VM_EXITING (pre-GNR / pre-MTL).
+#     skx (2):  PRESERVE bit 11, bit 16, bit 25.
+#               CLEAR    bit 30 BUS_LOCK_DETECTION (pre-SPR server),
+#                        bit 31 NOTIFY_VM_EXITING (pre-GNR).
+#     icx (3):  PRESERVE bit 11, bit 16, bit 25.
+#               CLEAR    bit 30 BUS_LOCK_DETECTION (pre-SPR server),
+#                        bit 31 NOTIFY_VM_EXITING (pre-GNR).
+#
+# R10 D2 addition:
+#
+#     spr (4):  PRESERVE bit 0  VIRTUALIZE_APIC_ACCESSES (Nehalem+),
+#                        bit 11 RDRAND_EXITING          (Ivy Bridge+),
+#                        bit 16 RDSEED_EXITING          (Broadwell+),
+#                        bit 25 USE_TSC_SCALING         (Broadwell+).
+#               CLEAR    bit 30 BUS_LOCK_DETECTION,
+#                        bit 31 NOTIFY_VM_EXITING.
+#
+# Rationale for clearing bit 30 on SPR (SPR silicon natively advertises
+# BUS_LOCK_DETECTION): the StealthVM persona emitted by the rest of the
+# stack (CPUID family/model in modules/11, Hyper-V persona in modules/30,
+# ACPI tables in modules/09+31, SMBIOS in modules/10) presents an
+# Alder Lake / Raptor Lake client at L1. An ADL L1 persona does NOT
+# advertise bus-lock detection in its nested-VMX procbased_ctls2, so
+# leaking BIT(30) up from SPR L0 would contradict the L1 persona and
+# itself be a fingerprint. If a future profile pairs SPR L0 with an
+# SPR-matched L1 persona, add a separate STEALTHVM_NESTED_PROFILE_SPR_SP
+# entry that preserves BIT(30).
+#
+# Bit 31 (NOTIFY_VM_EXITING) is cleared on SPR for the same reason it is
+# cleared on skx/icx/adl: all four profiles predate Granite Rapids /
+# Meteor Lake, which introduced that control.
+#
+# Also mirrored in templates/sidechan/procbased-ctls2-corpus.sh (profile
+# key "spr") and gated by modules/29-profile-coherence.sh.
+#
+# Target: Linux v6.6..v6.12. Apply order (see patches/kvm/README.md):
+#   ... -> anchor-migration.patch
+#       -> nested-vmx-msr-mask.patch           (R9 D1, baseline)
+#       -> nested-vmx-msr-mask-spr.patch       (THIS PATCH, R10 D2)
+#       -> nested-vmx-preempt-disable.patch
+#       -> ...
+
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -39,15 +39,17 @@
+ /* ---- StealthVM R9 D1: nested-VMX capability-MSR masking ---- */
+ 
+ #define STEALTHVM_NESTED_PROFILE_OFF  0U
+ #define STEALTHVM_NESTED_PROFILE_ADL  1U
+ #define STEALTHVM_NESTED_PROFILE_SKX  2U
+ #define STEALTHVM_NESTED_PROFILE_ICX  3U
+-#define STEALTHVM_NESTED_PROFILE_MAX  3U
++#define STEALTHVM_NESTED_PROFILE_SPR  4U	/* R10 D2 */
++#define STEALTHVM_NESTED_PROFILE_MAX  4U
+ 
+ static unsigned int stealthvm_nested_vmx_mask_profile __read_mostly;
+ module_param_named(stealthvm_nested_vmx_mask_profile,
+ 		   stealthvm_nested_vmx_mask_profile, uint, 0644);
+ MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
+-	"R9 D1: nested-VMX capability-MSR mask. 0=off 1=adl 2=skx 3=icx.");
++	"R9 D1 + R10 D2: nested-VMX capability-MSR mask. "
++	"0=off 1=adl 2=skx 3=icx 4=spr.");
+ 
+ /* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
+@@ -143,12 +145,37 @@ static inline u32 stealthvm_nested_procbased_ctls2_clear_mask(unsigned int profi
+ 		 *   PRESERVE bit 11 (RDRAND_EXITING) - Ivy Bridge+
+ 		 *   PRESERVE bit 16 (RDSEED_EXITING) - Broadwell+
+ 		 *   PRESERVE bit 25 (USE_TSC_SCALING) - Broadwell+
+ 		 *   CLEAR    bit 30 (BUS_LOCK_DETECTION) - pre-SPR server
+ 		 *   CLEAR    bit 31 (NOTIFY_VM_EXITING) - pre-GNR
+ 		 */
+ 		return (u32)(STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION |
+ 			     STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING);
+ 
++	case STEALTHVM_NESTED_PROFILE_SPR:
++		/*
++		 * SPR / SPR-SP. Sapphire Rapids server, Broadwell-successor.
++		 * Real SPR silicon natively advertises BUS_LOCK_DETECTION,
++		 * but the StealthVM stack presents an ADL / RPL client L1
++		 * persona (CPUID family/model from modules/11, Hyper-V
++		 * persona from modules/30, ACPI tables from modules/09+31,
++		 * SMBIOS from modules/10). An ADL L1 persona does NOT
++		 * advertise bus-lock detection, so BIT(30) is cleared here
++		 * to keep nested-VMX capability consistent with the rest
++		 * of the persona. A future SPR-matched L1 persona should
++		 * add a separate STEALTHVM_NESTED_PROFILE_SPR_SP entry
++		 * that preserves BIT(30).
++		 *
++		 *   PRESERVE bit 0  (VIRTUALIZE_APIC_ACCESSES) - Nehalem+
++		 *   PRESERVE bit 11 (RDRAND_EXITING)           - Ivy Bridge+
++		 *   PRESERVE bit 16 (RDSEED_EXITING)           - Broadwell+
++		 *   PRESERVE bit 25 (USE_TSC_SCALING)          - Broadwell+
++		 *   CLEAR    bit 30 (BUS_LOCK_DETECTION) - persona mismatch
++		 *                                          with ADL L1
++		 *   CLEAR    bit 31 (NOTIFY_VM_EXITING)  - pre-GNR / pre-MTL
++		 */
++		return (u32)(STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION |
++			     STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING);
++
+ 	default:
+ 		/* Unknown / off: clear nothing. OFF is filtered at the call
+ 		 * site, so reaching here means a bad profile value - leave

@@ -1,0 +1,89 @@
+# StealthVM R10 D3 (b) -- hv-stimer-defaults
+#
+# Apply AFTER patches/kvm/hv-msr-shape.patch.
+#
+# Real Hyper-V resets each STIMERx_CONFIG with enable=0 AND sintx=0;
+# upstream KVM leaves whatever stimer->config.as_uint64 was last written
+# so a reboot-and-RDMSR sequence from the guest reads nonzero cruft
+# that discriminates KVM-HV from Hyper-V root partition.
+#
+# Module param:
+#   stealthvm_hv_stimer_persona (0444 uint, default 0):
+#     0 = real HV defaults (enable=0, sintx=0; count=0)  <-- reference
+#     1 = strict (full zero; also masks the periodic/lazy bits)
+#
+# Default persona is 0 so a RDMSR(0x400000B0)=0 matches the Hyper-V spec.
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -142,6 +142,20 @@ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
+ 	"R10 D3: write TLFS v9 reference-TSC page with proper sequence semantics; bump sequence on VM pause/resume.");
+ 
++static unsigned int stealthvm_hv_stimer_persona __read_mostly;
++module_param_named(stealthvm_hv_stimer_persona, stealthvm_hv_stimer_persona, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
++	"R10 D3: STIMERx reset defaults. 0=real HV (enable=0, sintx=0), 1=strict (full zero).");
++
++/* TLFS v9 STIMERx_CONFIG layout (as_uint64):
++ *   bit 0  Enable
++ *   bit 1  Periodic
++ *   bit 2  Lazy
++ *   bit 3  AutoEnable
++ *   bits 19:16  SINTx (0..15)
++ */
++#define STEALTHVM_HV_STIMER_CFG_SINTX_MASK	(0xFULL << 16)
++#define STEALTHVM_HV_STIMER_CFG_ENABLE		(1ULL << 0)
++
+ #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
+@@ -820,6 +834,40 @@ static int stimer_set_config(struct kvm_vcpu_hv_stimer *stimer, u64 config,
+ 	return 0;
+ }
+ 
++/* R10 D3 (b): called from kvm_hv_vcpu_init() and from the partition
++ * reset simulator; clamps the guest-visible STIMERx reset state to
++ * match what a real Hyper-V root partition programs on VP init. */
++static void stealthvm_hv_stimer_reset_defaults(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	unsigned int persona = READ_ONCE(stealthvm_hv_stimer_persona);
++	int i;
++
++	if (!stealthvm_hv_is_active() || !hv_vcpu)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(hv_vcpu->stimer); ++i) {
++		struct kvm_vcpu_hv_stimer *stimer = &hv_vcpu->stimer[i];
++
++		if (persona == 1) {
++			/* Strict: full zero including periodic/lazy bits. */
++			stimer->config.as_uint64 = 0;
++			stimer->count = 0;
++			continue;
++		}
++
++		/* Real-HV default: enable=0 and SINTx=0; preserve the
++		 * rest of the register at its upstream-zero init state.
++		 * This is what Win-Hyper-V VMBus init sees. */
++		stimer->config.as_uint64 &= ~(STEALTHVM_HV_STIMER_CFG_ENABLE |
++					      STEALTHVM_HV_STIMER_CFG_SINTX_MASK);
++		stimer->count = 0;
++		stimer->exp_time = 0;
++		stimer_cleanup(stimer);
++	}
++}
++
++void stealthvm_hv_stimer_vp_reset(struct kvm_vcpu *vcpu)
++{ stealthvm_hv_stimer_reset_defaults(vcpu); }
++EXPORT_SYMBOL_GPL(stealthvm_hv_stimer_vp_reset);
++
+ static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 			  bool host)
+@@ -2020,6 +2068,9 @@ void kvm_hv_vcpu_init(struct kvm_vcpu *vcpu)
+ 	stimer_init_all(hv_vcpu);
+ 
++	/* R10 D3 (b): override KVM's upstream stimer init defaults. */
++	stealthvm_hv_stimer_reset_defaults(vcpu);
++
+ 	hv_vcpu->vp_index = vcpu->vcpu_idx;
+ 	for (i = 0; i < HV_NR_TLB_FLUSH_FIFOS; i++) {

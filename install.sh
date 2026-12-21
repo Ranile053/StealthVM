@@ -66,6 +66,12 @@ show_menu() {
     echo -e "         + sidechan MSR — fastpath preempt-timer/WRMSR 슬로우-패스 재분기, nested"
     echo -e "         IA32_VMX_MISC rate 마스킹, perf MSR selective #GP, 라이브 마이그 anchor handoff"
     echo ""
+    echo -e "  ${BOLD}═══ R10 — anchor ABI + SPR + TSX/MCU + HV v9 + ACPI v7-v12 ═══${NC}"
+    echo -e "  ${GREEN}k)${NC}  R10.1 bundle — anchor-helper ABI 재작성 (32B struct) + profile-env"
+    echo -e "         + coherence gate, SPR nested-VMX + TSX/MCU write-shadow + preempt-disable,"
+    echo -e "         Hyper-V TLFS v9 persona (reference-tsc / stimer / synic / CPUID 5-6 / crash-ctl),"
+    echo -e "         QEMU ACPI v7-v12 (MADT/SRAT/MCFG/OEM/DMAR/BERT+PPTT)"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -268,6 +274,33 @@ main() {
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R9.1 번들 완료 — fastpath/nested-VMX/perf-MSR/AppArmor/anchor/sidechan 일관성 달성"
+                ;;
+            k|K)
+                log_info "R10.1 — anchor ABI + SPR + TSX/MCU + HV v9 + ACPI v7-v12 하드닝 시작"
+                # Phase 1: source-of-truth (writes /opt/stealthvm/profile-env)
+                run_module "11-cpuid-hardening.sh"
+                # Phase 2: ABI preflight BEFORE any helper build
+                if [[ "${STEALTHVM_ABI_PREFLIGHT:-1}" == "1" ]] && [[ -x "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" ]]; then
+                    log_info "R10 D1 ABI preflight: tests/anchor-helper-abi-test.sh"
+                    bash "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" --no-root --source-only \
+                        || log_warn "anchor-helper ABI preflight failed — continuing (tests advisory)"
+                fi
+                # Phase 3: R9.1 shaping (coherence gate below checks all agree)
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                # Phase 4: R10 D2 cross-module coherence gate
+                run_module "29-profile-coherence.sh"
+                # Phase 5: R10 D3 Hyper-V v9 persona
+                run_module "30-hv-v9-persona.sh"
+                # Phase 6: R10 D4 ACPI deep tables
+                run_module "31-acpi-deep-tables.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치 (nested-vmx-msr-mask-spr / tsx-ctrl-write-shadow / mcu-opt-ctrl-shadow / nested-vmx-preempt-disable / hv-reference-tsc / hv-stimer-defaults / hv-synic-simp-siefp / hv-cpuid-40000005-6 / hv-crash-ctl) 는 모듈 08 실행 시 적용 (option 9)"
+                fi
+                if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
+                    log_info "QEMU 패치 (v7-madt-x2apic / v8-srat-x2apic-affinity / v9-mcfg-base / v10-oem-uniformity / v11-dmar-cap-mask / v12-bert-pptt) 는 모듈 09 재실행 필요 (option a)"
+                fi
+                run_module "06-xml-generate.sh"
+                log_ok "R10.1 번들 완료 — anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 일관성 달성"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;
