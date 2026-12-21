@@ -1,0 +1,69 @@
+# StealthVM R8.1 D1 - tsc-adjust-multisocket
+#
+# Wires up /opt/stealthvm/tsc-adjust.env (R6.1 orphan at README.md:310).
+# Exposes stealthvm_tsc_adjust_socket[0..7] (one u64 per physical socket)
+# with mode 0600 and one-shot-seeds vcpu->arch.ia32_tsc_adjust_msr per
+# vCPU at first kvm_arch_vcpu_load(), keyed by
+# topology_physical_package_id(cpu).
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index c3d9e21..f502e3a 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -802,6 +802,8 @@ struct kvm_vcpu_arch {
+ 	u32 stealthvm_tsc_fire_pt_ticks;
+ 
++	bool stealthvm_tsc_adjust_seeded;
++
+ 	u64 last_guest_tsc;
+ 	u64 last_host_tsc;
+ 	u64 tsc_offset_adjustment;
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 62d8c7e..1a93f08 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -58,6 +58,7 @@
+ #include <linux/entry-kvm.h>
+ #include <linux/suspend.h>
+ #include <linux/smp.h>
++#include <linux/topology.h>
+ 
+ #include <trace/events/ipi.h>
+ #include <trace/events/kvm.h>
+@@ -182,6 +183,18 @@ bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, 0644);
+ EXPORT_SYMBOL_GPL(report_ignored_msrs);
+ 
++#define STEALTHVM_TSC_ADJUST_MAX_SOCKETS  8U
++static u64 stealthvm_tsc_adjust_socket[STEALTHVM_TSC_ADJUST_MAX_SOCKETS]
++					__read_mostly;
++static unsigned int stealthvm_tsc_adjust_socket_count =
++	STEALTHVM_TSC_ADJUST_MAX_SOCKETS;
++module_param_array_named(stealthvm_tsc_adjust_socket,
++			 stealthvm_tsc_adjust_socket, ullong,
++			 &stealthvm_tsc_adjust_socket_count, 0600);
++MODULE_PARM_DESC(stealthvm_tsc_adjust_socket,
++	"Per-socket seed for MSR_IA32_TSC_ADJUST. One-shot at first "
++	"kvm_arch_vcpu_load(). Mode 0600 -- seeds are sensitive.");
++
+ unsigned int min_timer_period_us = 200;
+ module_param(min_timer_period_us, uint, 0644);
+ 
+@@ -5006,6 +5019,22 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ 	vcpu->arch.at_instruction_boundary = false;
+ 	vcpu->stat.generic.blocking = 0;
+ 
++	if (!vcpu->arch.stealthvm_tsc_adjust_seeded) {
++		int pkg = topology_physical_package_id(cpu);
++		if (pkg >= 0 && pkg < STEALTHVM_TSC_ADJUST_MAX_SOCKETS) {
++			u64 seed = READ_ONCE(stealthvm_tsc_adjust_socket[pkg]);
++			if (seed)
++				vcpu->arch.ia32_tsc_adjust_msr = seed;
++		}
++		vcpu->arch.stealthvm_tsc_adjust_seeded = true;
++	}
++
+ 	kvm_save_current_fpu(vcpu->arch.user_fpu);
+ 
+ }

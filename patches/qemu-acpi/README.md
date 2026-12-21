@@ -28,8 +28,18 @@ QEMU-side patches that shape ACPI tables (DMAR, IVRS, FADT) and device surfaces.
                               reads STEALTHVM_DSDT_IOMMU_HID / SEGMENT from env.
                               No-op when env unset (upstream-identical DSDT).
 
+## R8.1
+- `v6-pcihp-cleanup.patch` - D2 pcihp AML cleanup:
+                              Suppresses Name(PCNT), Method(_E01), per-slot Device(S00)..
+                              (S1F) with DEVNO/PRMV, OperationRegion(PCST) when
+                              STEALTHVM_PCIHP_MODE env is set (off/static); replaces with
+                              chipset-correct RPxx static template matching real Intel
+                              Z490/W480/Q670/Z690/Z790/H670/B660 DSDTs (14-28 RPs based
+                              on chipset corpus). No-op when env unset. Closes iasl -d
+                              detector for forbidden QEMU-pcihp identifiers.
+
 ## Apply order
-v1 -> v2 -> v3 -> v4 -> v5.  Module 09 iterates the directory in that order; module 18
+v1 -> v2 -> v3 -> v4 -> v5 -> v6.  Module 09 iterates the directory in that order; module 18
 only asserts QEMU advertises intel-iommu or amd-iommu and never applies patches itself.
 
 ## Build

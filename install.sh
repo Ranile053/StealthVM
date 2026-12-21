@@ -57,6 +57,10 @@ show_menu() {
     echo -e "  ${GREEN}h)${NC}  R7.1 RDTSC 평탄화 + PCI 토폴로지 + HV persona — bimodal 지터 shaping,"
     echo -e "         xHCI/iGPU BDF 정합성, HvCallGetVpIndexFromApicId, DSDT ACPI0030/AMDI0030"
     echo ""
+    echo -e "  ${BOLD}═══ R8 — preempt-timer / pcihp / VM_UUID / MSR #GP ═══${NC}"
+    echo -e "  ${GREEN}i)${NC}  R8.1 preempt-timer + pcihp + VM_UUID + MSR #GP — VMX preempt-timer"
+    echo -e "         fire-latency, pcihp AML 식별자 제거, KVM_SET_UUID ioctl, HW whitelist #GP"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -167,7 +171,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-h/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-i/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -226,6 +230,24 @@ main() {
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R7.1 번들 완료 — RDTSC/PCI/HV persona 일관성 달성"
+                ;;
+            i|I)
+                log_info "R8.1 — preempt-timer + pcihp + VM_UUID + MSR #GP 하드닝 시작"
+                # env prereqs: tsc-env (m16), iommu-env (m18), rdtsc-env (m19)
+                [[ -r /opt/stealthvm/tsc-env ]] || run_module "16-timing-hardening.sh"
+                [[ -r /opt/stealthvm/iommu-env ]] || run_module "18-iommu-acpi.sh"
+                [[ -r /opt/stealthvm/rdtsc-env ]] || run_module "19-rdtsc-shaping.sh"
+                run_module "21-preempt-timer-latency.sh"
+                run_module "22-pcihp-hardening.sh"
+                run_module "23-vm-uuid-plumbing.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치 (preempt-timer-latency/tsc-adjust-multisocket/stealthvm-uuid-ioctl/msr-gp-shaping) 는 모듈 08 실행 시 적용 (option 9)"
+                fi
+                if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
+                    log_info "QEMU 패치 (v6-pcihp-cleanup) 는 모듈 09 재실행 필요 (option a)"
+                fi
+                run_module "06-xml-generate.sh"
+                log_ok "R8.1 번들 완료 — preempt-timer/pcihp/VM_UUID/MSR #GP 일관성 달성"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;
