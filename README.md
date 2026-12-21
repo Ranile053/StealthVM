@@ -20,6 +20,7 @@
 | 메모리/하이퍼바이저 | Hyper-V 행세 + KVM 소스 패치 | KVM Patch |
 | **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
 | **타이밍 / HV MSR / IOMMU** | TSC/LAPIC/HPET 일관성 + Hyper-V enlightenment MSR shaping + DMAR/IVRS 생성 | **R6.1 (모듈 16/17/18)** |
+| **RDTSC / PCI 토폴로지 / HV persona** | RDTSC bimodal jitter 평탄화 + TSC_DEADLINE VMX preemption-timer + PCI topology↔RMRR BDF 교차검증 + DSDT ACPI0030/AMDI0030 + Hyper-V TLFS v8 persona (HvCallGetVpIndexFromApicId, VP_ASSIST_PAGE, TIME_REF_COUNT, sgdt stub) | **R7.1 (모듈 19/20)** |
 
 ## Quick Start
 
@@ -258,6 +259,75 @@ R6.1은 R6 검증자가 짚은 5개 블로커와 5개 신규 지문을 봉합한
 3. **Hyper-V 하이퍼콜 페이지 지터** — NOP 인코딩 permutation + prologue 길이 3-16바이트 + 중간 slack NOPs + 랜덤 tail padding. SHA256이 per-seed 유일
 4. **Salt 비밀화** — `/etc/modprobe.d/`에서 제거, `/etc/stealthvm/hv-salt` (0400 root) + `stealthvm-hv-salt.service`가 sysfs로 push
 5. **env 스키마 통합** — 모듈 16/17/18/06이 `/opt/stealthvm/{tsc-env,hv-env,iommu-env}`를 일관된 네이밍으로 공유
+
+
+## R7.1 — RDTSC + PCI 토폴로지 + HV persona (2026-12-21)
+
+R7.1 완성. R7 draft 의 8개 blocker 중 치명적인 3개가 봉합됐고 교차검증 2건이 반영됐다.
+
+### BLOCKER 1 — rdtsc-flatten WRMSR/RDMSR 불변 보존
+`arch/x86/kvm/x86.c` 의 post-exit hide hook 이 `MSR_IA32_TSC` WRMSR/RDMSR VMEXIT 에서는 `l1_tsc_offset` 를 건드리지 않도록 세 단계 gate 추가:
+- `kvm_set_msr_common`/`kvm_get_msr_common` 의 `MSR_IA32_TSC` case 에서 per-vcpu flag `stealthvm_rdtsc_tsc_msr_pending` 셋.
+- post_exit 가 flag 를 소비하고 return (gates a/b).
+- 추가로 2-exit shadow window (gate c) 로 `WRMSR; <unrelated exit>; RDMSR` 패턴 보호.
+- vendor-neutral (VMX `EXIT_REASON_MSR_{READ,WRITE}`, SVM `SVM_EXIT_MSR` 양쪽 공통 dispatcher 통과).
+
+### BLOCKER 7 — HV TIME_REF_COUNT anchor 반-호스트부팅 & 비-시드-고정
+`stealthvm_hv_init_partition_anchor()` 신규. `anchor = ktime_get_boottime_ns() - sha256(STEALTHVM_SEED | vm_uuid | sysctl_bootid)[0..7] mod (365일 ns)`
+- sysctl_bootid 는 매 호스트 재부팅마다 커널이 재생성 → anchor 재부팅 stable 아님.
+- vm_uuid 로 per-VM uniqueness.
+- crypto_shash 실패 시 jhash2 fallback (seed_offset=0 금지).
+- `memzero_explicit` 로 stack 상 seed 흔적 제거.
+- CRASH_CTL reset 경로가 anchor 를 0 으로 clear 후 재초기화 (raw ktime 미사용).
+
+### BLOCKER 8 + 교차검증 — VP index 3면 정합
+세 VP index 노출 surface 를 R6.1 `stealthvm_hv_shape_vp_index()` 로 통일:
+1. `HvCallGetVpIndexFromApicId` (0x0074) 응답.
+2. VP-assist-page offset 0x08 (`put_unaligned_le32` 로 little-endian 기록).
+3. `HvCallSendSyntheticClusterIpi(_Ex)` recipient array 를 shape→raw 로 역변환 후 `kvm_hv_send_ipi()` 호출 (fast XMM + slow GPA 양쪽 처리).
+
+### 교차검증 — TLFS v5 vs v8 충돌
+`stealthvm_hv_tlfs_v8` 커널 기본값 `false`. `stealthvm_hv_fill_tlfs_v8()` 가 R6.1 가 이미 append 한 0x40000080..0x40000085 slot 을 (function, index) 로 찾아 **replace-in-place**. Leaf count 불변, `kvm_find_cpuid_entry` 가 반환하는 slot 이 유일.
+
+### 교차 그룹 — env 파일 소유권 분리
+- `/opt/stealthvm/iommu-env` ← **모듈 18 전유**: `STEALTHVM_DSDT_IOMMU_HID`, `STEALTHVM_RMRR_RANGES`.
+- `/opt/stealthvm/pci-topology-env` ← **모듈 20 전유**: `STEALTHVM_PCI_*_BDF`, `STEALTHVM_PCIHP_HID`, `STEALTHVM_PCI_TOPO_SNIPPET`, `STEALTHVM_RMRR_BDF_LIST`.
+- `/opt/stealthvm/rdtsc-env` ← **모듈 19 전유, 0600 root:root**: `RDTSC_*`, `TSC_DEADLINE_*`.
+- 모듈 06 은 iommu-env 먼저 source 후 pci-topology-env source → 어떤 순서에서도 HID stomp 불가.
+
+### Reshape — rdtsc-env 비밀 노출 차단
+세 값은 `SHA256(STEALTHVM_SEED | tag)` 결정론적 유도이므로 joint codomain (~1.8M) 으로 seed 역탐 가능. 완화책:
+- `/opt/stealthvm/rdtsc-env` 및 `${STEALTHVM_PREFIX}/seed` 모두 `0600 root:root`.
+- `/etc/modprobe.d/kvm-stealthvm-r7.conf` 는 **마스터 gate (`stealthvm_rdtsc_hide_vmexit=1`)만** 포함 — per-seed 값이 dmesg/audit/`modinfo -F parm` 로 새지 않도록.
+- `stealthvm-rdtsc-shape.service` (oneshot) 가 boot 시 0600 env 를 읽어 `/sys/module/kvm/parameters/*` 로 inject. 하드닝: `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_SYS_MODULE`, `ReadOnlyPaths=${rdtsc-env}`, `ReadWritePaths=/sys/module/kvm/parameters`.
+- sysfs-live 로그는 값 대신 `<redacted>` 출력, apply 스크립트 종료 전 `unset` 로 환경에서 scrub.
+
+### R7.1 — DSDT PEHP CRS 오버랩 수정
+R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x1000)` 를 걸었으나 IOAPIC 윈도우와 겹친다. 실제 Intel OEM DSDT 는 ACPI0033 에 MMIO `_CRS` 를 주지 않는다 (hotplug 명령/제어 레지스터는 per-port PCIe config space 로 접근). R7.1 은 빈 resource template 를 emit.
+
+### 알려진 제약 (R7.1)
+- VMX preemption timer 경로는 `apic_timer_fn` 을 우회하므로 fire-latency shaping 미적용 (R7.2 drop 에서 preempt-timer VMEXIT handler 에 `stealthvm_tsc_deadline_fire_delay` 호출 예정 — 심볼은 이미 `EXPORT_SYMBOL_GPL`).
+- `modules/16-timing-hardening.sh` 생성 `tsc-adjust.env` 는 여전히 소비자 없음.
+- `ignore_msrs=1` silent-zero, `stealthvm_lock_perf_msrs` silent-drop fingerprint 는 R7.1 범위 밖.
+- QEMU pcihp 고유 식별자 (`PCNT`, per-slot `_E01`) 는 Device(PEHP) 주입 후에도 남음 — 완전 제거는 pcihp off + 정적 슬롯 템플릿 필요 (별도 drop).
+
+### 파일 트리 추가
+```
+├── modules/
+│   ├── 19-rdtsc-shaping.sh           # R7.1 D1 (0600 env + systemd oneshot)
+│   └── 20-pci-topology-hardening.sh  # R7.1 D2 (env 분리; HID 소유권 m18)
+├── patches/
+│   ├── kvm/
+│   │   ├── rdtsc-flatten.patch       # R7.1 D1 (WRMSR invariant)
+│   │   ├── tsc-deadline-latency.patch
+│   │   └── hv-persona-full.patch     # R7.1 D3 (B7+B8+cross-group)
+│   └── qemu-acpi/
+│       └── v5-dsdt-iommu.patch       # R7.1 D2 (PEHP CRS fix)
+└── templates/
+    └── rdtsc/
+        ├── stealthvm-rdtsc-shape-apply
+        └── stealthvm-rdtsc-shape.service
+```
 
 ## Disclaimer
 

@@ -315,3 +315,11 @@ main() {
 }
 
 main "$@"
+
+
+# ── R7.1 C2: TLFS v8 override guard ──
+STEALTHVM_HV_TLFS_V8="${STEALTHVM_HV_TLFS_V8:-1}"
+if [[ "$STEALTHVM_HV_TLFS_V8" == "1" ]]; then
+    log_info "HV TLFS v8 override 활성"
+    echo "options kvm stealthvm_hv_tlfs_v8=1" >> /etc/modprobe.d/stealthvm-hv.conf
+fi

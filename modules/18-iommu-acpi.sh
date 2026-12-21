@@ -309,6 +309,13 @@ write_env_file() {
     fi
     export STEALTHVM_DMAR_FLAGS="${dmar_flags}"
 
+    # R7.1 D2: derive DSDT IOMMU HID from vendor
+    local dsdt_hid=""
+    case "${vendor}" in
+        intel) dsdt_hid="ACPI0030" ;;
+        amd)   dsdt_hid="AMDI0030" ;;
+    esac
+
     install -d -m 0755 "$(dirname "${IOMMU_ENV_FILE}")"
     tmp=$(mktemp "${IOMMU_ENV_FILE}.XXXXXX")
     cat >"${tmp}" <<EOF
@@ -327,6 +334,9 @@ STEALTHVM_OEM_ID=${STEALTHVM_OEM_ID}
 STEALTHVM_OEM_TABLE_ID=${STEALTHVM_OEM_TABLE_ID}
 STEALTHVM_CREATOR_ID=${STEALTHVM_CREATOR_ID}
 STEALTHVM_CREATOR_REV=${STEALTHVM_CREATOR_REV}
+# R7.1 D2: DSDT ACPI0030/AMDI0030 HID (consumed by module 06 + patches/qemu-acpi/v5-dsdt-iommu.patch)
+STEALTHVM_DSDT_IOMMU_HID=${dsdt_hid}
+STEALTHVM_DSDT_IOMMU_SEGMENT=${STEALTHVM_DSDT_IOMMU_SEGMENT:-0}
 EOF
     chmod 0644 "${tmp}"
     mv "${tmp}" "${IOMMU_ENV_FILE}"

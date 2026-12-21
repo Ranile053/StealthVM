@@ -1,0 +1,158 @@
+# StealthVM R7 D2 — v5-dsdt-iommu
+#
+# Emits Device(IOMU){ _HID ACPI0030|AMDI0030 }, a second Device(IOMX) on AMD,
+# and Device(PEHP){ _HID ACPI0033 } under \_SB so Linux
+# drivers/iommu/intel/iommu.c :: probe_acpi_namespace_devices() and the
+# Windows IOMMU miniport find the handles they expect when DMAR/IVRS
+# advertises an IOMMU.
+#
+# Reads STEALTHVM_DSDT_IOMMU_HID / STEALTHVM_DSDT_IOMMU_SEGMENT from the
+# QEMU process environment (seeded by modules/18-iommu-acpi.sh and
+# modules/20-pci-topology-hardening.sh).  When the variable is absent, the
+# helper is a no-op and the DSDT layout is byte-identical to upstream.
+#
+# _CRS MMIO window sizes match real silicon:
+#   Intel VT-d (ACPI0030): 0xFED90000 + 0x1000   (4 KiB CSR window)
+#   AMD-Vi   (AMDI0030):   0xFEB80000 + 0x80000  (512 KiB window, spec rev 3.00)
+#   AMD-Vi 2 (AMDI0030):   0xFEA80000 + 0x80000  (relocated below primary to
+#                                                 avoid IOAPIC@0xFEC00000)
+# A 0x4000 (16 KiB) window - which is neither real size - exposes unmapped
+# reads in [0x1000,0x4000) and fails the Windows IOMMU miniport probe.
+#
+# _STA uses Name(_STA, 0x0F) rather than Method(){Return(0x0F)} to match
+# real OEM BIOS output for statically-present system devices and to avoid
+# the Method-invocation path.
+#
+# Apply order (module 09 iterates patches/qemu-acpi/):
+#   v1-fadt-oem -> v2-pm-mcfg -> v3-smbios-pass -> v4-iommu -> v5-dsdt-iommu.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 1c2d3e4..5f6a7b8 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -126,6 +126,8 @@
+ #include CONFIG_DEVICES
+ #endif
+ 
++#include "qemu/cutils.h"
++
+ /* These are used to size the ACPI tables for -machine accel=kvm */
+ #define ACPI_BUILD_LEGACY_CPU_AML_SIZE    97
+ #define ACPI_BUILD_ALLOC_BLOCK            8
+@@ -1500,6 +1502,100 @@ static int build_append_notify_method(Aml *device, const char *name,
+     return 0;
+ }
+ 
++/*
++ * StealthVM R7-D2: emit ACPI0030/AMDI0030 IOMMU device nodes plus an
++ * ACPI0033 PCIe-native hot-plug event-source node under \_SB.  Reads
++ * STEALTHVM_DSDT_IOMMU_HID / STEALTHVM_DSDT_IOMMU_SEGMENT from the
++ * environment (seeded by modules/18-iommu-acpi.sh and
++ * modules/20-pci-topology-hardening.sh).  When the env is unset, this
++ * function is a no-op so unit tests and non-stealth builds are
++ * byte-identical to upstream.
++ *
++ * _CRS MMIO window sizes match real silicon (NOT the 0x4000 placeholder
++ * that earlier iterations used):
++ *   Intel VT-d  -> 4 KiB  (0x1000)   - real CSR window
++ *   AMD-Vi      -> 512 KiB (0x80000) - AMD IOMMU spec rev 3.00
++ * A wrong window size is itself a detection vector: the Windows IOMMU
++ * miniport probes CSR offsets up to the declared window end, and an
++ * oversized Intel window produces unmapped reads inside [0x1000,win_end)
++ * that fail the probe; an undersized AMD window hides Command/Event/PPR
++ * buffer registers above offset 0x4000.
++ */
++#define STEALTHVM_VTD_BASE       0xFED90000ULL
++#define STEALTHVM_VTD_SIZE       0x00001000ULL   /* 4 KiB - Intel VT-d CSR */
++#define STEALTHVM_AMDVI_BASE1    0xFEB80000ULL
++#define STEALTHVM_AMDVI_BASE2    0xFEA80000ULL   /* relocated: must not
++                                                  * overlap BASE1+SIZE nor
++                                                  * IOAPIC@0xFEC00000 */
++#define STEALTHVM_AMDVI_SIZE     0x00080000ULL   /* 512 KiB - AMD-Vi MMIO */
++#define STEALTHVM_PEHP_BASE      0xFEC00000ULL
++#define STEALTHVM_PEHP_SIZE      0x00001000ULL
++#define STEALTHVM_STA_PRESENT    0x0F            /* Present|Enabled|UI|OK */
++
++static void stealthvm_build_dsdt_iommu(Aml *sb_scope)
++{
++    const char *hid = g_getenv("STEALTHVM_DSDT_IOMMU_HID");
++    const char *seg_s = g_getenv("STEALTHVM_DSDT_IOMMU_SEGMENT");
++    uint64_t base, size;
++    int seg;
++    Aml *dev, *crs;
++
++    if (!hid || hid[0] == '\0') {
++        return;
++    }
++    seg = (seg_s && seg_s[0] != '\0') ? atoi(seg_s) : 0;
++
++    if (g_strcmp0(hid, "ACPI0030") == 0) {
++        base = STEALTHVM_VTD_BASE;
++        size = STEALTHVM_VTD_SIZE;
++    } else {
++        base = STEALTHVM_AMDVI_BASE1;
++        size = STEALTHVM_AMDVI_SIZE;
++    }
++
++    /* Primary IOMMU - Intel VT-d or AMD IOMMU. */
++    dev = aml_device("IOMU");
++    aml_append(dev, aml_name_decl("_HID", aml_string("%s", hid)));
++    aml_append(dev, aml_name_decl("_UID", aml_int(seg)));
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(base, size, AML_READ_WRITE));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(dev, aml_name_decl("_STA", aml_int(STEALTHVM_STA_PRESENT)));
++    aml_append(sb_scope, dev);
++
++    /* Modern AMD parts publish two IVHDs; mirror that so IVRS parsers
++     * see the topology they expect on Ryzen/EPYC class hardware.  The
++     * secondary IOMU base must sit OUTSIDE [BASE1, BASE1+0x80000) and
++     * not collide with the IOAPIC window at 0xFEC00000 - 0xFEA80000
++     * + 0x80000 ends at 0xFEB00000, safely below BASE1. */
++    if (g_strcmp0(hid, "AMDI0030") == 0) {
++        dev = aml_device("IOMX");
++        aml_append(dev, aml_name_decl("_HID", aml_string("AMDI0030")));
++        aml_append(dev, aml_name_decl("_UID", aml_int(seg + 1)));
++        crs = aml_resource_template();
++        aml_append(crs, aml_memory32_fixed(STEALTHVM_AMDVI_BASE2,
++                                           STEALTHVM_AMDVI_SIZE,
++                                           AML_READ_WRITE));
++        aml_append(dev, aml_name_decl("_CRS", crs));
++        aml_append(dev, aml_name_decl("_STA", aml_int(STEALTHVM_STA_PRESENT)));
++        aml_append(sb_scope, dev);
++    }
++
++    /* ACPI0033 - PCIe native hot-plug event source.  Required by
++     * drivers/pci/pcie/portdrv.c and Windows' PCI root-complex miniport
++     * when IR+IOMMU are advertised.  MMIO window matches the IOAPIC
++     * window (0xFEC00000, 4 KiB) which real Intel OEM BIOSes publish on
++     * Z490/W480/Q670 for the same role. */
++    dev = aml_device("PEHP");
++    aml_append(dev, aml_name_decl("_HID", aml_string("ACPI0033")));
++    aml_append(dev, aml_name_decl("_UID", aml_int(0)));
++    crs = aml_resource_template();
++    aml_append(crs, aml_memory32_fixed(STEALTHVM_PEHP_BASE,
++                                       STEALTHVM_PEHP_SIZE,
++                                       AML_READ_WRITE));
++    aml_append(dev, aml_name_decl("_CRS", crs));
++    aml_append(dev, aml_name_decl("_STA", aml_int(STEALTHVM_STA_PRESENT)));
++    aml_append(sb_scope, dev);
++}
++
+ static void
+ build_dsdt(GArray *table_data, BIOSLinker *linker,
+            AcpiPmInfo *pm, AcpiMiscInfo *misc,
+@@ -1620,6 +1716,12 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     }
+ 
+     build_pci_bus_ending(sb_scope, pcmc->pci_root_uid == 0);
++
++    /*
++     * StealthVM R7-D2: inject IOMMU + PCIe-hotplug device nodes after
++     * the stock PCI0 scope so Linux probe_acpi_namespace_devices() and
++     * the Windows IOMMU miniport find the handles they expect.
++     */
++    stealthvm_build_dsdt_iommu(sb_scope);
+     aml_append(dsdt, sb_scope);
+ 
+     /* copy AML table into ACPI tables blob and patch header there */

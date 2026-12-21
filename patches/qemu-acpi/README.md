@@ -18,8 +18,18 @@ QEMU-side patches that shape ACPI tables (DMAR, IVRS, FADT) and device surfaces.
                               unconditional ATSR;
                               AMD IVRS Type-1/Type-4 range coverage.
 
+## R7.1
+- `v5-dsdt-iommu.patch`    - D2 DSDT IOMMU device nodes:
+                              Device(IOMU){_HID "ACPI0030"} / Device(IOMUX){_HID
+                              "AMDI0030"} under \_SB with vendor-correct _CRS
+                              MMIO windows (Intel VT-d 0x1000 / AMD-Vi 0x80000);
+                              Device(PEHP){_HID "ACPI0033"} with empty _CRS
+                              (hotplug via per-port PCIe config, not MMIO);
+                              reads STEALTHVM_DSDT_IOMMU_HID / SEGMENT from env.
+                              No-op when env unset (upstream-identical DSDT).
+
 ## Apply order
-v1 -> v2 -> v3 -> v4.  Module 09 iterates the directory in that order; module 18
+v1 -> v2 -> v3 -> v4 -> v5.  Module 09 iterates the directory in that order; module 18
 only asserts QEMU advertises intel-iommu or amd-iommu and never applies patches itself.
 
 ## Build

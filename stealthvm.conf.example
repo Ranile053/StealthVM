@@ -409,3 +409,47 @@ STEALTHVM_CREATOR_ID=
 STEALTHVM_CREATOR_REV=
 STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu/bin/qemu-system-x86_64
 QEMU_PATCH=false
+
+# ═══════════════════════════════════════════════════════════════
+# R7.1 — RDTSC/TSC_DEADLINE + PCI topology + HV persona
+# ═══════════════════════════════════════════════════════════════
+# ============================================================================
+# R7.1 — RDTSC bimodal + TSC_DEADLINE latency + PCI topology + HV persona
+# ============================================================================
+
+# ── R7.1 global master switches ───────────────────────────────
+RDTSC_SHAPING=true           # modules/19-rdtsc-shaping.sh runs if true
+PCI_TOPOLOGY_ENFORCE=true    # modules/20-pci-topology-hardening.sh runs if true
+HV_PERSONA_FULL=true         # patches/kvm/hv-persona-full.patch via m17
+
+# ── R7.1 D1: RDTSC + TSC_DEADLINE (module 19) ────────────────
+STEALTHVM_RDTSC_ENABLE=1
+# All per-seed values are derived from STEALTHVM_SEED and written to
+# /opt/stealthvm/rdtsc-env (0600 root:root). Never world-readable.
+# Overrides only (comment-in to force):
+# RDTSC_JITTER_SIGMA=                # 1..3
+# RDTSC_VMEXIT_BUDGET_CYCLES=32
+# RDTSC_MAX_SUBTRACT_CYCLES=65536
+# TSC_DEADLINE_ARM_CYCLES=           # 500..1500 (hard-clamped <=3000)
+# TSC_DEADLINE_FIRE_NS=              # 200..800  (hard-clamped <=800)
+
+# ── R7.1 D2: PCI topology enforcement (module 20) ────────────
+STEALTHVM_PCI_TOPO_ENABLE=1
+# STEALTHVM_DSDT_IOMMU_HID is OWNED by module 18 (not module 20).
+# Override only for testing:
+# STEALTHVM_DSDT_IOMMU_HID=
+STEALTHVM_DSDT_IOMMU_SEGMENT=0
+# GPU_PASSTHROUGH_MODE=emulated-iommu-group
+
+# ── R7.1 D3: Hyper-V persona (module 17 extension) ───────────
+STEALTHVM_HV_GET_VP_IDX=1
+STEALTHVM_HV_IPI_LATENCY=1
+STEALTHVM_HV_IPI_LATENCY_NS_MIN=500
+STEALTHVM_HV_IPI_LATENCY_NS_MAX=2000
+STEALTHVM_HV_VP_ASSIST_FULL=1
+STEALTHVM_HV_TIME_REF_PARTITION=1
+STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
+# CROSS-GROUP: default 1 enables v8 replace-in-place at CPUID
+# 0x40000080..0x40000085. Set 0 to preserve R6.1 TLFS v5 bits verbatim.
+STEALTHVM_HV_TLFS_V8=1
+STEALTHVM_HV_CRASH_RESET=1
