@@ -1,0 +1,45 @@
+# StealthVM R9 D3 - KVM access abstraction (AppArmor)
+#
+# Included into the libvirt-qemu AppArmor profile so that:
+#   1. QEMU and its libvirt-qemu hook helpers can open /dev/kvm r/w.
+#   2. StealthVM-added ioctls succeed (KVM_QUEUE_STEALTHVM_VM_UUID,
+#      KVM_GET/SET_STEALTHVM_ANCHOR_STATE, future rounds).
+#   3. StealthVM state trees under /opt, /var/lib, /run, /var/log are
+#      readable/writable as appropriate.
+#
+# Ownership: StealthVM modules/26-apparmor.sh. Do not edit directly.
+# Marker line below is matched by the installer.
+# STEALTHVM_APPARMOR_ABSTRACTION_MARKER_V1
+
+  # ---------------------------------------------------------------
+  # /dev/kvm access
+  # ---------------------------------------------------------------
+  /dev/kvm rwk,
+  # ioctl /dev/kvm,  (enable once apparmor_parser >= 3.0 is confirmed)
+
+  /sys/module/kvm/parameters/* r,
+  /sys/module/kvm_intel/parameters/* r,
+  /sys/module/kvm_amd/parameters/* r,
+
+  # ---------------------------------------------------------------
+  # StealthVM state trees
+  # ---------------------------------------------------------------
+  /opt/stealthvm/ r,
+  /opt/stealthvm/** r,
+
+  /var/lib/stealthvm/ rw,
+  /var/lib/stealthvm/** rwk,
+
+  /run/stealthvm/ rw,
+  /run/stealthvm/** rwk,
+
+  /var/log/stealthvm/ w,
+  /var/log/stealthvm/** w,
+
+  # ---------------------------------------------------------------
+  # Capabilities for KVM ioctls that touch host pins / anchor hooks
+  # ---------------------------------------------------------------
+  capability sys_admin,
+  capability sys_ptrace,
+
+# end STEALTHVM_APPARMOR_ABSTRACTION_MARKER_V1

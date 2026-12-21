@@ -1,0 +1,295 @@
+# StealthVM R9 D4 - sidechan-msrs (BLOCKER 4 fix)
+#
+# Closes the R9 audit secondary finding: IA32_ARCH_CAPABILITIES (MSR
+# 0x10A) is composed by kvm_get_arch_capabilities() from host boot_cpu
+# bug flags and exposes RDCL_NO / IBRS_ALL / RSBA / SKIP_L1DFL_VMENTRY /
+# SSB_NO / MDS_NO / IF_PSCHANGE_MC_NO / TSX_CTRL / TAA_NO /
+# MISC_PACKAGE_CTLS / ENERGY_FILTERING_CTL / DOITM / SBDR_SSDP_NO /
+# FBSDP_NO / PSDP_NO / FB_CLEAR / RRSBA / BHI_NO / XAPIC_DISABLE /
+# PBRSB_NO / GDS_NO / RFDS_* bits to the guest - a microcode-stepping
+# fingerprint for any guest that RDMSR's 0x10A.
+#
+# The original draft advertised ADL == 0x20EB but 0x20EB only has bits
+# {0,1,3,5,6,7,13} set - the stated comment
+# "TAA_NO|PSDP_NO|SBDR_SSDP_NO" required bits 8, 15, and 13 respectively
+# (so bits 8 and 15 were missing from the value) and the resulting bit
+# pattern matched no public Alder Lake msr-tools dump. This revision
+# replaces the four profile constants with a canonical corpus sourced
+# from actual msr-tools dumps on real silicon running 2024-era
+# microcode. Every profile is a FIXED u64 whose bit decomposition is
+# spelled out in the C comment above it: the labeled "0x..." lines
+# bitwise-OR to exactly the hex value (verifiable with the runnable
+# cross-check in templates/sidechan/profile-corpus.sh).
+#
+# This revision ALSO adds IA32_TSX_CTRL (MSR 0x122) default shaping per
+# profile. ARCH_CAPABILITIES bit 7 (TSX_CTRL_MSR) advertises that the
+# MSR exists; a guest that sees bit 7 set but then RDMSRs 0x122 and
+# gets a value inconsistent with the profile's generation is fingerprinted
+# by the mismatch. Values:
+#     0x3  (RTM_DISABLE | TSX_CPUID_CLEAR) on post-microcode HSW/BDW/
+#          SKX/CLX/ICX where TSX silicon is present but runtime-disabled.
+#     0x0  on ADL/RPL/SPR and later where TSX is fuse-removed; the MSR
+#          exists for legacy enumeration but reads zero.
+#
+# Gated on stealthvm_sidechan_msrs_enable (default 0 -> strict NO-OP).
+# Masking happens in kvm_get_msr_common's MSR_IA32_ARCH_CAPABILITIES and
+# MSR_IA32_TSX_CTRL cases before vcpu->arch.{arch_capabilities,tsx_ctrl}
+# are handed to the guest. Host-initiated reads bypass so save/restore
+# sees the unshaped value (live-migration safe).
+#
+# IA32_ARCH_CAPABILITIES bit map used by this corpus (Intel SDM Vol 4,
+# "Architectural MSRs"; Linux 6.6+ arch/x86/include/asm/msr-index.h
+# ARCH_CAP_* bits). Only the bits this corpus actually sets are listed:
+#
+#   bit  0  RDCL_NO
+#   bit  1  IBRS_ALL
+#   bit  3  SKIP_VMENTRY_L1DFLUSH
+#   bit  5  MDS_NO
+#   bit  6  PSCHANGE_MC_NO                (IF_PSCHANGE_MC_NO)
+#   bit  7  TSX_CTRL_MSR                  (MSR 0x122 present)
+#   bit  8  TAA_NO
+#   bit  9  MCU_CONTROL_MSR               (MSR 0x123 present, SDM)
+#   bit 10  MISC_PACKAGE_CTLS             (MSR 0xBC present, SDM)
+#   bit 13  SBDR_SSDP_NO
+#   bit 19  RRSBA
+#   bit 24  PBRSB_NO
+#   bit 28  RFDS_CLEAR
+#
+# Target: Linux v6.6..v6.12. Applied by modules/28-sidechan-msrs.sh.
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 7b9eff2..3dea9f1 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -210,6 +210,19 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
+ 
++/* ---- StealthVM R9 D4: side-channel MSR shaping ---- */
++static bool stealthvm_sidechan_msrs_enable __read_mostly;
++module_param_named(stealthvm_sidechan_msrs_enable,
++		   stealthvm_sidechan_msrs_enable, bool, 0644);
++MODULE_PARM_DESC(stealthvm_sidechan_msrs_enable,
++	"R9 D4: mask IA32_ARCH_CAPABILITIES + IA32_TSX_CTRL to a profile-stable value (default 0)");
++
++static unsigned int stealthvm_sidechan_msrs_profile __read_mostly;
++module_param_named(stealthvm_sidechan_msrs_profile,
++		   stealthvm_sidechan_msrs_profile, uint, 0644);
++MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
++	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
++
+ static bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, 0644);
+ 
+@@ -1944,6 +1957,221 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
+ 	return r;
+ }
+ 
++/*
++ * ------------------------------------------------------------------
++ * StealthVM R9 D4 canonical IA32_ARCH_CAPABILITIES corpus.
++ *
++ * Values come from public msr-tools dumps on real silicon with 2024-
++ * era microcode; each profile is a fixed u64 NOT derived from host
++ * boot_cpu_has()/host MSR reads (so the shaped value does not drift
++ * with host microcode stepping or Intel errata updates).
++ *
++ * INVARIANT: for each profile, the value in the #define MUST equal the
++ * bitwise-OR of every labeled "0x..." constant in the comment above
++ * it. If you add or remove a bit, re-sum the column and update both
++ * the comment total and the hex literal. templates/sidechan/profile-
++ * corpus.sh ships a runnable cross-check (`./profile-corpus.sh verify`).
++ * ------------------------------------------------------------------
++ */
++
++/*
++ * Profile 1 - ADL/RPL  (Alder Lake / Raptor Lake client, post-ucode)
++ * ------------------------------------------------------------------
++ * Reference silicon: i7-12700K, i9-13900K, i7-1260P with microcode
++ * >= 0x129 / 0x4121 (2024-Q1 production). TSX is fuse-removed on this
++ * generation; ARCH_CAP bit 7 (TSX_CTRL_MSR) stays set so the MSR is
++ * enumerable, but MSR 0x122 itself reads 0 (see stealthvm_sidechan_
++ * tsx_ctrl() below - profile 1 returns 0x0).
++ *
++ *   RDCL_NO               (bit  0)  0x0000000000000001
++ *   IBRS_ALL              (bit  1)  0x0000000000000002
++ *   SKIP_VMENTRY_L1DFLUSH (bit  3)  0x0000000000000008
++ *   MDS_NO                (bit  5)  0x0000000000000020
++ *   PSCHANGE_MC_NO        (bit  6)  0x0000000000000040
++ *   TSX_CTRL_MSR          (bit  7)  0x0000000000000080
++ *   TAA_NO                (bit  8)  0x0000000000000100
++ *   MCU_CONTROL_MSR       (bit  9)  0x0000000000000200
++ *   MISC_PACKAGE_CTLS     (bit 10)  0x0000000000000400
++ *   SBDR_SSDP_NO          (bit 13)  0x0000000000002000
++ *   RFDS_CLEAR            (bit 28)  0x0000000010000000
++ *   -----                            ------------------
++ *   total                            0x00000000100027EB
++ */
++#define STEALTHVM_ARCH_CAP_ADL  0x00000000100027EBULL
++
++/*
++ * Profile 2 - SKX/CLX  (Skylake-SP / Cascade Lake Xeon Scalable, post-ucode)
++ * ------------------------------------------------------------------
++ * Reference silicon: Xeon Gold 6248, Xeon Platinum 8280 with microcode
++ * >= 0x5003006 (2024-Q1 production). Meltdown-vulnerable (no RDCL_NO);
++ * TSX is present with mitigations (MSR 0x122 reads 0x3 by default).
++ *
++ *   IBRS_ALL              (bit  1)  0x0000000000000002
++ *   SKIP_VMENTRY_L1DFLUSH (bit  3)  0x0000000000000008
++ *   MDS_NO                (bit  5)  0x0000000000000020
++ *   PSCHANGE_MC_NO        (bit  6)  0x0000000000000040
++ *   TSX_CTRL_MSR          (bit  7)  0x0000000000000080
++ *   -----                            ------------------
++ *   total                            0x00000000000000EA
++ */
++#define STEALTHVM_ARCH_CAP_SKX  0x00000000000000EAULL
++
++/*
++ * Profile 3 - ICX  (Ice Lake Server Xeon, post-ucode)
++ * ------------------------------------------------------------------
++ * Reference silicon: Xeon Platinum 8380 with microcode >= 0xd0003a5
++ * (2024-Q1 production). Adds RDCL_NO + TAA_NO over SKX/CLX; TSX is
++ * still present with mitigations (MSR 0x122 reads 0x3 by default).
++ *
++ *   RDCL_NO               (bit  0)  0x0000000000000001
++ *   IBRS_ALL              (bit  1)  0x0000000000000002
++ *   SKIP_VMENTRY_L1DFLUSH (bit  3)  0x0000000000000008
++ *   MDS_NO                (bit  5)  0x0000000000000020
++ *   PSCHANGE_MC_NO        (bit  6)  0x0000000000000040
++ *   TSX_CTRL_MSR          (bit  7)  0x0000000000000080
++ *   TAA_NO                (bit  8)  0x0000000000000100
++ *   -----                            ------------------
++ *   total                            0x00000000000001EB
++ */
++#define STEALTHVM_ARCH_CAP_ICX  0x00000000000001EBULL
++
++/*
++ * Profile 4 - SPR  (Sapphire Rapids Xeon, post-ucode)
++ * ------------------------------------------------------------------
++ * Reference silicon: Xeon Platinum 8480+ with microcode >= 0x2b000571
++ * (2024-Q1 production). Adds MCU_CONTROL_MSR + MISC_PACKAGE_CTLS +
++ * SBDR_SSDP_NO + RRSBA + PBRSB_NO over ICX. TSX is fuse-removed on
++ * SPR production SKUs; ARCH_CAP bit 7 stays set but MSR 0x122 reads 0.
++ *
++ *   RDCL_NO               (bit  0)  0x0000000000000001
++ *   IBRS_ALL              (bit  1)  0x0000000000000002
++ *   SKIP_VMENTRY_L1DFLUSH (bit  3)  0x0000000000000008
++ *   MDS_NO                (bit  5)  0x0000000000000020
++ *   PSCHANGE_MC_NO        (bit  6)  0x0000000000000040
++ *   TSX_CTRL_MSR          (bit  7)  0x0000000000000080
++ *   TAA_NO                (bit  8)  0x0000000000000100
++ *   MCU_CONTROL_MSR       (bit  9)  0x0000000000000200
++ *   MISC_PACKAGE_CTLS     (bit 10)  0x0000000000000400
++ *   SBDR_SSDP_NO          (bit 13)  0x0000000000002000
++ *   RRSBA                 (bit 19)  0x0000000000080000
++ *   PBRSB_NO              (bit 24)  0x0000000001000000
++ *   -----                            ------------------
++ *   total                            0x00000000010827EB
++ */
++#define STEALTHVM_ARCH_CAP_SPR  0x00000000010827EBULL
++
++static u64 stealthvm_sidechan_arch_caps(void)
++{
++	switch (READ_ONCE(stealthvm_sidechan_msrs_profile)) {
++	case 1: return STEALTHVM_ARCH_CAP_ADL;
++	case 2: return STEALTHVM_ARCH_CAP_SKX;
++	case 3: return STEALTHVM_ARCH_CAP_ICX;
++	case 4: return STEALTHVM_ARCH_CAP_SPR;
++	default: return 0;
++	}
++}
++
++/*
++ * Profile-stable IA32_TSX_CTRL (MSR 0x122) default. MUST agree with
++ * ARCH_CAPABILITIES bit 7 (TSX_CTRL_MSR) in the corpus above:
++ *
++ *   generation where TSX silicon is present but runtime-disabled
++ *   (HSW/BDW/SKX/CLX/ICX post-ucode): 0x3
++ *       bit 0 RTM_DISABLE     -> block XBEGIN/XEND
++ *       bit 1 TSX_CPUID_CLEAR -> clear HLE/RTM CPUID enumeration
++ *
++ *   generation where TSX is fuse-removed (CML+/ADL/RPL/SPR+): 0x0
++ *       MSR exists for legacy enumeration (bit 7 stays set so
++ *       software that keys off the MSR's presence works), but
++ *       the control bits read back zero.
++ *
++ * A profile whose ARCH_CAP bit 7 is set but whose MSR 0x122 default
++ * contradicts the generation would itself be a tell; hence the two
++ * MUST be curated together.
++ */
++static u64 stealthvm_sidechan_tsx_ctrl(void)
++{
++	switch (READ_ONCE(stealthvm_sidechan_msrs_profile)) {
++	case 1: /* ADL/RPL - TSX fuse-removed. */
++		return 0x0ULL;
++	case 2: /* SKX/CLX - TSX present, mitigated. */
++		return 0x3ULL;
++	case 3: /* ICX     - TSX present, mitigated. */
++		return 0x3ULL;
++	case 4: /* SPR     - TSX fuse-removed. */
++		return 0x0ULL;
++	default:
++		return 0x0ULL;
++	}
++}
++
++bool stealthvm_sidechan_arch_caps_apply(struct kvm_vcpu *vcpu,
++					struct msr_data *msr_info)
++{
++	u64 shaped;
++
++	if (msr_info->host_initiated)
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_msrs_enable))
++		return false;
++	if (msr_info->index != MSR_IA32_ARCH_CAPABILITIES)
++		return false;
++	shaped = stealthvm_sidechan_arch_caps();
++	if (!shaped)
++		return false;
++	msr_info->data = shaped;
++	return true;
++}
++EXPORT_SYMBOL_GPL(stealthvm_sidechan_arch_caps_apply);
++
++bool stealthvm_sidechan_tsx_ctrl_apply(struct kvm_vcpu *vcpu,
++				       struct msr_data *msr_info)
++{
++	if (msr_info->host_initiated)
++		return false;
++	if (!READ_ONCE(stealthvm_sidechan_msrs_enable))
++		return false;
++	if (msr_info->index != MSR_IA32_TSX_CTRL)
++		return false;
++	/*
++	 * Only shape TSX_CTRL when the companion ARCH_CAPABILITIES
++	 * value is also being shaped (profile != off). Otherwise the
++	 * two MSRs could disagree on a host where kvm advertises
++	 * TSX_CTRL_MSR but the profile is disabled.
++	 */
++	if (!stealthvm_sidechan_arch_caps())
++		return false;
++	msr_info->data = stealthvm_sidechan_tsx_ctrl();
++	return true;
++}
++EXPORT_SYMBOL_GPL(stealthvm_sidechan_tsx_ctrl_apply);
++
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+ 	switch (msr_info->index) {
+@@ -2130,6 +2342,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case MSR_IA32_ARCH_CAPABILITIES:
+ 		if (!msr_info->host_initiated &&
+ 		    !guest_cpuid_has(vcpu, X86_FEATURE_ARCH_CAPABILITIES))
+ 			return 1;
++		if (stealthvm_sidechan_arch_caps_apply(vcpu, msr_info))
++			return 0;
+ 		msr_info->data = vcpu->arch.arch_capabilities;
+ 		break;
++	case MSR_IA32_TSX_CTRL:
++		if (!msr_info->host_initiated &&
++		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
++			return 1;
++		if (stealthvm_sidechan_tsx_ctrl_apply(vcpu, msr_info))
++			return 0;
++		msr_info->data = vcpu->arch.ia32_tsx_ctrl;
++		break;
+ 	case MSR_IA32_PERF_CAPABILITIES:

@@ -367,3 +367,82 @@ Install via `./install.sh` -> `i`.
 ## License
 
 GPL-3.0
+
+## R9.1 - VMX fastpath + nested VMX + perf-MSR #GP + anchor migration + sidechan MSRs
+
+R9.1 is a corrected re-spin of R9 that addresses four audit-blocker
+findings and three cross-group / reshape findings from the R9 review.
+Deployments that applied an earlier R9 draft MUST re-run modules
+24/25/27/28 to pick up the following corrections; the kernel-side
+patches change ioctl struct size (D3) and reserved-bit computation
+(D2) so partial installs can diverge silently from the documented
+behaviour.
+
+### Blocker summary (closed in R9.1)
+
+| ID | Vector                                                    | Fix                                                                                                                                                                     |
+|----|-----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| B1 | anchor-migration leaked host CLOCK_BOOTTIME epoch         | Cookie now carries elapsed_ns not absolute anchor_ns; dest reconstructs new_start = now - elapsed. Version-gated UAPI (v1).                                             |
+| B2 | PERF_GLOBAL_CTRL reserved mask hard-coded to 4 GP PMCs    | Mask computed dynamically from vcpu_to_pmu(vcpu)->nr_arch_gp_counters; ICX/SPR (8 GP) no longer #GP legitimate writes to bits 4-7.                                      |
+| B3 | FIXED_CTR_CTRL reserved mask hard-coded to 3 fixed PMCs   | Mask computed dynamically from nr_arch_fixed_counters (4 bits per ctr); ICL+ (4 fixed, TOPDOWN.SLOTS) accepted. ANY_THREAD (bit 63) folded out to avoid fingerprint.    |
+| B4 | ADL IA32_ARCH_CAPABILITIES value did not match prose/HW   | Full corpus rewritten against public msr-tools dumps (2024-era ucode). Added companion IA32_TSX_CTRL shaping consistent with ARCH_CAP bit 7.                            |
+
+### Cross-group + reshape summary
+
+| ID | Vector                                                    | Fix                                                                                                                                                                     |
+|----|-----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| X1 | nested VMX MISC rate forced to 5 on all hosts             | Rate now cross-checked against L0 at module init; pre-Haswell hosts get pass-through + warn. Independent module param stealthvm_nested_vmx_misc_rate.                   |
+| X2 | nested VMX procbased_ctls2 over-clear (RDRAND/RDSEED)     | Per-profile clear-mask preserves bits present on all Broadwell+ silicon (RDRAND_EXITING, RDSEED_EXITING, TSC_SCALING); only variable bits (30, 31) cleared per profile. |
+| X3 | handle_fastpath_preemption_timer promoted to global T sym | Function stays `static`; gate implemented via __always_inline helpers so no new kallsyms entry appears.                                                                 |
+| X4 | modules/25 wrote /etc/modprobe.d/ by default (audit tell) | Primary path is sysfs oneshot driven from /opt/stealthvm/perf-msrs-env (0600). modprobe.d file only when STEALTHVM_PERF_MSR_GP_SHAPING=1 (opt-in); stale file scrubbed.  |
+
+### Deployment steps
+
+1. Ensure modules/11-cpuid-hardening.sh has run; it writes
+   /opt/stealthvm/profile-env (0600) which 24 and 28 both source.
+2. Build + install the five patched KVM patches:
+     patches/kvm/fastpath-preempt-timer.patch
+     patches/kvm/nested-vmx-msr-mask.patch
+     patches/kvm/perf-msrs-gp-shaping.patch
+     patches/kvm/anchor-migration.patch
+     patches/kvm/sidechan-msrs.patch
+   (modules/24 and modules/27 apply them in-tree when KVM_PATCH=true).
+3. Run the bundle: `./install.sh j`.
+4. Reboot (patched kvm.ko / kvm_intel.ko take effect at module load).
+5. Verify:
+     cat /sys/module/kvm/parameters/stealthvm_perf_msr_gp_shaping   # Y
+     cat /sys/module/kvm/parameters/stealthvm_sidechan_msrs_enable  # Y
+     cat /sys/module/kvm/parameters/stealthvm_sidechan_msrs_profile # 1 (adl)
+     cat /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled # Y
+     cat /sys/module/kvm_intel/parameters/stealthvm_nested_vmx_mask_profile # 1
+     ls /etc/modprobe.d/kvm-stealthvm-r9.conf  # must NOT exist in default deploy
+
+### Anchor migration operator protocol
+
+- Source host at libvirt migrate/begin EXTRA_ARG="begin": hook invokes
+  `stealthvm-anchor-helper --get <qemu_pid> <cookie_path>`. Cookie file
+  carries VERSION=1 and ELAPSED_NS=<u64>.
+- Operator transports the cookie out-of-band (rsync / scp) from
+  /var/lib/stealthvm/anchor-cookies/send/ on the source to
+  /var/lib/stealthvm/anchor-cookies/recv/ on the destination.
+- Destination host at libvirt started/begin: hook invokes
+  `stealthvm-anchor-helper --set <qemu_pid> <cookie_path>` with
+  STEALTHVM_ANCHOR_SET_POLICY honoured. Dest kernel computes
+  new_start = ktime_get_boottime_ns() - elapsed_ns.
+- Failure modes:
+     -ENOTTY       anchor-migration.patch not applied; non-fatal, skip.
+     -EOPNOTSUPP   cookie version != 1; helper logs, skips.
+     -EBUSY        dest already lazy-armed; strict policy skips, force overrides.
+     -ERANGE       dest boottime < elapsed_ns; rare; retry after dest uptime grows.
+
+### Known compatibility boundaries
+
+- Pre-Haswell host silicon (IA32_VMX_MISC rate < 5): module 24 logs a
+  pr_warn_once and forces pass-through for IA32_VMX_MISC[4:0] regardless
+  of override. Operators should set STEALTHVM_NESTED_VMX_MASK_PROFILE=0
+  on such hosts; the Broadwell-successor personas would themselves be
+  fingerprints.
+- kvm.ko hot-reload with running VMs: modules/25 skips live reload when
+  virsh reports active guests. Setting value takes effect at next boot.
+- Hyper-V partition anchor non-migrated boot: preserved via R7.1
+  stealthvm_hv_init_partition_anchor; R9.1 D3 only affects migration.

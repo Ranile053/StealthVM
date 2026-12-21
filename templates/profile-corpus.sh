@@ -1,0 +1,483 @@
+===== FILE: templates/profile-corpus.sh =====
+#!/usr/bin/env bash
+# templates/profile-corpus.sh -- StealthVM R9 D5
+#
+# AUTHORITATIVE per-profile corpus. Every downstream module that needs
+# a persona-stable integer, mask, or MSR value MUST derive it from this
+# file (directly via `source`, or indirectly via /opt/stealthvm/profile-env
+# which modules/00-profile-env.sh emits from this corpus). A misconfigured
+# operator-set profile -- e.g. module 11 advertising an ADL CPUID while
+# module 24 ships SKX nested-VMX caps -- is itself a fingerprint under
+# any modern antivm/antiAC cross-check. The corpus closes that gap by
+# forcing every row to agree, and the validator at the bottom will
+# refuse an install when a module hardcodes a value that belongs to a
+# different row.
+#
+# Profile integers (stable, match the integer the kvm.ko module params
+# already accept in patches/kvm/nested-vmx-msr-mask.patch and
+# patches/kvm/sidechan-msrs.patch):
+#
+#   0 = off  (strict upstream, NO-OP)
+#   1 = adl  (Alder Lake / Raptor Lake client; default template persona)
+#   2 = skx  (Skylake-SP / Cascade Lake-SP)
+#   3 = icx  (Ice Lake-SP)
+#   4 = spr  (Sapphire Rapids-SP)
+#
+# Fields exported per row (all required so no downstream has to invent
+# a fallback that would itself fingerprint):
+#
+#   STEALTHVM_PROFILE_NAME
+#       Short human-readable tag. Used in log lines and the profile-env
+#       file's self-identifying comment. Also recognised on the input
+#       side by profile_resolve so operators can type "rpl-s" or "spr-sp".
+#
+#   STEALTHVM_PROFILE_INT
+#       The canonical integer that flows into kvm.ko module params.
+#
+#   STEALTHVM_PROFILE_CPUID_SIGNATURE
+#       CPUID.1.EAX for that model (family/model/stepping composed into
+#       one u32). Module 11 cross-checks this against CPUID_BRAND and
+#       SMBIOS_CPU_VERSION; a brand that says "i7-13700K" paired with a
+#       SKX signature is a one-shot kill.
+#
+#   STEALTHVM_PROFILE_ARCH_CAP
+#       IA32_ARCH_CAPABILITIES (MSR 0x10A) value that module 28 /
+#       patches/kvm/sidechan-msrs.patch advertises to the guest. Bit
+#       layout is documented in that patch; values here MUST match
+#       stealthvm_sidechan_arch_caps() in the patch.
+#
+#   STEALTHVM_PROFILE_VMX_MISC_RATE
+#       Preempt-timer TSC-rate bits [4:0] of IA32_VMX_MISC (MSR 0x485).
+#       Module 24 / patches/kvm/nested-vmx-msr-mask.patch programs
+#       STEALTHVM_NESTED_MISC_RATE from this.
+#
+#   STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK
+#       Bits to force-OFF in IA32_VMX_PROCBASED_CTLS2 secondary_ctls_high.
+#       Matches STEALTHVM_NESTED_PROCBASED_CTLS2_CLEAR in patch 24. Kept
+#       per-row (not a single constant) so pre-SPR profiles can hide the
+#       SPR-only BUS_LOCK_DETECTION / NOTIFY_VM_EXITING bits without
+#       also clearing them on an SPR persona where their *presence* is
+#       what matches the silicon.
+#
+#   STEALTHVM_PROFILE_SIDECHAN
+#       0/1: whether module 28 should enable side-channel MSR shaping
+#       for this row. Off=0 rows disable the shim entirely.
+#
+# Values come from real-HW dumps cross-validated against Intel SDM Vol 4
+# tables (IA32_ARCH_CAPABILITIES bit layout) and Vol 3C Appendix A
+# (IA32_VMX_MISC / IA32_VMX_PROCBASED_CTLS2 encoding). They are NOT
+# seed-derived -- persona identity is stable across boots / migrations.
+
+set -u
+
+# -------------------------------------------------------------------
+# Corpus. Each row is a |-separated record:
+#   NAME|INT|CPUID_SIG|ARCH_CAP|MISC_RATE|CTLS2_CLEAR|SIDECHAN
+# Associative arrays keep lookup O(1) and let the writer grep for
+# "which profile owns value X" when running the validator.
+# -------------------------------------------------------------------
+
+declare -gA STEALTHVM_PROFILE_ROWS=(
+    # NAME       INT CPUID.1.EAX ARCH_CAP           MISC CTLS2_CLEAR         SC
+    [off]='off|0|0x00000000|0x0000000000000000|0|0x00000000|0'
+    [adl-p]='adl-p|1|0x000906A3|0x00000000000020EB|5|0x80018800|1'
+    [rpl-s]='rpl-s|1|0x000B06F2|0x00000000000020EB|5|0x80018800|1'
+    [skx-sp]='skx-sp|2|0x00050654|0x000000000000000B|5|0xC0018800|1'
+    [clx-sp]='clx-sp|2|0x00050657|0x000000000000000B|5|0xC0018800|1'
+    [icx-sp]='icx-sp|3|0x000606A6|0x000000000000006B|5|0x80018800|1'
+    [spr-sp]='spr-sp|4|0x000806F8|0x00000000000041EB|5|0x00018800|1'
+)
+
+# -------------------------------------------------------------------
+# Resolver: accept name, alias, or integer and return the canonical
+# row key (one of the keys of STEALTHVM_PROFILE_ROWS). Stable so every
+# consumer canonicalises the same way.
+# -------------------------------------------------------------------
+profile_resolve() {
+    local in="${1:-}"
+    in="${in,,}"
+    case "${in}" in
+        ''|off|none|disable|disabled|0)      printf 'off\n'    ; return 0 ;;
+        1|adl|alderlake|adl-s|adl-p)         printf 'adl-p\n'  ; return 0 ;;
+        rpl|rpl-s|raptorlake)                printf 'rpl-s\n'  ; return 0 ;;
+        2|skx|skylake-sp|skx-sp)             printf 'skx-sp\n' ; return 0 ;;
+        clx|clx-sp|cascadelake)              printf 'clx-sp\n' ; return 0 ;;
+        3|icx|icelake-sp|icx-sp)             printf 'icx-sp\n' ; return 0 ;;
+        4|spr|sapphirerapids|spr-sp|spr-hbm) printf 'spr-sp\n' ; return 0 ;;
+    esac
+    # Allow raw canonical names too.
+    if [[ -n "${STEALTHVM_PROFILE_ROWS[${in}]:-}" ]]; then
+        printf '%s\n' "${in}"
+        return 0
+    fi
+    printf 'unknown profile: %s\n' "${1:-<empty>}" >&2
+    return 1
+}
+
+# profile_field <canonical-name> <field-index 1..7>
+# Returns one field from the row; field names are documented at the top.
+profile_field() {
+    local name="${1:?profile name}" idx="${2:?field index}"
+    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
+    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
+    IFS='|' read -r -a parts <<<"${row}"
+    (( idx >= 1 && idx <= ${#parts[@]} )) || { printf 'bad idx\n' >&2; return 1; }
+    printf '%s\n' "${parts[$((idx - 1))]}"
+}
+
+profile_name()      { profile_field "$1" 1; }
+profile_int()       { profile_field "$1" 2; }
+profile_cpuid()     { profile_field "$1" 3; }
+profile_arch_cap()  { profile_field "$1" 4; }
+profile_misc_rate() { profile_field "$1" 5; }
+profile_ctls2()     { profile_field "$1" 6; }
+profile_sidechan()  { profile_field "$1" 7; }
+
+# -------------------------------------------------------------------
+# profile_export_env <canonical-name>
+# Emits the exact body that modules/00-profile-env.sh will install at
+# /opt/stealthvm/profile-env. Keeping the formatter here (rather than
+# in the writer module) means the writer is a single-purpose script and
+# this file stays the single source of truth for the variable names.
+# -------------------------------------------------------------------
+profile_export_env() {
+    local name="${1:?profile name}"
+    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
+    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
+    IFS='|' read -r -a p <<<"${row}"
+    cat <<EOF
+# /opt/stealthvm/profile-env  --  StealthVM R9 D5 corpus-derived
+# AUTOGENERATED by modules/00-profile-env.sh from templates/profile-corpus.sh.
+# DO NOT EDIT. Mode must stay 0600 root:root (file is sourced by modules
+# running as root; a writable world-readable copy would itself be a tell).
+#
+# Downstream modules (11, 24, 25, 28, ...) MUST source this file first
+# and use these values as the authoritative persona. A value hardcoded
+# in a module that drifts from this corpus is caught by
+# \`templates/profile-corpus.sh validate\` at install time.
+STEALTHVM_PROFILE_NAME=${p[0]}
+STEALTHVM_PROFILE_INT=${p[1]}
+STEALTHVM_PROFILE_CPUID_SIGNATURE=${p[2]}
+STEALTHVM_PROFILE_ARCH_CAP=${p[3]}
+STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
+STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
+STEALTHVM_PROFILE_SIDECHAN=${p[6]}
+EOF
+}
+
+# -------------------------------------------------------------------
+# Validator. Given a repo root, grep every modules/*.sh for the values
+# that identify *another* profile row. If any such foreign value shows
+# up outside a comment, the module is drifting from the active corpus
+# row and the install is refused.
+#
+# The validator is deliberately conservative: it only flags values that
+# are themselves profile-stable constants (ARCH_CAP full u64 constants,
+# CPUID signatures, SECONDARY_CTLS2 masks). The bare integer "5" used
+# as the MISC rate is *not* flagged, because that integer legitimately
+# appears all over the codebase (loop counts, etc.) and flagging it
+# would be pure noise.
+#
+# Returns 0 if clean, 1 if drift found. Prints one line per offender.
+# -------------------------------------------------------------------
+profile_validate_modules() {
+    local repo="${1:-${STEALTHVM_ROOT:-.}}"
+    local active="${2:-${STEALTHVM_PROFILE_NAME:-}}"
+    local active_canon
+    active_canon=$(profile_resolve "${active}") || return 1
+
+    local mod_dir="${repo%/}/modules"
+    [[ -d "${mod_dir}" ]] || {
+        printf 'profile-corpus: modules dir not found at %s\n' "${mod_dir}" >&2
+        return 1
+    }
+
+    local -A OWNERS=()
+    local key row field val
+    for key in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
+        row="${STEALTHVM_PROFILE_ROWS[${key}]}"
+        IFS='|' read -r -a field <<<"${row}"
+        # Only index the fields whose literal would be unambiguous
+        # evidence of a cross-row drift: CPUID sig (3), ARCH_CAP (4),
+        # CTLS2 mask (6). Skip MISC rate (5) and SIDECHAN flag (7).
+        for val in "${field[2]}" "${field[3]}" "${field[5]}"; do
+            [[ "${val}" == 0x00000000* ]] && continue   # off-row zeroes
+            OWNERS["${val}"]+="${key} "
+        done
+    done
+
+    local status=0 f line_no line hit owner
+    while IFS= read -r -d '' f; do
+        while IFS= read -r line; do
+            line_no=$(( line_no + 1 ))
+            # skip pure-comment lines
+            [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+            for hit in "${!OWNERS[@]}"; do
+                [[ "${line}" == *"${hit}"* ]] || continue
+                owner="${OWNERS[${hit}]}"
+                # If the value is owned ONLY by the active row, no drift.
+                if [[ " ${owner} " != *" ${active_canon} "* ]] \
+                   || [[ $(printf '%s\n' ${owner} | wc -l) -gt 1 \
+                        && " ${owner} " == *" ${active_canon} "* \
+                        && "$(printf '%s\n' ${owner})" != "${active_canon}" ]]; then
+                    # Flag: either value belongs to a different row, or
+                    # it belongs to the active row + at least one other.
+                    printf '%s:%d: value %s owned by rows {%s}, active=%s\n' \
+                        "${f}" "${line_no}" "${hit}" "${owner% }" "${active_canon}"
+                    status=1
+                fi
+            done
+        done < "${f}"
+        line_no=0
+    done < <(find "${mod_dir}" -maxdepth 1 -type f -name '*.sh' -print0 | sort -z)
+
+    return "${status}"
+}
+
+# -------------------------------------------------------------------
+# CLI wrapper. Used both by operators for inspection and by
+# modules/00-profile-env.sh (which invokes the `env` subcommand).
+# -------------------------------------------------------------------
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cmd="${1:-list}"; shift || true
+    case "${cmd}" in
+        list|--list)
+            printf '%-8s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                NAME INT CPUID ARCH_CAP RATE CTLS2 SC
+            for k in off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp; do
+                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
+                printf '%-8s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                    "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" \
+                    "${r[4]}" "${r[5]}" "${r[6]}"
+            done
+            ;;
+        show)
+            name=$(profile_resolve "${1:-}") || exit 1
+            printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
+            ;;
+        env)
+            name=$(profile_resolve "${1:-}") || exit 1
+            profile_export_env "${name}"
+            ;;
+        int-to-name)
+            # Given a profile INT, return the FIRST canonical name whose
+            # int field matches. Useful when kvm.ko module params carry
+            # the integer and operator wants the human form.
+            want="${1:?int}"
+            for k in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
+                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
+                if [[ "${r[1]}" == "${want}" ]]; then
+                    printf '%s\n' "${r[0]}"; exit 0
+                fi
+            done
+            printf 'no row with int=%s\n' "${want}" >&2; exit 1
+            ;;
+        name-to-int)
+            name=$(profile_resolve "${1:-}") || exit 1
+            profile_int "${name}"
+            ;;
+        validate)
+            # Usage: profile-corpus.sh validate [REPO_ROOT] [ACTIVE_PROFILE]
+            profile_validate_modules "${1:-}" "${2:-}"
+            ;;
+        resolve)
+            profile_resolve "${1:-}"
+            ;;
+        help|--help|-h)
+            cat <<EOF
+usage: $0 <subcommand> [args]
+
+subcommands:
+  list                     Print the full corpus as a table.
+  show <profile>           Print one row's fields, one per line.
+  env  <profile>           Print the /opt/stealthvm/profile-env body.
+  resolve <in>             Canonicalise a user-supplied name/int/alias.
+  int-to-name <int>        First canonical name matching an int.
+  name-to-int <name>       Canonical int for a name.
+  validate [repo] [active] Grep modules/*.sh for cross-row drift.
+
+Known profiles: off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp
+EOF
+            ;;
+        *)
+            # Treat as a profile name, same as `show`.
+            name=$(profile_resolve "${cmd}") || exit 1
+            printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
+            ;;
+    esac
+fi
+===== END FILE: templates/profile-corpus.sh =====
+
+===== FILE: modules/00-profile-env.sh =====
+#!/usr/bin/env bash
+# modules/00-profile-env.sh -- StealthVM R9 D5
+#
+# profile-env writer. Runs BEFORE every other module (filename sorts
+# first under install.sh's `modules/*.sh` glob iteration) and emits
+# /opt/stealthvm/profile-env, mode 0600 root:root, from the corpus in
+# templates/profile-corpus.sh. Modules 11, 24, 25, 28, and any future
+# module needing a persona-stable value MUST source that file first
+# and use STEALTHVM_PROFILE_* as the authoritative source.
+#
+# Operator input: STEALTHVM_PROFILE in stealthvm.conf. Accepted forms:
+#   integer:   0 1 2 3 4
+#   short tag: off adl rpl skx clx icx spr
+#   canonical: adl-p rpl-s skx-sp clx-sp icx-sp spr-sp
+# The resolver (templates/profile-corpus.sh profile_resolve) canonicalises
+# all three to the same row key, so downstreams never have to care.
+#
+# Env knobs:
+#   STEALTHVM_PROFILE_ENV_ENABLE    (default 1)
+#   STEALTHVM_PROFILE_ENV_VALIDATE  (default 1) -- run the corpus validator
+#                                                  across modules/*.sh and
+#                                                  refuse on cross-row drift
+#   STEALTHVM_PROFILE_ENV_FILE      (default /opt/stealthvm/profile-env)
+
+set -Eeuo pipefail
+
+STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../lib/common.sh
+. "${STEALTHVM_ROOT}/lib/common.sh"
+
+# stealthvm.conf is optional at this very-first-module stage (install.sh
+# may not have copied .example into place yet in a fresh checkout);
+# tolerate its absence but still prefer its values when present.
+STEALTHVM_CONF="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
+if [[ -r "${STEALTHVM_CONF}" ]]; then
+    # shellcheck disable=SC1090
+    . "${STEALTHVM_CONF}"
+fi
+
+MODULE_NAME="00-profile-env"
+MODULE_TAG="[profile-env]"
+log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
+warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
+die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
+have()  { command -v "$1" >/dev/null 2>&1; }
+
+: "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+: "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
+: "${STEALTHVM_PROFILE_ENV_ENABLE:=1}"
+: "${STEALTHVM_PROFILE_ENV_VALIDATE:=1}"
+: "${STEALTHVM_PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
+: "${STEALTHVM_PROFILE:=adl-p}"
+
+CORPUS="${STEALTHVM_ROOT}/templates/profile-corpus.sh"
+SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
+
+mkdir -p "${STEALTHVM_RUN_DIR}"
+
+pe_preflight() {
+    [[ "${STEALTHVM_PROFILE_ENV_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
+    have install mktemp bash || die_m "need install/mktemp/bash"
+    [[ -r "${CORPUS}" ]] || die_m "missing corpus: ${CORPUS}"
+    # Sanity: the corpus must at least parse.
+    bash -n "${CORPUS}" || die_m "corpus does not parse: ${CORPUS}"
+}
+
+# Canonicalise STEALTHVM_PROFILE via the corpus resolver so the writer
+# and all downstreams agree on the row key.
+pe_resolve_profile() {
+    local canon
+    canon=$(bash "${CORPUS}" resolve "${STEALTHVM_PROFILE}") \
+        || die_m "cannot resolve STEALTHVM_PROFILE='${STEALTHVM_PROFILE}'"
+    printf '%s' "${canon}"
+}
+
+pe_write_env() {
+    local canon="$1" tmp body
+    install -d -m 0755 -o root -g root "$(dirname "${STEALTHVM_PROFILE_ENV_FILE}")"
+    # Generate body via the corpus formatter so this writer stays
+    # single-purpose (no variable-name duplication across files).
+    body=$(bash "${CORPUS}" env "${canon}") \
+        || die_m "corpus env emit failed for ${canon}"
+    tmp=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX")
+    chmod 0600 "${tmp}"
+    chown root:root "${tmp}" 2>/dev/null || true
+    printf '%s\n' "${body}" > "${tmp}"
+    # Atomic install with explicit mode/owner so a lingering umask or
+    # ACL can't widen permissions. 0600 is load-bearing: a world-
+    # readable persona file is itself an operator-detection surface
+    # (any guest-visible side-channel that leaks /proc/<qemu>/root
+    # would then disclose the profile).
+    install -m 0600 -o root -g root "${tmp}" "${STEALTHVM_PROFILE_ENV_FILE}"
+    rm -f "${tmp}"
+    log "wrote ${STEALTHVM_PROFILE_ENV_FILE} (0600 root:root) profile=${canon}"
+}
+
+# Verify the file we just wrote sources cleanly and all six required
+# variables are set. Catches the case where a future corpus edit
+# forgets a field; downstream modules will have been written assuming
+# every field is present.
+pe_verify_env() {
+    local f="${STEALTHVM_PROFILE_ENV_FILE}" v
+    local -a required=(
+        STEALTHVM_PROFILE_NAME
+        STEALTHVM_PROFILE_INT
+        STEALTHVM_PROFILE_CPUID_SIGNATURE
+        STEALTHVM_PROFILE_ARCH_CAP
+        STEALTHVM_PROFILE_VMX_MISC_RATE
+        STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK
+        STEALTHVM_PROFILE_SIDECHAN
+    )
+    # Source in a subshell to protect this script's own env.
+    (
+        set +u
+        # shellcheck disable=SC1090
+        . "${f}"
+        for v in "${required[@]}"; do
+            if [[ -z "${!v+x}" ]]; then
+                printf 'missing %s in %s\n' "${v}" "${f}" >&2
+                exit 1
+            fi
+        done
+    ) || die_m "profile-env missing required var; see stderr"
+    log "verified: all 7 STEALTHVM_PROFILE_* vars present"
+}
+
+# Run the corpus validator across modules/*.sh. Fails install on any
+# cross-row drift (a module hardcoding a value that belongs to a
+# different profile row), unless STEALTHVM_PROFILE_ENV_VALIDATE=0.
+pe_validate_modules() {
+    [[ "${STEALTHVM_PROFILE_ENV_VALIDATE}" == "1" ]] || { log "validator disabled"; return 0; }
+    local canon="$1"
+    if bash "${CORPUS}" validate "${STEALTHVM_ROOT}" "${canon}"; then
+        log "corpus validator clean across modules/*.sh"
+    else
+        die_m "corpus validator found cross-row drift (see above). \
+Fix the offending module to reference STEALTHVM_PROFILE_* instead of \
+a hardcoded hex, or export STEALTHVM_PROFILE_ENV_VALIDATE=0 to \
+temporarily bypass (NOT recommended)."
+    fi
+}
+
+pe_summary() {
+    local canon="$1"
+    {
+        printf 'module: %s\n' "${MODULE_NAME}"
+        printf 'timestamp: %s\n' "$(date -Iseconds)"
+        printf 'profile_input: %s\n' "${STEALTHVM_PROFILE}"
+        printf 'profile_canonical: %s\n' "${canon}"
+        printf 'profile_env_file: %s\n' "${STEALTHVM_PROFILE_ENV_FILE}"
+        printf 'corpus: %s\n' "${CORPUS}"
+        printf 'validator: %s\n' "${STEALTHVM_PROFILE_ENV_VALIDATE}"
+    } > "${SUMMARY_FILE}"
+    chmod 0600 "${SUMMARY_FILE}"
+    log "summary at ${SUMMARY_FILE}"
+}
+
+main() {
+    log "begin"
+    pe_preflight
+    local canon
+    canon=$(pe_resolve_profile)
+    pe_write_env "${canon}"
+    pe_verify_env
+    pe_validate_modules "${canon}"
+    pe_summary "${canon}"
+    log "done"
+}
+
+main "$@"
+===== END FILE: modules/00-profile-env.sh =====

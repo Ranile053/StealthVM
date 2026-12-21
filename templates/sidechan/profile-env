@@ -1,0 +1,42 @@
+# StealthVM R9.1 D4 - profile cross-check env.
+#
+# Sourced by modules/24-fastpath-nested.sh, modules/28-sidechan-msrs.sh,
+# and modules/11-cpuid-hardening.sh verify steps. The single source of
+# truth for the StealthVM persona advertised to guests. All three
+# shaping stacks MUST agree with this file; a mismatch is itself a
+# fingerprint.
+#
+# This file is a template. modules/11-cpuid-hardening.sh writes the
+# runtime copy to /opt/stealthvm/profile-env (0600 root:root).
+#
+# STEALTHVM_PROFILE_NAME
+#   One of: adl | skx | icx | spr
+#   Governs the CPUID persona, the IA32_ARCH_CAPABILITIES corpus
+#   (module 28), the nested-VMX secondary_ctls_high clear-mask
+#   (module 24), and the per-profile IA32_TSX_CTRL default (module 28).
+STEALTHVM_PROFILE_NAME=adl
+
+# STEALTHVM_PROFILE_INT
+#   Integer mirror of STEALTHVM_PROFILE_NAME, used by sysfs sinks
+#   that consume uint module params (nested_vmx_mask_profile,
+#   sidechan_msrs_profile).
+#     off=0  adl=1  skx=2  icx=3  spr=4
+STEALTHVM_PROFILE_INT=1
+
+# STEALTHVM_PROFILE_ARCH_CAP
+#   The authoritative u64 for IA32_ARCH_CAPABILITIES (MSR 0x10A) under
+#   this profile. Must equal the kernel-side constant selected by
+#   stealthvm_sidechan_arch_caps() for the same profile int.
+#   adl:0x00000000100027EB skx:0xEA icx:0x1EB spr:0x010827EB
+STEALTHVM_PROFILE_ARCH_CAP=0x00000000100027EB
+
+# STEALTHVM_PROFILE_TSX_CTRL
+#   IA32_TSX_CTRL (MSR 0x122) default. Must agree with ARCH_CAP bit 7.
+#   adl:0x0 skx:0x3 icx:0x3 spr:0x0
+STEALTHVM_PROFILE_TSX_CTRL=0x0
+
+# STEALTHVM_PROFILE_VMX_MISC_RATE
+#   L1-visible IA32_VMX_MISC[4:0] preempt-timer rate under this profile.
+#   All adl/skx/icx/spr profiles are Haswell+, so 5 (default). 0 means
+#   pass-through (leave at host-derived value); see module 24.
+STEALTHVM_PROFILE_VMX_MISC_RATE=5
