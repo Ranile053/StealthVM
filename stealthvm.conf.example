@@ -102,6 +102,21 @@ ACPI_OEM_ID="ALASKA"         # AMI: "ALASKA", Insyde: "INSYDE", Phoenix: "PHOENX
 ACPI_OEM_TABLE_ID="A M I "   # AMI: "A M I ", 보드 제조사에 따라 다름
 ACPI_CREATOR_ID="AMI "       # AMI: "AMI ", 대부분 "AMI " 또는 "MSFT"
 
+# ── QEMU ACPI 하드닝 (모듈 09, 고급) ─────────────────────
+# OVMF 레이어 스푸핑(모듈 03)에 더해 QEMU 소스 자체를 패치하여 ACPI 표면의
+# 모든 지문을 제거·교란. 호스트 OEMID/배터리 시리얼이 바이너리에 각인되므로
+# 공유 금지. 자세한 내용: docs/research/ACPI-SECURITY-ADDENDUM.md
+QEMU_ACPI_BUILD="false"      # true: 커스텀 QEMU 빌드 (모듈 09 활성화)
+QEMU_ACPI_VERSION="11.0.3"   # 기준 QEMU 버전 (v2/v3 패치의 anchor)
+QEMU_BUILD_TYPE="release"    # debug / release
+# AutoVirt Intel-v11.0.3.patch 경로 (선택). 지정 안 하면 patches/qemu-acpi/
+# autovirt-base.patch 에서 찾음. 없어도 StealthVM v2+v3는 적용 가능하지만
+# 몇몇 anchor가 어긋나 hunk 실패 가능.
+ACPI_AUTOVIRT_BASE_PATCH=""
+# AML 바이트 랜덤화 seed (8 hex chars). 비워두면 자동 생성 후
+# .spoof_acpi.state/aml_seed 에 영속화.
+ACPI_AML_SEED=""
+
 # ── Hyper-V Enlightenment ──────────────────────────────────
 # 거의 모든 경우 전부 활성화
 HV_RELAXED="on"

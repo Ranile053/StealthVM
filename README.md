@@ -66,7 +66,12 @@ StealthVM/
 │   ├── 05-performance.sh      # CPU 핀닝, hugepages, 거버너
 │   ├── 06-xml-generate.sh     # 안티디텍트 libvirt XML 생성기
 │   ├── 07-deploy.sh           # VM 디스크 생성 + 정의 + 시작
-│   └── 08-kvm-patch.sh        # KVM 소스 패치 (고급)
+│   ├── 08-kvm-patch.sh        # KVM 소스 패치 (고급)
+│   └── 09-qemu-acpi-hardening.sh  # QEMU 소스 ACPI 하드닝 — AML 랜덤화·테이블 보강·host OEM 이식 (고급)
+├── patches/
+│   └── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
+├── scripts/
+│   └── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
 ├── templates/
 │   └── hooks/
 │       └── qemu               # libvirt QEMU 훅 스크립트
@@ -74,7 +79,8 @@ StealthVM/
 │   ├── verify.ps1             # 게스트 내 탐지 벡터 검증
 │   └── cleanup.ps1            # 게스트 VM 아티팩트 제거
 └── docs/
-    └── DETECTION-VECTORS.md   # 탐지 벡터 상세 문서
+    ├── DETECTION-VECTORS.md   # 탐지 벡터 상세 문서
+    └── research/              # AutoVirt ACPI 분석 보고서 + R1→R2→R3 변경 이력
 ```
 
 ## Modules

@@ -9,7 +9,8 @@
 | KVM MSR (0x4B564D00) | ✅ 직접 읽기 | ⚠️ 간접 | `ignore_msrs` + `kvm=off` |
 | RDTSC 타이밍 | ✅ 통계 분석 | ⚠️ 기본 | CPU 핀닝 + hugepages |
 | SMBIOS Model/Mfr | ✅ WMI 쿼리 | ✅ WMI 쿼리 | 전체 SMBIOS 위조 |
-| ACPI OEM ID | ✅ 레지스트리 | ✅ 레지스트리 | OVMF 소스 패치 |
+| ACPI OEM ID | ✅ 레지스트리 | ✅ 레지스트리 | OVMF 소스 패치 (모듈 03) + QEMU 소스 패치 (모듈 09) |
+| ACPI 전체 표면 (52 벡터) | ✅ corpus 매칭 | ✅ 심층 | 모듈 09 — AML 랜덤화·누락 테이블·fw_cfg·iasl 배너 (docs/research/AUTOVIRT-ACPI-ANALYSIS.md) |
 | PCI VirtIO (1AF4) | ✅ 디바이스 열거 | ✅ 디바이스 열거 | 풀 passthrough |
 | 디스크 모델 | ✅ WMI | ✅ WMI | NVMe passthrough |
 | MAC 프리픽스 (52:54:00) | ✅ | ✅ | NIC passthrough / 실제 OUI |
