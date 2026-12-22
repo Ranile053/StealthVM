@@ -356,3 +356,56 @@ STEALTHVM_SMM_JITTER_MAX_US=2000
 
 # memlayout 강제 재롤 (월별 재사용을 깨고 즉시 재뽑기).
 #STEALTHVM_MEMLAYOUT_REROLL="true"
+
+
+# ============================================================================
+# R6.1 D1 - TIMING_HARDENING (modules/16-timing-hardening.sh)
+# ============================================================================
+TIMING_HARDENING=true
+TSC_TOLERANCE_PPM=10
+TIMING_FORCE_HPET=auto
+TIMING_MODPROBE_APPLY=true
+
+# ============================================================================
+# R6.1 D2 - HV_MSR_HARDENING (modules/17-hv-msr-hardening.sh)
+# ============================================================================
+HV_MSR_HARDENING=true
+STEALTHVM_HV_ENABLE=1
+# auto = sha256(STEALTHVM_SEED|hv_msr) truncated to 64-bit hex; or explicit 0x<hex>.
+# SECRET: written to /etc/stealthvm/hv-salt (0400 root), NEVER to /etc/modprobe.d.
+STEALTHVM_HV_PARTITION_SALT=auto
+# auto = inherit HOST_TSC_HZ from /opt/stealthvm/tsc-env (module 16); explicit Hz accepted.
+STEALTHVM_HV_TSC_FREQ_HZ=auto
+STEALTHVM_HV_APIC_FREQ_HZ=auto
+STEALTHVM_HV_GUEST_OS_ID_STRICT=1
+STEALTHVM_HV_HYPERCALL_STUB_STYLE=microsoft
+STEALTHVM_HV_VP_INDEX_SHAPE=crc32c
+STEALTHVM_HV_REF_TSC_RECOMPUTE=1
+STEALTHVM_HV_NESTED_TLFS5=1
+
+# ============================================================================
+# R6.1 D3 - IOMMU_HARDENING (modules/18-iommu-acpi.sh)
+# ============================================================================
+IOMMU_HARDENING=true
+STEALTHVM_IOMMU_VENDOR=auto
+STEALTHVM_IOMMU_INTREMAP=on
+STEALTHVM_IOMMU_X2APIC_OPTOUT=off
+STEALTHVM_IOMMU_CACHING_MODE=on
+STEALTHVM_IOMMU_EIM=on
+STEALTHVM_IOMMU_DEV_IOTLB=on
+STEALTHVM_IOMMU_IOAPIC_DRIVER=qemu
+# R6.1: BDFs default to "auto" -> iommu_select_bdf picks per vendor.
+STEALTHVM_RMRR_USB=1
+STEALTHVM_RMRR_USB_BDF=auto
+STEALTHVM_RMRR_IGPU=1
+STEALTHVM_RMRR_IGPU_BDF=auto
+# Composed by module 18 from per-seed base/size pools; do not set by hand.
+STEALTHVM_RMRR_RANGES=
+# Composed by module 18 from brand-conditioned distribution; do not set by hand.
+STEALTHVM_DMAR_FLAGS=
+STEALTHVM_OEM_ID=
+STEALTHVM_OEM_TABLE_ID=
+STEALTHVM_CREATOR_ID=
+STEALTHVM_CREATOR_REV=
+STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu/bin/qemu-system-x86_64
+QEMU_PATCH=false

@@ -19,6 +19,7 @@
 | TPM/측정부팅 | swtpm 제조사 위조 + 물리 TPM passthrough | TPM Setup |
 | 메모리/하이퍼바이저 | Hyper-V 행세 + KVM 소스 패치 | KVM Patch |
 | **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
+| **타이밍 / HV MSR / IOMMU** | TSC/LAPIC/HPET 일관성 + Hyper-V enlightenment MSR shaping + DMAR/IVRS 생성 | **R6.1 (모듈 16/17/18)** |
 
 ## Quick Start
 
@@ -74,7 +75,10 @@ StealthVM/
 │   ├── 12-nic-hardening.sh    # R4-D3: OUI 풀 랜덤 MAC + macvtap passthrough + virtio 블랙리스트
 │   ├── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
 │   ├── 14-memory-layout-hardening.sh  # R5-D1+D3: E820 overlay + ECAM/PCI hole 랜덤화
-│   └── 15-pmu-lbr-hardening.sh        # R5-D2+D4: MTRR/PAT/SMM/PMU/LBR MSR shaping
+│   ├── 15-pmu-lbr-hardening.sh        # R5-D2+D4: MTRR/PAT/SMM/PMU/LBR MSR shaping
+│   ├── 16-timing-hardening.sh         # R6-D1: TSC/CPUID 0x15-0x16/ARAT/HPET 일관성
+│   ├── 17-hv-msr-hardening.sh         # R6-D2: Hyper-V MSR shaping + 비밀 salt + systemd-apply
+│   └── 18-iommu-acpi.sh               # R6-D3: DMAR/IVRS + per-seed RMRR/BDFs
 ├── patches/
 │   ├── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
 │   ├── qemu-memory/           # R5-D1+D3: e820-normalize + pci-hole-randomize (qemu v11.0.3)
@@ -233,6 +237,27 @@ HOST_CPUS="0-3"
   (85% @ 5-15us, 10% @ 50-200us, 5% @ 500-2000us), not a flat 20-50us.
 - `STEALTHVM_MEMLAYOUT_NO_RESMEM_END` is tri-state (on/off/auto);
   `auto` falls back to stock, closing the inverse fingerprint.
+
+
+## R6.1 — 타이밍 / HV MSR / IOMMU ACPI 하드닝
+
+R6.1은 R6 검증자가 짚은 5개 블로커와 5개 신규 지문을 봉합한 번들입니다.
+
+### 블로커 수정
+
+1. **module 06 source order** — `lib/common.sh` 소스가 die/warn 호출 블록 **이전**으로 이동
+2. **invalid `pmttmr` timer 제거** — libvirt 스키마 밖. ACPI PM 타이머 부재는 QEMU 측 ACPI 패치에서 처리
+3. **TSC single authority** — 모듈 17이 CPUID 0x16 재유도를 중단, 모듈 16의 `/opt/stealthvm/tsc-env` HOST_TSC_HZ를 소스로 함
+4. **ARAT 동적 정책** — host ARAT=1에서만 require, 0에서는 disable. HPET 존재와 짝맞춤
+5. **`apply_qemu_patches` 재구성** — 정의되지 않은 헬퍼를 호출하는 대신 모듈 09 재실행으로 위임
+
+### 새 지문 수정
+
+1. **RMRR 범위 시드 유도** — USB base {0x9B..0xA2}_000000, iGPU base {0x79..0x7F}_000000 pool에서 sha256(seed|rmrr|tag)로 선택. BDF도 벤더별 분기
+2. **DMAR Flags 분포** — brand별 ADL/RPL/SKX/CLX/ICX/AMD 분류 후 Flags를 분포 추첨
+3. **Hyper-V 하이퍼콜 페이지 지터** — NOP 인코딩 permutation + prologue 길이 3-16바이트 + 중간 slack NOPs + 랜덤 tail padding. SHA256이 per-seed 유일
+4. **Salt 비밀화** — `/etc/modprobe.d/`에서 제거, `/etc/stealthvm/hv-salt` (0400 root) + `stealthvm-hv-salt.service`가 sysfs로 push
+5. **env 스키마 통합** — 모듈 16/17/18/06이 `/opt/stealthvm/{tsc-env,hv-env,iommu-env}`를 일관된 네이밍으로 공유
 
 ## Disclaimer
 

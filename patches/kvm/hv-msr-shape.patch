@@ -1,0 +1,437 @@
+# StealthVM R6.1 D2-hv-msr-shape
+#
+# Shapes KVM's Hyper-V enlightenment MSR surface AND assembles the hypercall
+# page per-seed at module init (fixes R6 reshape hypercall-page-fixed-hash).
+#
+# Module params:
+#   stealthvm_hv_enable            0444 bool  - master switch
+#   stealthvm_hv_tsc_freq_hz       0444 ullong- MSR 0x40000022 value (Hz)
+#   stealthvm_hv_apic_freq_hz      0444 ullong- MSR 0x40000023 value (Hz)
+#   stealthvm_hv_partition_salt    0600 ullong- VP_INDEX crc32c salt (secret;
+#                                              written by stealthvm-hv-salt.service)
+#   stealthvm_hv_seed              0400 string- STEALTHVM_SEED for page jitter (secret)
+#   stealthvm_hv_guest_os_id_strict 0444 bool - #GP on non-Windows signatures
+#   stealthvm_hv_hypercall_microsoft 0444 bool - overwrite hypercall page
+#   stealthvm_hv_vp_index_crc      0444 bool  - hash VP_INDEX through crc32c
+#   stealthvm_hv_ref_tsc_recompute 0444 bool  - recompute REFERENCE_TSC scale
+#   stealthvm_hv_tlfs5             0444 bool  - synthesize TLFS v5 leaves
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index 238afd7..d2e4b9a 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -28,10 +28,13 @@
+ #include <linux/kvm_host.h>
+ #include <linux/highmem.h>
+ #include <linux/sched/cputime.h>
++#include <linux/crc32c.h>
+ #include <linux/eventfd.h>
++#include <crypto/hash.h>
+ 
+ #include <asm/apicdef.h>
++#include <asm/tsc.h>
+ #include <trace/events/kvm.h>
+ 
+ #include "trace.h"
+@@ -43,6 +46,80 @@
+ /* "Hv#1" signature */
+ #define HYPERV_CPUID_SIGNATURE_EAX 0x31237648
+ 
++/*
++ * StealthVM R6.1 D2-hv-msr-shape.  All features gated on
++ * stealthvm_hv_enable; upstream behavior is bit-identical when 0.
++ */
++static bool stealthvm_hv_enable __read_mostly;
++module_param_named(stealthvm_hv_enable, stealthvm_hv_enable, bool, 0444);
++
++static u64 stealthvm_hv_tsc_freq_hz __read_mostly;
++module_param_named(stealthvm_hv_tsc_freq_hz, stealthvm_hv_tsc_freq_hz, ullong, 0444);
++
++static u64 stealthvm_hv_apic_freq_hz __read_mostly = 1000000000ULL;
++module_param_named(stealthvm_hv_apic_freq_hz, stealthvm_hv_apic_freq_hz, ullong, 0444);
++
++/*
++ * R6.1 modprobe-salt-leak fix: partition salt is a secret and must never
++ * live in a world-readable modprobe conf.  Perm 0600 so only root can
++ * stuff it from /etc/stealthvm/hv-salt via stealthvm-hv-salt.service.
++ */
++static u64 stealthvm_hv_partition_salt __read_mostly;
++module_param_named(stealthvm_hv_partition_salt, stealthvm_hv_partition_salt, ullong, 0600);
++
++/*
++ * R6.1 hypercall-page-fixed-hash fix: seed for per-deployment hypercall
++ * stub permutation.  Root-only read.
++ */
++static char stealthvm_hv_seed[128] __read_mostly;
++module_param_string(stealthvm_hv_seed, stealthvm_hv_seed, sizeof(stealthvm_hv_seed), 0400);
++
++static bool stealthvm_hv_guest_os_id_strict __read_mostly = true;
++module_param_named(stealthvm_hv_guest_os_id_strict, stealthvm_hv_guest_os_id_strict, bool, 0444);
++
++static bool stealthvm_hv_hypercall_microsoft __read_mostly = true;
++module_param_named(stealthvm_hv_hypercall_microsoft, stealthvm_hv_hypercall_microsoft, bool, 0444);
++
++static bool stealthvm_hv_vp_index_crc __read_mostly = true;
++module_param_named(stealthvm_hv_vp_index_crc, stealthvm_hv_vp_index_crc, bool, 0444);
++
++static bool stealthvm_hv_ref_tsc_recompute __read_mostly = true;
++module_param_named(stealthvm_hv_ref_tsc_recompute, stealthvm_hv_ref_tsc_recompute, bool, 0444);
++
++static bool stealthvm_hv_tlfs5 __read_mostly = true;
++module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
++
++#define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
++#define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
++#define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
++#define STEALTHVM_HV_BUILD_MIN             10240U
++#define STEALTHVM_HV_BUILD_MAX             30000U
++
++#define STEALTHVM_HV_HCALL_PAGE_LEN  32U
++#define STEALTHVM_HV_PROLOGUE_MIN     3U
++#define STEALTHVM_HV_PROLOGUE_MAX    16U
++#define STEALTHVM_HV_MIDSLACK_MAX     3U
++
++static u8   stealthvm_hv_stub_intel[STEALTHVM_HV_HCALL_PAGE_LEN] __ro_after_init;
++static u8   stealthvm_hv_stub_amd[STEALTHVM_HV_HCALL_PAGE_LEN]   __ro_after_init;
++static bool stealthvm_hv_stubs_ready __ro_after_init;
++
++static inline bool stealthvm_hv_is_active(void) { return READ_ONCE(stealthvm_hv_enable); }
++
++static bool stealthvm_hv_guest_os_id_valid(u64 data);
++static int  stealthvm_hv_write_hypercall_page(struct kvm_vcpu *vcpu, u64 gpa);
++static u32  stealthvm_hv_vpindex(u32 vcpu_idx);
++static int  stealthvm_hv_setup_tsc_page(struct kvm *kvm, u64 tsc_ref_gpa);
++static void stealthvm_hv_fill_nested_tlfs5(struct kvm_cpuid_entry2 *entries,
++                                          int *nent, int maxnent);
++
+ static void stimer_mark_pending(struct kvm_vcpu_hv_stimer *stimer,
+                                 bool vcpu_kick);
+ 
+@@ -1286,6 +1363,14 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 
+     switch (msr) {
+     case HV_X64_MSR_GUEST_OS_ID:
++        if (!host && stealthvm_hv_is_active() &&
++            stealthvm_hv_guest_os_id_strict &&
++            !stealthvm_hv_guest_os_id_valid(data)) {
++            trace_kvm_hv_guest_os_id_reject(vcpu->vcpu_id, data);
++            kvm_inject_gp(vcpu, 0);
++            return 1;
++        }
+         hv->hv_guest_os_id = data;
+         if (!hv->hv_guest_os_id)
+             hv->hv_hypercall &= ~HV_X64_MSR_HYPERCALL_ENABLE;
+@@ -1319,6 +1404,10 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+         if (kvm_vcpu_write_guest(vcpu, gfn_to_gpa(gfn),
+                                  instructions, i))
+             return 1;
++
++        if (stealthvm_hv_is_active() && stealthvm_hv_hypercall_microsoft)
++            (void)stealthvm_hv_write_hypercall_page(vcpu, gfn_to_gpa(gfn));
++
+         hv->hv_hypercall = data;
+         break;
+     }
+@@ -1340,6 +1432,11 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+         hv->hv_tsc_page_status = HV_TSC_PAGE_GUEST_CHANGED;
+         hv->hv_tsc_page = data;
+ 
++        if (stealthvm_hv_is_active() && stealthvm_hv_ref_tsc_recompute &&
++            (data & HV_X64_MSR_TSC_REFERENCE_ENABLE))
++            (void)stealthvm_hv_setup_tsc_page(kvm,
++                                              data & PAGE_MASK);
++
+         if (data & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
+             hv->hv_tsc_page_status = HV_TSC_PAGE_UPDATING;
+             kvm_hv_setup_tsc_page(kvm, &hv->tsc_ref);
+@@ -1538,6 +1638,10 @@ static int kvm_hv_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
+ 
+     switch (msr) {
+     case HV_X64_MSR_VP_INDEX:
++        if (stealthvm_hv_is_active() && stealthvm_hv_vp_index_crc) {
++            data = stealthvm_hv_vpindex(vcpu->vcpu_idx);
++            break;
++        }
+         data = vcpu->vcpu_idx;
+         break;
+     case HV_X64_MSR_EOI:
+@@ -1565,6 +1677,20 @@ static int kvm_hv_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
+     case HV_X64_MSR_TSC_EMULATION_STATUS:
+         data = hv_vcpu->tsc_emulation_status;
+         break;
++    case HV_X64_MSR_TSC_FREQUENCY:
++        if (stealthvm_hv_is_active() && stealthvm_hv_tsc_freq_hz) {
++            data = stealthvm_hv_tsc_freq_hz;
++            break;
++        }
++        data = (u64)vcpu->arch.virtual_tsc_khz * 1000ULL;
++        break;
++    case HV_X64_MSR_APIC_FREQUENCY:
++        if (stealthvm_hv_is_active() && stealthvm_hv_apic_freq_hz) {
++            data = stealthvm_hv_apic_freq_hz;
++            break;
++        }
++        data = APIC_BUS_FREQUENCY;
++        break;
+     default:
+         kvm_pr_unimpl_rdmsr(vcpu, msr);
+         return 1;
+@@ -2355,6 +2481,9 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
+     }
+     cpuid->nent = nent;
+ 
++    if (stealthvm_hv_is_active() && stealthvm_hv_tlfs5)
++        stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
++
+     if (copy_to_user(user_entries, entries,
+                      nent * sizeof(struct kvm_cpuid_entry2)))
+         r = -EFAULT;
+@@ -2378,3 +2510,282 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
+     kfree(entries);
+     return r;
+ }
++
++/* ===== StealthVM R6.1 D2 helpers ========================================== */
++
++static bool stealthvm_hv_guest_os_id_valid(u64 data)
++{
++    u64 sig;
++    u16 build;
++
++    if (data == 0) return true;
++    sig = data & STEALTHVM_HV_GUEST_OS_ID_MASK;
++    if (sig != STEALTHVM_HV_GUEST_OS_ID_WIN10 &&
++        sig != STEALTHVM_HV_GUEST_OS_ID_WIN_SRV)
++        return false;
++    build = data & 0xFFFFU;
++    if (build < STEALTHVM_HV_BUILD_MIN || build > STEALTHVM_HV_BUILD_MAX)
++        return false;
++    return true;
++}
++
++/* 1/2/3-byte canonical NOP encodings (SDM Vol.2B Table 4-12). */
++static const u8 stealthvm_hv_nop1[1] = { 0x90 };
++static const u8 stealthvm_hv_nop2[2] = { 0x66, 0x90 };
++static const u8 stealthvm_hv_nop3[3] = { 0x0F, 0x1F, 0x00 };
++
++static inline u64 stealthvm_hv_rng_next(u64 *state)
++{
++    u64 z = (*state += 0x9E3779B97F4A7C15ULL);
++    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++    *state = z;
++    return z ^ (z >> 31);
++}
++
++static int stealthvm_hv_derive_seed_u64(const char *tag, u64 *out)
++{
++    struct crypto_shash *tfm;
++    struct shash_desc   *desc;
++    size_t               seed_len;
++    u8                   digest[32];
++    u64                  acc = 0;
++    int                  err, i;
++
++    tfm = crypto_alloc_shash("sha256", 0, 0);
++    if (IS_ERR(tfm)) return PTR_ERR(tfm);
++
++    desc = kzalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
++    if (!desc) { crypto_free_shash(tfm); return -ENOMEM; }
++    desc->tfm = tfm;
++
++    seed_len = strnlen(stealthvm_hv_seed, sizeof(stealthvm_hv_seed));
++
++    err = crypto_shash_init(desc);
++    if (!err && seed_len)
++        err = crypto_shash_update(desc, stealthvm_hv_seed, seed_len);
++    if (!err) err = crypto_shash_update(desc, "|", 1);
++    if (!err) err = crypto_shash_update(desc, tag, strlen(tag));
++    if (!err) err = crypto_shash_final(desc, digest);
++
++    kfree_sensitive(desc);
++    crypto_free_shash(tfm);
++    if (err) return err;
++
++    for (i = 0; i < 8; i++) acc = (acc << 8) | digest[i];
++    memzero_explicit(digest, sizeof(digest));
++    *out = acc;
++    return 0;
++}
++
++static size_t stealthvm_hv_emit_nops(u8 *dst, size_t want, u64 *rng)
++{
++    size_t pos = 0;
++    while (pos < want) {
++        size_t   remaining = want - pos;
++        unsigned pick;
++        if (remaining >= 3)      pick = (unsigned)(stealthvm_hv_rng_next(rng) % 3U);
++        else if (remaining == 2) pick = (unsigned)(stealthvm_hv_rng_next(rng) % 2U);
++        else                     pick = 0;
++        switch (pick) {
++        case 0: dst[pos++] = stealthvm_hv_nop1[0]; break;
++        case 1: dst[pos++] = stealthvm_hv_nop2[0]; dst[pos++] = stealthvm_hv_nop2[1]; break;
++        default: dst[pos++] = stealthvm_hv_nop3[0]; dst[pos++] = stealthvm_hv_nop3[1];
++                 dst[pos++] = stealthvm_hv_nop3[2]; break;
++        }
++    }
++    return pos;
++}
++
++static int stealthvm_hv_build_stub(u8 out[STEALTHVM_HV_HCALL_PAGE_LEN],
++                                    const u8 *hcall, size_t hcall_len, u64 *rng)
++{
++    size_t prologue_len, midslack_len, pos = 0;
++
++    prologue_len = STEALTHVM_HV_PROLOGUE_MIN +
++                   (size_t)(stealthvm_hv_rng_next(rng) %
++                            (u64)(STEALTHVM_HV_PROLOGUE_MAX -
++                                  STEALTHVM_HV_PROLOGUE_MIN + 1U));
++    midslack_len = (size_t)(stealthvm_hv_rng_next(rng) %
++                            (u64)(STEALTHVM_HV_MIDSLACK_MAX + 1U));
++
++    if (prologue_len + hcall_len + midslack_len + 1 + 1 > STEALTHVM_HV_HCALL_PAGE_LEN)
++        return -EINVAL;
++
++    pos += stealthvm_hv_emit_nops(out + pos, prologue_len, rng);
++    memcpy(out + pos, hcall, hcall_len); pos += hcall_len;
++    pos += stealthvm_hv_emit_nops(out + pos, midslack_len, rng);
++    out[pos++] = 0xC3; /* retq */
++    while (pos < STEALTHVM_HV_HCALL_PAGE_LEN)
++        out[pos++] = (u8)(stealthvm_hv_rng_next(rng) & 0xFFU);
++    return 0;
++}
++
++static int __init stealthvm_hv_init_hypercall_page(void)
++{
++    static const u8 vmcall[3]  = { 0x0F, 0x01, 0xC1 };
++    static const u8 vmmcall[3] = { 0x0F, 0x01, 0xD9 };
++    u64 rng = 0;
++    int err;
++
++    if (!stealthvm_hv_is_active()) return 0;
++
++    err = stealthvm_hv_derive_seed_u64("hv_hypercall_page", &rng);
++    if (err) {
++        pr_warn("stealthvm_hv: seed derivation failed (%d); hypercall page will be identical across such hosts\n", err);
++        rng = 0xA0761D6478BD642FULL;
++    }
++
++    err = stealthvm_hv_build_stub(stealthvm_hv_stub_intel, vmcall, sizeof(vmcall), &rng);
++    if (err) return err;
++    err = stealthvm_hv_build_stub(stealthvm_hv_stub_amd, vmmcall, sizeof(vmmcall), &rng);
++    if (err) return err;
++
++    stealthvm_hv_stubs_ready = true;
++    return 0;
++}
++late_initcall(stealthvm_hv_init_hypercall_page);
++
++static int stealthvm_hv_write_hypercall_page(struct kvm_vcpu *vcpu, u64 gpa)
++{
++    const u8 *stub;
++
++    if (unlikely(!READ_ONCE(stealthvm_hv_stubs_ready))) return -EAGAIN;
++
++    if (boot_cpu_has(X86_FEATURE_VMX))      stub = stealthvm_hv_stub_intel;
++    else if (boot_cpu_has(X86_FEATURE_SVM)) stub = stealthvm_hv_stub_amd;
++    else return -ENODEV;
++
++    return kvm_vcpu_write_guest(vcpu, gpa, stub, STEALTHVM_HV_HCALL_PAGE_LEN);
++}
++
++static u32 stealthvm_hv_vpindex(u32 vcpu_idx)
++{
++    u8 buf[12];
++    u32 hash;
++    if (vcpu_idx == 0) return 0;
++    put_unaligned_le64(stealthvm_hv_partition_salt, buf);
++    put_unaligned_le32(vcpu_idx, buf + 8);
++    hash = crc32c(~0U, buf, sizeof(buf));
++    return hash & 0x00FFFFFFU;
++}
++
++static int stealthvm_hv_setup_tsc_page(struct kvm *kvm, u64 tsc_ref_gpa)
++{
++    struct ms_hyperv_tsc_page page = {};
++    u64 t0, t1, elapsed_cycles;
++    ktime_t k0, k1;
++    s64 elapsed_ns;
++    u64 scale;
++
++    local_irq_disable();
++    k0 = ktime_get(); t0 = rdtsc_ordered();
++    udelay(100);
++    t1 = rdtsc_ordered(); k1 = ktime_get();
++    local_irq_enable();
++
++    elapsed_cycles = t1 - t0;
++    elapsed_ns     = ktime_to_ns(ktime_sub(k1, k0));
++    if (elapsed_cycles == 0 || elapsed_ns <= 0) return -EIO;
++
++    scale = mul_u64_u64_div_u64(elapsed_ns, 1ULL << 63, elapsed_cycles * 100);
++    scale <<= 1;
++
++    page.tsc_sequence = 0;
++    if (kvm_write_guest(kvm, tsc_ref_gpa, &page, sizeof(page))) return -EFAULT;
++    page.tsc_sequence = 1; page.tsc_scale = scale; page.tsc_offset = 0;
++    if (kvm_write_guest(kvm, tsc_ref_gpa, &page, sizeof(page))) return -EFAULT;
++    return 0;
++}
++
++static void stealthvm_hv_fill_nested_tlfs5(struct kvm_cpuid_entry2 *entries,
++                                           int *nent, int maxnent)
++{
++    struct kvm_cpuid_entry2 *e;
++    int n = *nent;
++    u32 leaf;
++
++    if (n + 11 > maxnent) return;
++
++    for (leaf = 0x40000080; leaf <= 0x4000008A; ++leaf) {
++        e = &entries[n++];
++        memset(e, 0, sizeof(*e));
++        e->function = leaf;
++        switch (leaf) {
++        case 0x40000080: e->eax = HYPERV_CPUID_SIGNATURE_EAX; break;
++        case 0x40000082: e->eax = (1U << 0) | (1U << 15); e->ebx = (1U << 0) | (1U << 1); break;
++        default: break;
++        }
++    }
++    *nent = n;
++}
+diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
+index 1d7b7ba..9c3e4d1 100644
+--- a/arch/x86/kvm/trace.h
++++ b/arch/x86/kvm/trace.h
+@@ -1888,6 +1888,21 @@ TRACE_EVENT(kvm_hv_stimer_cleanup,
+           __entry->vcpu_id, __entry->timer_index)
+ );
+ 
++TRACE_EVENT(kvm_hv_guest_os_id_reject,
++    TP_PROTO(unsigned int vcpu_id, __u64 data),
++    TP_ARGS(vcpu_id, data),
++    TP_STRUCT__entry(
++        __field(unsigned int, vcpu_id)
++        __field(__u64, data)
++    ),
++    TP_fast_assign(
++        __entry->vcpu_id = vcpu_id;
++        __entry->data    = data;
++    ),
++    TP_printk("vcpu_id %u data 0x%016llx",
++              __entry->vcpu_id, __entry->data)
++);
++
+ TRACE_EVENT(kvm_apicv_accept_irq,
+diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
+index f09f13c..8e2d4a7 100644
+--- a/arch/x86/kvm/Kconfig
++++ b/arch/x86/kvm/Kconfig
+@@ -64,6 +64,8 @@ config KVM
+     select KVM_VFIO
+     select HAVE_KVM_PM_NOTIFIER if PM
+     select KVM_GENERIC_HARDWARE_ENABLING
++    select CRC32
++    select CRYPTO_SHA256
+     help
+       Support hosting fully virtualized guest machines using hardware

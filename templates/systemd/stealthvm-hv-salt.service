@@ -1,0 +1,43 @@
+# R6.1 reshape modprobe-salt-leak:
+# Push STEALTHVM_HV_PARTITION_SALT and STEALTHVM_HV_SEED from the root-only
+# /etc/stealthvm/{hv-salt,hv-seed} into /sys/module/kvm/parameters/* after
+# modules-load so neither secret lives in the world-readable modprobe conf.
+#
+# Depends on patches/kvm/hv-msr-shape.patch flipping the module-param perms:
+#   stealthvm_hv_partition_salt: 0600 (was 0444)
+#   stealthvm_hv_seed          : 0400
+[Unit]
+Description=StealthVM Hyper-V salt installer (sysfs push from /etc/stealthvm)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=sysinit.target libvirtd.service
+ConditionPathExists=/etc/stealthvm/hv-salt
+ConditionPathExists=/sys/module/kvm
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/stealthvm-hv-salt-apply
+UMask=0077
+User=root
+ProtectSystem=strict
+ReadWritePaths=/sys/module/kvm/parameters
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=sysinit.target
