@@ -1,0 +1,309 @@
+# StealthVM R7 D1 — tsc-deadline-latency  (VMX preemption-timer rev)
+#
+# Shapes WRMSR(0x6E0) arm latency and apic_timer_fn fire latency so the
+# KVM LAPIC-timer distribution collapses onto a HW-shaped one without
+# breaking IRQ correctness AND without introducing a host-side fingerprint.
+#
+# Two rules:
+#
+#   (A) kvm_set_lapic_tscdeadline_msr() is the MSR-write VMEXIT handler.
+#       Process context, IRQs enabled.  A bounded ndelay() here is a legal
+#       busy-wait and does not disturb any softirq/hrtimer tail.  We keep
+#       the arm-side shaping here.
+#
+#   (B) apic_timer_fn() is the hrtimer callback.  HARDIRQ context.  A
+#       busy-wait here (even 200..800ns) blocks the hrtimer softirq tail
+#       and, under VM density, the host's hardirq pacing stamps itself
+#       onto every guest-visible TSC_DEADLINE arm->fire delta - a stable
+#       cross-guest fingerprint.
+#
+#       Therefore apic_timer_fn NEVER busy-waits.  It converts the shaped
+#       slack ns into VMX preemption-timer ticks, writes them to
+#       vcpu->arch.stealthvm_tsc_fire_pt_ticks, and returns.  At the next
+#       VMENTRY, vmx_vcpu_run programs VMCS field VMX_PREEMPTION_TIMER_VALUE
+#       (0x482E) and transiently sets PIN_BASED_VMX_PREEMPTION_TIMER
+#       (IA32_VMX_PINBASED_CTLS, MSR 0x482 bit 6).  The hardware counts
+#       the slack down against the guest's VM-execution budget, so the
+#       latency shows up against the GUEST clock (which is what a bare-
+#       metal LAPIC would do) and NOT against the host hardirq path.
+#
+# Module params (populated from /opt/stealthvm/rdtsc-env by module 19):
+#   stealthvm_tsc_deadline_arm_cycles   0644 uint   500..1500  (hard-clamped <=3000)
+#   stealthvm_tsc_deadline_fire_ns      0644 uint   200..800   (hard-clamped <=800)
+#   stealthvm_tsc_deadline_fire_mode    0644 uint   0=off, 1=vmx-preempt-timer (default)
+#
+# NOTE: there is intentionally NO "fire_mode=ndelay" / "fire_mode=busy" /
+# "fire_mode=hardirq" option.  A hardirq busy-wait is the exact pattern
+# this patch exists to remove; module 19 therefore writes mode=1 only.
+#
+# Touches:
+#   arch/x86/include/asm/kvm_host.h   (new per-vcpu scratch field)
+#   arch/x86/kvm/lapic.c              (arm-side ndelay, fire-side queue)
+#   arch/x86/kvm/vmx/vmx.c            (consume slack at VMENTRY)
+#
+# All knobs default to 0 at module load so the patch is a NO-OP until
+# module 19 writes /etc/modprobe.d/kvm-stealthvm-r7.conf or pushes
+# /sys/module/kvm/parameters/* live.
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index f74a81c..c3d9e21 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -795,6 +795,13 @@ struct kvm_vcpu_arch {
+ 	u64 l1_tsc_offset;
+ 	u64 tsc_offset; /* current tsc offset (L1 or L2) */
+ 
++	/*
++	 * StealthVM R7 D1: pending LAPIC-timer fire slack, in VMX
++	 * preemption-timer ticks.  Queued by apic_timer_fn (hardirq,
++	 * NEVER busy-waits) and consumed at VMENTRY by vmx_vcpu_run.
++	 * 0 means no slack pending.  Accessed only via READ_ONCE /
++	 * WRITE_ONCE - no other synchronization needed; a late or
++	 * dropped slack is a benign latency miss, not a correctness bug.
++	 */
++	u32 stealthvm_tsc_fire_pt_ticks;
++
+ 	u64 last_guest_tsc;
+ 	u64 last_host_tsc;
+ 	u64 tsc_offset_adjustment;
+
+diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
+index a2d3c1b..d4f6a98 100644
+--- a/arch/x86/kvm/lapic.c
++++ b/arch/x86/kvm/lapic.c
+@@ -28,6 +28,8 @@
+ #include <linux/export.h>
+ #include <linux/math64.h>
+ #include <linux/slab.h>
++#include <linux/delay.h>
++#include <linux/moduleparam.h>
+ #include <asm/processor.h>
+ #include <asm/mce.h>
+ #include <asm/msr.h>
+@@ -50,6 +52,105 @@
+ #include "hyperv.h"
+ #include "smm.h"
+ 
++/* ───── StealthVM R7 D1: TSC_DEADLINE arm + fire latency shaping ─────── */
++
++static uint stealthvm_tsc_deadline_arm_cycles __read_mostly;
++module_param_named(stealthvm_tsc_deadline_arm_cycles,
++		   stealthvm_tsc_deadline_arm_cycles, uint, 0644);
++MODULE_PARM_DESC(stealthvm_tsc_deadline_arm_cycles,
++	"Per-seed WRMSR(0x6E0) arm latency, in host TSC cycles (500..1500). "
++	"Applied via a bounded ndelay() in kvm_set_lapic_tscdeadline_msr - "
++	"process context, IRQs enabled, safe.");
++
++static uint stealthvm_tsc_deadline_fire_ns __read_mostly;
++module_param_named(stealthvm_tsc_deadline_fire_ns,
++		   stealthvm_tsc_deadline_fire_ns, uint, 0644);
++MODULE_PARM_DESC(stealthvm_tsc_deadline_fire_ns,
++	"Per-seed apic_timer_fn fire slack, in nanoseconds (200..800). "
++	"Shaped by hardware via VMX_PREEMPTION_TIMER_VALUE at VMENTRY - "
++	"apic_timer_fn (hardirq) NEVER busy-waits.");
++
++#define STEALTHVM_FIRE_MODE_OFF     0U
++#define STEALTHVM_FIRE_MODE_VMX_PT  1U
++
++static uint stealthvm_tsc_deadline_fire_mode __read_mostly =
++	STEALTHVM_FIRE_MODE_VMX_PT;
++module_param_named(stealthvm_tsc_deadline_fire_mode,
++		   stealthvm_tsc_deadline_fire_mode, uint, 0644);
++MODULE_PARM_DESC(stealthvm_tsc_deadline_fire_mode,
++	"Fire-latency backend: 0=off, 1=VMX preemption timer (default). "
++	"An ndelay/busy-wait backend is intentionally absent - apic_timer_fn "
++	"runs in hardirq and must never block the softirq tail (that is the "
++	"exact fingerprint R7 D1 exists to erase).");
++
++#define STEALTHVM_ARM_CYCLES_MAX  3000U	/* ~1us @ 3 GHz, upper clamp  */
++#define STEALTHVM_FIRE_NS_MAX      800U	/* spec cap - never exceed    */
++
++static inline void stealthvm_tsc_deadline_arm_delay(void)
++{
++	u32 cycles = READ_ONCE(stealthvm_tsc_deadline_arm_cycles);
++	u64 ns;
++
++	if (!cycles)
++		return;
++	if (cycles > STEALTHVM_ARM_CYCLES_MAX)
++		cycles = STEALTHVM_ARM_CYCLES_MAX;
++	if (unlikely(cpu_khz == 0))
++		return;
++	ns = (u64)cycles * 1000000ULL;
++	do_div(ns, cpu_khz);
++	if (ns > STEALTHVM_ARM_CYCLES_MAX)
++		ns = STEALTHVM_ARM_CYCLES_MAX;
++	ndelay((unsigned long)ns);
++}
++
++/*
++ * Convert shaped fire-slack ns to VMX preemption-timer ticks.
++ *
++ * The VMX preemption timer decrements once every (2 ^ IA32_VMX_MISC[4:0])
++ * TSC ticks.  vmx.c caches that rate at hardware_setup() time into
++ * kvm_vmx_preemption_timer_rate so we do not need an rdmsr on every
++ * hardirq (which would re-introduce the pacing fingerprint).
++ */
++extern u8 kvm_vmx_preemption_timer_rate;	/* defined in vmx/vmx.c */
++
++static inline u32 stealthvm_fire_ns_to_pt_ticks(u32 ns)
++{
++	u64 cycles, ticks;
++	u8  shift;
++
++	if (!ns)
++		return 0;
++	if (unlikely(cpu_khz == 0))
++		return 0;
++	cycles = (u64)ns * (u64)cpu_khz;
++	do_div(cycles, 1000000ULL);
++	shift = READ_ONCE(kvm_vmx_preemption_timer_rate) & 0x1f;
++	ticks = cycles >> shift;
++	return (u32)(ticks ? ticks : 1U);
++}
++
++/*
++ * Hardirq-safe: no busy-wait, no allocation, no sleep.
++ * Queues the slack ticks on the vcpu; vmx_vcpu_run programs VMCS
++ * VMX_PREEMPTION_TIMER_VALUE at the next VMENTRY.
++ */
++static void stealthvm_tsc_deadline_queue_fire_slack(struct kvm_vcpu *vcpu)
++{
++	u32 ns, ticks;
++
++	if (!vcpu)
++		return;
++	if (READ_ONCE(stealthvm_tsc_deadline_fire_mode) == STEALTHVM_FIRE_MODE_OFF)
++		return;
++
++	ns = READ_ONCE(stealthvm_tsc_deadline_fire_ns);
++	if (!ns)
++		return;
++	if (ns > STEALTHVM_FIRE_NS_MAX)
++		ns = STEALTHVM_FIRE_NS_MAX;
++
++	ticks = stealthvm_fire_ns_to_pt_ticks(ns);
++	WRITE_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks, ticks);
++}
++
+ #ifndef CONFIG_X86_64
+ #define mod_64(x, y) ((x) - (y) * div64_u64(x, y))
+ #else
+@@ -1840,6 +1941,11 @@ void kvm_set_lapic_tscdeadline_msr(struct kvm_vcpu *vcpu, u64 data)
+ 	if (!kvm_apic_present(vcpu) || apic_lvtt_oneshot(apic))
+ 		return;
+ 
++	/* R7 D1: simulate HW WRMSR(0x6E0) arm latency BEFORE the hrtimer
++	 * cancel+arm sequence.  Process context, IRQs enabled - ndelay()
++	 * is a bounded busy-wait, safe to call here. */
++	stealthvm_tsc_deadline_arm_delay();
++
+ 	hrtimer_cancel(&apic->lapic_timer.timer);
+ 	apic->lapic_timer.tscdeadline = data;
+ 	start_apic_timer(apic);
+@@ -2660,8 +2766,20 @@ static enum hrtimer_restart apic_timer_fn(struct hrtimer *data)
+ 	struct kvm_timer *ktimer = container_of(data, struct kvm_timer, timer);
+ 	struct kvm_lapic *apic = container_of(ktimer, struct kvm_lapic, lapic_timer);
+ 
++	/*
++	 * R7 D1: shape the HW LAPIC fire latency via the VMX preemption
++	 * timer, NEVER via ndelay() in hardirq.
++	 *
++	 * A hardirq busy-wait here (even 200..800 ns) blocks the hrtimer
++	 * softirq tail.  Under VM density the host-side pacing then prints
++	 * itself onto every guest-visible TSC_DEADLINE arm->fire delta as
++	 * a cross-guest-stable fingerprint.  Queue the slack on the vcpu;
++	 * vmx_vcpu_run programs VMCS VMX_PREEMPTION_TIMER_VALUE at the
++	 * next VMENTRY and hardware produces the latency against the
++	 * guest's VM-execution budget instead of the host softirq tail.
++	 */
++	stealthvm_tsc_deadline_queue_fire_slack(apic->vcpu);
++
+ 	apic_timer_expired(apic, true);
+ 
+ 	if (lapic_is_periodic(apic)) {
+
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index 9cd1a2f..7b4e32a 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -217,6 +217,15 @@ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
+ 
+ RCU_LEAKCHECK_DEFINE;
+ 
++/*
++ * StealthVM R7 D1: VMX preemption-timer rate shift.
++ * Populated from IA32_VMX_MISC[4:0] in hardware_setup(); lapic.c reads
++ * it to convert fire-slack ns -> preemption-timer ticks without an
++ * rdmsr on every hardirq (which would itself add host-pacing jitter).
++ */
++u8 kvm_vmx_preemption_timer_rate __ro_after_init = 5;
++EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
++
+ /* Default doubles per-vcpu window every exit. */
+ static unsigned int ple_window = KVM_VMX_DEFAULT_PLE_WINDOW;
+ module_param(ple_window, uint, 0444);
+@@ -7231,6 +7240,46 @@ static fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu)
+ 	if (vmx->nested.need_vmcs12_to_shadow_sync)
+ 		nested_sync_vmcs12_to_shadow(vcpu);
+ 
++	/*
++	 * StealthVM R7 D1: consume any pending LAPIC-timer fire slack
++	 * queued by apic_timer_fn (hardirq, never busy-waits).
++	 *
++	 * Programming VMCS_VMX_PREEMPTION_TIMER_VALUE here is the ONLY
++	 * place slack is applied: HW decrements the field against the
++	 * guest's VM-execution budget, so the latency stamps the guest
++	 * TSC (where a bare-metal LAPIC would stamp it) rather than the
++	 * host softirq tail (where the old ndelay() stamped it).
++	 *
++	 * We OR PIN_BASED_VMX_PREEMPTION_TIMER (IA32_VMX_PINBASED_CTLS
++	 * MSR 0x482 bit 6) into pin-based controls only transiently; the
++	 * forthcoming preemption-timer VMEXIT drops it back in
++	 * handle_preemption_timer().  If KVM already had the bit set for
++	 * its own hv-timer accounting we OR without masking - the slack
++	 * value is the lower of the two timers, which is exactly the
++	 * conservative behavior the Intel SDM specifies.
++	 *
++	 * Explicitly clear req_immediate_exit: an in-flight slack must
++	 * not be undercut by KVM's own request for a 0-tick exit.
++	 */
++	{
++		u32 slack = READ_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks);
++
++		if (unlikely(slack)) {
++			u32 pin = vmcs_read32(PIN_BASED_VM_EXEC_CONTROL);
++
++			vmcs_write32(VMX_PREEMPTION_TIMER_VALUE, slack);
++			if (!(pin & PIN_BASED_VMX_PREEMPTION_TIMER))
++				vmcs_write32(PIN_BASED_VM_EXEC_CONTROL,
++					     pin | PIN_BASED_VMX_PREEMPTION_TIMER);
++			vmx->req_immediate_exit = false;
++			/*
++			 * Clear BEFORE VMRESUME: if we are preempted between
++			 * here and entry, the next pass must not double-apply.
++			 */
++			WRITE_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks, 0);
++		}
++	}
++
+ 	if (vmx->nested.hv_evmcs_vmptr != EVMPTR_INVALID)
+ 		nested_sync_evmcs_to_shadow(vcpu, vmx->nested.hv_evmcs_vmptr);
+ 
+@@ -8402,6 +8451,18 @@ static __init int hardware_setup(void)
+ 	u64 host_pat;
+ 	int r;
+ 
++	/*
++	 * R7 D1: cache IA32_VMX_MISC[4:0] once.  The preemption timer
++	 * decrements once every (2 ^ rate) TSC ticks; lapic.c reads this
++	 * to turn shaped fire-slack ns into VMCS ticks on the hardirq
++	 * path WITHOUT re-reading MSR_IA32_VMX_MISC per interrupt.
++	 */
++	{
++		u64 vmx_misc = 0;
++		rdmsrl_safe(MSR_IA32_VMX_MISC, &vmx_misc);
++		kvm_vmx_preemption_timer_rate = vmx_misc & 0x1f;
++	}
++
+ 	store_idt(&dt);

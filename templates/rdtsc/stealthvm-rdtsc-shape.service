@@ -1,0 +1,35 @@
+[Unit]
+Description=StealthVM R7.1 D1 - push per-seed RDTSC + TSC_DEADLINE knobs
+Documentation=file:/opt/stealthvm/rdtsc-env
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs.target
+Before=libvirtd.service virt-guest-shutdown.target
+ConditionPathExists=/opt/stealthvm/rdtsc-env
+ConditionPathIsReadWrite=/sys/module/kvm/parameters
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/stealthvm-rdtsc-shape-apply
+ProtectSystem=strict
+ReadWritePaths=/sys/module/kvm/parameters
+ReadOnlyPaths=/opt/stealthvm/rdtsc-env
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SYS_MODULE
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

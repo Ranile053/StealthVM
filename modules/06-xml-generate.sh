@@ -36,6 +36,20 @@ if [[ -r "$IOMMU_ENV_FILE" ]]; then
 else
     log_warn "IOMMU env 없음 — 18-iommu-acpi.sh 를 먼저 실행하세요 (IOMMU 기능 생략)"
 fi
+
+# ── R7 D2: PCI topology env (모듈 20 산출물) ────────────────
+PCI_TOPO_ENV_FILE="${PCI_TOPO_ENV_FILE:-/opt/stealthvm/pci-topology-env}"
+if [[ -r "$PCI_TOPO_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$PCI_TOPO_ENV_FILE"
+    log_info "PCI topology env 로드: XHCI_SLOT=${STEALTHVM_PCI_XHCI_SLOT:-?}, IGPU_SLOT=${STEALTHVM_PCI_IGPU_SLOT:-?}"
+fi
+: "${STEALTHVM_PCI_XHCI_SLOT:=}"
+: "${STEALTHVM_PCI_XHCI_FUNC:=0x0}"
+: "${STEALTHVM_PCI_IGPU_SLOT:=}"
+: "${STEALTHVM_PCI_IGPU_FUNC:=0x0}"
+: "${STEALTHVM_DSDT_IOMMU_HID:=}"
+: "${STEALTHVM_DSDT_IOMMU_SEGMENT:=0}"
 : "${STEALTHVM_IOMMU_MODEL:=}"
 : "${STEALTHVM_IOMMU_VENDOR:=}"
 : "${STEALTHVM_IOMMU_IOAPIC_DRIVER:=kvm}"
