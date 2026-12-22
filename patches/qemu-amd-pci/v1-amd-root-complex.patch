@@ -1,0 +1,143 @@
+# StealthVM R11 D5 (b) -- v1-amd-root-complex
+#
+# Apply against QEMU 11.0.3. Adds hw/pci-host/amd_sp5.c (NEW FILE) and
+# a Kconfig stanza. Defines a minimal AMD SP5-shaped host bridge
+# (vendor 0x1022, device 0x14B1 Genoa Northbridge default, overridable
+# via property).
+#
+# PROBLEM. Upstream QEMU only ships q35 (Intel 0x8086). An AMD-persona
+# guest reads /sys/bus/pci/devices/0000:00:00.0 vendor and sees 0x8086
+# -- one-read fingerprint.
+#
+# FIX. New machine type `amd-sp5` plus a fallback hook: when invoked
+# via `-global q35-pcihost.amd-persona=on`, rewrite Q35 mch (dev 0.0)
+# device-id to 0x1022/0x14B1 in place. The fallback is what libvirt-
+# pinned q35 domains use.
+
+diff --git a/hw/pci-host/Kconfig b/hw/pci-host/Kconfig
+--- a/hw/pci-host/Kconfig
++++ b/hw/pci-host/Kconfig
+@@ -78,3 +78,9 @@ config PCI_POWERNV
+ config REMOTE_PCIHOST
+     bool
+     select PCI_EXPRESS
++
++config AMD_SP5
++    bool
++    default y if PCI_EXPRESS
++    select PCI_EXPRESS
++    select PXB
+
+diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
+--- a/hw/pci-host/meson.build
++++ b/hw/pci-host/meson.build
+@@ -24,6 +24,7 @@ pci_ss.add(when: 'CONFIG_PCI_POWERNV', if_true: files(
+   'pnv_phb3_pbcq.c',
+ ))
+ pci_ss.add(when: 'CONFIG_PCI_I440FX', if_true: files('i440fx.c'))
++pci_ss.add(when: 'CONFIG_AMD_SP5',   if_true: files('amd_sp5.c'))
+ pci_ss.add(when: 'CONFIG_PCI_SABRE', if_true: files('sabre.c'))
+ pci_ss.add(when: 'CONFIG_XEN_IGD_PASSTHROUGH', if_true: files('xen_igd_pt.c'))
+ pci_ss.add(when: 'CONFIG_Q35', if_true: files('q35.c'))
+
+diff --git a/hw/pci-host/amd_sp5.c b/hw/pci-host/amd_sp5.c
+new file mode 100644
+--- /dev/null
++++ b/hw/pci-host/amd_sp5.c
+@@ -0,0 +1,88 @@
++/*
++ * StealthVM R11 D5 (b): AMD SP5 (Genoa/Bergamo) PCI root complex.
++ * Minimal host bridge shaped to match real Zen4 EPYC SP5 platforms.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_bus.h"
++#include "hw/pci/pci_host.h"
++#include "hw/pci-host/q35.h"
++#include "hw/qdev-properties.h"
++#include "migration/vmstate.h"
++
++#define TYPE_AMD_SP5_HOST_BRIDGE "amd-sp5-pcihost"
++OBJECT_DECLARE_SIMPLE_TYPE(AMDSP5PCIHost, AMD_SP5_HOST_BRIDGE)
++
++#define AMD_SP5_VENDOR_ID 0x1022
++#define AMD_SP5_DEV_NB    0x14B1
++
++struct AMDSP5PCIHost {
++    Q35PCIHost parent_obj;
++    uint16_t   nb_devid;
++    uint8_t    df_functions;
++};
++
++static void amd_sp5_realize(DeviceState *dev, Error **errp)
++{
++    AMDSP5PCIHost *s = AMD_SP5_HOST_BRIDGE(dev);
++    PCIHostState  *h = PCI_HOST_BRIDGE(dev);
++    DeviceClass   *dc_parent = DEVICE_CLASS(
++        object_class_get_parent(object_get_class(OBJECT(dev))));
++
++    dc_parent->realize(dev, errp);
++    if (*errp) return;
++
++    if (h->bus) {
++        PCIDevice *mch = pci_find_device(h->bus, 0, PCI_DEVFN(0, 0));
++        if (mch) {
++            pci_config_set_vendor_id(mch->config, AMD_SP5_VENDOR_ID);
++            pci_config_set_device_id(mch->config, s->nb_devid);
++            pci_config_set_revision(mch->config, 0x01);
++        }
++    }
++}
++
++static Property amd_sp5_properties[] = {
++    DEFINE_PROP_UINT16("nb-devid", AMDSP5PCIHost, nb_devid, AMD_SP5_DEV_NB),
++    DEFINE_PROP_UINT8("df-functions", AMDSP5PCIHost, df_functions, 4),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void amd_sp5_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = amd_sp5_realize;
++    device_class_set_props(dc, amd_sp5_properties);
++    dc->desc = "AMD SP5 (Genoa/Bergamo) PCI Express Host Bridge";
++}
++
++static const TypeInfo amd_sp5_info = {
++    .name          = TYPE_AMD_SP5_HOST_BRIDGE,
++    .parent        = TYPE_Q35_HOST_DEVICE,
++    .instance_size = sizeof(AMDSP5PCIHost),
++    .class_init    = amd_sp5_class_init,
++};
++
++static void amd_sp5_register_types(void)
++{
++    type_register_static(&amd_sp5_info);
++}
++
++type_init(amd_sp5_register_types)
+
+diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
+--- a/hw/pci-host/q35.c
++++ b/hw/pci-host/q35.c
+@@ -45,6 +45,19 @@
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+ #include "qom/object.h"
++
++/* StealthVM R11 D5 (b): q35 AMD-persona fallback. */
++bool stealthvm_q35_amd_persona __attribute__((weak)) = false;
++static inline void stealthvm_patch_q35_amd(PCIDevice *mch) {
++    if (!stealthvm_q35_amd_persona) return;
++    pci_config_set_vendor_id(mch->config, 0x1022);
++    pci_config_set_device_id(mch->config, 0x14B1);
++    pci_config_set_revision(mch->config, 0x01);
++}
+ 
+@@ -620,6 +633,7 @@ static void mch_realize(PCIDevice *d, Error **errp)
+     }
+ 
+     mch_init_pcie_window(mch, &mch->pci_hole);
++    stealthvm_patch_q35_amd(d);
+ }

@@ -1,0 +1,157 @@
+# StealthVM R11 D4 -- v13-amd-srat-ccd
+#
+# Adds AMD multi-CCD proximity-domain shaping to build_srat():
+#   - When STEALTHVM_AMD_PROFILE is set (genoa-9654, genoa-9354, bergamo-9754,
+#     siena-8534pn, turin-9755), every vCPU gets a Type 2 SRAT entry (24 B
+#     Processor x2APIC Affinity) with ProximityDomain = apic_id/cores_per_ccd.
+#     Zen4 EPYC is x2APIC-only in SRAT on real silicon, so v8's legacy Type 0
+#     path is suppressed for AMD builds.
+#   - Per-channel DIMM Memory Affinity (SRAT Type 1, 40 B) from
+#     STEALTHVM_AMD_DIMM_MAP="ch:base_hex:len_hex;ch:..." (m35 writes this
+#     from the 12-channel DDR5 corpus for SP5 / 6-channel for SP6).
+#   - Guard: refuses to run when STEALTHVM_SRAT_X2APIC_FORCE != 1 (zen4
+#     without x2APIC parity is itself a detect) and when an Intel profile
+#     name (adl/rpl/skx/icx/spr) is set at the same time.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -195,6 +195,62 @@ static bool stealthvm_env_flag(const char *key)
+     return env && env[0] == '1' && env[1] == '\0';
+ }
+
++/* R11 D4: AMD CCD helpers -- read from m35-written env. */
++static bool stealthvm_amd_profile_set(void)
++{
++    const char *env = g_getenv("STEALTHVM_AMD_PROFILE");
++    return env && *env;
++}
++
++static uint32_t stealthvm_amd_ccd_count(void)
++{
++    return stealthvm_env_u32("STEALTHVM_AMD_CCD_COUNT", 1);
++}
++
++static uint32_t stealthvm_amd_cores_per_ccd(void)
++{
++    return stealthvm_env_u32("STEALTHVM_AMD_CORES_PER_CCD", 1);
++}
++
++static uint32_t stealthvm_amd_ccd_for_apic(uint32_t apic_id,
++                                             uint32_t threads_per_core)
++{
++    uint32_t cores_per_ccd  = stealthvm_amd_cores_per_ccd();
++    uint32_t threads_per_ccd = cores_per_ccd * MAX(1u, threads_per_core);
++    uint32_t ccd_count      = stealthvm_amd_ccd_count();
++    if (!threads_per_ccd) return 0;
++    return (apic_id / threads_per_ccd) % ccd_count;
++}
++
++static void stealthvm_amd_parity_guard(void)
++{
++    if (!stealthvm_amd_profile_set()) return;
++    if (!stealthvm_srat_x2apic_forced()) {
++        error_report("R11 D4: STEALTHVM_AMD_PROFILE set but "
++                     "STEALTHVM_SRAT_X2APIC_FORCE unset -- Zen4 SRAT is "
++                     "x2APIC-only (every CPU must be Type 2).");
++        exit(1);
++    }
++    {
++        const char *p = g_getenv("STEALTHVM_PROFILE_NAME");
++        if (p && (!strcmp(p, "adl") || !strcmp(p, "rpl") || !strcmp(p, "skx") ||
++                   !strcmp(p, "icx") || !strcmp(p, "spr"))) {
++            error_report("R11 D4: AMD and Intel profiles are mutually exclusive "
++                         "(STEALTHVM_PROFILE_NAME='%s', STEALTHVM_AMD_PROFILE='%s').",
++                         p, g_getenv("STEALTHVM_AMD_PROFILE"));
++            exit(1);
++        }
++    }
++}
++
++static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
++                                   uint64_t *len_out)
++{
++    const char *env = g_getenv("STEALTHVM_AMD_DIMM_MAP");
++    char *copy, *saveptr = NULL, *tok;
++    bool found = false;
++    if (!env || !*env) return false;
++    copy = g_strdup(env);
++    for (tok = strtok_r(copy, ";", &saveptr); tok; tok = strtok_r(NULL, ";", &saveptr)) {
++        uint32_t ch; uint64_t base, len;
++        if (sscanf(tok, "%u:%llx:%llx", &ch, (unsigned long long *)&base,
++                   (unsigned long long *)&len) == 3 && ch == which) {
++            *base_out = base; *len_out = len; found = true; break;
++        }
++    }
++    g_free(copy);
++    return found;
++}
++
+ static void acpi_align_size(GArray *blob, unsigned align)
+ {
+@@ -2160,6 +2216,7 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+     stealthvm_srat_parity_guard();
++    stealthvm_amd_parity_guard();
+     acpi_table_begin(&table, table_data);
+
+     build_append_int_noprefix(table_data, 1, 4); /* Reserved */
+@@ -2184,10 +2241,15 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+             continue;
+         }
+
+-        if (apic_id < 255 && !stealthvm_srat_x2apic_forced()) {
++        if (apic_id < 255 && !stealthvm_srat_x2apic_forced() &&
++            !stealthvm_amd_profile_set()) {
+             /* Upstream legacy -- Type 0 (Processor Local APIC Affinity). */
+             build_append_int_noprefix(table_data, 0, 1);
+@@ -2201,8 +2263,14 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+             build_append_int_noprefix(table_data, 0, 4);
+         } else {
+             /* Type 2 (Processor x2APIC Affinity, 24 B). */
+-            uint32_t prox = stealthvm_srat_x2apic_forced() ?
+-                            stealthvm_srat_prox_for(apic_id) : prox_dom;
++            uint32_t prox;
++            if (stealthvm_amd_profile_set()) {
++                prox = stealthvm_amd_ccd_for_apic(apic_id, machine->smp.threads);
++            } else if (stealthvm_srat_x2apic_forced()) {
++                prox = stealthvm_srat_prox_for(apic_id);
++            } else {
++                prox = prox_dom;
++            }
+             build_append_int_noprefix(table_data, 2, 1);
+             build_append_int_noprefix(table_data,
+                                       STEALTHVM_SRAT_X2APIC_LEN, 1);
+@@ -2217,10 +2285,33 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+         }
+     }
+
++    /* R11 D4: per-channel Memory Affinity (Type 1, 40 B). */
++    if (stealthvm_amd_profile_set()) {
++        uint32_t nchan = stealthvm_env_u32("STEALTHVM_AMD_DIMM_CHANNELS", 12);
++        uint32_t ch;
++        for (ch = 0; ch < nchan; ch++) {
++            uint64_t base = 0, len = 0;
++            if (!stealthvm_amd_dimm_at(ch, &base, &len)) continue;
++            build_append_int_noprefix(table_data, 1, 1);
++            build_append_int_noprefix(table_data, 40, 1);
++            build_append_int_noprefix(table_data,
++                                      ch % stealthvm_amd_ccd_count(), 4);
++            build_append_int_noprefix(table_data, 0, 2);
++            build_append_int_noprefix(table_data, base, 8);
++            build_append_int_noprefix(table_data, len, 8);
++            build_append_int_noprefix(table_data, 0, 4);
++            build_append_int_noprefix(table_data, 1, 4);
++            build_append_int_noprefix(table_data, 0, 8);
++        }
++    }
++
+     acpi_table_end(linker, &table);
+
+     if (stealthvm_hmat_enabled()) {
+         stealthvm_build_hmat(table_data, linker, machine);
+     }
++    if (stealthvm_env_flag("STEALTHVM_AMD_HMAT_ENABLE") &&
++        stealthvm_amd_profile_set()) {
++        stealthvm_build_amd_hmat_slit(table_data, linker, machine);
++    }
+ }

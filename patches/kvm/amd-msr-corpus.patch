@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000006 Mon Sep 17 00:00:00 2001
+From: StealthVM R11 D3 <stealthvm@local>
+Subject: [PATCH] KVM: x86: AMD-vendor MSR shaping + cross-vendor shim + sysfs
+
+Intercept MSR range [0xC001_0000, 0xC001_FFFF] ∪ {0x8B} when
+stealthvm_amd_persona=1 and return Zen4-shaped values. Cross-vendor
+shim gates R8.1 Intel MSR table. sysfs knobs under /sys/kernel/stealthvm.
+---
+ arch/x86/kvm/svm/svm.h        |  28 +++++
+ arch/x86/kvm/svm/svm.c        | 189 ++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/x86.c            |  27 +++++
+ arch/x86/kvm/stealthvm_msr_gp.c |  11 ++
+ arch/x86/kvm/stealthvm_sysfs.c  |  36 +++++++
+ 5 files changed, 291 insertions(+)
+
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -210,6 +210,34 @@ struct vcpu_svm {
+ 	bool guest_state_loaded;
+ 
+ 	bool x2avic_msrs_intercepted;
++
++	/* R11 D3: per-vCPU shadow of AMD-vendor MSRs. */
++	struct stealthvm_amd_shadow {
++		u64 hwcr;
++		u64 cpuid_fn_1;
++		u64 ls_cfg;
++		u64 ic_cfg;
++		u64 de_cfg;
++		u64 bu_cfg2;
++		u64 ibs[8];
++		u64 rapl_pkg;
++		u64 rapl_core;
++		u64 rapl_pwr_unit;
++		u64 rapl_ext[3];
++		u64 patch_level;
++		bool initialized;
++	} amd_shim;
+ };
+ 
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -56,6 +56,8 @@ MODULE_AUTHOR("Qumranet");
+ MODULE_LICENSE("GPL");
+ MODULE_INFO(version, "1");
+ 
++extern bool stealthvm_amd_persona_enabled(void);
++
+ #ifdef MODULE
+ static const struct x86_cpu_id svm_cpu_id[] = {
+ 	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
+@@ -200,6 +202,189 @@ static void svm_set_dr6(struct kvm_vcpu *vcpu, unsigned long value)
+ 
++#define STLV_HWCR_RESERVED        (GENMASK_ULL(63, 32) | BIT_ULL(31) | BIT_ULL(11))
++#define STLV_LS_CFG_RESERVED      (GENMASK_ULL(63, 32))
++#define STLV_DE_CFG_RESERVED      (GENMASK_ULL(63, 32))
++#define STLV_BU_CFG2_RESERVED     (GENMASK_ULL(63, 32))
++#define STLV_IC_CFG_RESERVED      (GENMASK_ULL(63, 32))
++
++u64 stealthvm_amd_patch_level __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_patch_level);
++u32 stealthvm_amd_rapl_tdp_w __read_mostly = 360;
++EXPORT_SYMBOL_GPL(stealthvm_amd_rapl_tdp_w);
++bool stealthvm_amd_persona __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_persona);
++
++bool stealthvm_amd_persona_enabled(void) { return stealthvm_amd_persona; }
++EXPORT_SYMBOL_GPL(stealthvm_amd_persona_enabled);
++
++static void stealthvm_amd_shim_init(struct vcpu_svm *svm)
++{
++	struct stealthvm_amd_shadow *s = &svm->amd_shim;
++
++	if (s->initialized)
++		return;
++
++	s->hwcr          = BIT_ULL(7);
++	s->bu_cfg2       = 0x40000000ULL;
++	s->ls_cfg        = 0x400ULL;
++	s->de_cfg        = 0x200ULL;
++	s->ic_cfg        = 0x1ULL;
++	s->patch_level   = stealthvm_amd_patch_level;
++	s->rapl_pwr_unit = (0x3 << 16) | (0x10 << 8) | 0x0A;
++	memset(s->ibs, 0, sizeof(s->ibs));
++	s->initialized = true;
++}
++
++static bool stealthvm_amd_in_range(u32 index)
++{
++	if (index == MSR_IA32_UCODE_REV)
++		return true;
++	return (index >= 0xC0010000 && index <= 0xC001FFFF);
++}
++
++int stealthvm_svm_shape_msr(struct kvm_vcpu *vcpu, bool write,
++			    u32 index, u64 *data)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	struct stealthvm_amd_shadow *s = &svm->amd_shim;
++
++	if (!stealthvm_amd_persona_enabled())
++		return 0;
++	if (!stealthvm_amd_in_range(index))
++		return 0;
++
++	stealthvm_amd_shim_init(svm);
++
++	switch (index) {
++	case MSR_IA32_UCODE_REV:
++		if (write) return -1;
++		*data = s->patch_level;
++		return 1;
++	case MSR_K7_HWCR:
++		if (write) {
++			if (*data & STLV_HWCR_RESERVED) return -1;
++			s->hwcr = (*data & ~BIT_ULL(7)) | BIT_ULL(7);
++			return 1;
++		}
++		*data = s->hwcr;
++		return 1;
++	case MSR_AMD64_CPUID_FN_1:
++		if (write) { s->cpuid_fn_1 = *data; return 1; }
++		*data = s->cpuid_fn_1;
++		return 1;
++	case MSR_AMD64_LS_CFG:
++		if (write) {
++			if (*data & STLV_LS_CFG_RESERVED) return -1;
++			s->ls_cfg = *data;
++			return 1;
++		}
++		*data = s->ls_cfg;
++		return 1;
++	case MSR_AMD64_IC_CFG:
++		if (write) { s->ic_cfg = *data; return 1; }
++		*data = s->ic_cfg;
++		return 1;
++	case MSR_AMD64_DE_CFG:
++		if (write) {
++			if (*data & STLV_DE_CFG_RESERVED) return -1;
++			s->de_cfg = *data;
++			return 1;
++		}
++		*data = s->de_cfg;
++		return 1;
++	case MSR_AMD64_BU_CFG2:
++		if (write) {
++			if (*data & STLV_BU_CFG2_RESERVED) return -1;
++			s->bu_cfg2 = *data;
++			return 1;
++		}
++		*data = s->bu_cfg2;
++		return 1;
++	case 0xC0011030 ... 0xC0011037: {
++		u32 i = index - 0xC0011030;
++		if (write) {
++			if (i == 0x3) *data &= ~BIT_ULL(17);
++			if (i == 0x0) *data &= ~BIT_ULL(48);
++			s->ibs[i] = *data;
++			return 1;
++		}
++		*data = s->ibs[i];
++		return 1;
++	}
++	case 0xC0010299:
++		if (write) return -1;
++		*data = s->rapl_pwr_unit;
++		return 1;
++	case 0xC001029A:
++		if (write) return -1;
++		*data = s->rapl_core;
++		return 1;
++	case 0xC001029B:
++		if (write) return -1;
++		s->rapl_pkg += div_u64((u64)stealthvm_amd_rapl_tdp_w * 1024, 1000);
++		*data = s->rapl_pkg;
++		return 1;
++	case 0xC001029C:
++	case 0xC001029D:
++	case 0xC001029E: {
++		u32 i = index - 0xC001029C;
++		if (write) return -1;
++		*data = s->rapl_ext[i];
++		return 1;
++	}
++	default:
++		return -1;
++	}
++}
++EXPORT_SYMBOL_GPL(stealthvm_svm_shape_msr);
++
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -3550,6 +3550,20 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
+ 
++	if (IS_ENABLED(CONFIG_KVM_AMD)) {
++		extern int stealthvm_svm_shape_msr(struct kvm_vcpu *, bool, u32, u64 *);
++		int rc = stealthvm_svm_shape_msr(vcpu, true, msr, &data);
++		if (rc == 1)
++			return 0;
++		if (rc < 0) {
++			kvm_inject_gp(vcpu, 0);
++			return 1;
++		}
++	}
++
+ 	switch (msr) {
+ 	case MSR_AMD64_NB_CFG:
+@@ -3900,6 +3914,19 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+ 	switch (msr_info->index) {
+ 
++	case 0x0000008B:
++	case 0xC0010015 ... 0xC001FFFF:
++		if (IS_ENABLED(CONFIG_KVM_AMD)) {
++			extern int stealthvm_svm_shape_msr(struct kvm_vcpu *, bool, u32, u64 *);
++			u64 d = 0;
++			int rc = stealthvm_svm_shape_msr(vcpu, false, msr_info->index, &d);
++			if (rc == 1) { msr_info->data = d; return 0; }
++			if (rc < 0)  return 1;
++		}
++		break;
++
+ 	case MSR_IA32_PLATFORM_ID:
+diff --git a/arch/x86/kvm/stealthvm_msr_gp.c b/arch/x86/kvm/stealthvm_msr_gp.c
+--- a/arch/x86/kvm/stealthvm_msr_gp.c
++++ b/arch/x86/kvm/stealthvm_msr_gp.c
+@@ -12,6 +12,9 @@
+ /* R8.1 msr-gp-shaping: Intel-specific MSRs that should return shaped
+  * values on an Intel persona.
+  */
+ 
++bool stealthvm_intel_msr_ignore __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_intel_msr_ignore);
++
+ static const struct {
+ 	u32 msr;
+ 	u64 value;
+@@ -28,6 +31,14 @@ bool stealthvm_intel_msr_shape(u32 msr, u64 *out)
+ {
+ 	size_t i;
+ 
++	/* R11 D3 cross-vendor shim. */
++	if (stealthvm_intel_msr_ignore)
++		return false;
++
+ 	for (i = 0; i < ARRAY_SIZE(intel_msr_table); i++) {
+ 		if (intel_msr_table[i].msr == msr) {
+ 			*out = intel_msr_table[i].value;
+diff --git a/arch/x86/kvm/stealthvm_sysfs.c b/arch/x86/kvm/stealthvm_sysfs.c
+--- a/arch/x86/kvm/stealthvm_sysfs.c
++++ b/arch/x86/kvm/stealthvm_sysfs.c
+@@ -48,6 +48,38 @@ static ssize_t vendor_rewrite_store(struct kobject *kobj,
+ }
+ static struct kobj_attribute vendor_rewrite_attr = __ATTR_RW(vendor_rewrite);
+ 
++extern bool stealthvm_amd_persona;
++extern u64  stealthvm_amd_patch_level;
++extern u32  stealthvm_amd_rapl_tdp_w;
++extern bool stealthvm_intel_msr_ignore;
++
++static ssize_t amd_persona_show(struct kobject *k, struct kobj_attribute *a, char *b)
++{ return sysfs_emit(b, "%d\n", stealthvm_amd_persona ? 1 : 0); }
++static ssize_t amd_persona_store(struct kobject *k, struct kobj_attribute *a,
++				  const char *b, size_t n)
++{ return kstrtobool(b, &stealthvm_amd_persona) ?: n; }
++static struct kobj_attribute amd_persona_attr = __ATTR_RW(amd_persona);
++
++static ssize_t amd_patch_level_show(struct kobject *k, struct kobj_attribute *a, char *b)
++{ return sysfs_emit(b, "0x%llx\n", stealthvm_amd_patch_level); }
++static ssize_t amd_patch_level_store(struct kobject *k, struct kobj_attribute *a,
++				      const char *b, size_t n)
++{ return kstrtou64(b, 0, &stealthvm_amd_patch_level) ?: n; }
++static struct kobj_attribute amd_patch_level_attr = __ATTR_RW(amd_patch_level);
++
++static ssize_t amd_rapl_tdp_w_show(struct kobject *k, struct kobj_attribute *a, char *b)
++{ return sysfs_emit(b, "%u\n", stealthvm_amd_rapl_tdp_w); }
++static ssize_t amd_rapl_tdp_w_store(struct kobject *k, struct kobj_attribute *a,
++				     const char *b, size_t n)
++{ return kstrtou32(b, 0, &stealthvm_amd_rapl_tdp_w) ?: n; }
++static struct kobj_attribute amd_rapl_tdp_w_attr = __ATTR_RW(amd_rapl_tdp_w);
++
++static ssize_t intel_msr_ignore_show(struct kobject *k, struct kobj_attribute *a, char *b)
++{ return sysfs_emit(b, "%d\n", stealthvm_intel_msr_ignore ? 1 : 0); }
++static ssize_t intel_msr_ignore_store(struct kobject *k, struct kobj_attribute *a,
++				       const char *b, size_t n)
++{ return kstrtobool(b, &stealthvm_intel_msr_ignore) ?: n; }
++static struct kobj_attribute intel_msr_ignore_attr = __ATTR_RW(intel_msr_ignore);
++
+ static struct attribute *stealthvm_attrs[] = {
+ 	&vendor_rewrite_attr.attr,
++	&amd_persona_attr.attr,
++	&amd_patch_level_attr.attr,
++	&amd_rapl_tdp_w_attr.attr,
++	&intel_msr_ignore_attr.attr,
+ 	NULL,
+ };
+-- 
+2.44.0

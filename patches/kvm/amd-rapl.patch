@@ -1,0 +1,247 @@
+# StealthVM R11 N6 - amd-rapl (AMD RAPL MSR emulation, sub-ms counter)
+#
+# Emulates the AMD-family RAPL MSRs so Zen3/Zen4 host-leaked sidechannel
+# probes and powercap-userspace don't see the KVM "unknown MSR" silent
+# zero or a flat counter. Gated by stealthvm_amd_rapl=1 (strict no-op at
+# default). Three MSRs are shaped:
+#
+#   0xC0010299 - MSR_AMD_RAPL_POWER_UNIT    (power/energy/time units)
+#   0xC001029A - MSR_AMD_CORE_ENERGY_STATUS (per-core energy counter)
+#   0xC001029B - MSR_AMD_PKG_ENERGY_STATUS  (package energy counter)
+#
+# == R11 N6 fix ==
+# R11.0's draft computed the energy register as
+#
+#   u64 secs = get_kvmclock_ns() / NSEC_PER_SEC;
+#   msr_val  = seed + secs * rate_per_sec;
+#
+# which advanced the 32-bit RAPL counter in whole-second steps -- a
+# monotonic saw that any userspace reader (powercap, turbostat,
+# rapl-read) can detect in <1s: real silicon updates the status
+# register on the order of 1ms (AMD PPR: "Energy Status register
+# update period is approximately 1 ms"). This draft scales the
+# wall-time in nanoseconds directly into RAPL LSBs, giving sub-ms
+# granularity without touching the host clock source:
+#
+#   u64 energy_uj = (get_kvmclock_ns() * STEALTHVM_PROFILE_TDP_UW)
+#                   / 1000000000UL;                    /* microjoules */
+#   u64 msr_val   = energy_uj * (1ULL << 32)
+#                   / STEALTHVM_PROFILE_ENERGY_UNIT_UJ; /* RAPL LSBs  */
+#
+# STEALTHVM_PROFILE_ENERGY_UNIT_UJ is µJ-per-LSB scaled by 2^32 to
+# avoid floating point; for AMD Zen3/Zen4 with Energy Unit = 2^-16 J
+# (MSR_AMD_RAPL_POWER_UNIT bits 12:8 = 0x10) this is
+# (10^6 / 65536) * 2^32 = 10^6 * 2^16 = 65_536_000_000.
+#
+# TDP defaults to Genoa EPYC 9654 (360 W => 360_000_000 µW) and is
+# overridable per-host via module parameter stealthvm_amd_rapl_tdp_uw.
+# Per-core counter is scaled down by nr_cores read from CPUID so a
+# reader sampling pkg - sum(core) sees a plausible non-core residual.
+#
+# Depends on: msr-gp-shaping.patch (shares vm_uuid-seeded jitter path).
+# Intel equivalent lives in msr-gp-shaping.patch (MSR 0x611/0x619).
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 7b9eff2..9ad31c4 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -218,6 +218,37 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
+ 	"R8.1 D4: Intel RAPL mJ/s drift rate for 0x611/0x619.");
+ 
++/*
++ * R11 N6: AMD RAPL MSR emulation (MSR_AMD_RAPL_POWER_UNIT /
++ * MSR_AMD_CORE_ENERGY_STATUS / MSR_AMD_PKG_ENERGY_STATUS).
++ */
++static bool stealthvm_amd_rapl __read_mostly;
++module_param_named(stealthvm_amd_rapl, stealthvm_amd_rapl, bool, 0644);
++MODULE_PARM_DESC(stealthvm_amd_rapl,
++	"R11 N6: emulate AMD RAPL unit/pkg/core MSRs (0xC0010299..0xC001029B).");
++
++/*
++ * Package-wide TDP in microwatts. Default = EPYC 9654 "Genoa" 360 W.
++ * Overridable per host so Bergamo (9754, 360 W), Milan (7763, 280 W),
++ * Rome (7742, 225 W), Threadripper 7995WX (350 W), etc. can be shaped
++ * without rebuilding. 0 disables energy-counter movement (unit MSR
++ * still returns the model-correct power/energy/time divisors).
++ */
++#define STEALTHVM_PROFILE_TDP_UW_DEFAULT	360000000U	/* 360 W */
++static unsigned int stealthvm_amd_rapl_tdp_uw __read_mostly =
++	STEALTHVM_PROFILE_TDP_UW_DEFAULT;
++module_param_named(stealthvm_amd_rapl_tdp_uw,
++		   stealthvm_amd_rapl_tdp_uw, uint, 0644);
++MODULE_PARM_DESC(stealthvm_amd_rapl_tdp_uw,
++	"R11 N6: TDP in microwatts for AMD RAPL energy accumulation "
++	"(default 360000000 = EPYC 9654 Genoa).");
++
++/*
++ * µJ-per-LSB expressed as a 32-bit fixed-point value (value * 2^32).
++ * AMD Zen3/Zen4 PPR sets Energy Unit = 2^-16 J => 10^6/65536 µJ/LSB;
++ * (10^6/65536) * 2^32 = 10^6 * 2^16 = 65_536_000_000 exactly.
++ */
++#define STEALTHVM_PROFILE_ENERGY_UNIT_UJ	65536000000ULL
++
+ unsigned int min_timer_period_us = 200;
+ 
+@@ -1835,6 +1866,139 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
+ 
++/*
++ * ---------------------------------------------------------------------
++ * R11 N6: AMD RAPL emulation
++ * ---------------------------------------------------------------------
++ *
++ * MSR_AMD_RAPL_POWER_UNIT layout (SDM-like, PPR 56214/55898):
++ *   bits  3:0  PwrUnits   value n => 1 LSB = 1/2^n  W   (Zen3/4: 3)
++ *   bits 12:8  EnergyUnit value n => 1 LSB = 1/2^n  J   (Zen3/4: 16)
++ *   bits 19:16 TimeUnit   value n => 1 LSB = 1/2^n  s   (Zen3/4: 10)
++ * => 0x000A1003 is the value real Genoa/Bergamo silicon returns.
++ *
++ * MSR_AMD_PKG_ENERGY_STATUS / MSR_AMD_CORE_ENERGY_STATUS are 32-bit
++ * free-running energy accumulators (upper 32 bits read as zero on real
++ * hardware per AMD PPR). The kernel's amd_energy / powercap_rapl
++ * driver tracks wrap for userspace, so we only need to produce a value
++ * that (a) advances monotonically faster than the sampling period and
++ * (b) is consistent with the declared energy unit.
++ */
++
++/* Upper 32 bits read as 0 on real AMD silicon (PPR). */
++#define STEALTHVM_AMD_RAPL_PKG_MASK	0x00000000FFFFFFFFULL
++
++static u32 stealthvm_amd_rapl_nr_cores(void)
++{
++	unsigned int ea, eb, ec, ed;
++	u32 n;
++
++	/* CPUID 8000_0008h EBX[15:12] = ApicIdCoreIdSize, ECX[7:0] = NC. */
++	cpuid(0x80000008, &ea, &eb, &ec, &ed);
++	n = (ec & 0xff) + 1;
++	return n ? n : 1;
++}
++
++/*
++ * Compute the RAPL MSR value at the current kvmclock timestamp.
++ *
++ *   energy_uj  = ns * TDP_uW / 1e9                         [µJ]
++ *   raw_lsbs   = energy_uj * 2^32 / ENERGY_UNIT_UJ_FP32    [LSB]
++ *
++ * The intermediate energy_uj is 64-bit so it holds 2^64 µJ /
++ * 360 W ~= 1.6e9 s ~= 50 years of VM uptime before wrapping, which
++ * is well past what the 32-bit AMD register can represent anyway.
++ */
++static u64 stealthvm_amd_rapl_energy_at(u64 ns, u32 tdp_uw)
++{
++	u64 energy_uj, raw;
++
++	if (!tdp_uw)
++		return 0;
++
++	energy_uj = mul_u64_u32_div(ns, tdp_uw, NSEC_PER_SEC);
++	raw = mul_u64_u64_div_u64(energy_uj, 1ULL << 32,
++				  STEALTHVM_PROFILE_ENERGY_UNIT_UJ);
++	return raw;
++}
++
++/*
++ * Package-level reader. Seeds the low 32 bits from the VM UUID so two
++ * concurrent VMs on the same host don't return identical absolute
++ * energy values on cold-read; the delta between consecutive reads is
++ * unaffected by the seed.
++ */
++static u64 stealthvm_amd_rapl_pkg_read(struct kvm_vcpu *vcpu)
++{
++	u64 ns = get_kvmclock_ns(vcpu->kvm);
++	u64 raw = stealthvm_amd_rapl_energy_at(ns,
++					      READ_ONCE(stealthvm_amd_rapl_tdp_uw));
++	u64 seed = 0;
++	int i;
++
++	if (vcpu->kvm && vcpu->kvm->arch.stealthvm_vm_uuid_set) {
++		for (i = 0; i < 4; i++)
++			seed = (seed << 8) |
++			       vcpu->kvm->arch.stealthvm_vm_uuid.b[i];
++	}
++	return (raw + seed) & STEALTHVM_AMD_RAPL_PKG_MASK;
++}
++
++/*
++ * Per-core reader. Scales pkg energy down by nr_cores and adds a
++ * small per-vCPU phase offset so pkg - sum(core) has a plausible
++ * residual (uncore/IO/fabric power).
++ */
++static u64 stealthvm_amd_rapl_core_read(struct kvm_vcpu *vcpu)
++{
++	u32 nr = stealthvm_amd_rapl_nr_cores();
++	u32 tdp = READ_ONCE(stealthvm_amd_rapl_tdp_uw);
++	u64 ns = get_kvmclock_ns(vcpu->kvm);
++	/* Reserve ~8% of pkg power for uncore/IOD on Genoa-class SoCs. */
++	u32 core_tdp = (u32)div_u64((u64)tdp * 92, 100ULL * nr);
++	u64 raw = stealthvm_amd_rapl_energy_at(ns, core_tdp);
++	u64 phase;
++
++	/*
++	 * Per-vCPU phase: ns * (vcpu_id + 1) * (small prime) mod LSB
++	 * window. Keeps counters monotonic per vCPU while desynchronising
++	 * them across cores, which is what a real multi-core PPR run
++	 * looks like.
++	 */
++	phase = mul_u64_u32_div(ns, (u32)vcpu->vcpu_id * 2654435761U + 1U,
++				NSEC_PER_SEC);
++	return (raw + phase) & STEALTHVM_AMD_RAPL_PKG_MASK;
++}
++
++static int stealthvm_amd_rapl_get_msr(struct kvm_vcpu *vcpu, u32 index,
++				      u64 *data)
++{
++	if (!READ_ONCE(stealthvm_amd_rapl))
++		return KVM_MSR_RET_INVALID;
++
++	switch (index) {
++	case 0xC0010299: /* MSR_AMD_RAPL_POWER_UNIT */
++		*data = 0x000A1003ULL;
++		return 0;
++	case 0xC001029A: /* MSR_AMD_CORE_ENERGY_STATUS */
++		*data = stealthvm_amd_rapl_core_read(vcpu);
++		return 0;
++	case 0xC001029B: /* MSR_AMD_PKG_ENERGY_STATUS */
++		*data = stealthvm_amd_rapl_pkg_read(vcpu);
++		return 0;
++	}
++	return KVM_MSR_RET_INVALID;
++}
++
++static int stealthvm_amd_rapl_set_msr(struct kvm_vcpu *vcpu, u32 index,
++				      u64 data)
++{
++	if (!READ_ONCE(stealthvm_amd_rapl))
++		return KVM_MSR_RET_INVALID;
++	switch (index) {
++	case 0xC0010299:
++	case 0xC001029A:
++	case 0xC001029B:
++		/* All three are read-only per AMD PPR; writes #GP. */
++		return KVM_MSR_RET_INVALID;
++	}
++	return KVM_MSR_RET_INVALID;
++}
++
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+@@ -2338,6 +2502,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);
++		if (stealthvm_amd_rapl_get_msr(vcpu, msr_info->index,
++					       &msr_info->data) == 0)
++			return 0;
+ 		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
+ 						      &msr_info->data) == 0)
+ 			return 0;
+@@ -2581,6 +2748,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
++		if (stealthvm_amd_rapl_set_msr(vcpu, msr_info->index,
++					       msr_info->data) == 0)
++			return 0;
+ 		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
+ 						       msr_info->data) == 0)
+ 			return 0;

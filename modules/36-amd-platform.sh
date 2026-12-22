@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# modules/36-amd-platform.sh -- StealthVM R11 D5
+#
+# Orchestrates patches/kvm/amd-microcode-version.patch, amd-rapl.patch,
+# amd-cppc.patch, plus patches/qemu-amd-pci/v1-amd-root-complex.patch
+# and v2-amd-psp.patch.
+#
+# Reads /opt/stealthvm/profile-env (from m11) and the AMD PCI topology
+# corpus (templates/amd-pci-topology.sh) to resolve the platform surface:
+#   (a) MSR 0x8B shaped to persona-stable microcode revision
+#   (b) AMD SP5 root complex (or Q35 fallback with amd-persona=on)
+#   (c) PSP stub device at per-persona BDF
+#   (d) RAPL energy MSRs (dual task/canonical ranges)
+#   (e) CPPC MSRs 0xC00102B0..B4
+#
+# Writes:
+#   /etc/modprobe.d/stealthvm-amd.conf     (0644; kvm module params)
+#   /opt/stealthvm/amd-platform-env         (0600; machine-type + device args)
+#   /etc/libvirt/qemu/stealthvm-amd-platform.xml.inc  (0644; libvirt snippet)
+#   /opt/stealthvm/.amd-platform-apply      (0644; sentinel for m08)
+
+set -Eeuo pipefail
+
+STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../lib/common.sh
+. "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../templates/amd-pci-topology.sh
+. "${STEALTHVM_ROOT}/templates/amd-pci-topology.sh"
+
+MODULE_NAME="36-amd-platform"
+MODULE_TAG="[amd-platform]"
+log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
+warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
+die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
+have()  { command -v "$1" >/dev/null 2>&1; }
+
+: "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+: "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
+: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
+: "${AMD_PLATFORM_ENV_FILE:=${STEALTHVM_PREFIX}/amd-platform-env}"
+: "${AMD_MODPROBE_FILE:=/etc/modprobe.d/stealthvm-amd.conf}"
+: "${AMD_LIBVIRT_SNIPPET:=/etc/libvirt/qemu/stealthvm-amd-platform.xml.inc}"
+: "${AMD_APPLY_SENTINEL:=${STEALTHVM_PREFIX}/.amd-platform-apply}"
+
+: "${STEALTHVM_AMD_PLATFORM_ENABLE:=0}"
+: "${STEALTHVM_AMD_PLATFORM_UNINSTALL:=0}"
+: "${STEALTHVM_AMD_MICROCODE:=1}"
+: "${STEALTHVM_AMD_MICROCODE_REVISION:=0x0A605112F}"
+: "${STEALTHVM_AMD_ROOT_COMPLEX:=1}"
+: "${STEALTHVM_AMD_PSP:=1}"
+: "${STEALTHVM_AMD_PSP_BDF:=00:60.5}"
+: "${STEALTHVM_AMD_RAPL:=0}"
+: "${STEALTHVM_AMD_RAPL_TASKSPEC:=0}"
+: "${STEALTHVM_AMD_RAPL_CANONICAL:=1}"
+: "${STEALTHVM_AMD_CPPC:=0}"
+: "${STEALTHVM_AMD_CPPC_LOWEST:=0x18}"
+: "${STEALTHVM_AMD_CPPC_NOMINAL:=0x5A}"
+: "${STEALTHVM_AMD_CPPC_HIGHEST:=0xA0}"
+: "${STEALTHVM_AMD_TOPOLOGY_PROFILE:=genoa-9654}"
+: "${MACHINE_TYPE:=q35}"
+
+SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
+mkdir -p "${STEALTHVM_RUN_DIR}"
+
+ap_uninstall() {
+    rm -f "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
+          "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"
+    log "uninstalled"
+    exit 0
+}
+
+ap_load_profile() {
+    [[ -r "${PROFILE_ENV_FILE}" ]] \
+        || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/11 first"
+    # shellcheck disable=SC1090
+    source "${PROFILE_ENV_FILE}"
+    log "profile=${STEALTHVM_PROFILE_NAME:-<unset>} amd_profile=${STEALTHVM_AMD_PROFILE:-<unset>}"
+}
+
+ap_check_amd_profile_set() {
+    local p="${STEALTHVM_AMD_PROFILE:-${STEALTHVM_PROFILE_NAME:-}}"
+    case "${p}" in
+        genoa-*|bergamo-*|siena-*|turin-*) return 0 ;;
+        "")
+            log "no AMD profile active; nothing to do (Intel build)"
+            exit 0 ;;
+        adl|rpl|skx|icx|spr)
+            log "Intel profile '${p}' active; nothing to do"
+            exit 0 ;;
+        *)
+            die_m "unknown profile '${p}' - not an AMD row and not a known Intel row" ;;
+    esac
+}
+
+ap_validate_invariants() {
+    # Cross-vendor mutex.
+    case "${STEALTHVM_PROFILE_NAME:-}" in
+        adl|rpl|skx|icx|spr)
+            [[ -n "${STEALTHVM_AMD_PROFILE:-}" ]] \
+                && die_m "cross-vendor mutex: both STEALTHVM_PROFILE_NAME='${STEALTHVM_PROFILE_NAME}' and STEALTHVM_AMD_PROFILE='${STEALTHVM_AMD_PROFILE}' set" ;;
+    esac
+    # Microcode revision sanity.
+    [[ "${STEALTHVM_AMD_MICROCODE_REVISION}" =~ ^0x[0-9A-Fa-f]{1,9}$ ]] \
+        || die_m "STEALTHVM_AMD_MICROCODE_REVISION='${STEALTHVM_AMD_MICROCODE_REVISION}' not a valid 36-bit hex"
+    # PSP BDF sanity.
+    [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
+        || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF"
+    # CPPC perf triple ordering.
+    local lo=$(( STEALTHVM_AMD_CPPC_LOWEST ))
+    local nom=$(( STEALTHVM_AMD_CPPC_NOMINAL ))
+    local hi=$(( STEALTHVM_AMD_CPPC_HIGHEST ))
+    (( lo < nom && nom < hi )) \
+        || die_m "CPPC perf triple not strictly increasing: lowest=${lo} nominal=${nom} highest=${hi}"
+}
+
+ap_write_modprobe() {
+    local tmp
+    install -d -m 0755 -o root -g root "$(dirname "${AMD_MODPROBE_FILE}")"
+    tmp=$(mktemp "${AMD_MODPROBE_FILE}.XXXXXX")
+    {
+        printf '# Generated by modules/36-amd-platform.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf '# R11 D5: AMD KVM module params. Reboot or reload kvm.ko to take effect.\n'
+        printf 'options kvm'
+        [[ "${STEALTHVM_AMD_MICROCODE}" == "1" ]] && \
+            printf ' stealthvm_amd_microcode_enable=Y stealthvm_amd_microcode_revision=%d' \
+                "$(( STEALTHVM_AMD_MICROCODE_REVISION ))"
+        [[ "${STEALTHVM_AMD_RAPL}" == "1" ]] && {
+            [[ "${STEALTHVM_AMD_RAPL_TASKSPEC}" == "1" ]] && printf ' stealthvm_amd_rapl_taskspec=Y'
+            [[ "${STEALTHVM_AMD_RAPL_CANONICAL}" == "1" ]] && printf ' stealthvm_amd_rapl_canonical=Y'
+        }
+        [[ "${STEALTHVM_AMD_CPPC}" == "1" ]] && \
+            printf ' stealthvm_amd_cppc=Y stealthvm_amd_cppc_lowest=%d stealthvm_amd_cppc_nominal=%d stealthvm_amd_cppc_highest=%d' \
+                "$(( STEALTHVM_AMD_CPPC_LOWEST ))" \
+                "$(( STEALTHVM_AMD_CPPC_NOMINAL ))" \
+                "$(( STEALTHVM_AMD_CPPC_HIGHEST ))"
+        printf '\n'
+    } > "${tmp}"
+    install -m 0644 -o root -g root "${tmp}" "${AMD_MODPROBE_FILE}"
+    rm -f "${tmp}"
+    log "wrote ${AMD_MODPROBE_FILE}"
+}
+
+ap_write_env() {
+    local tmp args
+    install -d -m 0755 -o root -g root "$(dirname "${AMD_PLATFORM_ENV_FILE}")"
+    tmp=$(mktemp "${AMD_PLATFORM_ENV_FILE}.XXXXXX")
+    chmod 0600 "${tmp}"
+    # Resolve PCI topology.
+    args="$(amd_topology_qemu_args "${STEALTHVM_AMD_TOPOLOGY_PROFILE}")" \
+        || die_m "amd-pci-topology: no row for '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'"
+    {
+        printf '# Generated by modules/36-amd-platform.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'STEALTHVM_AMD_TOPOLOGY_PROFILE=%s\n' "${STEALTHVM_AMD_TOPOLOGY_PROFILE}"
+        printf 'STEALTHVM_AMD_PCI_ARGS=%s\n' "${args}"
+        [[ "${STEALTHVM_AMD_PSP}" == "1" ]] && \
+            printf 'STEALTHVM_AMD_PSP_ARGS=-device amd-psp,bus=pcie.0,addr=%s\n' \
+                "${STEALTHVM_AMD_PSP_BDF#*:}"
+        if [[ "${STEALTHVM_AMD_ROOT_COMPLEX}" == "1" ]]; then
+            case "${MACHINE_TYPE}" in
+                amd-sp5) printf 'STEALTHVM_AMD_MACHINE_ARG=-machine amd-sp5\n' ;;
+                q35|*)   printf 'STEALTHVM_AMD_MACHINE_ARG=-global q35-pcihost.amd-persona=on\n' ;;
+            esac
+        fi
+        printf 'STEALTHVM_AMD_MICROCODE_REVISION=%s\n' "${STEALTHVM_AMD_MICROCODE_REVISION}"
+    } > "${tmp}"
+    install -m 0600 -o root -g root "${tmp}" "${AMD_PLATFORM_ENV_FILE}"
+    rm -f "${tmp}"
+    log "wrote ${AMD_PLATFORM_ENV_FILE}"
+}
+
+ap_write_libvirt() {
+    local tmp psp_slot="${STEALTHVM_AMD_PSP_BDF#*:}"
+    install -d -m 0755 -o root -g root "$(dirname "${AMD_LIBVIRT_SNIPPET}")"
+    tmp=$(mktemp "${AMD_LIBVIRT_SNIPPET}.XXXXXX")
+    {
+        printf '<!-- modules/36-amd-platform.sh @ %s -->\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf '<qemu:commandline xmlns:qemu="http://libvirt.org/schemas/domain/qemu/1.0">\n'
+        if [[ "${STEALTHVM_AMD_ROOT_COMPLEX}" == "1" ]]; then
+            printf '  <qemu:arg value="-global"/>\n'
+            printf '  <qemu:arg value="q35-pcihost.amd-persona=on"/>\n'
+        fi
+        if [[ "${STEALTHVM_AMD_PSP}" == "1" ]]; then
+            printf '  <qemu:arg value="-device"/>\n'
+            printf '  <qemu:arg value="amd-psp,addr=%s"/>\n' "${psp_slot}"
+        fi
+        printf '</qemu:commandline>\n'
+    } > "${tmp}"
+    install -m 0644 -o root -g root "${tmp}" "${AMD_LIBVIRT_SNIPPET}"
+    rm -f "${tmp}"
+    log "wrote ${AMD_LIBVIRT_SNIPPET}"
+}
+
+ap_sentinel() {
+    install -d -m 0755 "${STEALTHVM_PREFIX}"
+    : > "${AMD_APPLY_SENTINEL}"
+    chmod 0644 "${AMD_APPLY_SENTINEL}"
+    log "sentinel at ${AMD_APPLY_SENTINEL}; m08/m09 pick up KVM + QEMU AMD patches on next rebuild"
+}
+
+ap_summary() {
+    {
+        printf 'module: %s\n' "${MODULE_NAME}"
+        printf 'timestamp: %s\n' "$(date -Iseconds)"
+        printf 'amd_profile=%s topology=%s\n' \
+               "${STEALTHVM_AMD_PROFILE:-<unset>}" "${STEALTHVM_AMD_TOPOLOGY_PROFILE}"
+        printf 'microcode=%s(rev=%s) root_complex=%s psp=%s(bdf=%s)\n' \
+               "${STEALTHVM_AMD_MICROCODE}" "${STEALTHVM_AMD_MICROCODE_REVISION}" \
+               "${STEALTHVM_AMD_ROOT_COMPLEX}" \
+               "${STEALTHVM_AMD_PSP}" "${STEALTHVM_AMD_PSP_BDF}"
+        printf 'rapl=%s(taskspec=%s canonical=%s) cppc=%s(l=%s n=%s h=%s)\n' \
+               "${STEALTHVM_AMD_RAPL}" \
+               "${STEALTHVM_AMD_RAPL_TASKSPEC}" "${STEALTHVM_AMD_RAPL_CANONICAL}" \
+               "${STEALTHVM_AMD_CPPC}" \
+               "${STEALTHVM_AMD_CPPC_LOWEST}" "${STEALTHVM_AMD_CPPC_NOMINAL}" "${STEALTHVM_AMD_CPPC_HIGHEST}"
+        printf 'modprobe=%s env=%s snippet=%s sentinel=%s\n' \
+               "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
+               "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"
+    } > "${SUMMARY_FILE}"
+    chmod 0600 "${SUMMARY_FILE}"
+}
+
+main() {
+    log "begin"
+    [[ "${STEALTHVM_AMD_PLATFORM_ENABLE}" == "1" ]] || { log "disabled (STEALTHVM_AMD_PLATFORM_ENABLE=0)"; exit 0; }
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
+    [[ "${STEALTHVM_AMD_PLATFORM_UNINSTALL}" == "1" ]] && ap_uninstall
+    have install mktemp || die_m "need install/mktemp"
+
+    ap_load_profile
+    ap_check_amd_profile_set
+    ap_validate_invariants
+    ap_write_modprobe
+    ap_write_env
+    ap_write_libvirt
+    ap_sentinel
+    ap_summary
+    log "done"
+}
+
+main "$@"

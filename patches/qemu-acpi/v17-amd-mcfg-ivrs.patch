@@ -1,0 +1,50 @@
+# StealthVM R11 D4 -- v17-amd-mcfg-ivrs
+#
+# 1. Per-socket MCFG default (overrides v9 upstream default when
+#    STEALTHVM_MCFG_BASE unset AND STEALTHVM_AMD_PROFILE set):
+#      SP5 (genoa-9654/9354, bergamo-9754, turin-9755) -> 0xE0000000
+#      SP6 (siena-8534pn)                              -> 0xC0000000
+#    Both pass v9's [0x40000000, 0xFC000000] validation.
+#
+# 2. amd_iommu PCI BDF pinned to 00:00.2 at realize time when
+#    STEALTHVM_AMD_PROFILE set -- matches Zen4 lspci canonical output.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -170,6 +170,22 @@ static uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
+ {
+     uint64_t base = stealthvm_env_u64("STEALTHVM_MCFG_BASE", upstream_default);
++
++    /* R11 D4: when AMD profile is active and MCFG_BASE isn't explicitly
++     * set, pick the per-socket EPYC default. */
++    if (!g_getenv("STEALTHVM_MCFG_BASE") && stealthvm_amd_profile_set()) {
++        const char *prof = g_getenv("STEALTHVM_AMD_PROFILE");
++        if (prof && (!strcmp(prof, "genoa-9654") ||
++                     !strcmp(prof, "genoa-9354") ||
++                     !strcmp(prof, "bergamo-9754") ||
++                     !strcmp(prof, "turin-9755"))) {
++            base = 0xE0000000ULL;
++        } else if (prof && !strcmp(prof, "siena-8534pn")) {
++            base = 0xC0000000ULL;
++        }
++    }
++
+     if (base != upstream_default) {
+         if (base < 0x40000000ULL || base > 0xFC000000ULL ||
+             (base & 0xFFFFFULL)) {
+
+diff --git a/hw/i386/amd_iommu.c b/hw/i386/amd_iommu.c
+--- a/hw/i386/amd_iommu.c
++++ b/hw/i386/amd_iommu.c
+@@ -1400,6 +1400,15 @@ static void amdvi_realize(DeviceState *dev, Error **errp)
+     AMDVIPCIState *pci_dev = AMD_IOMMU_PCI(dev);
+     PCIBus *bus = pcie_host_root_bus(PCIE_HOST_BRIDGE(x86ms->pcie_host));
+
++    /* R11 D4: pin amd_iommu BDF to canonical EPYC 00:00.2. */
++    if (g_getenv("STEALTHVM_AMD_PROFILE")) {
++        pci_dev->parent_obj.devfn = PCI_DEVFN(0, 2);
++    }
++
+     s->pci = pci_dev;
+     bus = pcie_host_root_bus(PCIE_HOST_BRIDGE(x86ms->pcie_host));

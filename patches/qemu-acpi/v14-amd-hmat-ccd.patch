@@ -1,0 +1,125 @@
+# StealthVM R11 D4 -- v14-amd-hmat-ccd
+#
+# Adds stealthvm_build_amd_hmat_slit() producing:
+#   HMAT: MPDA (type 0) per CCD + four SLLBI (type 1) blocks:
+#         access-latency-read/write + bandwidth-read/write.
+#         Local 12/14 ns, cross-CCD 85/90 ns, cross-socket 145/155 ns,
+#         cross-both 160/170 ns; BW 460800/76800 MB/s.
+#   SLIT: N x N matrix with normalized distances: 10 (local), 17
+#         (cross-CCD), 28 (cross-socket), 32 (cross-socket+cross-CCD).
+# Gated on STEALTHVM_AMD_HMAT_ENABLE=1 + STEALTHVM_AMD_PROFILE set.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -270,6 +270,10 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
+     return found;
+ }
+
++#define STEALTHVM_AMD_SLIT_LOCAL  10
++#define STEALTHVM_AMD_SLIT_XCCD   17
++#define STEALTHVM_AMD_SLIT_XSOCK  28
++#define STEALTHVM_AMD_SLIT_XBOTH  32
++
+ static void acpi_align_size(GArray *blob, unsigned align)
+ {
+@@ -2900,6 +2904,160 @@ static void stealthvm_build_hmat(GArray *table_data, BIOSLinker *linker,
+     acpi_table_end(linker, &table);
+ }
+
++static void stealthvm_build_amd_hmat_slit(GArray *table_data,
++                                           BIOSLinker *linker,
++                                           MachineState *machine)
++{
++    X86MachineState *x86ms = X86_MACHINE(machine);
++    AcpiTable hmat = { .sig = "HMAT", .rev = 2, .oem_id = x86ms->oem_id,
++                        .oem_table_id = x86ms->oem_table_id };
++    AcpiTable slit = { .sig = "SLIT", .rev = 1, .oem_id = x86ms->oem_id,
++                        .oem_table_id = x86ms->oem_table_id };
++    uint32_t ccds    = MAX(1u, stealthvm_amd_ccd_count());
++    uint32_t sockets = MAX(1u, machine->smp.sockets);
++    uint32_t total   = sockets * ccds;
++    uint32_t local_rd = stealthvm_env_u32("STEALTHVM_AMD_HMAT_LOCAL_RD_NS", 12);
++    uint32_t local_wr = stealthvm_env_u32("STEALTHVM_AMD_HMAT_LOCAL_WR_NS", 14);
++    uint32_t xccd_rd  = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_CCD_RD_NS", 85);
++    uint32_t xccd_wr  = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_CCD_WR_NS", 90);
++    uint32_t xsock_rd = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_SOCKET_RD_NS", 145);
++    uint32_t xsock_wr = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_SOCKET_WR_NS", 155);
++    uint32_t xboth_rd = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_BOTH_RD_NS", 160);
++    uint32_t xboth_wr = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_BOTH_WR_NS", 170);
++    uint32_t local_bw = stealthvm_env_u32("STEALTHVM_AMD_HMAT_LOCAL_BW_MBS", 460800);
++    uint32_t xsock_bw = stealthvm_env_u32("STEALTHVM_AMD_HMAT_CROSS_SOCKET_BW_MBS", 76800);
++    uint32_t i, j;
++
++    acpi_table_begin(&hmat, table_data);
++    build_append_int_noprefix(table_data, 0, 4);
++
++    for (i = 0; i < total; i++) {
++        build_append_int_noprefix(table_data, 0x0000, 2);
++        build_append_int_noprefix(table_data, 0, 2);
++        build_append_int_noprefix(table_data, STEALTHVM_HMAT_MPDA_LEN, 4);
++        build_append_int_noprefix(table_data, 0x0003, 2);
++        build_append_int_noprefix(table_data, 0, 2);
++        build_append_int_noprefix(table_data, i, 4);
++        build_append_int_noprefix(table_data, 0, 4);
++        build_append_int_noprefix(table_data, 0, 8);
++        build_append_int_noprefix(table_data, 0, 8);
++        build_append_int_noprefix(table_data, 0, 8);
++    }
++
++    struct { uint8_t data_type; uint32_t local_v, xccd_v, xsock_v, xboth_v; } blocks[4] = {
++        { 0, local_rd,  xccd_rd,  xsock_rd,  xboth_rd },
++        { 1, local_wr,  xccd_wr,  xsock_wr,  xboth_wr },
++        { 3, local_bw,  local_bw, xsock_bw,  xsock_bw },
++        { 4, local_bw,  local_bw, xsock_bw,  xsock_bw },
++    };
++    uint32_t block_len = STEALTHVM_HMAT_SLLBI_HDR + 4*total + 4*total + 2*total*total;
++    size_t k;
++    for (k = 0; k < ARRAY_SIZE(blocks); k++) {
++        build_append_int_noprefix(table_data, 0x0001, 2);
++        build_append_int_noprefix(table_data, 0, 2);
++        build_append_int_noprefix(table_data, block_len, 4);
++        build_append_int_noprefix(table_data, 0, 1);
++        build_append_int_noprefix(table_data, blocks[k].data_type, 1);
++        build_append_int_noprefix(table_data, 0, 2);
++        build_append_int_noprefix(table_data, total, 4);
++        build_append_int_noprefix(table_data, total, 4);
++        build_append_int_noprefix(table_data, 0, 4);
++        build_append_int_noprefix(table_data, 1, 8);
++        for (i = 0; i < total; i++)
++            build_append_int_noprefix(table_data, i, 4);
++        for (i = 0; i < total; i++)
++            build_append_int_noprefix(table_data, i, 4);
++        for (i = 0; i < total; i++) {
++            uint32_t isock = i / ccds;
++            for (j = 0; j < total; j++) {
++                uint32_t jsock = j / ccds;
++                uint32_t v;
++                if (i == j)                       v = blocks[k].local_v;
++                else if (isock == jsock)          v = blocks[k].xccd_v;
++                else if ((i % ccds) == (j % ccds)) v = blocks[k].xsock_v;
++                else                              v = blocks[k].xboth_v;
++                build_append_int_noprefix(table_data, v, 2);
++            }
++        }
++    }
++    acpi_table_end(linker, &hmat);
++
++    acpi_table_begin(&slit, table_data);
++    build_append_int_noprefix(table_data, total, 8);
++    for (i = 0; i < total; i++) {
++        uint32_t isock = i / ccds;
++        for (j = 0; j < total; j++) {
++            uint32_t jsock = j / ccds;
++            uint8_t d;
++            if (i == j)                       d = STEALTHVM_AMD_SLIT_LOCAL;
++            else if (isock == jsock)          d = STEALTHVM_AMD_SLIT_XCCD;
++            else if ((i % ccds) == (j % ccds)) d = STEALTHVM_AMD_SLIT_XSOCK;
++            else                              d = STEALTHVM_AMD_SLIT_XBOTH;
++            build_append_int_noprefix(table_data, d, 1);
++        }
++    }
++    acpi_table_end(linker, &slit);
++}
++
+ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)

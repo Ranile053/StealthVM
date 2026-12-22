@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000005 Mon Sep 17 00:00:00 2001
+From: StealthVM R11 D2 <stealthvm@local>
+Subject: [PATCH] KVM: x86: AMD EPYC persona CPUID synthesis
+
+Add stealthvm_amd_persona module params. When set, rewrites CPUID 0x0
+vendor string, 0x1 FMS, and AMD extended leaves 0x80000008/0x8000001D/
+0x8000001E/0x8000001F from persona parameters.
+---
+ arch/x86/kvm/cpuid.c | 146 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 146 insertions(+)
+
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -8,6 +8,7 @@
+ #include <linux/kvm_host.h>
+ #include "linux/lockdep.h"
+ #include <linux/export.h>
++#include <linux/moduleparam.h>
+ #include <linux/vmalloc.h>
+ #include <linux/uaccess.h>
+ #include <linux/sched/stat.h>
+@@ -22,6 +23,37 @@
+ #include "trace.h"
+ #include "pmu.h"
+ 
++static bool stealthvm_amd_persona;
++module_param_named(stealthvm_amd_persona, stealthvm_amd_persona, bool, 0444);
++static uint stealthvm_persona_family;
++module_param_named(stealthvm_persona_family, stealthvm_persona_family, uint, 0444);
++static uint stealthvm_persona_model;
++module_param_named(stealthvm_persona_model, stealthvm_persona_model, uint, 0444);
++static uint stealthvm_persona_stepping;
++module_param_named(stealthvm_persona_stepping, stealthvm_persona_stepping, uint, 0444);
++static uint stealthvm_persona_cores;
++module_param_named(stealthvm_persona_cores, stealthvm_persona_cores, uint, 0444);
++static uint stealthvm_persona_threads;
++module_param_named(stealthvm_persona_threads, stealthvm_persona_threads, uint, 0444);
++static uint stealthvm_persona_ccds;
++module_param_named(stealthvm_persona_ccds, stealthvm_persona_ccds, uint, 0444);
++static uint stealthvm_persona_cores_per_ccd;
++module_param_named(stealthvm_persona_cores_per_ccd, stealthvm_persona_cores_per_ccd, uint, 0444);
++static uint stealthvm_persona_l3_per_ccd_mb;
++module_param_named(stealthvm_persona_l3_per_ccd_mb, stealthvm_persona_l3_per_ccd_mb, uint, 0444);
++static uint stealthvm_persona_cbit = 51;
++module_param_named(stealthvm_persona_cbit, stealthvm_persona_cbit, uint, 0444);
++static uint stealthvm_persona_pa_reduction = 5;
++module_param_named(stealthvm_persona_pa_reduction, stealthvm_persona_pa_reduction, uint, 0444);
++
++static u32 stealthvm_persona_apic_id_from_vcpu(u32 vcpu_id)
++{
++    u32 t_per_c = stealthvm_persona_threads && stealthvm_persona_cores ?
++                  stealthvm_persona_threads / stealthvm_persona_cores : 1;
++    u32 core_id = vcpu_id / t_per_c;
++    u32 thr_id  = vcpu_id % t_per_c;
++    u32 c_per_ccd = stealthvm_persona_cores_per_ccd ? : 1;
++    u32 ccd_id  = core_id / c_per_ccd;
++    u32 ccx_in_ccd = (core_id % c_per_ccd) / (c_per_ccd / 2 ?: 1);
++    u32 core_in_ccx = (core_id % c_per_ccd) % (c_per_ccd / 2 ?: c_per_ccd);
++    return (ccd_id << 8) | (ccx_in_ccd << 7) | (core_in_ccx << 1) | thr_id;
++}
++
++static void stealthvm_amd_override_leaf(struct kvm_vcpu *vcpu,
++                                        struct kvm_cpuid_entry2 *e)
++{
++    if (!stealthvm_amd_persona)
++        return;
++
++    switch (e->function) {
++    case 0x00000000:
++        e->ebx = 0x68747541;
++        e->edx = 0x69746e65;
++        e->ecx = 0x444d4163;
++        if (e->eax < 0x10)
++            e->eax = 0x10;
++        break;
++    case 0x00000001: {
++        u32 base_fam   = min(stealthvm_persona_family, 0xFu);
++        u32 ext_fam    = stealthvm_persona_family > 0xF ?
++                         stealthvm_persona_family - 0xF : 0;
++        u32 base_model = stealthvm_persona_model & 0xF;
++        u32 ext_model  = (stealthvm_persona_model >> 4) & 0xF;
++        e->eax = (ext_fam  << 20) | (ext_model << 16) |
++                 (base_fam <<  8) | (base_model << 4)  |
++                 (stealthvm_persona_stepping & 0xF);
++        break;
++    }
++    case 0x80000008: {
++        u32 nc = stealthvm_persona_threads ? stealthvm_persona_threads - 1 : 0;
++        u32 apic_sz = ilog2(roundup_pow_of_two(stealthvm_persona_threads ?: 1));
++        e->ecx = (e->ecx & ~0xF0FFu) | (nc & 0xFF) | ((apic_sz & 0xF) << 12);
++        e->eax = (e->eax & ~0xFFu)  | ((48 - stealthvm_persona_pa_reduction) & 0xFF);
++        break;
++    }
++    case 0x8000001D: {
++        if (e->index == 3 && stealthvm_persona_l3_per_ccd_mb) {
++            u32 line = 64, assoc = 16;
++            u64 size_b = (u64)stealthvm_persona_l3_per_ccd_mb << 20;
++            u32 sets = size_b / ((u64)line * assoc);
++            u32 shared = stealthvm_persona_cores_per_ccd ? : 1;
++            e->eax = (e->eax & ~0xFC003FFFu) |
++                     0x3u              |
++                     (3u   <<  5)      |
++                     (1u   <<  8)      |
++                     (((shared - 1) & 0xFFF) << 14);
++            e->ebx = ((line  - 1) & 0xFFF)       |
++                     ((0u    & 0x3FF) << 12)     |
++                     (((assoc - 1) & 0x3FF) << 22);
++            e->ecx = sets - 1;
++            e->edx &= ~0x3u;
++        }
++        break;
++    }
++    case 0x8000001E: {
++        u32 t_per_c = stealthvm_persona_threads && stealthvm_persona_cores ?
++                      stealthvm_persona_threads / stealthvm_persona_cores : 1;
++        u32 nodes_per_proc_m1 = 0;
++        e->eax = stealthvm_persona_apic_id_from_vcpu(vcpu->vcpu_id);
++        e->ebx = (e->ebx & ~0xFFFFu) |
++                 ((t_per_c - 1) << 8) |
++                 (vcpu->vcpu_id & 0xFF);
++        e->ecx = (e->ecx & ~0x0700u) | ((nodes_per_proc_m1 & 0x7) << 8);
++        e->edx = 0;
++        break;
++    }
++    case 0x8000001F: {
++        e->ebx = (stealthvm_persona_cbit        & 0x3F) |
++                 ((stealthvm_persona_pa_reduction & 0x3F) << 6);
++        e->eax &= 0x1u;
++        e->ecx = 0;
++        e->edx = 0;
++        break;
++    }
++    default:
++        break;
++    }
++}
++
+ static void kvm_update_cpuid_runtime(struct kvm_vcpu *vcpu)
+ {
+     ...
+ }
+@@ -1234,6 +1366,10 @@ int kvm_vcpu_ioctl_set_cpuid2(struct kvm_vcpu *vcpu,
+     ...
+     for (i = 0; i < cpuid->nent; i++) {
+         struct kvm_cpuid_entry2 *e = &e2[i];
++        /*
++         * StealthVM R11 persona override; no-op unless stealthvm_amd_persona=1.
++         */
++        stealthvm_amd_override_leaf(vcpu, e);
+         if (sanitize_vmx_cpuid_entry(e))
+             continue;
+         ...
+-- 
+2.44.0

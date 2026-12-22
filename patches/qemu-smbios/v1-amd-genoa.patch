@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000007 Mon Sep 17 00:00:00 2001
+From: StealthVM R11 D2 <stealthvm@local>
+Subject: [PATCH] hw/smbios: AMD EPYC Genoa/Bergamo/Siena/Turin persona matching
+
+Add AMD EPYC persona vendor table. Match Type 4 processor version prefix
+(case-insensitive) and override processor_manufacturer_str, family2, and
+processor_characteristics.
+---
+ hw/smbios/smbios.c | 57 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 56 insertions(+), 1 deletion(-)
+
+diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -45,6 +45,25 @@
+ #include "qemu/uuid.h"
+ #include "hw/smbios/smbios.h"
+ 
++/*
++ * StealthVM R11: AMD EPYC persona vendor table.
++ * Matched against Type 4 processor version string (case-insensitive prefix).
++ *   0xB3 = "AMD Zen Processor Family" (SMBIOS 3.3+); covers Zen3/4/4c.
++ *   0xC0 = Zen5 placeholder until SMBIOS 3.7 family code is ratified.
++ */
++typedef struct {
++    const char *match;
++    const char *cpu_mfr;
++    uint16_t    family2;
++} StealthvmAmdPersona;
++
++static const StealthvmAmdPersona stealthvm_amd_vendors[] = {
++    { "amd epyc 9654", "Advanced Micro Devices, Inc.", 0xB3 },
++    { "amd epyc 9354", "Advanced Micro Devices, Inc.", 0xB3 },
++    { "amd epyc 9754", "Advanced Micro Devices, Inc.", 0xB3 },
++    { "amd epyc 8534", "Advanced Micro Devices, Inc.", 0xB3 },
++    { "amd epyc 9755", "Advanced Micro Devices, Inc.", 0xC0 },
++    { "amd epyc 97",   "Advanced Micro Devices, Inc.", 0xB3 },
++};
++
++static const StealthvmAmdPersona *stealthvm_amd_persona_lookup(const char *version)
++{
++    size_t i;
++    g_autofree char *lower = NULL;
++    if (!version) return NULL;
++    lower = g_ascii_strdown(version, -1);
++    for (i = 0; i < ARRAY_SIZE(stealthvm_amd_vendors); i++) {
++        if (g_str_has_prefix(lower, stealthvm_amd_vendors[i].match)) {
++            return &stealthvm_amd_vendors[i];
++        }
++    }
++    return NULL;
++}
++
+ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
+                                       SmbiosEntryPointType ep_type,
+                                       Error **errp)
+@@ -612,10 +643,27 @@ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
+     SMBIOS_TABLE_SET_STR(4, processor_version_str,
+                          type4.version ?: "Not Specified");
+     t->voltage = 0;
+-    t->external_clock = cpu_to_le16(0);
++    t->external_clock = cpu_to_le16(100);
+     t->max_speed = cpu_to_le16(type4.max_speed);
+     t->current_speed = cpu_to_le16(type4.current_speed);
+     t->status = 0x41;
+     t->processor_upgrade = 0x01;
+     t->processor_family = 0x01;
+     t->processor_family2 = cpu_to_le16(type4.processor_family2 ? :
+                                        smbios_cpu_default_family());
++    {
++        const StealthvmAmdPersona *amd =
++            stealthvm_amd_persona_lookup(type4.version);
++        if (amd) {
++            SMBIOS_TABLE_SET_STR(4, processor_manufacturer_str, amd->cpu_mfr);
++            t->processor_family2 = cpu_to_le16(amd->family2);
++            t->processor_family = 0xFE;
++            /*
++             * Processor Characteristics (offset 0x26):
++             *   bit2=64-bit, bit3=Multi-Core, bit4=Hardware Thread,
++             *   bit5=Execute Protection, bit6=Enhanced Virtualization,
++             *   bit7=Power/Performance Control.
++             */
++            t->processor_characteristics = cpu_to_le16(0x00FC);
++        }
++    }
+-- 
+2.44.0

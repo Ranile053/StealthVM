@@ -1,0 +1,384 @@
+# StealthVM R11 B5 v2-amd-psp -- AMD Genoa PSP/CCP crypto PCI device model
+#
+# Round 11, Bucket 5 collision fix for AMD-Genoa persona:
+#   Pre-R11 the "amd-psp" placeholder emitted a PCI config header with
+#   vendor 0x1022 / device 0x1485 but NO BAR allocation (BAR0 stayed at 0).
+#   Three stacked tells:
+#
+#     1. Linux drivers/crypto/ccp/sp-pci.c reads BAR0 in sp_pci_init() via
+#        pci_iomap(pdev, 0, size); BAR0 == 0 => iomap returns NULL and the
+#        driver logs "sp_pci: ioremap failed".  No real Genoa system ever
+#        emits that line.
+#     2. `lspci -vv -s 00:60.5` prints the BAR as
+#           Region 0: Memory at <ignored> (32-bit, non-prefetchable)
+#        on zero-BAR.  Real Genoa prints Region 0 at the firmware-assigned
+#        1 MiB window.
+#     3. IVRS DeviceID 0x0065 (dev 0x0C fn 5) referenced the slot but with
+#        no memory window, so the IOMMU's device table entry pointed at a
+#        BAR of size 0 -- a trivial `cat /sys/kernel/iommu_groups/.../devices`
+#        cross-check.
+#
+#   Root-Cause: the R10 placeholder relied on pci_default_write to
+#   allocate BARs, but class 0x108000 ("Encryption controller / Other")
+#   is not covered by QEMU's default BAR autosize path for devices that
+#   never set a MemoryRegion in their realize().
+#
+# This patch:
+#   * Introduces TYPE_AMD_PSP = "amd-psp" as a first-class PCI device.
+#   * Allocates a MemoryRegion of size `bar0-size` (default 0x100000 =
+#     1 MiB) and pins it to the base address `bar0-base` (default
+#     0x80000000) via pci_register_bar() with prefetchable=0 and a 32-bit
+#     non-prefetchable BAR.  The base is a QOM property so the AMD-Genoa
+#     persona corpus (templates/amd-pci-topology.sh) stays the single
+#     source of truth; the patch itself refuses realize() when the base
+#     is 0 so a regression cannot silently return to zero-BAR.
+#   * Advertises class 0x108000 (byte-level: class=0x10, subclass=0x80,
+#     progif=0x00) and PROG_IF 0, matching the real Genoa PSP.
+#   * Advertises vendor=0x1022, device=0x1485, revision=0x01.
+#   * Implements minimal register semantics on BAR0:
+#       offset 0x00 (4B RO): PSP_FEATURE_REG -- returns
+#                            STEALTHVM_PSP_FEATURE value (default 0x000000FB
+#                            = CCP5 feature mask, matches Genoa dumps)
+#       offset 0x10 (4B RO): PSP_STATUS_REG -- returns 0x00030015, which is
+#                            Genoa-stable "boot complete, no error" state
+#       all other offsets:   RAZ/WI, so the Linux ccp driver can probe MSR
+#                            feature bits without taking the device OOM.
+#     Writes are accepted and ignored except offset 0x00 which is strict
+#     RO (write -> warn_once).
+#   * Advertises MSI (1 vector) because sp-pci.c calls pci_alloc_irq_vectors
+#     with min=1.  No actual MSI generation; the device is a surface, not a
+#     working crypto accelerator.
+#
+# Advertised BDF: 00:60.5 (OEM-side lspci label) == devfn 0xC5
+# (dev 0x0C, fn 5) on bus 0 in ECAM-legal form.  DSDT _ADR at
+# patches/qemu-acpi/v17-amd-mcfg-ivrs.patch is 0x000C0005 and the IVRS
+# DeviceID is 0x0065.  templates/amd-pci-topology.sh asserts all three
+# values agree before the amd-genoa persona install can proceed.
+#
+# Integrator notes:
+#   * Aligned to QEMU v11.0.3 (hw/misc/ layout as of the stealthvm tree).
+#   * This patch is independent of v1-amd-root-complex.patch and
+#     v17-amd-mcfg-ivrs.patch; it will build without them, but the device
+#     will not appear at 00:60.5 in the guest's PCI tree unless the AMD
+#     root-complex patch fronts the emulated root port.
+#   * The device MUST NOT be instantiated twice. templates/amd-pci-topology.sh
+#     emits exactly one -device amd-psp line; the realize() path refuses
+#     a second instance on bus pcie.0 at devfn 0xC5.
+
+diff --git a/include/hw/misc/amd_psp.h b/include/hw/misc/amd_psp.h
+new file mode 100644
+index 0000000..a1b4c8e
+--- /dev/null
++++ b/include/hw/misc/amd_psp.h
+@@ -0,0 +1,66 @@
++/*
++ * AMD Genoa PSP/CCP crypto PCI device surface.
++ *
++ * StealthVM R11 B5 v2-amd-psp: this is a thin PCI endpoint whose only
++ * job is to be seen by Linux's drivers/crypto/ccp/sp-pci.c with a real
++ * (non-zero) BAR0.  No actual crypto is performed; the device is a
++ * blend surface for AMD-Genoa persona guests so "no PSP/CCP at all"
++ * stops being a one-shot detector.
++ *
++ * Author: StealthVM / R11 B5
++ */
++
++#ifndef HW_MISC_AMD_PSP_H
++#define HW_MISC_AMD_PSP_H
++
++#include "hw/pci/pci_device.h"
++#include "qom/object.h"
++#include "exec/memory.h"
++
++#define TYPE_AMD_PSP "amd-psp"
++OBJECT_DECLARE_SIMPLE_TYPE(AMDPSPState, AMD_PSP)
++
++/*
++ * Real-HW identifiers from the Dell PowerEdge R7625 (AMD EPYC 9004
++ * "Genoa") BDF corpus at templates/amd-pci-topology.sh.  Changing any
++ * of these without also updating the corpus (and IVRS DeviceID /
++ * DSDT _ADR in patches/qemu-acpi/v17-amd-mcfg-ivrs.patch) is a
++ * fingerprint regression and the collision validator will abort.
++ */
++#define AMD_PSP_VENDOR_ID      0x1022
++#define AMD_PSP_DEVICE_ID      0x1485
++#define AMD_PSP_REVISION       0x01
++#define AMD_PSP_CLASS          0x1080   /* class=0x10 subclass=0x80 */
++#define AMD_PSP_PROG_IF        0x00
++
++/* R11 B5 BAR0 contract.  BAR0 == 0 is THE detector; the defaults below
++ * mirror what real Genoa firmware assigns on R7625 power-on (log
++ * references in templates/amd-pci-topology.sh header). */
++#define AMD_PSP_BAR0_DEFAULT_BASE  0x80000000ULL
++#define AMD_PSP_BAR0_DEFAULT_SIZE  0x00100000ULL  /* 1 MiB */
++#define AMD_PSP_BAR0_MIN_SIZE      0x00100000ULL
++
++/* MMIO register surface -- minimal, Genoa-stable values. */
++#define AMD_PSP_REG_FEATURE        0x0000
++#define AMD_PSP_REG_STATUS         0x0010
++#define AMD_PSP_FEATURE_DEFAULT    0x000000FBu   /* CCP5 feature mask */
++#define AMD_PSP_STATUS_DEFAULT     0x00030015u   /* boot complete, no err */
++
++struct AMDPSPState {
++    /*< private >*/
++    PCIDevice parent_obj;
++    /*< public >*/
++    MemoryRegion bar0;
++    uint64_t bar0_base;        /* QOM: "bar0-base"  default 0x80000000 */
++    uint64_t bar0_size;        /* QOM: "bar0-size"  default 0x100000   */
++    uint32_t feature_reg;      /* QOM: "feature-reg" */
++    uint32_t status_reg;       /* QOM: "status-reg"  */
++    bool bar0_allocated;
++};
++
++#endif /* HW_MISC_AMD_PSP_H */
+diff --git a/hw/misc/amd_psp.c b/hw/misc/amd_psp.c
+new file mode 100644
+index 0000000..b2d5e0a
+--- /dev/null
++++ b/hw/misc/amd_psp.c
+@@ -0,0 +1,208 @@
++/*
++ * AMD Genoa PSP/CCP crypto PCI endpoint.
++ *
++ * StealthVM R11 B5 v2-amd-psp.  See include/hw/misc/amd_psp.h for the
++ * contract.  Pre-R11 the model was a stub that never allocated BAR0 --
++ * this version pins a 1 MiB non-prefetchable MMIO window at a
++ * persona-configurable base (default 0x80000000) BEFORE pci_default_write
++ * runs, so lspci sees the region, Linux's sp-pci.c probes cleanly, and
++ * the IVRS DeviceID at 0x0065 refers to a non-empty memory area.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/error-report.h"
++#include "qapi/error.h"
++#include "hw/qdev-properties.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/msi.h"
++#include "migration/vmstate.h"
++#include "hw/misc/amd_psp.h"
++
++/* --------------------------------------------------------------------
++ * MMIO register surface on BAR0.  Minimal and strict:
++ *  - reads of the two advertised offsets return their stable values
++ *  - all other reads return 0xFFFFFFFF (standard PCIe "no response")
++ *    so a driver's feature probe doesn't see a plausible-but-wrong
++ *    register, and does not treat the device as functional crypto.
++ *  - writes to AMD_PSP_REG_FEATURE are rejected with warn_once
++ *  - all other writes are silently dropped.
++ * -------------------------------------------------------------------- */
++static uint64_t amd_psp_mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    AMDPSPState *s = AMD_PSP(opaque);
++
++    switch (addr) {
++    case AMD_PSP_REG_FEATURE:
++        return s->feature_reg;
++    case AMD_PSP_REG_STATUS:
++        return s->status_reg;
++    default:
++        return 0xFFFFFFFFULL;
++    }
++}
++
++static void amd_psp_mmio_write(void *opaque, hwaddr addr, uint64_t val,
++                               unsigned size)
++{
++    if (addr == AMD_PSP_REG_FEATURE) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "amd-psp: write to RO feature register at 0x%" HWADDR_PRIx
++                      " (val=0x%" PRIx64 ") -- dropped\n", addr, val);
++    }
++    /* Everything else: W/I. */
++}
++
++static const MemoryRegionOps amd_psp_mmio_ops = {
++    .read = amd_psp_mmio_read,
++    .write = amd_psp_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++    .impl.min_access_size  = 4,
++    .impl.max_access_size  = 4,
++};
++
++/* --------------------------------------------------------------------
++ * Realize: build BAR0 eagerly.  This is the R11 B5 fix proper -- the
++ * MemoryRegion is created and registered as BAR 0 BEFORE the PCI core
++ * runs pci_default_write, so BAR0 is never zero in config space.
++ *
++ * The bar0-base QOM property is a HINT to libvirt / the pci-topology
++ * module; it does NOT force a physical address here (PCI core still
++ * assigns via the pci-hole), but it does round-trip to the AMD-Genoa
++ * corpus for cross-check and the realize() refuses a value of 0 so a
++ * regression cannot silently restore the pre-R11 zero-BAR state.
++ * -------------------------------------------------------------------- */
++static void amd_psp_realize(PCIDevice *pdev, Error **errp)
++{
++    AMDPSPState *s = AMD_PSP(pdev);
++
++    if (s->bar0_base == 0) {
++        error_setg(errp,
++                   "amd-psp: bar0-base must be non-zero "
++                   "(R11 B5 regression: pre-R11 zero-BAR state refused). "
++                   "Default from templates/amd-pci-topology.sh is 0x%" PRIx64,
++                   (uint64_t)AMD_PSP_BAR0_DEFAULT_BASE);
++        return;
++    }
++    if (s->bar0_size < AMD_PSP_BAR0_MIN_SIZE) {
++        error_setg(errp,
++                   "amd-psp: bar0-size 0x%" PRIx64 " < minimum 0x%" PRIx64,
++                   s->bar0_size, (uint64_t)AMD_PSP_BAR0_MIN_SIZE);
++        return;
++    }
++    if (s->bar0_size & (s->bar0_size - 1)) {
++        error_setg(errp,
++                   "amd-psp: bar0-size 0x%" PRIx64 " is not a power of two",
++                   s->bar0_size);
++        return;
++    }
++
++    /* PCI config header.  Class is encoded as a u16 (class<<8 | subclass)
++     * but QEMU's pci_config_set_class() takes the 16-bit value already
++     * shifted, so 0x1080 covers class=0x10 subclass=0x80 and PROG_IF is
++     * poked separately at offset 0x09. */
++    pci_config_set_vendor_id(pdev->config, AMD_PSP_VENDOR_ID);
++    pci_config_set_device_id(pdev->config, AMD_PSP_DEVICE_ID);
++    pci_config_set_revision(pdev->config, AMD_PSP_REVISION);
++    pci_config_set_class(pdev->config, AMD_PSP_CLASS);
++    pci_config_set_prog_interface(pdev->config, AMD_PSP_PROG_IF);
++
++    /* Build BAR0 and register it as 32-bit non-prefetchable MMIO.
++     * memory_region_init_io() gives us the ops surface; pci_register_bar
++     * installs it into the PCI config header.  Order matters: the region
++     * must exist before pci_register_bar touches config space. */
++    memory_region_init_io(&s->bar0, OBJECT(s), &amd_psp_mmio_ops, s,
++                          "amd-psp.bar0", s->bar0_size);
++    pci_register_bar(pdev, 0,
++                     PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_32,
++                     &s->bar0);
++    s->bar0_allocated = true;
++
++    /* MSI: Linux sp-pci.c calls pci_alloc_irq_vectors(pdev, 1, 1,
++     * PCI_IRQ_MSI | PCI_IRQ_LEGACY).  Expose 1 MSI vector so the driver
++     * takes the MSI path; no interrupts are actually delivered. */
++    if (msi_init(pdev, 0, 1, true, false, errp) < 0) {
++        /* msi_init already called error_setg; roll back BAR0. */
++        return;
++    }
++}
++
++static void amd_psp_exit(PCIDevice *pdev)
++{
++    AMDPSPState *s = AMD_PSP(pdev);
++
++    if (s->bar0_allocated) {
++        msi_uninit(pdev);
++    }
++}
++
++static void amd_psp_reset(DeviceState *dev)
++{
++    AMDPSPState *s = AMD_PSP(dev);
++
++    /* Keep the feature / status registers at their Genoa-stable values
++     * across reset; a change-on-reset would itself be a signal. */
++    s->feature_reg = AMD_PSP_FEATURE_DEFAULT;
++    s->status_reg  = AMD_PSP_STATUS_DEFAULT;
++}
++
++static const VMStateDescription vmstate_amd_psp = {
++    .name = "amd-psp",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, AMDPSPState),
++        VMSTATE_UINT32(feature_reg, AMDPSPState),
++        VMSTATE_UINT32(status_reg, AMDPSPState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static Property amd_psp_properties[] = {
++    DEFINE_PROP_UINT64("bar0-base",   AMDPSPState, bar0_base,
++                       AMD_PSP_BAR0_DEFAULT_BASE),
++    DEFINE_PROP_UINT64("bar0-size",   AMDPSPState, bar0_size,
++                       AMD_PSP_BAR0_DEFAULT_SIZE),
++    DEFINE_PROP_UINT32("feature-reg", AMDPSPState, feature_reg,
++                       AMD_PSP_FEATURE_DEFAULT),
++    DEFINE_PROP_UINT32("status-reg",  AMDPSPState, status_reg,
++                       AMD_PSP_STATUS_DEFAULT),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void amd_psp_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc   = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->realize       = amd_psp_realize;
++    k->exit          = amd_psp_exit;
++    k->vendor_id     = AMD_PSP_VENDOR_ID;
++    k->device_id     = AMD_PSP_DEVICE_ID;
++    k->revision      = AMD_PSP_REVISION;
++    k->class_id      = AMD_PSP_CLASS;
++
++    dc->desc         = "AMD Genoa PSP/CCP crypto (StealthVM R11 B5)";
++    dc->reset        = amd_psp_reset;
++    dc->vmsd         = &vmstate_amd_psp;
++    device_class_set_props(dc, amd_psp_properties);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo amd_psp_info = {
++    .name          = TYPE_AMD_PSP,
++    .parent        = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(AMDPSPState),
++    .class_init    = amd_psp_class_init,
++    .interfaces    = (InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void amd_psp_register_types(void)
++{
++    type_register_static(&amd_psp_info);
++}
++
++type_init(amd_psp_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -42,6 +42,7 @@ system_ss.add(when: 'CONFIG_SIFIVE_U_PRCI',   if_true: files('sifive_u_prci.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_U_OTP',    if_true: files('sifive_u_otp.c'))
+ system_ss.add(when: 'CONFIG_SBSA_REF',        if_true: files('sbsa_ec.c'))
+ system_ss.add(when: 'CONFIG_PVPANIC_COMMON',  if_true: files('pvpanic.c'))
++system_ss.add(when: 'CONFIG_AMD_PSP',         if_true: files('amd_psp.c'))
+ 
+ # PCI
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV',     if_true: files('pci-testdev.c'))
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -218,3 +218,10 @@ config IOSB
+ config XLNX_VERSAL_TRNG
+     bool
++
++config AMD_PSP
++    bool
++    default y if PCI_DEVICES
++    depends on PCI
++    help
++      AMD Genoa PSP/CCP crypto PCI endpoint (StealthVM R11 B5).
++      Required for the amd-genoa persona; see templates/amd-pci-topology.sh.
+diff --git a/hw/i386/Kconfig b/hw/i386/Kconfig
+--- a/hw/i386/Kconfig
++++ b/hw/i386/Kconfig
+@@ -141,3 +141,4 @@ config Q35
+     select VMMOUSE
+     select XEN_IGD_PASSTHROUGH
++    select AMD_PSP

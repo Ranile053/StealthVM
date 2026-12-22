@@ -72,6 +72,13 @@ show_menu() {
     echo -e "         Hyper-V TLFS v9 persona (reference-tsc / stimer / synic / CPUID 5-6 / crash-ctl),"
     echo -e "         QEMU ACPI v7-v12 (MADT/SRAT/MCFG/OEM/DMAR/BERT+PPTT)"
     echo ""
+    echo -e "  ${BOLD}═══ R11 — AMD Zen4/Zen5 persona + fingerprint fixes ═══${NC}"
+    echo -e "  ${GREEN}l)${NC}  R11 bundle — AMD EPYC Zen4 (Genoa/Bergamo/Siena) + Zen5 (Turin) persona,"
+    echo -e "         CPUID+SMBIOS+MSR corpus, ACPI deep (SRAT CCD/HMAT physical latency/PPTT"
+    echo -e "         4-level/IVRS EFR+flags/MCFG SP5), PCI root complex+PSP BAR, microcode"
+    echo -e "         (patch level), RAPL sub-ms granularity, CPPC 50µs convergence."
+    echo -e "         (HV TLFS v9 nested hypercalls/evmcs v2 는 R12 로 유보: v6.6 KVM 상류 재확인 필요)"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -182,7 +189,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-i/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-l/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -301,6 +308,23 @@ main() {
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R10.1 번들 완료 — anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 일관성 달성"
+                ;;
+            l|L)
+                log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보)"
+                # env prereq: profile-env (m11) is the cross-stack source of truth for vendor_rewrite gate
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                run_module "33-amd-smbios.sh"
+                run_module "34-amd-msr-shaping.sh"
+                run_module "35-amd-acpi-deep.sh"
+                run_module "36-amd-platform.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치 (amd-cpuid-persona / amd-msr-corpus / amd-microcode-version / amd-rapl / amd-cppc) 는 모듈 08 실행 시 적용 (option 9)"
+                fi
+                if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
+                    log_info "QEMU 패치 (v13-amd-srat-ccd / v14-amd-hmat-ccd / v15-amd-pptt / v16-ivrs-cap-mask / v17-amd-mcfg-ivrs / qemu-smbios/v1-amd-genoa / qemu-amd-pci/v1-amd-root-complex / v2-amd-psp) 는 모듈 09 재실행 필요 (option a)"
+                fi
+                run_module "06-xml-generate.sh"
+                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;

@@ -1,0 +1,123 @@
+# StealthVM R11 D4 -- v15-amd-pptt
+#
+# Four-level AMD PPTT replaces v12's three-level Intel when
+# STEALTHVM_AMD_PROFILE is set:
+#   Package (socket) -> CCD (die) -> CCX (core-complex) -> Core -> Thread
+# Each CCX holds a private L3 cache node:
+#   Genoa  (1 CCX/CCD x 8 cores): L3 = 32 MiB per CCX, 12 CCDs
+#   Bergamo (2 CCX/CCD x 8 cores Zen4c): L3 = 16 MiB per CCX, 8 CCDs x 2
+#   Siena  (1 CCX/CCD x 16 cores): L3 = 32 MiB per CCX, 4 CCDs
+#   Turin  (1 CCX/CCD x 8 cores Zen5): L3 = 32 MiB per CCX, 16 CCDs
+# L1D=32 KiB, L1I=32 KiB, L2=1 MiB per core; attach to Core.
+# Gated on STEALTHVM_AMD_PPTT_ENABLE=1 AND STEALTHVM_AMD_PROFILE set.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -3060,6 +3060,133 @@ static void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
+     acpi_table_end(linker, &table);
+ }
+
++static void stealthvm_build_amd_pptt(GArray *table_data, BIOSLinker *linker,
++                                      MachineState *machine,
++                                      const char *oem_id,
++                                      const char *oem_table_id)
++{
++    AcpiTable table = { .sig = "PPTT", .rev = 3, .oem_id = oem_id,
++                        .oem_table_id = oem_table_id };
++    uint32_t sockets, ccds, ccx_per_ccd, cores_per_ccx, threads_per_core;
++    uint32_t l1d, l1i, l2, l3_per_ccx;
++    uint32_t s, d, x, c;
++    uint32_t pkg_off, ccd_off, ccx_off;
++    uint32_t l1d_off, l1i_off, l2_off, l3_off;
++
++    sockets          = MAX(1u, machine->smp.sockets);
++    ccds             = MAX(1u, stealthvm_amd_ccd_count());
++    ccx_per_ccd      = stealthvm_env_u32("STEALTHVM_AMD_CCX_PER_CCD", 1);
++    cores_per_ccx    = stealthvm_amd_cores_per_ccd() / MAX(1u, ccx_per_ccd);
++    threads_per_core = MAX(1u, machine->smp.threads);
++    l1d = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L1D_BYTES", 32 * 1024);
++    l1i = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L1I_BYTES", 32 * 1024);
++    l2  = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L2_BYTES",  1024 * 1024);
++    l3_per_ccx = stealthvm_env_u32("STEALTHVM_AMD_L3_PER_CCX",
++                                    32u * 1024 * 1024);
++
++    acpi_table_begin(&table, table_data);
++
++    for (s = 0; s < sockets; s++) {
++        pkg_off = table_data->len;
++        build_append_int_noprefix(table_data,
++                                  STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++        build_append_int_noprefix(table_data, 20, 1);
++        build_append_int_noprefix(table_data, 0, 2);
++        build_append_int_noprefix(table_data, 0x01, 4);  /* PhysicalPackage */
++        build_append_int_noprefix(table_data, 0, 4);
++        build_append_int_noprefix(table_data, s, 4);
++        build_append_int_noprefix(table_data, 0, 4);
++
++        for (d = 0; d < ccds; d++) {
++            ccd_off = table_data->len;
++            build_append_int_noprefix(table_data,
++                                      STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++            build_append_int_noprefix(table_data, 20, 1);
++            build_append_int_noprefix(table_data, 0, 2);
++            build_append_int_noprefix(table_data, 0x00, 4);
++            build_append_int_noprefix(table_data, pkg_off, 4);
++            build_append_int_noprefix(table_data,
++                                      (s << 16) | d, 4);
++            build_append_int_noprefix(table_data, 0, 4);
++
++            for (x = 0; x < ccx_per_ccd; x++) {
++                l3_off = stealthvm_pptt_emit_cache(table_data, l3_per_ccx, 3, 0);
++                ccx_off = table_data->len;
++                build_append_int_noprefix(table_data,
++                                          STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++                build_append_int_noprefix(table_data, 24, 1);
++                build_append_int_noprefix(table_data, 0, 2);
++                build_append_int_noprefix(table_data, 0x00, 4);
++                build_append_int_noprefix(table_data, ccd_off, 4);
++                build_append_int_noprefix(table_data,
++                                          (s << 20) | (d << 4) | x, 4);
++                build_append_int_noprefix(table_data, 1, 4);
++                build_append_int_noprefix(table_data, l3_off, 4);
++
++                for (c = 0; c < cores_per_ccx; c++) {
++                    l2_off  = stealthvm_pptt_emit_cache(table_data, l2,  2, 0);
++                    l1d_off = stealthvm_pptt_emit_cache(table_data, l1d, 1, l2_off);
++                    l1i_off = stealthvm_pptt_emit_cache(table_data, l1i, 1, l2_off);
++                    build_append_int_noprefix(table_data,
++                                              STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++                    build_append_int_noprefix(table_data, 28, 1);
++                    build_append_int_noprefix(table_data, 0, 2);
++                    build_append_int_noprefix(table_data, 0x02, 4);  /* Core */
++                    build_append_int_noprefix(table_data, ccx_off, 4);
++                    build_append_int_noprefix(table_data,
++                                              (s << 24) | (d << 16) | (x << 8) | c, 4);
++                    build_append_int_noprefix(table_data, 2, 4);
++                    build_append_int_noprefix(table_data, l1d_off, 4);
++                    build_append_int_noprefix(table_data, l1i_off, 4);
++                    (void)threads_per_core;
++                }
++            }
++        }
++    }
++
++    acpi_table_end(linker, &table);
++}
++
+ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -3195,10 +3322,16 @@ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+     acpi_add_table(table_offsets, tables_blob);
+     stealthvm_build_bert(tables_blob, tables->linker,
+                          x86ms->oem_id, x86ms->oem_table_id);
+     acpi_add_table(table_offsets, tables_blob);
+-    stealthvm_build_pptt(tables_blob, tables->linker, machine,
+-                         x86ms->oem_id, x86ms->oem_table_id);
++    if (stealthvm_env_flag("STEALTHVM_AMD_PPTT_ENABLE") &&
++        stealthvm_amd_profile_set()) {
++        stealthvm_build_amd_pptt(tables_blob, tables->linker, machine,
++                                  x86ms->oem_id, x86ms->oem_table_id);
++    } else {
++        stealthvm_build_pptt(tables_blob, tables->linker, machine,
++                              x86ms->oem_id, x86ms->oem_table_id);
++    }
