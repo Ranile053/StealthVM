@@ -1,0 +1,118 @@
+From: StealthVM R5.1 D2-mtrr-pat
+Subject: [PATCH] KVM: x86: MTRR/PAT/SMRR MSR shaping
+
+Shape MSR_IA32_MTRRCAP (0xFE), MSR_IA32_SMRR_PHYSBASE (0x1F2),
+MSR_IA32_SMRR_PHYSMASK (0x1F3), MSR_IA32_CR_PAT (0x277).
+
+R5 → R5.1: values driven by module_params written by
+15-pmu-lbr-hardening.sh. SMRR base/mask now come from a BIOS 2019-2024
+pool with size-matched PHYSMASK; MTRRCAP VCNT and WC now reflect
+per-microarch silicon truth (AMD Zen2+ WC=1, SPR/EMR VCNT=12, etc).
+
+Param zero/empty = fall through to upstream handler.
+Target: Linux v6.6..v6.12.
+---
+ arch/x86/kvm/mtrr.c | 62 ++++++++++++++++++++++++++++++++++++++++++-
+ arch/x86/kvm/x86.c  | 46 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 107 insertions(+), 1 deletion(-)
+
+diff --git a/arch/x86/kvm/mtrr.c b/arch/x86/kvm/mtrr.c
+--- a/arch/x86/kvm/mtrr.c
++++ b/arch/x86/kvm/mtrr.c
+@@
+ #include <linux/kvm_host.h>
++#include <linux/moduleparam.h>
+ #include "x86.h"
+ #include "cpuid.h"
+@@
+-#define KVM_NR_VAR_MTRR 8
++#define KVM_NR_VAR_MTRR 10 /* R5-D2: Intel SKL+ advertises 10 */
++
++/* StealthVM R5-D2: MTRR/SMRR shaping (R5.1: SMRR pool-driven). */
++static uint stealthvm_mtrr_vcnt __read_mostly;
++static int  stealthvm_mtrr_smrr __read_mostly = -1;
++static int  stealthvm_mtrr_wc   __read_mostly = -1;
++static ullong stealthvm_smrr_base __read_mostly = 0xAB800000ULL;
++static ullong stealthvm_smrr_mask __read_mostly = 0xFF800000ULL;
++module_param_named(stealthvm_mtrr_vcnt, stealthvm_mtrr_vcnt, uint, 0644);
++module_param_named(stealthvm_mtrr_smrr, stealthvm_mtrr_smrr, int,  0644);
++module_param_named(stealthvm_mtrr_wc,   stealthvm_mtrr_wc,   int,  0644);
++module_param_named(stealthvm_smrr_base, stealthvm_smrr_base, ullong, 0644);
++module_param_named(stealthvm_smrr_mask, stealthvm_smrr_mask, ullong, 0644);
+ 
+ static bool msr_mtrr_valid(unsigned msr)
+ {
+     switch (msr) {
+     case MSR_MTRRcap:
++    case MSR_IA32_SMRR_PHYSBASE:
++    case MSR_IA32_SMRR_PHYSMASK:
+         return true;
+     /* ... */
+     }
+     return false;
+ }
+@@
+ int kvm_mtrr_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata)
+ {
+     if (!msr_mtrr_valid(msr))
+         return 1;
++    if (msr == MSR_IA32_SMRR_PHYSBASE) {
++        if (!guest_cpuid_is_intel(vcpu)) return 1;
++        *pdata = (stealthvm_smrr_base & 0xfffff000ULL);
++        return 0;
++    }
++    if (msr == MSR_IA32_SMRR_PHYSMASK) {
++        if (!guest_cpuid_is_intel(vcpu)) return 1;
++        *pdata = (stealthvm_smrr_mask & 0xfffff000ULL) | (1ULL << 11);
++        return 0;
++    }
+     if (msr == MSR_MTRRcap) {
+-        *pdata = 0x500 | KVM_NR_VAR_MTRR;
++        u64 v = 0x500 | KVM_NR_VAR_MTRR;
++        if (stealthvm_mtrr_vcnt)
++            v = (v & ~0xFFULL) | (stealthvm_mtrr_vcnt & 0xFF);
++        if (stealthvm_mtrr_smrr == 1 ||
++            (stealthvm_mtrr_smrr == -1 && guest_cpuid_is_intel(vcpu)))
++            v |= (1ULL << 11);
++        else if (stealthvm_mtrr_smrr == 0)
++            v &= ~(1ULL << 11);
++        /* R5.1 N5: WC is driven per-microarch, not per-vendor. */
++        if (stealthvm_mtrr_wc == 0)
++            v &= ~(1ULL << 10);
++        else if (stealthvm_mtrr_wc == 1)
++            v |= (1ULL << 10);
++        *pdata = v;
+         return 0;
+     }
+     /* ... */
+ }
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@
+ #include <linux/kvm_host.h>
++#include <linux/moduleparam.h>
+@@
++static ullong stealthvm_pat_default __read_mostly = 0x0007050600070106ULL;
++module_param_named(stealthvm_pat_default, stealthvm_pat_default, ullong, 0644);
+ int kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+ {
+@@
+-    vcpu->arch.pat = 0x0007040600070406ULL;
++    vcpu->arch.pat = stealthvm_pat_default;
+     /* ... */
+ }
+@@
+ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+     switch (msr_info->index) {
+     case MSR_IA32_CR_PAT:
++        if (msr_info->data & 0xF8F8F8F8F8F8F8F8ULL) return 1;
+         if (!kvm_pat_valid(msr_info->data)) return 1;
+         /* ... */
+         break;
+     }
+     return 0;
+ }
+-- 
+2.44.0

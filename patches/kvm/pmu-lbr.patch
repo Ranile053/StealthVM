@@ -1,0 +1,129 @@
+From: StealthVM R5.1 D4-pmu-lbr
+Subject: [PATCH] KVM: x86: PERF_CAPS / PLATFORM_INFO / DS+LBR / PMU-version shaping
+
+Five vectors (R5 → R5.1: MSR 0x345 default is driven by brand-resolved
+module_param from 15-pmu-lbr-hardening.sh::r5_perf_caps_for_brand):
+
+ * MSR 0x345 IA32_PERF_CAPABILITIES — module_param, no literal
+ * MSR 0xCE  MSR_PLATFORM_INFO       — module_param (brand → base/eff/min)
+ * MSR 0x1AD MSR_TURBO_RATIO_LIMIT   — module_param (brand → per-core bins)
+ * CPUID.1:EDX[21] DS                 — cleared when LBR absent (hide_ds_without_lbr)
+ * CPUID 0xA  PMU version/fixed cnt   — pinned to stealthvm_pmu_version
+
+All params default 0 (= don't override). Writes to the three MSRs are
+silently dropped when stealthvm_lock_perf_msrs is set (BIOS-locked
+semantics on real HW).
+
+Target: Linux v6.6..v6.12. Applied by modules/08-kvm-patch.sh via 15.
+---
+ arch/x86/kvm/x86.c   | 110 ++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/cpuid.c |  45 +++++++++++++++
+ 2 files changed, 155 insertions(+)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@
+ #include <linux/kvm_host.h>
++#include <linux/moduleparam.h>
+@@
++/* StealthVM R5.1 D4: architectural MSR shaping (0 = pass through). */
++static ullong stealthvm_perf_caps     __read_mostly;
++static ullong stealthvm_platform_info __read_mostly;
++static ullong stealthvm_turbo_ratio   __read_mostly;
++static uint   stealthvm_pmu_version   __read_mostly;
++static bool   stealthvm_hide_ds_without_lbr __read_mostly = true;
++static bool   stealthvm_lock_perf_msrs __read_mostly = true;
++module_param_named(stealthvm_perf_caps,     stealthvm_perf_caps,     ullong, 0644);
++module_param_named(stealthvm_platform_info, stealthvm_platform_info, ullong, 0644);
++module_param_named(stealthvm_turbo_ratio,   stealthvm_turbo_ratio,   ullong, 0644);
++module_param_named(stealthvm_pmu_version,   stealthvm_pmu_version,   uint,   0644);
++module_param_named(stealthvm_hide_ds_without_lbr, stealthvm_hide_ds_without_lbr, bool, 0644);
++module_param_named(stealthvm_lock_perf_msrs, stealthvm_lock_perf_msrs, bool, 0644);
++EXPORT_SYMBOL_GPL(stealthvm_pmu_version);
++EXPORT_SYMBOL_GPL(stealthvm_hide_ds_without_lbr);
++
++static bool stealthvm_is_intel_guest(struct kvm_vcpu *vcpu)
++{
++    struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0);
++    /* GenuineIntel = "Genu"|"ineI"|"ntel" in ebx|edx|ecx. */
++    return e && e->ebx == 0x756e6547 && e->edx == 0x49656e69 &&
++        e->ecx == 0x6c65746e;
++}
++
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+     switch (msr_info->index) {
++    case MSR_IA32_PERF_CAPABILITIES:
++        /* R5.1: brand-resolved via module_param (no hardcoded ICL literal) */
++        if (stealthvm_perf_caps) {
++            if (!stealthvm_is_intel_guest(vcpu)) return 1;
++            msr_info->data = stealthvm_perf_caps;
++            return 0;
++        }
++        break;
++    case MSR_PLATFORM_INFO:
++        if (stealthvm_platform_info) {
++            if (!stealthvm_is_intel_guest(vcpu)) return 1;
++            msr_info->data = stealthvm_platform_info;
++            return 0;
++        }
++        break;
++    case MSR_TURBO_RATIO_LIMIT:
++        if (stealthvm_turbo_ratio) {
++            if (!stealthvm_is_intel_guest(vcpu)) return 1;
++            msr_info->data = stealthvm_turbo_ratio;
++            return 0;
++        }
++        break;
+     /* ... existing cases ... */
+     }
+     return 0;
+ }
+@@
+ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+     switch (msr_info->index) {
++    case MSR_IA32_PERF_CAPABILITIES:
++    case MSR_PLATFORM_INFO:
++    case MSR_TURBO_RATIO_LIMIT:
++        /* R5 D4: BIOS-locked on real HW — silently drop writes. */
++        if (stealthvm_lock_perf_msrs) return 0;
++        return 1;
+     /* ... existing cases ... */
+     }
+     return 0;
+ }
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@
+ #include <linux/kvm_host.h>
++#include <linux/moduleparam.h>
++extern uint stealthvm_pmu_version;
++extern bool stealthvm_hide_ds_without_lbr;
+@@
+ void kvm_update_cpuid_runtime(struct kvm_vcpu *vcpu)
+ {
+     /* ... existing body ... */
++
++    /* R5 D4: CPUID.1:EDX[21] DS — must be 0 when LBR is also 0. */
++    if (stealthvm_hide_ds_without_lbr) {
++        struct kvm_cpuid_entry2 *e1 = kvm_find_cpuid_entry(vcpu, 1);
++        struct kvm_cpuid_entry2 *e7 = kvm_find_cpuid_entry_index(vcpu, 7, 0);
++        bool lbr = e7 && (e7->edx & (1 << 20));
++        if (e1 && !lbr) e1->edx &= ~(1 << 21);
++    }
++
++    /* R5 D4: PMU version pin (CPUID 0xA EAX[7:0]). */
++    if (stealthvm_pmu_version) {
++        struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0xA);
++        if (e) {
++            e->eax = (e->eax & ~0xFFU) | (stealthvm_pmu_version & 0xFF);
++            if (stealthvm_pmu_version >= 3)
++                e->edx = (e->edx & ~0x1FU) | 3;
++        }
++    }
+ }
+-- 
+2.44.0

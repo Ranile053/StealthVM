@@ -18,6 +18,7 @@
 | 레지스트리/WMI | 게스트 클린업 스크립트 | Guest Scripts |
 | TPM/측정부팅 | swtpm 제조사 위조 + 물리 TPM passthrough | TPM Setup |
 | 메모리/하이퍼바이저 | Hyper-V 행세 + KVM 소스 패치 | KVM Patch |
+| **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
 
 ## Quick Start
 
@@ -71,11 +72,16 @@ StealthVM/
 │   ├── 10-smbios-hardening.sh # R4-D1: Types 0/1/2/3/4/11/17/22 완전 하드닝 + 월별 프로필
 │   ├── 11-cpuid-hardening.sh  # R4-D2: 벤더/토폴로지/brand 교차검증 + PV-MSR enforce
 │   ├── 12-nic-hardening.sh    # R4-D3: OUI 풀 랜덤 MAC + macvtap passthrough + virtio 블랙리스트
-│   └── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
+│   ├── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
+│   ├── 14-memory-layout-hardening.sh  # R5-D1+D3: E820 overlay + ECAM/PCI hole 랜덤화
+│   └── 15-pmu-lbr-hardening.sh        # R5-D2+D4: MTRR/PAT/SMM/PMU/LBR MSR shaping
 ├── patches/
-│   └── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
+│   ├── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
+│   ├── qemu-memory/           # R5-D1+D3: e820-normalize + pci-hole-randomize (qemu v11.0.3)
+│   └── kvm/                   # R5-D2+D4: mtrr-shaping + smm-latency + pmu-lbr (linux 6.6+)
 ├── scripts/
-│   └── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
+│   ├── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
+│   └── probe/                 # R5 자체점검 (mtrr-pat-check.sh)
 ├── templates/
 │   ├── hooks/
 │   │   └── qemu               # libvirt QEMU 훅 스크립트
@@ -195,6 +201,38 @@ HOST_CPUS="0-3"
 | **KVM 소스 패치** | ❌ | ✅ |
 | **게스트 검증/클린업** | ❌ | ✅ |
 | **libvirt 훅** | ❌ | ✅ |
+| **E820 overlay + ECAM 랜덤화** | ❌ | ✅ R5 |
+| **MTRR/PAT/SMRR/SMM 지터/PMU/LBR shaping** | ❌ | ✅ R5 |
+
+## R5 → R5.1 (2025-12)
+
+**Correctness fixes**
+- `apply_r5_kvm_patches` now uses a `cp -al` hardlink shim instead of
+  symbolic-link trickery. The old shim never resolved `patch -p1` paths
+  and GNU patch's atomic-rename would have overwritten the links anyway,
+  so all three R5 KVM patches silently did nothing. Hardlinks give patch
+  real files to replace; only patched files get new inodes.
+- `write_modprobe_conf` now detects the host CPU vendor and only emits
+  `options kvm_amd enable_lbrv=...` on AMD. `enable_lbrv` is a SVM-only
+  module parameter, so R5 on Intel hosts produced a modprobe rejection
+  that silently disabled the whole R5 modprobe stanza.
+
+**Fingerprint depth**
+- SMRR_PHYSBASE/PHYSMASK pulled from an 8-entry Intel BIOS 2019-2024
+  TSEG pool with size-matched PHYSMASK (no more 0xAB800000 constant).
+- TURBO_RATIO_LIMIT bins are now per-SKU and monotonically non-increasing
+  across core-count boundaries (no more flat 8-byte fill).
+- IA32_PERF_CAPABILITIES is dispatched per CPUID brand to the
+  microarchitecture-correct value (SKL / ICL+ / ADL+).
+- MTRRCAP VCNT and WC are dispatched per microarch; AMD Zen2+ correctly
+  reports WC=1 (R5 forced WC=0).
+- pci-hole64-size is now drawn from power-of-2 {32, 64, 128} GiB only;
+  real UEFI firmware never reports 47 or 91 GiB.
+- ECAM base is vendor-matched: AMD hosts get {0xE0, 0xF0}_000000 only.
+- SMI entry latency is now a heavy-tailed three-bucket mixture
+  (85% @ 5-15us, 10% @ 50-200us, 5% @ 500-2000us), not a flat 20-50us.
+- `STEALTHVM_MEMLAYOUT_NO_RESMEM_END` is tri-state (on/off/auto);
+  `auto` falls back to stock, closing the inverse fingerprint.
 
 ## Disclaimer
 

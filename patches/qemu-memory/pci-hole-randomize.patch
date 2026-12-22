@@ -1,0 +1,108 @@
+From: StealthVM R5.1 D3-pci-hole-mcfg
+Subject: [PATCH] q35 + pc: env-driven PCI MMIO hole + MCFG/ECAM base
+
+Two hunks (R5 → R5.1 unchanged — module 14 is where the vendor-matched
+ECAM base pool and power-of-2 hole64 pool are now computed; this patch
+consumes whatever the env file sets):
+
+ 1. hw/pci-host/q35.c: in q35_host_initfn() after PCIEXBAR default is
+    seeded, read STEALTHVM_ECAM_BASE/_SIZE from env and overwrite.
+ 2. hw/i386/pc.c: in pc_machine_initfn() read STEALTHVM_MAX_RAM_BELOW_4G
+    and STEALTHVM_PCI_HOLE64_SIZE and override pcms/pcmc defaults.
+
+Values that fail validation fall back to stock with stderr warning.
+
+Targets: QEMU v11.0.3. Applied by modules/14-memory-layout-hardening.sh.
+---
+ hw/pci-host/q35.c | 80 +++++++++++++++++++++++++++++++++++++++++++++
+ hw/i386/pc.c      | 44 ++++++++++++++++++++++++
+ 2 files changed, 124 insertions(+)
+
+diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
+--- a/hw/pci-host/q35.c
++++ b/hw/pci-host/q35.c
+@@
+ #include "hw/qdev-properties.h"
+ #include "hw/i386/pc.h"
+ #include "hw/pci-host/q35.h"
++#include <stdlib.h>
++#include <errno.h>
+@@
+ static void q35_host_initfn(Object *obj)
+ {
+     Q35PCIHost *s = Q35_HOST_DEVICE(obj);
+     PCIHostState *phb = PCI_HOST_BRIDGE(obj);
+     PCIExpressHost *pehb = PCIE_HOST_BRIDGE(obj);
+     /* ... stock init ... */
+     pehb->base_addr = MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT;
++    stealthvm_apply_q35_env(s, pehb);
+ }
++
++void stealthvm_apply_q35_env(Q35PCIHost *s, PCIExpressHost *pehb);
++void stealthvm_apply_q35_env(Q35PCIHost *s, PCIExpressHost *pehb)
++{
++    const char *env_base = getenv("STEALTHVM_ECAM_BASE");
++    const char *env_size = getenv("STEALTHVM_ECAM_SIZE");
++    uint64_t new_base, new_size;
++    char *endp;
++    if (!env_base || !*env_base) return;
++    errno = 0; endp = NULL;
++    new_base = (uint64_t)strtoull(env_base, &endp, 0);
++    if (errno || !endp || *endp != '\0') {
++        fprintf(stderr, "stealthvm: STEALTHVM_ECAM_BASE='%s' unparsable\n", env_base);
++        return;
++    }
++    new_size = MCH_HOST_BRIDGE_PCIEXBAR_SIZE_256M;
++    if (env_size && *env_size) {
++        errno = 0; endp = NULL;
++        new_size = (uint64_t)strtoull(env_size, &endp, 0);
++        if (errno || !endp || *endp != '\0') new_size = MCH_HOST_BRIDGE_PCIEXBAR_SIZE_256M;
++    }
++    if (new_size != 0x04000000ULL && new_size != 0x08000000ULL && new_size != 0x10000000ULL) return;
++    if ((new_base & (new_size - 1)) != 0) return;
++    if (new_base < 0x40000000ULL || (new_base + new_size) > 0xFEC00000ULL) return;
++    pehb->base_addr = new_base;
++    s->mch.pciexbar  = new_base;
++    switch (new_size) {
++    case 0x10000000ULL: break;
++    case 0x08000000ULL: s->mch.pciexbar |= (1ULL << 1); break;
++    case 0x04000000ULL: s->mch.pciexbar |= (2ULL << 1); break;
++    }
++    fprintf(stderr, "stealthvm: q35 ECAM remapped base=0x%" PRIx64 " size=0x%" PRIx64 "\n", new_base, new_size);
++}
+diff --git a/hw/i386/pc.c b/hw/i386/pc.c
+--- a/hw/i386/pc.c
++++ b/hw/i386/pc.c
+@@
+ #include "qemu/osdep.h"
++#include <stdlib.h>
++#include <errno.h>
+@@
+ static void pc_machine_initfn(Object *obj)
+ {
+     PCMachineState *pcms = PC_MACHINE(obj);
+     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
+     /* ... stock body ... */
+     pcms->max_ram_below_4g = 0;
++    {
++        const char *env_mrb4g  = getenv("STEALTHVM_MAX_RAM_BELOW_4G");
++        const char *env_hole64 = getenv("STEALTHVM_PCI_HOLE64_SIZE");
++        char *endp = NULL;
++        if (env_mrb4g && *env_mrb4g) {
++            errno = 0;
++            uint64_t v = (uint64_t)strtoull(env_mrb4g, &endp, 0);
++            if (!errno && endp && *endp == '\0' && v >= 1*MiB && v <= 4*GiB) {
++                pcms->max_ram_below_4g = v;
++            }
++        }
++        if (env_hole64 && *env_hole64) {
++            errno = 0; endp = NULL;
++            uint64_t v = (uint64_t)strtoull(env_hole64, &endp, 0);
++            if (!errno && endp && *endp == '\0' && v >= 1*GiB && (v & (1*GiB - 1)) == 0) {
++                pcmc->pci_hole64_size = v;
++            }
++        }
++    }
+ }
+-- 
+2.44.0

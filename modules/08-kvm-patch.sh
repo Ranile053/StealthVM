@@ -95,10 +95,30 @@ apply_antidetect_patches() {
     # ── 패치 4: steal time MSR 비활성 ────────────────────────
     log_info "패치 4: steal time 비활성"
     if [[ -f x86.c ]]; then
-        # KVM_MSR_STEAL_TIME 관련 코드에서 steal time 보고를 0으로 고정
-        # → 게스트가 "도둑맞은 시간" 을 볼 수 없음
-        sed -i 's/vcpu->arch.st.steal.steal/0/' x86.c 2>/dev/null || true
-        log_ok "  steal time 비활성 적용"
+        # R4/R5 버그수정: 기존 sed 는 LHS 까지 0 으로 치환하여 깨진 C 를 만든다.
+        # LHS 는 유지하고 RHS 식만 0 으로 치환 (다음 ';' 까지).
+        if grep -q 'vcpu->arch\.st\.steal\.steal[[:space:]]*=' x86.c; then
+            sed -i 's|\(vcpu->arch\.st\.steal\.steal\s*=\s*\)[^;]*;|\10;|' x86.c
+            log_ok "  steal time 비활성 적용"
+        else
+            log_warn "  x86.c 에 steal.steal anchor 없음 — 커널 버전 확인"
+        fi
+    fi
+
+    # ── R5: MTRR/PAT/SMM/PMU/LBR shaping patches ─────────────
+    if [[ "${PMU_LBR_HARDENING:-false}" == "true" ]]; then
+        log_info "R5 KVM 패치 적용 (MTRR/PAT/SMM/PMU/LBR)"
+        if [[ -f "$SCRIPT_DIR/modules/15-pmu-lbr-hardening.sh" ]]; then
+            # library 모드 소스: apply_r5_kvm_patches 함수만 가져옴
+            R5_LIB_ONLY=1 source "$SCRIPT_DIR/modules/15-pmu-lbr-hardening.sh"
+            if declare -F apply_r5_kvm_patches >/dev/null 2>&1; then
+                apply_r5_kvm_patches "$BUILD_DIR/kvm" || log_warn "  R5 패치 일부 실패 — log_warn 참조"
+            else
+                log_warn "  apply_r5_kvm_patches 함수 미발견 — R5 생략"
+            fi
+        else
+            log_warn "  modules/15-pmu-lbr-hardening.sh 없음 — R5 생략"
+        fi
     fi
 
     log_ok "패치 적용 완료"
