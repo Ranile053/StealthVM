@@ -477,3 +477,139 @@ behaviour.
 +
 +- **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
 +- **QEMU ACPI patches:** v2-cumulative → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v9-mcfg-base → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt.
+
+
+Scope (R11 D2-D5 + R11.1 hardening)
+
+AMD EPYC persona bundle across KVM / QEMU / shell modules, with every R11.1
+fingerprint reshape baked in.
+
+Stacked against #8 (feat/stealth-r10).
+D2 — AMD CPU persona (SMBIOS + CPUID)
+
+    patches/kvm/amd-cpuid-persona.patch: AuthenticAMD vendor, Fam19h Model 11h (Genoa/Bergamo), Fam1Ah (Turin Zen5)
+    patches/qemu-smbios/v1-amd-genoa.patch: SMBIOS Type 4 Family2=0xC0 (Zen5), Family=0xB5 (Zen4)
+    modules/33-amd-smbios.sh: dmidecode + libvirt override materializer (single profile-env source, R11.1 C3)
+    templates/profile-corpus.sh: AMD persona functions appended to R9 Intel corpus
+
+D3 — AMD MSR shaping
+
+    patches/kvm/amd-msr-corpus.patch: K7_HWCR / LS_CFG / DE_CFG / IBS MSRs with read-mask + write-shadow; cross-vendor shim
+    modules/34-amd-msr-shaping.sh + templates/profile-corpus.d/amd-msr/{genoa-9654,bergamo-9754,siena-8534pn,turin-9755}.env
+
+D4 — AMD ACPI deep tables (6 QEMU patches)
+
+    v13-amd-srat-ccd.patch: per-CCD proximity domains
+    v14-amd-hmat-ccd.patch: HMAT with DDR5-4800 CL40 ≥18ns physical floor (R11.1 N3 fix: R11 had 12ns, below tCL=16.67ns — physically impossible fingerprint)
+    v15-amd-pptt.patch: four-level PPTT (Package → CCD → CCX → Core) when persona is AMD
+    v16-ivrs-cap-mask.patch: IVHD flags byte (offset 4, 0x5E for Zen4) and EXT_FEATURES MMIO (offset 0x30, 0x24246CBF) now DISTINGUISHED (R11.1 B3 fix: R11 collapsed them into the same register)
+    v17-amd-mcfg-ivrs.patch: SP5 MCFG 0xE0000000
+    modules/35-amd-acpi-deep.sh
+
+D5 — AMD microcode / PCI / PSP / RAPL / CPPC
+
+    patches/kvm/amd-microcode-version.patch: per-persona patch_level
+    patches/qemu-amd-pci/v1-amd-root-complex.patch: SP5 root complex 0x1022:0x14A4 @ 00:00.0
+    patches/qemu-amd-pci/v2-amd-psp.patch: PSP/CCP @ 00:60.5 (0x1022:0x1485), 1 MiB BAR0 at 0x80000000, class 0x108000, rev 0x01 (R11.1 B5/N5 fix: R11 had zero-BAR which trips ccp.ko probe)
+    patches/kvm/amd-rapl.patch: AMD RAPL MSRs with nanosecond-granularity emulator (R11.1 N6 fix: R11 had 1-second step)
+    patches/kvm/amd-cppc.patch: CPPC with 50µs convergence shadow (R11.1 N7 fix: R11 had zero-delay)
+    templates/amd-pci-topology.sh: full Genoa BDF map, virtio downstream at 01:xx.x (R11.1 B5 collision fix)
+
+Cross-cutting (R11.1 C1/C2/C3)
+
+    lib/profile-env.sh + stealthvm_require_vendor_rewrite_active() shared gate helper
+    Single profile-env source for both libvirt override and /opt/stealthvm/profile-env
+    All R11 knobs behind STEALTHVM_AMD_{ACPI,PLATFORM}_ENABLE=0 defaults (opt-in)
+
+What's DEFERRED to R12
+
+Hyper-V TLFS v9 nested enlightenments (R11 D1) are not in this PR. During R11.1 adversarial validation we re-fetched arch/x86/kvm/hyperv.c at v6.6 via gh api (raw.githubusercontent.com was 429-ing) and discovered:
+
+    v6.6 KVM already implements HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST(_EX), _SPACE(_EX), and HVCALL_SEND_IPI(_EX) natively via kvm_hv_flush_tlb / kvm_hv_send_ipi — R11 D1's new handlers would duplicate them with the wrong return type (R11: negative int, upstream: positive u64 with HV_STATUS_* in [15:0]).
+    HV_VMX_ENLIGHTENED_CLEAN_FIELD_* is BIT(0..15), _ALL == 0xFFFF. TLFS v9 does NOT introduce new clean_field bits. The R11 D1 claim of POSTED_INTR_DESC / VMX_CONTROL_1 / HOST_GRP4 as new v2 bits has no upstream header basis.
+    Direct VP Synic bit position in CPUID 0x4000000A.EDX needs TLFS v9 §2.4.4 cross-check; v6.6 hyperv-tlfs.h does not yet name the symbol.
+
+See docs/r12-scope.md for the R12 D1a/D1b/D1c rewrites. R12 corpus fetch MUST use gh api (raw.githubusercontent.com rate-limits our IP).
+Validation
+
+    R11 workflow wf_5348745a-ca9: 19 agents, 5 layers, shipable=False → 6 blockers, 7 fingerprints, 5 cross-group issues
+    R11.1 workflow wf_ac13251b-9c2: 21 agents, resolved all AMD-side blockers (B3, B5) + reshapes (N2-N7) + cross-group (C1, C2, C3); HV-side (B1, B2, B4, B6) deferred pending corpus re-verify
+    All AMD patches apply cleanly against v6.6 KVM / QEMU v11.0.3
+    4 new shell modules bash -n clean
+    Defaults OFF; opt-in via conf
+
+    R11에서 유보한 Hyper-V TLFS v9 nested enlightenment observability 작업
+(see docs/r12-scope.md)을 v6.6 KVM 상류에 재앵커하고 신규
+CONFIG_KVM_HYPERV_STEALTH 마스터 게이트 뒤로 묶었다. default n 빌드는
+바이트-포-바이트 upstream, =y 기본값에서는 다섯 knob 전부 0 이라 opt-in
+전까지 관측가능 동작도 upstream 과 동일.
+
+전부 observational: 모든 (hc.code, hc.fast) HV_STATUS 튜플과 exit
+path 를 v6.6 upstream 과 바이트-포-바이트 보존하면서 분류/카운트/트레이스만
+추가.
+Patches (patches/kvm/)
+
+    kconfig-hv-stealth — CONFIG_KVM_HYPERV_STEALTH 추가 (depends on KVM_HYPERV && (KVM_INTEL || KVM_AMD), default n). 다섯 module_param_named,
+    네 tracepoint, 두 UAPI ioctl 표면 전부 이 게이트 뒤로 숨긴다.
+    D1a hv-nested-fastpath-xmm — kvm_hv_hypercall() 스위치 바디 옆에
+    observational fast-path 분류기 + trace_kvm_hv_hypercall_fast_decision.
+    upstream hyperv.c:2518-2527 fast-path 블록은 바이트-포-바이트 보존.
+    벤더 중립.
+    D1b hv-evmcs-trace-counter — eVMCS ENLIGHTENMENTSCONTROL (bit 15)
+    / 0xFFFF all-clean per-vCPU 카운터, KVM_GET_HV_EVMCS_STATS vcpu ioctl
+    (_IOR(KVMIO, 0xFA)), trace_kvm_hv_evmcs_dirty. Intel 전용; AMD-SVM 은
+    ioctl -ENOTTY.
+    D1c hv-directhypercall-toggle — 3-state (0/1/2) hv_directhypercall
+    모듈 파라미터로 HV_X64_NESTED_DIRECT_FLUSH CPUID advertise 와 honor
+    policy 를 토글. 모드 2 는 자격있는 hypercall 마다 VP_ASSIST_PAGE refresh
+    를 강제하고 refresh 실패 시 HV_STATUS_INVALID_HYPERCALL_INPUT 반환
+    (fail-closed). 벤더 중립.
+    D1d hv-enlighten-vmentry-mode — observation-only
+    VP_ASSIST_PAGE.enlighten_vmentry 바이트 미러 +
+    KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE ioctl (_IOR(KVMIO, 0xF9)) +
+    trace_kvm_hv_enlighten_vmentry. R12 초안의 mode 2 (force-slow) 는
+    observation-only 계약 유지를 위해 drop; 0 과 1 만 허용.
+    D1e hv-amd-nested-enlightened-tlb — HV_X64_NESTED_ENLIGHTENED_TLB
+    (CPUID 0x4000000A EAX bit 22, TLFS v9 S10.5.5, AMD 전용) advertise 게이트.
+    모드 1 은 R11 D2 stealthvm_amd_persona_enabled() 로 게이트, 모드 2 는
+    diagnostic (persona 검사 생략). R11 D2 심볼에 build-time hard dependency
+    (링커가 심볼 해결 실패 시 즉시 빌드 깨짐).
+
+User-space 표면 (R12.1 rename sweep)
+
+내부 C 심볼은 cross-TU 유일성을 위해 stealthvm_ prefix 유지, module_param_named(hv_X, stealthvm_hv_X, ...) 로 노출명 분리.
+Surface 	Path
+sysfs params 	/sys/module/kvm/parameters/hv_{fastpath_xmm,evmcs_trace,directhypercall,enlighten_vmentry_mode,amd_nested_tlb}
+tracepoints 	/sys/kernel/tracing/events/kvm/kvm_hv_{hypercall_fast_decision,evmcs_dirty,directhypercall,enlighten_vmentry}
+UAPI ioctl 	KVM_GET_HV_EVMCS_STATS (0xFA), KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE (0xF9) — R9 가 예약한 0xFB-0xFE 와 충돌 없음
+systemd unit 	kvm-hv-nested.service
+apply helper 	/usr/local/sbin/kvm-hv-nested-apply
+User-space 지원 파일
+
+    include/linux/stealthvm-params.h — 커널-측 cross-TU 선언 통합
+    (stealthvm_amd_persona_enabled extern + R12 D1 심볼 선언)
+    modules/32-hv-nested.sh — /opt/stealthvm/hv-nested-env 영속 + sysfs
+    push + systemd oneshot 생성/제거 (uninstall path 포함). R11 C2
+    vendor_rewrite gate 가 닫혀 있으면 D1e 를 0 으로 clamp.
+    conf/stealthvm.conf.d/32-hv-nested.conf — 다섯 knob 기본값 전부 0.
+    install.sh — 신규 메뉴 m (R12 bundle) 엔트리.
+
+Apply order
+
+kconfig-hv-stealth → D1a → D1b → D1c → D1d → D1e (cumulative fuzz 는
+patch(1) 가 자동 해결). v6.6 상류에 dry-run + 실제 apply 모두 rc=0
+검증 통과.
+Test plan
+
+    CONFIG_KVM_HYPERV_STEALTH=n 빌드 → unpatched upstream 과 .text
+    diff 동일 확인.
+    CONFIG_KVM_HYPERV_STEALTH=y + R11 D2 미적용 빌드 → D1e fallback
+    stub 동작으로 clean link 확인.
+    CONFIG_KVM_HYPERV_STEALTH=y + 모든 knob=0 → upstream 과 동작
+    동일 확인 (tracepoint/ioctl/CPUID 변화 없음).
+    각 knob 를 1 로 echo → sysfs/tracepoint 노출 확인 + Windows Server
+    2022 guest 에서 KVM 지문 제거 확인.
+    D1c 모드 2 fail-closed: VP_ASSIST_PAGE refresh 실패 induction →
+    HV_STATUS_INVALID_HYPERCALL_INPUT 반환 확인.
+
+
