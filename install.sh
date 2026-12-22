@@ -61,6 +61,11 @@ show_menu() {
     echo -e "  ${GREEN}i)${NC}  R8.1 preempt-timer + pcihp + VM_UUID + MSR #GP — VMX preempt-timer"
     echo -e "         fire-latency, pcihp AML 식별자 제거, KVM_SET_UUID ioctl, HW whitelist #GP"
     echo ""
+    echo -e "  ${BOLD}═══ R9 — fastpath / nested VMX / perf-MSR #GP / AppArmor / sidechan MSR ═══${NC}"
+    echo -e "  ${GREEN}j)${NC}  R9.1 fastpath + nested VMX + perf-MSR #GP + AppArmor + anchor migration"
+    echo -e "         + sidechan MSR — fastpath preempt-timer/WRMSR 슬로우-패스 재분기, nested"
+    echo -e "         IA32_VMX_MISC rate 마스킹, perf MSR selective #GP, 라이브 마이그 anchor handoff"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -248,6 +253,21 @@ main() {
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R8.1 번들 완료 — preempt-timer/pcihp/VM_UUID/MSR #GP 일관성 달성"
+                ;;
+            j|J)
+                log_info "R9.1 — fastpath + nested VMX + perf-MSR #GP + AppArmor + anchor migration + sidechan MSR 하드닝 시작"
+                # env prereq: profile-env (m11) is the cross-stack source of truth
+                run_module "11-cpuid-hardening.sh"
+                run_module "24-fastpath-nested.sh"
+                run_module "25-perf-msrs-gp.sh"
+                run_module "26-apparmor.sh"
+                run_module "27-anchor-migration.sh"
+                run_module "28-sidechan-msrs.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치 (fastpath/nested-vmx-msr-mask/perf-msrs-gp/anchor-migration/sidechan-msrs) 는 모듈 08 실행 시 적용 (option 9)"
+                fi
+                run_module "06-xml-generate.sh"
+                log_ok "R9.1 번들 완료 — fastpath/nested-VMX/perf-MSR/AppArmor/anchor/sidechan 일관성 달성"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;

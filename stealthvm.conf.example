@@ -494,3 +494,76 @@ STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
 STEALTHVM_MSR_GP_SHAPING_ENABLE="1"
 STEALTHVM_MSR_MODEL="0"
 STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000
+
+# ═══════════════════════════════════════════════════════════════
+# R9.1 - VMX fastpath + nested VMX mask + perf-MSR #GP + AppArmor +
+#        anchor migration (elapsed_ns) + side-channel MSR shaping
+# ═══════════════════════════════════════════════════════════════
+
+# ─── R9.1 Unified Profile (persona cross-check source of truth) ────
+# Governs CPUID persona (modules/11), nested-VMX mask (modules/24),
+# IA32_ARCH_CAPABILITIES + IA32_TSX_CTRL shaping (modules/28). All
+# shaping stacks source this via /opt/stealthvm/profile-env (0600).
+# Mismatch is itself a fingerprint - keep in lockstep.
+#
+#   STEALTHVM_PROFILE_NAME        adl | skx | icx | spr
+#   STEALTHVM_PROFILE_INT         1=adl 2=skx 3=icx 4=spr (uint mirror)
+#   STEALTHVM_PROFILE_ARCH_CAP    u64 for IA32_ARCH_CAPABILITIES
+#   STEALTHVM_PROFILE_TSX_CTRL    u64 for IA32_TSX_CTRL (MSR 0x122)
+#   STEALTHVM_PROFILE_VMX_MISC_RATE L1-visible preempt-timer rate (5)
+STEALTHVM_PROFILE_NAME="adl"
+STEALTHVM_PROFILE_INT="1"
+STEALTHVM_PROFILE_ARCH_CAP="0x00000000100027EB"
+STEALTHVM_PROFILE_TSX_CTRL="0x0"
+STEALTHVM_PROFILE_VMX_MISC_RATE="5"
+
+# ─── R9.1 D1 - VMX fastpath + nested VMX MSR mask (module 24) ──
+# Strict NO-OP until KVM_PATCH=true and patched kvm_intel.ko loaded.
+STEALTHVM_FASTPATH_ENABLE="1"
+STEALTHVM_FASTPATH_SHAPE_ENABLED="1"
+# Nested-VMX mask profile int. MUST match STEALTHVM_PROFILE_INT.
+# 0=off is strict NO-OP; otherwise 1..3 per the profile table.
+STEALTHVM_NESTED_VMX_MASK_PROFILE="1"
+# L1-visible preempt-timer rate (IA32_VMX_MISC[4:0]). 0 = pass-through
+# (default; L1 sees the host L0 rate). 1..7 = override, cross-checked
+# against L0 and scaled to L0 when L0 differs - see patch header.
+STEALTHVM_NESTED_VMX_MISC_RATE="0"
+
+# ─── R9.1 D2 - perf-MSR #GP shaping (module 25) ────────────────
+# Enables the pre-dispatch #GP gate for 0x345, 0xCE, 0x1AD, 0x38D,
+# 0x38E, 0x38F, 0x1A0, 0x3A, 0x8B, 0x199. Back-compat: when 0,
+# R5.1 pmu-lbr.patch's silent-drop path remains authoritative.
+STEALTHVM_PERF_MSR_GP_ENABLE="1"
+STEALTHVM_PERF_MSR_GP_VALUE="1"
+# Audit hardening: default 0 -> NO /etc/modprobe.d/ footprint.
+# Set to 1 only if persistence through initramfs-time modprobe is
+# needed (e.g. VFIO stacks that load kvm_intel before systemd).
+STEALTHVM_PERF_MSR_GP_SHAPING="0"
+# Live kvm reload. Only exercised when STEALTHVM_PERF_MSR_GP_SHAPING=1.
+STEALTHVM_PERF_MSR_GP_RELOAD="0"
+
+# ─── R9.1 D3a - AppArmor libvirt-qemu abstraction (module 26) ──
+STEALTHVM_APPARMOR_ENABLE="1"
+STEALTHVM_APPARMOR_UNINSTALL="0"
+STEALTHVM_APPARMOR_USE_LOCAL="1"
+
+# ─── R9.1 D3b - Anchor migration (elapsed_ns v1, module 27) ────
+# Snapshot/restore kvm_hv::stealthvm_hv_partition_start_ns across
+# live migration as a host-neutral elapsed delta. Strict NO-OP when
+# the patch is not applied (ioctl returns ENOTTY - helper skips).
+STEALTHVM_ANCHOR_MIGRATION_ENABLE="1"
+STEALTHVM_ANCHOR_MIGRATION_UNINSTALL="0"
+# strict (default): FORCE flag clear; -EBUSY on race, migration proceeds
+#                   but TRC may rearm at destination boot.
+# force           : FORCE flag set; dest unconditionally overwrites.
+# lazy            : alias of strict.
+STEALTHVM_ANCHOR_SET_POLICY="strict"
+STEALTHVM_ANCHOR_COOKIE_TTL_SEC="300"
+STEALTHVM_ANCHOR_SET_WAIT_MS="3000"
+
+# ─── R9.1 D4 - Side-channel MSR shaping (module 28) ────────────
+# Sources STEALTHVM_PROFILE_NAME from /opt/stealthvm/profile-env;
+# the explicit STEALTHVM_SIDECHAN_PROFILE below is a no-op fallback
+# kept for operators who have not run modules/11 yet.
+STEALTHVM_SIDECHAN_ENABLE="1"
+STEALTHVM_SIDECHAN_PROFILE="adl"

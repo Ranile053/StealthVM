@@ -1,0 +1,235 @@
+# StealthVM R9 D1 - nested-vmx-msr-mask
+#
+# Closes R9 audit vectors:
+#   * IA32_VMX_MISC (0x485) preempt-timer rate bits [4:0] leak to L2
+#   * IA32_VMX_PROCBASED_CTLS2 (0x48B) secondary_ctls_high leak
+#   * IA32_VMX_EPT_VPID_CAP   (0x48C) A/D-bit + walk-depth leak
+#
+# All three capability MSRs are composed by nested_vmx_setup_ctls_msrs()
+# from host silicon probing and handed to L1 KVM via vmx_get_vmx_msr().
+# Fix: deterministic per-profile mask (NOT per-seed; stable persona).
+# Module param stealthvm_nested_vmx_mask_profile:
+#   0=off (strict NO-OP, upstream)  1=adl  2=skx  3=icx
+#
+# R9 D1 FIXUP (secondary_ctls_high over-clear):
+#   The previous mask force-cleared bits 11 (RDRAND_EXITING) and 16
+#   (RDSEED_EXITING) for every profile. Because adl/skx/icx are all
+#   Broadwell-successors, real hosts of those generations ALWAYS
+#   advertise RDRAND_EXITING (Ivy Bridge+) and RDSEED_EXITING
+#   (Broadwell+). Clearing them produced a narrower-than-genuine
+#   capability set and was itself a detection signal.
+#
+#   The clear-mask is now per-profile and PRESERVES every bit that
+#   genuine silicon of that generation unconditionally presents. It
+#   only clears bits that are legitimately variable across the same-
+#   generation install base:
+#
+#     bit 11  RDRAND_EXITING          Ivy Bridge+        PRESERVED (all)
+#     bit 16  RDSEED_EXITING          Broadwell+         PRESERVED (all)
+#     bit 25  USE_TSC_SCALING         Broadwell+         PRESERVED (all)
+#     bit 30  BUS_LOCK_DETECTION      SPR-srv / ADL-cli  variable
+#     bit 31  NOTIFY_VM_EXITING       GNR-srv / MTL-cli  variable
+#
+#   Per-profile disposition of the variable bits:
+#                      bit 30               bit 31
+#     adl (1):         PRESERVE             CLEAR     (post-SPR, pre-GNR)
+#     skx (2):         CLEAR                CLEAR     (pre-SPR, pre-GNR)
+#     icx (3):         CLEAR                CLEAR     (pre-SPR, pre-GNR)
+#
+#   Authoritative reference: Intel SDM Vol. 3C, Appendix A.3.3 (nested
+#   VMX capability MSRs) and the Intel microarchitecture introduction
+#   notes for ICX, SPR, ADL, GNR. Operator-side bit-corpus lives at
+#   templates/sidechan/procbased-ctls2-corpus.sh (added in this round).
+#
+# Mask MUST match the CPUID persona from modules/11-cpuid-hardening.sh.
+# Target: Linux v6.6..v6.12. Applied by modules/24-fastpath-nested.sh.
+
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index 3e8c9b1..9a4c2d7 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -36,6 +37,164 @@
+ MODULE_LICENSE("GPL");
+ #endif
+ 
++/* ---- StealthVM R9 D1: nested-VMX capability-MSR masking ---- */
++
++#define STEALTHVM_NESTED_PROFILE_OFF  0U
++#define STEALTHVM_NESTED_PROFILE_ADL  1U
++#define STEALTHVM_NESTED_PROFILE_SKX  2U
++#define STEALTHVM_NESTED_PROFILE_ICX  3U
++#define STEALTHVM_NESTED_PROFILE_MAX  3U
++
++static unsigned int stealthvm_nested_vmx_mask_profile __read_mostly;
++module_param_named(stealthvm_nested_vmx_mask_profile,
++		   stealthvm_nested_vmx_mask_profile, uint, 0644);
++MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
++	"R9 D1: nested-VMX capability-MSR mask. 0=off 1=adl 2=skx 3=icx.");
++
++/* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
++#define STEALTHVM_NESTED_MISC_RATE         5ULL
++#define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
++
++/*
++ * IA32_VMX_PROCBASED_CTLS2 (MSR 0x48B) secondary_ctls_high bit refs.
++ * Preserved bits are those that genuine silicon of EVERY profile in
++ * this patch unconditionally advertises; clearing any of them would
++ * produce a narrower-than-genuine persona and be itself a fingerprint.
++ *
++ *   bit 11  RDRAND_EXITING          Ivy Bridge+        PRESERVED (all)
++ *   bit 16  RDSEED_EXITING          Broadwell+         PRESERVED (all)
++ *   bit 25  USE_TSC_SCALING         Broadwell+         PRESERVED (all)
++ *
++ * Variable bits (present on some profiles, absent on others):
++ *
++ *   bit 30  BUS_LOCK_DETECTION      Sapphire Rapids-server / Alder
++ *                                   Lake-client and later. Preserved
++ *                                   for ADL (same era as SPR); cleared
++ *                                   for SKX and ICX (pre-SPR server).
++ *
++ *   bit 31  NOTIFY_VM_EXITING       Granite Rapids-server / Meteor
++ *                                   Lake-client and later. Cleared
++ *                                   for all three profiles (all pre-
++ *                                   GNR / pre-MTL in this bundle).
++ *
++ * Authoritative reference: Intel SDM Vol. 3C Appendix A.3.3; Intel
++ * microarchitecture introduction notes (ICX/SPR/ADL/GNR). Operator-
++ * side bit corpus at templates/sidechan/procbased-ctls2-corpus.sh.
++ */
++#define STEALTHVM_NESTED_PCBS2_BIT_RDRAND_EXITING	(1ULL << 11)
++#define STEALTHVM_NESTED_PCBS2_BIT_RDSEED_EXITING	(1ULL << 16)
++#define STEALTHVM_NESTED_PCBS2_BIT_TSC_SCALING		(1ULL << 25)
++#define STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION	(1ULL << 30)
++#define STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING	(1ULL << 31)
++
++/*
++ * Per-profile clear-mask resolver. Returns the u32 of secondary_ctls_
++ * high bits to AND-off. Bits NOT listed here (RDRAND_EXITING,
++ * RDSEED_EXITING, TSC_SCALING, and every other control the host
++ * advertises) are PRESERVED, so the shaped capability stays within
++ * the genuine envelope of the target microarchitecture.
++ *
++ * Any future profile addition must document, at minimum:
++ *   - the generation's cleared bits (and why: never-present on the SKU)
++ *   - the generation's preserved bits (and why: always-present on the SKU)
++ * and be mirrored in templates/sidechan/procbased-ctls2-corpus.sh.
++ */
++static inline u32 stealthvm_nested_procbased_ctls2_clear_mask(unsigned int profile)
++{
++	switch (profile) {
++	case STEALTHVM_NESTED_PROFILE_ADL:
++		/*
++		 * ADL / RPL client. Broadwell-successor.
++		 *   PRESERVE bit 11 (RDRAND_EXITING) - Ivy Bridge+
++		 *   PRESERVE bit 16 (RDSEED_EXITING) - Broadwell+
++		 *   PRESERVE bit 25 (USE_TSC_SCALING) - Broadwell+
++		 *   PRESERVE bit 30 (BUS_LOCK_DETECTION) - ADL-cli has it
++		 *   CLEAR    bit 31 (NOTIFY_VM_EXITING) - pre-MTL / pre-GNR
++		 */
++		return (u32)STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING;
++
++	case STEALTHVM_NESTED_PROFILE_SKX:
++		/*
++		 * SKX / CLX. Skylake-SP / Cascade Lake, Broadwell-successor.
++		 *   PRESERVE bit 11 (RDRAND_EXITING) - Ivy Bridge+
++		 *   PRESERVE bit 16 (RDSEED_EXITING) - Broadwell+
++		 *   PRESERVE bit 25 (USE_TSC_SCALING) - Broadwell+
++		 *   CLEAR    bit 30 (BUS_LOCK_DETECTION) - pre-SPR server
++		 *   CLEAR    bit 31 (NOTIFY_VM_EXITING) - pre-GNR
++		 */
++		return (u32)(STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION |
++			     STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING);
++
++	case STEALTHVM_NESTED_PROFILE_ICX:
++		/*
++		 * ICX. Ice Lake Server, Broadwell-successor.
++		 *   PRESERVE bit 11 (RDRAND_EXITING) - Ivy Bridge+
++		 *   PRESERVE bit 16 (RDSEED_EXITING) - Broadwell+
++		 *   PRESERVE bit 25 (USE_TSC_SCALING) - Broadwell+
++		 *   CLEAR    bit 30 (BUS_LOCK_DETECTION) - pre-SPR server
++		 *   CLEAR    bit 31 (NOTIFY_VM_EXITING) - pre-GNR
++		 */
++		return (u32)(STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION |
++			     STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING);
++
++	default:
++		/* Unknown / off: clear nothing. OFF is filtered at the call
++		 * site, so reaching here means a bad profile value - leave
++		 * the host-derived caps untouched rather than silently
++		 * narrowing them. */
++		return 0;
++	}
++}
++
++static inline u64 stealthvm_nested_ept_cap_clear_mask(void)
++{
++	/* All three profiles are Broadwell-successors; keep A/D-bit. A
++	 * pre-Broadwell profile would clear BIT(21) here. */
++	return 0;
++}
++
++static void stealthvm_nested_vmx_mask_apply(struct nested_vmx_msrs *msrs)
++{
++	unsigned int profile = READ_ONCE(stealthvm_nested_vmx_mask_profile);
++	u32 clear_mask;
++	u32 lo, hi;
++
++	if (profile == STEALTHVM_NESTED_PROFILE_OFF ||
++	    profile > STEALTHVM_NESTED_PROFILE_MAX)
++		return;
++
++	/* IA32_VMX_MISC bits [4:0] - preempt-timer rate. */
++	lo = msrs->misc_low & ~(u32)STEALTHVM_NESTED_MISC_RATE_MASK;
++	lo |= (u32)STEALTHVM_NESTED_MISC_RATE;
++	msrs->misc_low = lo;
++
++	/*
++	 * IA32_VMX_PROCBASED_CTLS2 secondary_ctls_high. Per-profile:
++	 * preserve every bit real silicon of that generation always
++	 * presents (RDRAND_EXITING, RDSEED_EXITING, TSC_SCALING, ...)
++	 * and clear only bits that are legitimately variable across
++	 * the same-generation install base.
++	 */
++	clear_mask = stealthvm_nested_procbased_ctls2_clear_mask(profile);
++	hi = msrs->secondary_ctls_high;
++	hi &= ~clear_mask;
++	msrs->secondary_ctls_high = hi;
++
++	/* IA32_VMX_EPT_VPID_CAP. */
++	msrs->ept_caps &= ~stealthvm_nested_ept_cap_clear_mask();
++}
++
++void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
++{
++	if (!vmx)
++		return;
++	stealthvm_nested_vmx_mask_apply(&vmx->nested.msrs);
++}
++EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
++
+@@ -1842,6 +1943,13 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)
+ 	msrs->vmcs_enum = nested_vmx_calc_vmcs_enum_msr();
+ 
+ 	msrs->vmfunc_controls = VMFUNC_EPTP_SWITCHING;
++
++	/*
++	 * R9 D1: deterministic per-profile mask on top of the host-derived
++	 * caps. Must be the LAST thing this function does.
++	 */
++	stealthvm_nested_vmx_mask_apply(msrs);
+ }
+ 
+@@ -1309,6 +1417,13 @@ static int vmx_get_vmx_msr(struct nested_vmx_msrs *msrs, u32 msr_index, u64 *pda
+ 	if (!nested)
+ 		return 1;
+ 
++	/*
++	 * R9 D1: re-apply mask before serving the target MSRs. Covers
++	 * KVM_SET_NESTED_STATE restore that reinstalls msrs after
++	 * nested_vmx_setup_ctls_msrs() ran at boot.
++	 */
++	stealthvm_nested_vmx_mask_apply(msrs);
++
+ 	switch (msr_index) {
+ 	case MSR_IA32_VMX_BASIC:
+ 		*pdata = vmx_control_msr(msrs->basic_low, msrs->basic_high);

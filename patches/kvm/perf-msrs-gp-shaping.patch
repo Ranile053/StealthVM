@@ -1,0 +1,228 @@
+# StealthVM R9 D2 - perf-msrs-gp-shaping
+#
+# Pre-dispatch #GP gate in kvm_set_msr_common/kvm_get_msr_common that
+# runs BEFORE the MSR switch so locked perf-MSRs #GP as on real silicon
+# regardless of which explicit case (R5.1 pmu-lbr.patch's silent-drop,
+# upstream MSR_IA32_MISC_ENABLE handler, etc.) would otherwise claim
+# them. Host-initiated writes bypass (live-migration safe).
+#
+# Gated on stealthvm_perf_msr_gp_shaping (default 0 -> strict back-
+# compat: R5.1 silent-drop remains authoritative).
+# When 1, enforces #GP on: 0x345 (post-lock), 0xCE (RO), 0x38E (RO),
+# 0x38F reserved bits (DYNAMIC per kvm_pmu->nr_arch_gp_counters +
+# nr_arch_fixed_counters), 0x38D reserved bits (DYNAMIC per
+# nr_arch_fixed_counters), 0x1A0 locked-bit flip, 0x3A post-LOCK,
+# 0x8B guest write, 0x1AD RO, 0x199 ratio-lock cross check against
+# PLATFORM_INFO[29].
+#
+# R9 D2 BLOCKER-2 FIX (Ice Lake / SPR 8-GP-PMC personas):
+# The previous hard-coded masks
+#   STEALTHVM_PERF_GLOBAL_CTRL_RESV = GENMASK_ULL(63,35) | GENMASK_ULL(31,4)
+#   STEALTHVM_FIXED_CTR_CTRL_RESV   = GENMASK_ULL(31,12)
+# bake in a Nehalem 4-GP / 3-fixed PMU layout and would spuriously #GP
+# Linux guests on any persona (ICX, SPR, newer client SKUs) whose
+# CPUID.0xA.EAX[15:8] advertises 8 GP PMCs and EDX[4:0] advertises
+# 4 fixed PMCs. The masks are now computed from vcpu_to_pmu(vcpu)->
+# nr_arch_{gp,fixed}_counters at call time, so:
+#   Nehalem  (4 GP, 3 fixed) -> GENMASK_ULL(31,4)|GENMASK_ULL(63,35)  (unchanged)
+#   Haswell  (4 GP, 3 fixed) -> GENMASK_ULL(31,4)|GENMASK_ULL(63,35)
+#   Skylake  (4 GP, 3 fixed) -> GENMASK_ULL(31,4)|GENMASK_ULL(63,35)
+#   Ice Lake (8 GP, 4 fixed) -> GENMASK_ULL(31,8)|GENMASK_ULL(63,36)
+#   SPR      (8 GP, 4 fixed) -> GENMASK_ULL(31,8)|GENMASK_ULL(63,36)
+# matching real silicon reserved-bit behavior across Nehalem..SPR.
+
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index 1e7be1f..1b5a8c7 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -510,4 +510,11 @@ int kvm_sev_es_string_io(struct kvm_vcpu *vcpu, unsigned int size,
+ 			 unsigned int port, void *data,  unsigned int count,
+ 			 int in);
+ 
++/*
++ * StealthVM R9 D2 perf-MSR #GP shaping. Returns true when a write/read
++ * must be refused with #GP under the active persona.
++ */
++bool stealthvm_perf_msr_write_gp(struct kvm_vcpu *vcpu, struct msr_data *m);
++bool stealthvm_perf_msr_read_gp(struct kvm_vcpu *vcpu, u32 index);
++
+ #endif
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 2c92407..9a3f12c 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -187,6 +187,15 @@ bool __read_mostly stealthvm_lock_perf_msrs = true;
+ EXPORT_SYMBOL_GPL(stealthvm_lock_perf_msrs);
+ module_param(stealthvm_lock_perf_msrs, bool, 0644);
+ 
++/*
++ * StealthVM R9 D2: perf-MSR #GP shaping. When false (default) R5.1
++ * pmu-lbr.patch silent-drop is authoritative. When true, the pre-
++ * dispatch gate in kvm_{get,set}_msr_common() fires first and raises
++ * #GP on locked writes as real silicon does.
++ */
++bool __read_mostly stealthvm_perf_msr_gp_shaping = false;
++EXPORT_SYMBOL_GPL(stealthvm_perf_msr_gp_shaping);
++module_param(stealthvm_perf_msr_gp_shaping, bool, 0644);
++MODULE_PARM_DESC(stealthvm_perf_msr_gp_shaping,
++	"Enforce #GP on locked perf-MSR WRMSR/RDMSR (default off)");
++
+ static bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, 0644);
+ 
+@@ -1932,6 +1941,172 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
+ 	return r;
+ }
+ 
++/* ---- StealthVM R9 D2 masks (SKU-independent stable bits) ---- */
++#define STEALTHVM_MISC_ENABLE_LOCKABLE_MASK	\
++	(BIT_ULL(0) | BIT_ULL(11) | BIT_ULL(22) | BIT_ULL(23) | BIT_ULL(38))
++#define STEALTHVM_PLATFORM_INFO_PROG_RATIO_LOCK	BIT_ULL(29)
++
++/*
++ * PERF_GLOBAL_CTRL (MSR 0x38F) reserved-bit mask.
++ *
++ * Per Intel SDM Vol.3, bits 0..(nr_gp-1) enable the architectural GP
++ * PMCs and bits 32..(32+nr_fixed-1) enable the architectural fixed
++ * PMCs; every other bit is reserved and a WRMSR that sets one must
++ * raise #GP on real silicon.
++ *
++ * nr_arch_gp_counters / nr_arch_fixed_counters come from the guest
++ * CPUID.0xA leaf (EAX[15:8] and EDX[4:0]) and are populated into
++ * kvm_pmu by kvm_pmu_refresh() at vcpu create + CPUID-update time.
++ * Reading them here rather than baking a Nehalem-era 4-GP / 3-fixed
++ * layout into a hard-coded mask is what lets Ice Lake / SPR personas
++ * (8 GP, 4 fixed) accept legitimate writes with bits 4-7 or bit 35
++ * set, matching real silicon.
++ *
++ * Edge cases: GENMASK_ULL(h,l) requires h >= l. If a persona ever
++ * advertises >=32 GP PMCs the whole [0:31] window is valid and the
++ * GP-reserved half is 0; if 32 + nr_fixed >= 64 the whole [32:63]
++ * window is valid and the fixed-reserved half is 0.
++ */
++static inline u64 stealthvm_perf_global_ctrl_resv(struct kvm_vcpu *vcpu)
++{
++	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
++	u8 nr_gp = pmu->nr_arch_gp_counters;
++	u8 nr_fx = pmu->nr_arch_fixed_counters;
++	u64 gp_res = (nr_gp >= 32) ?
++			0ULL : GENMASK_ULL(31, nr_gp);
++	unsigned int fx_lo = 32u + (unsigned int)nr_fx;
++	u64 fx_res = (fx_lo >= 64) ?
++			0ULL : GENMASK_ULL(63, fx_lo);
++
++	return gp_res | fx_res;
++}
++
++/*
++ * FIXED_CTR_CTRL (MSR 0x38D) reserved-bit mask.
++ *
++ * Each architectural fixed PMC consumes 4 control bits (EN_OS,
++ * EN_USR, ANYTHREAD, PMI), packed from bit 0. Bits above
++ * 4 * nr_arch_fixed_counters are reserved. Nehalem..Skylake (3 fixed)
++ * -> bits >= 12 reserved; Ice Lake / SPR (4 fixed) -> bits >= 16
++ * reserved. Dynamic computation keeps the mask correct as the persona
++ * widens.
++ */
++static inline u64 stealthvm_fixed_ctr_ctrl_resv(struct kvm_vcpu *vcpu)
++{
++	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
++	unsigned int w = (unsigned int)pmu->nr_arch_fixed_counters * 4u;
++
++	return (w >= 64) ? 0ULL : GENMASK_ULL(63, w);
++}
++
++bool stealthvm_perf_msr_write_gp(struct kvm_vcpu *vcpu, struct msr_data *m)
++{
++	u64 data, cur, misc;
++
++	if (m->host_initiated)
++		return false;
++	if (!stealthvm_perf_msr_gp_shaping)
++		return false;
++
++	data = m->data;
++	switch (m->index) {
++	case MSR_IA32_PERF_CAPABILITIES:
++		misc = vcpu->arch.ia32_misc_enable_msr;
++		if (misc & MSR_IA32_MISC_ENABLE_PERF_AVAIL_INV)
++			return true;
++		return false;
++	case MSR_CORE_PERF_GLOBAL_STATUS:
++		return true;
++	case MSR_CORE_PERF_GLOBAL_CTRL:
++		/*
++		 * R9 D2 BLOCKER-2 fix: dynamic mask sourced from the
++		 * guest's advertised PMU width (CPUID.0xA). A fixed
++		 * mask would #GP Linux on Ice Lake / SPR personas that
++		 * legitimately touch bits 4-7.
++		 */
++		return !!(data & stealthvm_perf_global_ctrl_resv(vcpu));
++	case MSR_CORE_PERF_FIXED_CTR_CTRL:
++		/*
++		 * R9 D2 BLOCKER-2 fix: dynamic mask sourced from the
++		 * guest's advertised fixed-PMC count (CPUID.0xA EDX).
++		 */
++		return !!(data & stealthvm_fixed_ctr_ctrl_resv(vcpu));
++	case MSR_PLATFORM_INFO:
++	case MSR_TURBO_RATIO_LIMIT:
++	case MSR_IA32_UCODE_REV:
++		return true;
++	case MSR_IA32_MISC_ENABLE: {
++		u64 changed;
++		cur = vcpu->arch.ia32_misc_enable_msr;
++		changed = (cur ^ data) & STEALTHVM_MISC_ENABLE_LOCKABLE_MASK;
++		if (changed && (cur & MSR_IA32_MISC_ENABLE_PERF_AVAIL_INV))
++			return true;
++		return false;
++	}
++	case MSR_IA32_FEATURE_CONTROL:
++		if (vcpu->arch.msr_ia32_feature_control & FEAT_CTL_LOCKED)
++			return true;
++		return false;
++	case MSR_IA32_PERF_CTL:
++		if ((vcpu->arch.msr_platform_info &
++		     STEALTHVM_PLATFORM_INFO_PROG_RATIO_LOCK) &&
++		    (data & GENMASK_ULL(15, 8)))
++			return true;
++		return false;
++	}
++	return false;
++}
++EXPORT_SYMBOL_GPL(stealthvm_perf_msr_write_gp);
++
++bool stealthvm_perf_msr_read_gp(struct kvm_vcpu *vcpu, u32 index)
++{
++	if (!stealthvm_perf_msr_gp_shaping)
++		return false;
++	return false;
++}
++EXPORT_SYMBOL_GPL(stealthvm_perf_msr_read_gp);
++
+ /*
+  * Read or write a bunch of msrs. All parameters are kernel addresses.
+  */
+@@ -3390,6 +3565,13 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	bool pr = false;
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
++
++	/*
++	 * StealthVM R9 D2 pre-dispatch #GP gate. Runs before the switch
++	 * so locked perf MSRs #GP regardless of which explicit case claims
++	 * them. Host-initiated bypasses; back-compat preserved when off.
++	 */
++	if (stealthvm_perf_msr_write_gp(vcpu, msr_info))
++		return 1;
++
+ 	int r;
+ 
+ 	switch (msr) {
+@@ -3680,6 +3862,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
++	if (stealthvm_perf_msr_read_gp(vcpu, msr_info->index))
++		return 1;
++
+ 	switch (msr_info->index) {
+ 	case MSR_IA32_PLATFORM_ID:
+ 	case MSR_EBC_FREQUENCY_ID:

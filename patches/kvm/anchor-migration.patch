@@ -1,0 +1,277 @@
+# StealthVM R9 D3 - anchor-migration
+#
+# Adds KVM_GET_STEALTHVM_ANCHOR_STATE + KVM_SET_STEALTHVM_ANCHOR_STATE
+# ioctls on the KVM VM fd.  They snapshot / restore the Hyper-V
+# partition anchor (kvm_hv->stealthvm_hv_partition_start_ns) across
+# live migration so HV_X64_MSR_TIME_REF_COUNT (CPUID leaf
+# 0x4000_0020, partition reference-time at 100 ns granularity) stays
+# monotonic on the destination even when source and destination hosts
+# have unrelated CLOCK_BOOTTIME epochs.
+#
+# ───── BLOCKER-1 FIX (vs the earlier draft of this patch) ─────
+# The earlier draft serialized the ABSOLUTE CLOCK_BOOTTIME anchor
+# value in the cookie (field was named anchor_ns).  CLOCK_BOOTTIME is
+# a HOST-LOCAL monotonic clock: on a different host, the same u64
+# value refers to a completely different wall-clock instant, so
+# writing src_anchor_ns verbatim into dest hv->stealthvm_hv_partition
+# _start_ns made the guest-visible TIME_REF_COUNT jump forward (or
+# back, or into -EINVAL territory) by (dest_boottime_epoch -
+# src_boottime_epoch) at the migration boundary - a huge, obviously-
+# virtual TSC-vs-TRC discontinuity.
+#
+# The fix is to serialize the ELAPSED delta, which IS host-neutral:
+#
+#   source at GET time   : elapsed_ns = ktime_get_boottime_ns()
+#                                       - hv->stealthvm_hv_partition_start_ns
+#   destination at SET   : hv->stealthvm_hv_partition_start_ns
+#                          = ktime_get_boottime_ns() - elapsed_ns
+#
+# With that, TIME_REF_COUNT at the destination immediately after SET:
+#
+#   TRC_ns = ktime_get_boottime_ns() - new_start
+#          = ktime_get_boottime_ns()
+#            - (ktime_get_boottime_ns() - elapsed_ns)
+#          = elapsed_ns                              /* u64, no epoch */
+#
+# and from there onward it just advances with dest CLOCK_BOOTTIME,
+# which is the only rate the hv_clock path already guarantees is
+# monotonic.  The u64 subtraction on the dest side wraps safely in
+# the pathological case dest_boottime < elapsed_ns (dest host just
+# booted, guest has been up longer than dest uptime): the same wrap
+# occurs in every subsequent TRC read because TRC is also a u64
+# subtraction against the same anchor, so guest-visible deltas remain
+# correct.
+#
+# ───── Cookie struct (host-ABI stable, 32 bytes exactly) ─────
+#
+#   u8  vm_uuid[16]   - matched on SET when HAVE_UUID is set
+#   u64 elapsed_ns    - (src_boottime_now - src_start) at GET
+#   u32 flags         - HAVE_UUID | FORCE | NO_INIT
+#   u32 version       - STEALTHVM_ANCHOR_STATE_VERSION, currently 1
+#
+# Size is unchanged from the earlier draft (16+8+8 == 16+8+4+4 == 32)
+# so the _IOWR ioctl numbers are stable.
+#
+# Dependencies (must be applied first):
+#   - hv-persona-full.patch       (R7.1 - stealthvm_hv_partition_start_ns)
+#   - stealthvm-uuid-ioctl.patch  (R8.1 - kvm_arch.stealthvm_vm_uuid)
+#
+# Flag semantics:
+#   STEALTHVM_ANCHOR_FLAG_HAVE_UUID = 1<<0  SET refuses on UUID mismatch
+#   STEALTHVM_ANCHOR_FLAG_FORCE     = 1<<1  SET overrides an existing anchor
+#   STEALTHVM_ANCHOR_FLAG_NO_INIT   = 1<<2  GET: do not lazy-init
+
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index abcd001..abcd002 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1580,6 +1580,25 @@ struct stealthvm_vm_uuid {
+ #define KVM_SET_STEALTHVM_VM_UUID    _IOW(KVMIO, 0xfe, struct stealthvm_vm_uuid)
+ #define KVM_QUEUE_STEALTHVM_VM_UUID  _IOW(KVMIO, 0xfd, struct stealthvm_vm_uuid)
+ 
++/*
++ * StealthVM R9 D3 - anchor migration (BLOCKER-1 fix: elapsed, not absolute).
++ *
++ * The cookie carries an elapsed delta so it is meaningful on a
++ * destination host whose CLOCK_BOOTTIME epoch differs from the
++ * source's.  Size is 32 bytes; do not reorder or resize.
++ */
++struct stealthvm_anchor_state {
++	__u8  vm_uuid[16];
++	__u64 elapsed_ns;
++	__u32 flags;
++	__u32 version;
++};
++
++#define STEALTHVM_ANCHOR_STATE_VERSION  1U
++
++#define STEALTHVM_ANCHOR_FLAG_HAVE_UUID (1U << 0)
++#define STEALTHVM_ANCHOR_FLAG_FORCE     (1U << 1)
++#define STEALTHVM_ANCHOR_FLAG_NO_INIT   (1U << 2)
++
++#define KVM_GET_STEALTHVM_ANCHOR_STATE _IOWR(KVMIO, 0xfc, struct stealthvm_anchor_state)
++#define KVM_SET_STEALTHVM_ANCHOR_STATE _IOWR(KVMIO, 0xfb, struct stealthvm_anchor_state)
++
+ #define KVM_MEMORY_ENCRYPT_OP      _IOWR(KVMIO, 0xba, unsigned long)
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index abcd003..abcd004 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -165,6 +165,10 @@ void stealthvm_hv_init_partition_anchor(struct kvm *kvm);
+ 
++/* StealthVM R9 D3 - anchor migration ioctl entry points. */
++int stealthvm_hv_get_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
++int stealthvm_hv_set_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
++
+ #endif /* __ARCH_X86_KVM_HYPERV_H__ */
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index abcd005..abcd006 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -2712,3 +2712,152 @@ EXPORT_SYMBOL_GPL(stealthvm_hv_init_partition_anchor);
+ 
++/* ---- StealthVM R9 D3: anchor-migration ioctl handlers ---- */
++#include <linux/compiler.h>
++#include <linux/ktime.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++static int stealthvm_hv_anchor_check_uuid(struct kvm *kvm,
++					  const struct stealthvm_anchor_state *s)
++{
++	if (!(s->flags & STEALTHVM_ANCHOR_FLAG_HAVE_UUID))
++		return 0;
++	if (!READ_ONCE(kvm->arch.stealthvm_vm_uuid_set))
++		return -ENODATA;
++	if (memcmp(s->vm_uuid, kvm->arch.stealthvm_vm_uuid.b, 16))
++		return -EPERM;
++	return 0;
++}
++
++int stealthvm_hv_get_anchor_state_ioctl(struct kvm *kvm, void __user *argp)
++{
++	struct stealthvm_anchor_state s;
++	struct kvm_hv *hv;
++	u64 start, now, elapsed;
++	int rc;
++
++	if (!stealthvm_hv_is_active())
++		return -ENOTTY;
++	if (copy_from_user(&s, argp, sizeof(s)))
++		return -EFAULT;
++	if (s.flags & ~(STEALTHVM_ANCHOR_FLAG_HAVE_UUID |
++			STEALTHVM_ANCHOR_FLAG_NO_INIT))
++		return -EINVAL;
++
++	rc = stealthvm_hv_anchor_check_uuid(kvm, &s);
++	if (rc)
++		return rc;
++
++	hv = to_kvm_hv(kvm);
++	start = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
++	if (!start && !(s.flags & STEALTHVM_ANCHOR_FLAG_NO_INIT)) {
++		stealthvm_hv_init_partition_anchor(kvm);
++		start = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
++	}
++
++	/*
++	 * BLOCKER-1 fix: serialize ELAPSED (host-neutral), NOT the
++	 * absolute CLOCK_BOOTTIME anchor.  Anchor-reads happen between
++	 * GET and the actual pre-migration pause, so sample both ends
++	 * of the delta atomically here.  If the anchor is still zero
++	 * (NO_INIT was set and it had never been materialized), report
++	 * elapsed_ns == 0 and let the destination reject the SET with
++	 * -EINVAL - better than fabricating a plausible-looking anchor.
++	 */
++	if (start) {
++		now = ktime_get_boottime_ns();
++		elapsed = now - start;
++	} else {
++		elapsed = 0;
++	}
++
++	memcpy(s.vm_uuid, kvm->arch.stealthvm_vm_uuid.b, 16);
++	s.elapsed_ns = elapsed;
++	s.version = STEALTHVM_ANCHOR_STATE_VERSION;
++	/* flags is echoed back unchanged (minus unknown bits, rejected
++	 * above); no generation stuffing - u32 is tight and generation
++	 * tracking stays internal to the host. */
++
++	if (copy_to_user(argp, &s, sizeof(s))) {
++		memzero_explicit(&s, sizeof(s));
++		return -EFAULT;
++	}
++	memzero_explicit(&s, sizeof(s));
++	return 0;
++}
++EXPORT_SYMBOL_GPL(stealthvm_hv_get_anchor_state_ioctl);
++
++int stealthvm_hv_set_anchor_state_ioctl(struct kvm *kvm, void __user *argp)
++{
++	struct stealthvm_anchor_state s;
++	struct kvm_hv *hv;
++	u64 cur, now, new_start;
++	int rc = 0;
++
++	if (!stealthvm_hv_is_active() ||
++	    !READ_ONCE(stealthvm_hv_time_ref_partition))
++		return -ENOTTY;
++	if (copy_from_user(&s, argp, sizeof(s)))
++		return -EFAULT;
++	if (s.version != STEALTHVM_ANCHOR_STATE_VERSION)
++		return -EINVAL;
++	if (s.flags & ~(STEALTHVM_ANCHOR_FLAG_HAVE_UUID |
++			STEALTHVM_ANCHOR_FLAG_FORCE))
++		return -EINVAL;
++	/*
++	 * elapsed_ns == 0 means the source never had an anchor to hand
++	 * out (GET fell through with !start).  Refuse: reconstructing
++	 * new_start = now - 0 = now would silently reset the guest's
++	 * TIME_REF_COUNT to zero at the migration boundary, which is
++	 * precisely the discontinuity this patch exists to prevent.
++	 */
++	if (!s.elapsed_ns)
++		return -EINVAL;
++
++	rc = stealthvm_hv_anchor_check_uuid(kvm, &s);
++	if (rc)
++		return rc;
++
++	hv = to_kvm_hv(kvm);
++	mutex_lock(&kvm->lock);
++	cur = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
++	if (cur && !(s.flags & STEALTHVM_ANCHOR_FLAG_FORCE)) {
++		mutex_unlock(&kvm->lock);
++		memzero_explicit(&s, sizeof(s));
++		return -EBUSY;
++	}
++
++	/*
++	 * BLOCKER-1 fix: new_start = now_dest_boottime - elapsed_ns.
++	 * u64 arithmetic; if dest boottime is smaller than elapsed_ns
++	 * (dest host just rebooted, guest's cumulative uptime exceeds
++	 * dest uptime) the subtraction wraps modulo 2^64 - but every
++	 * subsequent TIME_REF_COUNT read is ALSO a u64 subtraction
++	 * against the same anchor, so the wrap cancels and the
++	 * guest-visible delta continues from elapsed_ns / 100 upward,
++	 * uninterrupted.
++	 *
++	 * Guard the sentinel: start_ns == 0 is reserved for "never
++	 * initialized" (the GET path uses !start to drive lazy init),
++	 * so bump by 1 in the (astronomically rare) exact-match case.
++	 */
++	now = ktime_get_boottime_ns();
++	new_start = now - s.elapsed_ns;
++	if (unlikely(new_start == 0))
++		new_start = 1;
++
++	WRITE_ONCE(hv->stealthvm_hv_partition_start_ns, new_start);
++	hv->stealthvm_hv_partition_generation++;
++	mutex_unlock(&kvm->lock);
++
++	/* Echo version back; callers rely on it to confirm the ioctl
++	 * actually reached a patched kvm.ko (vs. ENOTTY on vanilla). */
++	s.version = STEALTHVM_ANCHOR_STATE_VERSION;
++	if (copy_to_user(argp, &s, sizeof(s)))
++		rc = -EFAULT;
++	memzero_explicit(&s, sizeof(s));
++	return rc;
++}
++EXPORT_SYMBOL_GPL(stealthvm_hv_set_anchor_state_ioctl);
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index abcd007..abcd008 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -6072,6 +6072,14 @@ long kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
+ 		r = 0;
+ 		break;
+ 	}
++	case KVM_GET_STEALTHVM_ANCHOR_STATE:
++		r = stealthvm_hv_get_anchor_state_ioctl(kvm, argp);
++		break;
++	case KVM_SET_STEALTHVM_ANCHOR_STATE:
++		r = stealthvm_hv_set_anchor_state_ioctl(kvm, argp);
++		break;
+ 	default:
+ 		r = -ENOTTY;
+ 	}
