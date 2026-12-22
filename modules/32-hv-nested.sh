@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# modules/32-hv-nested.sh -- StealthVM R12.1 D1 (Hyper-V nested enlightenments)
+#
+# Orchestrator for the five R12 KVM patches:
+#   patches/kvm/hv-nested-fastpath-xmm.patch   (D1a)
+#   patches/kvm/hv-evmcs-trace-counter.patch   (D1b)
+#   patches/kvm/hv-directhypercall-toggle.patch (D1c)
+#   patches/kvm/hv-enlighten-vmentry-mode.patch (D1d)
+#   patches/kvm/hv-amd-nested-tlb.patch        (D1e)
+#   patches/kvm/kconfig-hv-stealth.patch       (R12.1 C1: Kconfig gate)
+#
+# Writes /opt/stealthvm/hv-nested-env (0600 root:root) with the five
+# module-param values. Pushes each to /sys/module/kvm/parameters/
+# under the RENAMED (R12.1 B9-N1..N5) sysfs names:
+#     hv_fastpath_xmm / hv_evmcs_trace / hv_directhypercall /
+#     hv_enlighten_vmentry_mode / hv_amd_nested_tlb
+# (The pre-R12.1 stealthvm_hv_* sysfs paths no longer exist.)
+#
+# Default state: ALL FIVE OFF (0). The operator must set at least one
+# of the knobs in conf/stealthvm.conf.d/32-hv-nested.conf to a non-zero
+# value to opt in. D1e (AMD nested TLB) additionally requires the R11
+# C2 vendor_rewrite gate to be open (AMD base-family profile +
+# STEALTHVM_VENDOR_REWRITE=1).
+#
+# Uninstall path: STEALTHVM_HV_NESTED_UNINSTALL=1 clears the sysfs
+# params back to 0, removes the env file and the systemd oneshot, and
+# exits cleanly.
+#
+# R12.1 user-space rename: systemd unit, apply script, and default
+# env file paths lose the 'stealthvm' token. The project-internal
+# /opt/stealthvm/hv-nested-env persistence file stays under the
+# project folder (not guest-visible, not probe-inspectable).
+
+set -Eeuo pipefail
+
+STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# shellcheck source=../lib/common.sh
+. "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/profile-env.sh
+. "${STEALTHVM_ROOT}/lib/profile-env.sh"
+
+MODULE_NAME="32-hv-nested"
+MODULE_TAG="[hv-nested]"
+log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
+warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
+die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
+have()  { command -v "$1" >/dev/null 2>&1; }
+
+: "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+: "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
+: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
+: "${ENV_FILE:=${STEALTHVM_PREFIX}/hv-nested-env}"
+: "${STEALTHVM_HV_NESTED_ENABLE:=1}"
+: "${STEALTHVM_HV_NESTED_UNINSTALL:=0}"
+
+# Default EVERYTHING OFF -- operator opts in via conf file.
+: "${STEALTHVM_HV_FASTPATH_XMM:=0}"
+: "${STEALTHVM_HV_EVMCS_TRACE:=0}"
+: "${STEALTHVM_HV_DIRECTHYPERCALL:=0}"
+: "${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE:=0}"
+: "${STEALTHVM_HV_AMD_NESTED_TLB:=0}"
+
+SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
+
+# R12.1 B9-N4 renames (drop 'stealthvm' from userspace-visible paths).
+UNIT_DST="/etc/systemd/system/kvm-hv-nested.service"
+APPLY_DST="/usr/local/sbin/kvm-hv-nested-apply"
+DEFAULT_ENVFILE="/etc/default/kvm-hv-nested"
+
+SYSFS_BASE="/sys/module/kvm/parameters"
+
+# R12.1 B9-N1 renamed sysfs param names (dropped 'stealthvm_').
+SYSFS_PARAM_NAMES=(
+    hv_fastpath_xmm
+    hv_evmcs_trace
+    hv_directhypercall
+    hv_enlighten_vmentry_mode
+    hv_amd_nested_tlb
+)
+
+mkdir -p "${STEALTHVM_RUN_DIR}"
+
+hvn_validate_knobs() {
+    # R12.1: D1d enlighten_vmentry mode 2 (force-slow) dropped, accept only 0/1.
+    case "${STEALTHVM_HV_FASTPATH_XMM}" in
+        0|1) ;; *) die_m "STEALTHVM_HV_FASTPATH_XMM must be 0 or 1" ;;
+    esac
+    case "${STEALTHVM_HV_EVMCS_TRACE}" in
+        0|1|2) ;; *) die_m "STEALTHVM_HV_EVMCS_TRACE must be 0, 1 or 2" ;;
+    esac
+    case "${STEALTHVM_HV_DIRECTHYPERCALL}" in
+        0|1|2) ;; *) die_m "STEALTHVM_HV_DIRECTHYPERCALL must be 0, 1 or 2" ;;
+    esac
+    case "${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE}" in
+        0|1) ;; *) die_m "STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE must be 0 or 1 (R12.1 dropped mode 2)" ;;
+    esac
+    case "${STEALTHVM_HV_AMD_NESTED_TLB}" in
+        0|1) ;; *) die_m "STEALTHVM_HV_AMD_NESTED_TLB must be 0 or 1" ;;
+    esac
+}
+
+hvn_uninstall() {
+    log "uninstall: clearing sysfs + removing env/unit"
+    local p v
+    for p in "${SYSFS_PARAM_NAMES[@]}"; do
+        v="${SYSFS_BASE}/${p}"
+        [[ -w "${v}" ]] && { echo 0 > "${v}" 2>/dev/null || warn "could not clear ${p}"; }
+    done
+    systemctl disable --now kvm-hv-nested.service >/dev/null 2>&1 || true
+    systemctl disable --now stealthvm-hv-nested.service >/dev/null 2>&1 || true
+    rm -f "${UNIT_DST}" "${APPLY_DST}" "${ENV_FILE}" "${SUMMARY_FILE}"
+    rm -f /etc/systemd/system/stealthvm-hv-nested.service \
+          /usr/local/sbin/stealthvm-hv-nested-apply \
+          /etc/default/stealthvm-hv-nested 2>/dev/null || true
+    rm -f "${DEFAULT_ENVFILE}" 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+    log "uninstall complete"
+}
+
+hvn_preflight() {
+    [[ "${STEALTHVM_HV_NESTED_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
+    [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
+    have install mktemp systemctl || die_m "need install/mktemp/systemctl"
+    hvn_validate_knobs
+
+    if [[ -d "${SYSFS_BASE}" ]]; then
+        if ! [[ -e "${SYSFS_BASE}/hv_fastpath_xmm" ]]; then
+            warn "CONFIG_KVM_HYPERV_STEALTH appears to be =n (no hv_fastpath_xmm sysfs); env+unit still staged for next boot"
+        fi
+    fi
+
+    if [[ "${STEALTHVM_HV_AMD_NESTED_TLB}" == "1" ]]; then
+        if ! stealthvm_require_vendor_rewrite_active "${MODULE_NAME}"; then
+            warn "STEALTHVM_HV_AMD_NESTED_TLB=1 but vendor_rewrite gate closed; clamping to 0"
+            STEALTHVM_HV_AMD_NESTED_TLB=0
+        fi
+    fi
+}
+
+hvn_write_env() {
+    install -d -m 0755 -o root -g root "$(dirname "${ENV_FILE}")"
+    local tmp
+    tmp=$(mktemp "${ENV_FILE}.XXXXXX")
+    chmod 0600 "${tmp}"; chown root:root "${tmp}" 2>/dev/null || true
+    cat > "${tmp}" <<EOF
+# Generated by modules/32-hv-nested.sh @ $(date -u +%Y-%m-%dT%H:%M:%SZ)
+# R12.1 D1 Hyper-V nested enlightenment module-param values.
+# All knobs default OFF; set per conf/stealthvm.conf.d/32-hv-nested.conf.
+STEALTHVM_HV_FASTPATH_XMM=${STEALTHVM_HV_FASTPATH_XMM}
+STEALTHVM_HV_EVMCS_TRACE=${STEALTHVM_HV_EVMCS_TRACE}
+STEALTHVM_HV_DIRECTHYPERCALL=${STEALTHVM_HV_DIRECTHYPERCALL}
+STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE=${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE}
+STEALTHVM_HV_AMD_NESTED_TLB=${STEALTHVM_HV_AMD_NESTED_TLB}
+EOF
+    install -m 0600 -o root -g root "${tmp}" "${ENV_FILE}"
+    rm -f "${tmp}"
+    log "wrote ${ENV_FILE} (0600 root:root)"
+}
+
+hvn_install_systemd() {
+    cat > "${APPLY_DST}" <<'EOT'
+#!/usr/bin/env bash
+# /usr/local/sbin/kvm-hv-nested-apply -- R12.1 D1 sysfs writer.
+set -Eeuo pipefail
+ENV_FILE="${ENV_FILE:-/opt/stealthvm/hv-nested-env}"
+[[ -r "${ENV_FILE}" ]] || { echo "[kvm-hv-nested-apply] FATAL cannot read ${ENV_FILE}" >&2; exit 1; }
+chmod 0600 "${ENV_FILE}" 2>/dev/null || true
+chown root:root "${ENV_FILE}" 2>/dev/null || true
+# shellcheck disable=SC1090
+source "${ENV_FILE}"
+: "${STEALTHVM_HV_FASTPATH_XMM:?}"
+: "${STEALTHVM_HV_EVMCS_TRACE:?}"
+: "${STEALTHVM_HV_DIRECTHYPERCALL:?}"
+: "${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE:?}"
+: "${STEALTHVM_HV_AMD_NESTED_TLB:?}"
+[[ -d /sys/module/kvm ]] || modprobe kvm || true
+SYSFS=/sys/module/kvm/parameters
+push() {
+    local n="$1" v="$2"
+    if [[ -w "${SYSFS}/${n}" ]]; then
+        printf '%s' "${v}" > "${SYSFS}/${n}" || true
+    else
+        echo "[kvm-hv-nested-apply] WARN  ${SYSFS}/${n} not writable (CONFIG_KVM_HYPERV_STEALTH=n?)" >&2
+    fi
+}
+push hv_fastpath_xmm            "${STEALTHVM_HV_FASTPATH_XMM}"
+push hv_evmcs_trace             "${STEALTHVM_HV_EVMCS_TRACE}"
+push hv_directhypercall         "${STEALTHVM_HV_DIRECTHYPERCALL}"
+push hv_enlighten_vmentry_mode  "${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE}"
+push hv_amd_nested_tlb          "${STEALTHVM_HV_AMD_NESTED_TLB}"
+unset STEALTHVM_HV_FASTPATH_XMM STEALTHVM_HV_EVMCS_TRACE \
+      STEALTHVM_HV_DIRECTHYPERCALL STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE \
+      STEALTHVM_HV_AMD_NESTED_TLB
+exit 0
+EOT
+    chmod 0750 "${APPLY_DST}"; chown root:root "${APPLY_DST}"
+
+    cat > "${UNIT_DST}" <<EOT
+[Unit]
+Description=KVM Hyper-V nested enlightenment module params (R12.1 D1)
+DefaultDependencies=no
+After=systemd-modules-load.service local-fs.target
+Before=libvirtd.service
+ConditionPathExists=${ENV_FILE}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${APPLY_DST}
+ProtectSystem=strict
+ReadWritePaths=/sys/module/kvm/parameters
+ReadOnlyPaths=${ENV_FILE}
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_SYS_MODULE
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOT
+    systemctl daemon-reload
+    systemctl enable kvm-hv-nested.service >/dev/null 2>&1 || warn "enable failed"
+    log "installed ${UNIT_DST}"
+}
+
+hvn_push_sysfs() {
+    [[ -d "${SYSFS_BASE}" ]] || { log "kvm sysfs absent (patch not loaded); skipping live push"; return 0; }
+    "${APPLY_DST}" || warn "apply script failed (patch may not be loaded)"
+}
+
+hvn_summary() {
+    {
+        printf 'module: %s\n'                            "${MODULE_NAME}"
+        printf 'timestamp: %s\n'                         "$(date -Iseconds)"
+        printf 'STEALTHVM_HV_FASTPATH_XMM=%s\n'           "${STEALTHVM_HV_FASTPATH_XMM}"
+        printf 'STEALTHVM_HV_EVMCS_TRACE=%s\n'            "${STEALTHVM_HV_EVMCS_TRACE}"
+        printf 'STEALTHVM_HV_DIRECTHYPERCALL=%s\n'        "${STEALTHVM_HV_DIRECTHYPERCALL}"
+        printf 'STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE=%s\n' "${STEALTHVM_HV_ENLIGHTEN_VMENTRY_MODE}"
+        printf 'STEALTHVM_HV_AMD_NESTED_TLB=%s\n'         "${STEALTHVM_HV_AMD_NESTED_TLB}"
+        printf 'env_file=%s\n'                           "${ENV_FILE}"
+        printf 'systemd_unit=%s\n'                       "${UNIT_DST}"
+        printf 'apply_script=%s\n'                       "${APPLY_DST}"
+        printf 'sysfs_names=%s\n'                        "${SYSFS_PARAM_NAMES[*]}"
+    } > "${SUMMARY_FILE}"
+    chmod 0600 "${SUMMARY_FILE}"
+    log "summary at ${SUMMARY_FILE}"
+}
+
+main() {
+    log "begin (R12.1 rename-compliant)"
+    if [[ "${STEALTHVM_HV_NESTED_UNINSTALL}" == "1" ]]; then
+        hvn_uninstall
+        exit 0
+    fi
+    hvn_preflight
+    hvn_write_env
+    hvn_install_systemd
+    hvn_push_sysfs
+    hvn_summary
+    log "done"
+}
+
+main "$@"

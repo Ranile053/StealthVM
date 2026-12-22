@@ -79,6 +79,14 @@ show_menu() {
     echo -e "         (patch level), RAPL sub-ms granularity, CPPC 50µs convergence."
     echo -e "         (HV TLFS v9 nested hypercalls/evmcs v2 는 R12 로 유보: v6.6 KVM 상류 재확인 필요)"
     echo ""
+    echo -e "  ${BOLD}═══ R12 — Hyper-V TLFS v9 nested enlightenments (observational) ═══${NC}"
+    echo -e "  ${GREEN}m)${NC}  R12 bundle — D1a fast-path XMM 분류 (observational, status 보존),"
+    echo -e "         D1b evmcs bit15/0xFFFF clean_fields 추적 + KVM_GET_HV_EVMCS_STATS ioctl(0xFA),"
+    echo -e "         D1c DirectHypercall opt-in 정책 (0/1/2, fail-closed),"
+    echo -e "         D1d enlighten_vmentry mirror(0/1) + KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE(0xF9),"
+    echo -e "         D1e AMD NESTED_ENLIGHTENED_TLB BIT(22) — R11 D2 AMD persona build-dep."
+    echo -e "         기본값 전부 OFF. sysfs: /sys/module/kvm/parameters/hv_* (stealthvm_ prefix 제거)."
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -189,7 +197,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-l/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-m/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -325,6 +333,22 @@ main() {
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC"
+                ;;
+            m|M)
+                log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
+                # env prereq: profile-env (m11) is the cross-stack source of truth for vendor_rewrite gate
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                # Read R12 conf.d first so STEALTHVM_HV_* defaults are available
+                if [[ -r "${SCRIPT_DIR}/conf/stealthvm.conf.d/32-hv-nested.conf" ]]; then
+                    # shellcheck disable=SC1091
+                    set -a; . "${SCRIPT_DIR}/conf/stealthvm.conf.d/32-hv-nested.conf"; set +a
+                fi
+                run_module "32-hv-nested.sh"
+                if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+                    log_info "KVM 패치 (kconfig-hv-stealth + hv-nested-fastpath-xmm / hv-evmcs-trace-counter / hv-directhypercall-toggle / hv-enlighten-vmentry-mode / hv-amd-nested-enlightened-tlb) 는 모듈 08 실행 시 적용 (option 9)"
+                    log_info "R12 전제: .config 에 CONFIG_KVM_HYPERV_STEALTH=y (default n). sysfs: /sys/module/kvm/parameters/hv_*"
+                fi
+                log_ok "R12 번들 완료 — Hyper-V nested enlightenments (D1a..D1e, sysfs=hv_*, UAPI=KVM_GET_HV_*, Kconfig=KVM_HYPERV_STEALTH, default all OFF)"
                 ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;

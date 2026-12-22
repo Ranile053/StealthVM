@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000012 Mon Sep 17 00:00:00 2001
+From: KVM HV Observability <kvm-hv@local>
+Subject: [PATCH] KVM: x86: hyperv: fast-path XMM decision classifier (observational)
+
+R12 D1a (re-anchored against actual v6.6 corpus) - introduce a purely
+OBSERVATIONAL classifier for the fast-path decision in
+kvm_hv_hypercall() plus one new tracepoint, without altering any
+guest-visible status code, exit path, or handler signature. The
+upstream fast-path block at arch/x86/kvm/hyperv.c:2518-2527 is left
+byte-for-byte intact; the classifier runs beside it and emits
+trace_kvm_hv_hypercall_fast_decision when the module parameter
+hv_fastpath_xmm is non-zero AND CONFIG_KVM_HYPERV_STEALTH=y.
+
+Facts (v6.6 upstream, verified against scratchpad/r12-upstream/):
+  * int kvm_hv_hypercall(struct kvm_vcpu *vcpu)         @ hyperv.c:2467
+  * static bool is_xmm_fast_hypercall(...)              @ hyperv.c:2393
+  * static void kvm_hv_hypercall_read_xmm(...)          @ hyperv.c:2407
+  * struct kvm_hv_hcall { u64 param; ... }              @ hyperv.c:1805
+  * HVCALL_POST_MESSAGE forwards fast=1 to userspace    @ hyperv.c:2552
+  * HVCALL_POST_DEBUG_DATA/RETRIEVE return INVALID_PARAMETER
+                                                        @ hyperv.c:2594
+  * HVCALL_RESET_DEBUG_SESSION falls through to SynDBG  @ hyperv.c:2599
+  * HV_EXT_CALL_* range returns INVALID_PARAMETER       @ hyperv.c:2613
+
+Status-code map vs. upstream (PRESERVED for every tuple):
+  (code, fast)                            v6.6 status            patched
+  HVCALL_POST_MESSAGE, 1                  userspace forward      userspace forward
+  HVCALL_POST_DEBUG_DATA, 1               INVALID_PARAMETER      INVALID_PARAMETER
+  HVCALL_RETRIEVE_DEBUG_DATA, 1           INVALID_PARAMETER      INVALID_PARAMETER
+  HVCALL_RESET_DEBUG_SESSION, 1           SynDBG reject/userspace same
+  HV_EXT_CALL_* range, 1                  INVALID_PARAMETER      INVALID_PARAMETER
+  HVCALL_FLUSH_*/SEND_IPI_EX, 1           XMM read + handler     same
+  HVCALL_NOTIFY_LONG_SPIN_WAIT, 1         handler                handler
+  HVCALL_SIGNAL_EVENT, 1                  handler                handler
+  HVCALL_SEND_IPI (non-EX), 1             handler                handler
+  unknown code, *                         INVALID_HYPERCALL_CODE same
+
+The classifier is a pure reader; every write path and every status
+code is routed through the upstream switch body unchanged.
+
+Module parameter:
+  module_param_named(hv_fastpath_xmm, stealthvm_hv_fastpath_xmm,
+                     int, 0644)
+  /sys/module/kvm/parameters/hv_fastpath_xmm (0=off, 1=on; default 0)
+
+The internal symbol stealthvm_hv_fastpath_xmm stays unchanged (R11.1
+C1 unified namespace; declared extern in <linux/stealthvm-params.h>).
+Userspace sees only the sanitized "hv_fastpath_xmm" sysfs path per
+R12 validator N-sysfs rename.
+
+Build gating:
+  * All new code (classifier, tracepoint declaration, tracepoint call,
+    header include) is guarded by CONFIG_KVM_HYPERV_STEALTH (new
+    option, default n). A kernel built with the option off is
+    byte-for-byte upstream.
+
+static_assert pins (R10 D1 style) catch struct kvm_hv_hcall layout
+drift at build time.
+---
+ arch/x86/kvm/hyperv.c | 110 ++++++++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/trace.h  |  41 ++++++++++++++++
+ 2 files changed, 151 insertions(+)
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -41,6 +41,10 @@
+ #include "trace.h"
+ #include "irq.h"
+ #include "fpu.h"
++
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++#include <linux/stealthvm-params.h>
++#endif
+ 
+ #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
+ 
+@@ -2414,6 +2418,92 @@ static void kvm_hv_hypercall_read_xmm(struct kvm_hv_hcall *hc)
+ 	kvm_fpu_put();
+ }
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * R12 D1a: enumerate the fast-path outcomes in kvm_hv_hypercall().
++ * These are OBSERVATION-ONLY values exported via the
++ * trace_kvm_hv_hypercall_fast_decision tracepoint; no code path
++ * changes guest-visible behavior based on them. Renumbering requires
++ * updating the __print_symbolic table in arch/x86/kvm/trace.h.
++ */
++enum kvm_hv_fp_action {
++	HV_FP_ACTION_NOT_FAST          = 0, /* hc.fast == 0 */
++	HV_FP_ACTION_XMM_READ          = 1, /* is_xmm_fast_hypercall()==true */
++	HV_FP_ACTION_REGISTER_ONLY     = 2, /* fast=1 payload fits GPRs */
++	HV_FP_ACTION_UNDOCUMENTED_FAST = 3, /* fast=1, no TLFS fast ABI */
++	HV_FP_ACTION_UD                = 4, /* fast=1 + XMM_INPUT CPUID clear */
++};
++
++/*
++ * R10 D1 anchor-helper pins for struct kvm_hv_hcall (hyperv.c:1805).
++ * If any of these fire during build the struct layout drifted and the
++ * tracepoint field widths below are no longer valid.
++ */
++static_assert(sizeof_field(struct kvm_hv_hcall, code) == sizeof(u16),
++	      "R12 D1a: kvm_hv_hcall::code must be u16 (hyperv.c:1810)");
++static_assert(sizeof_field(struct kvm_hv_hcall, var_cnt) == sizeof(u16),
++	      "R12 D1a: kvm_hv_hcall::var_cnt must be u16 (hyperv.c:1811)");
++static_assert(sizeof_field(struct kvm_hv_hcall, fast) == sizeof(bool),
++	      "R12 D1a: kvm_hv_hcall::fast must be bool (hyperv.c:1814)");
++static_assert(sizeof(((struct kvm_hv_hcall *)0)->xmm) ==
++	      HV_HYPERCALL_MAX_XMM_REGISTERS * sizeof(sse128_t),
++	      "R12 D1a: XMM shadow array layout changed (hyperv.c:1816)");
++
++/*
++ * hv_fastpath_classify - observational classifier for kvm_hv_hypercall.
++ *
++ * Returns an enum kvm_hv_fp_action label describing what the caller is
++ * about to do. The return value is consumed only by the tracepoint;
++ * the caller MUST NOT use it to short-circuit any handler. Every
++ * status code and exit path from v6.6 upstream is preserved:
++ *
++ *   HVCALL_POST_MESSAGE,      fast=1: userspace forward (hyperv.c:2552)
++ *   HVCALL_POST_DEBUG_DATA,   fast=1: HV_STATUS_INVALID_PARAMETER (2595)
++ *   HVCALL_RETRIEVE_DEBUG_D,  fast=1: HV_STATUS_INVALID_PARAMETER (2595)
++ *   HVCALL_RESET_DEBUG_SES,   fast=1: SynDBG reject/userspace (2599)
++ *   HV_EXT_CALL_* range,      fast=1: HV_STATUS_INVALID_PARAMETER (2615)
++ *
++ * The XMM_INPUT CPUID check is replicated here so the UD outcome is
++ * also recorded in the trace stream; the real UD injection stays in
++ * the upstream block below.
++ */
++static u8 hv_fastpath_classify(struct kvm_vcpu_hv *hv_vcpu,
++			       struct kvm_hv_hcall *hc)
++{
++	if (!hc->fast)
++		return HV_FP_ACTION_NOT_FAST;
++
++	if (is_xmm_fast_hypercall(hc)) {
++		if (unlikely(hv_vcpu->enforce_cpuid &&
++			     !(hv_vcpu->cpuid_cache.features_edx &
++			       HV_X64_HYPERCALL_XMM_INPUT_AVAILABLE)))
++			return HV_FP_ACTION_UD;
++		return HV_FP_ACTION_XMM_READ;
++	}
++
++	switch (hc->code) {
++	case HVCALL_NOTIFY_LONG_SPIN_WAIT:
++	case HVCALL_SIGNAL_EVENT:
++	case HVCALL_SEND_IPI:
++		return HV_FP_ACTION_REGISTER_ONLY;
++	case HVCALL_POST_MESSAGE:
++	case HVCALL_POST_DEBUG_DATA:
++	case HVCALL_RETRIEVE_DEBUG_DATA:
++	case HVCALL_RESET_DEBUG_SESSION:
++	case HV_EXT_CALL_QUERY_CAPABILITIES ... HV_EXT_CALL_MAX:
++		return HV_FP_ACTION_UNDOCUMENTED_FAST;
++	default:
++		/*
++		 * Unknown codes trip the switch default at
++		 * hyperv.c:2619-2621 (HV_STATUS_INVALID_HYPERCALL_CODE).
++		 * Report REGISTER_ONLY so the trace action is "no XMM
++		 * read"; the switch handles the error.
++		 */
++		return HV_FP_ACTION_REGISTER_ONLY;
++	}
++}
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ static bool hv_check_hypercall_access(struct kvm_vcpu_hv *hv_vcpu, u16 code)
+ {
+ 	if (!hv_vcpu->enforce_cpuid)
+@@ -2515,6 +2605,27 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 		goto hypercall_complete;
+ 	}
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++	/*
++	 * R12 D1a: fire ONE trace record per hypercall when the knob
++	 * is non-zero. The classifier is a pure reader and has no
++	 * effect on the upstream fast-path block below; every status
++	 * code and exit path from v6.6 is preserved verbatim.
++	 */
++	if (READ_ONCE(stealthvm_hv_fastpath_xmm)) {
++		u8 fast_action = hv_fastpath_classify(hv_vcpu, &hc);
++
++		trace_kvm_hv_hypercall_fast_decision(hc.code, hc.fast,
++						     hc.var_cnt, fast_action);
++	}
++#endif
++
++	/*
++	 * Upstream fast-path block (hyperv.c:2518-2527 in v6.6) is
++	 * preserved byte-for-byte below. This is the sole site that
++	 * decides between XMM read, #UD injection, and fall-through
++	 * to the switch body.
++	 */
+ 	if (hc.fast && is_xmm_fast_hypercall(&hc)) {
+ 		if (unlikely(hv_vcpu->enforce_cpuid &&
+ 			     !(hv_vcpu->cpuid_cache.features_edx &
+diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
+--- a/arch/x86/kvm/trace.h
++++ b/arch/x86/kvm/trace.h
+@@ -109,6 +109,46 @@ TRACE_EVENT(kvm_hv_hypercall_done,
+ 	TP_printk("result 0x%llx", __entry->result)
+ );
+ 
++#ifdef CONFIG_KVM_HYPERV_STEALTH
++/*
++ * R12 D1a: single tracepoint at the fast-path decision in
++ * kvm_hv_hypercall(). action_taken values are defined by
++ * enum kvm_hv_fp_action in arch/x86/kvm/hyperv.c - keep the
++ * __print_symbolic table below in sync if that enum is renumbered.
++ *
++ * This tracepoint is purely observational; it reports what the
++ * fast-path decision site is about to do without modifying any
++ * guest-visible status code or exit path.
++ */
++TRACE_EVENT(kvm_hv_hypercall_fast_decision,
++	TP_PROTO(__u16 code, bool fast, __u16 var_cnt, __u8 action_taken),
++	TP_ARGS(code, fast, var_cnt, action_taken),
++
++	TP_STRUCT__entry(
++		__field(__u16, code)
++		__field(bool, fast)
++		__field(__u16, var_cnt)
++		__field(__u8, action_taken)
++	),
++
++	TP_fast_assign(
++		__entry->code = code;
++		__entry->fast = fast;
++		__entry->var_cnt = var_cnt;
++		__entry->action_taken = action_taken;
++	),
++
++	TP_printk("code 0x%04x fast %u var_cnt %u action %s",
++		  __entry->code, __entry->fast, __entry->var_cnt,
++		  __print_symbolic(__entry->action_taken,
++			  { 0, "NOT_FAST" },
++			  { 1, "XMM_READ" },
++			  { 2, "REGISTER_ONLY" },
++			  { 3, "UNDOCUMENTED_FAST" },
++			  { 4, "UD" }))
++);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ /*
+  * Tracepoint for Xen hypercall.
+  */
+-- 
+2.44.0
