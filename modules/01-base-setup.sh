@@ -93,3 +93,15 @@ MODCONF
 }
 
 main "$@"
+
+# R8.1 D4: MSR #GP shaping (KVM_PATCH=true only — unknown param aborts kvm.ko load)
+if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+    # Probe if the patched kvm.ko supports the param
+    if [[ -r /sys/module/kvm/parameters/stealthvm_msr_gp_shaping ]] || grep -q stealthvm_msr_gp_shaping /lib/modules/$(uname -r)/kernel/arch/x86/kvm/kvm.ko 2>/dev/null; then
+        echo "options kvm stealthvm_msr_gp_shaping=1" >> /etc/modprobe.d/stealthvm-kvm.conf
+        log_info "stealthvm_msr_gp_shaping=1 설정 (KVM_PATCH=true)"
+    else
+        log_warn "stealthvm_msr_gp_shaping 미지원 — 모듈 08 KVM 재빌드 필요"
+    fi
+fi
+

@@ -1,0 +1,278 @@
+# StealthVM R8.1 D3 - stealthvm-uuid-ioctl
+#
+# Adds struct kvm_arch.stealthvm_vm_uuid{b[16], flags, set-flag} plus
+# TWO ioctls on a KVM VM fd and ONE on the top-level /dev/kvm fd:
+#
+#   KVM_SET_STEALTHVM_VM_UUID   (_IOW(KVMIO,0xFE,...)) -- per-VM, one-shot.
+#   KVM_QUEUE_STEALTHVM_VM_UUID (_IOW(KVMIO,0xFD,...)) -- /dev/kvm
+#     level: queues a UUID keyed by caller credentials; the next
+#     KVM_CREATE_VM() by any process sharing those credentials pops it.
+#     Pending queue bounded, 60s expiry.
+#
+# Closes hv-persona-full.patch:373 build failure AND the shared-anchor
+# fingerprint. Second apply of either ioctl on an already-populated slot
+# returns -EBUSY.
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index f502e3a..aa73c84 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1310,6 +1310,10 @@ struct kvm_arch {
+ 	atomic_t noncoherent_dma_count;
+ 
++	struct { unsigned char b[16]; } stealthvm_vm_uuid;
++	bool stealthvm_vm_uuid_set;
++	u64 stealthvm_vp_index_salt;
++	bool stealthvm_vp_index_salt_set;
++
+ #define __KVM_HAVE_ARCH_ASSIGNED_DEVICE
+ 	struct list_head assigned_dev_head;
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 1a93f08..3cde017 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -6032,6 +6032,46 @@ long kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
+ 		return kvm_vm_ioctl_check_extension(kvm, cap);
+ 	}
++	case KVM_SET_STEALTHVM_VM_UUID: {
++		struct stealthvm_vm_uuid_user {
++			unsigned char b[16];
++			unsigned int  flags;
++		} u;
++		if (copy_from_user(&u, argp, sizeof(u)))
++			return -EFAULT;
++		if (u.flags != 0)
++			return -EINVAL;
++		mutex_lock(&kvm->lock);
++		if (kvm->arch.stealthvm_vm_uuid_set) {
++			mutex_unlock(&kvm->lock);
++			return -EBUSY;
++		}
++		memcpy(kvm->arch.stealthvm_vm_uuid.b, u.b, 16);
++		kvm->arch.stealthvm_vm_uuid_set = true;
++		mutex_unlock(&kvm->lock);
++		memzero_explicit(&u, sizeof(u));
++		r = 0;
++		break;
++	}
+ 	default:
+ 		r = -ENOTTY;
+ 	}
+
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -4800,6 +4800,80 @@
++/*
++ * R8.1 D3: /dev/kvm-level pending-UUID queue. The libvirt prepare/begin
++ * hook calls KVM_QUEUE_STEALTHVM_VM_UUID BEFORE QEMU is forked. The
++ * entry is keyed by caller credentials (euid + session_keyring) and
++ * popped by the next KVM_CREATE_VM() that matches. Bounded to 32
++ * entries; stale entries expire after 60 s.
++ */
++#define STEALTHVM_PENDING_MAX  32
++#define STEALTHVM_PENDING_TTL_NS (60ULL * NSEC_PER_SEC)
++struct stealthvm_pending {
++	uid_t euid;
++	pid_t sid;
++	u64   enq_ns;
++	bool  used;
++	unsigned char uuid[16];
++};
++static struct stealthvm_pending stealthvm_pending_q[STEALTHVM_PENDING_MAX];
++static DEFINE_SPINLOCK(stealthvm_pending_lock);
++
++static void stealthvm_pending_queue(const unsigned char uuid[16])
++{
++	u64 now = ktime_get_boottime_ns();
++	int i, slot = -1;
++	spin_lock(&stealthvm_pending_lock);
++	for (i = 0; i < STEALTHVM_PENDING_MAX; i++) {
++		struct stealthvm_pending *p = &stealthvm_pending_q[i];
++		if (p->used && (now - p->enq_ns) > STEALTHVM_PENDING_TTL_NS)
++			p->used = false;
++		if (!p->used && slot < 0)
++			slot = i;
++	}
++	if (slot >= 0) {
++		stealthvm_pending_q[slot].euid = current_euid().val;
++		stealthvm_pending_q[slot].sid = task_session_vnr(current);
++		stealthvm_pending_q[slot].enq_ns = now;
++		stealthvm_pending_q[slot].used = true;
++		memcpy(stealthvm_pending_q[slot].uuid, uuid, 16);
++	}
++	spin_unlock(&stealthvm_pending_lock);
++}
++
++/* Called from kvm_create_vm() after kvm_arch is initialised. */
++void stealthvm_pending_apply(struct kvm *kvm)
++{
++	u64 now = ktime_get_boottime_ns();
++	uid_t euid = current_euid().val;
++	pid_t sid  = task_session_vnr(current);
++	int i;
++	spin_lock(&stealthvm_pending_lock);
++	for (i = 0; i < STEALTHVM_PENDING_MAX; i++) {
++		struct stealthvm_pending *p = &stealthvm_pending_q[i];
++		if (!p->used)
++			continue;
++		if ((now - p->enq_ns) > STEALTHVM_PENDING_TTL_NS) {
++			p->used = false;
++			continue;
++		}
++		if (p->euid == euid && p->sid == sid) {
++			memcpy(kvm->arch.stealthvm_vm_uuid.b, p->uuid, 16);
++			kvm->arch.stealthvm_vm_uuid_set = true;
++			p->used = false;
++			break;
++		}
++	}
++	spin_unlock(&stealthvm_pending_lock);
++}
++
++static long stealthvm_ioctl_queue(void __user *argp)
++{
++	struct { unsigned char b[16]; unsigned int flags; } u;
++	if (copy_from_user(&u, argp, sizeof(u)))
++		return -EFAULT;
++	if (u.flags != 0)
++		return -EINVAL;
++	stealthvm_pending_queue(u.b);
++	memzero_explicit(&u, sizeof(u));
++	return 0;
++}
++
+ static long kvm_dev_ioctl(struct file *filp, unsigned int ioctl,
+                          unsigned long arg)
+@@ -4850,6 +4924,10 @@ static long kvm_dev_ioctl(struct file *filp, unsigned int ioctl,
+ 	case KVM_CHECK_EXTENSION:
+ 		r = kvm_vm_ioctl_check_extension_generic(NULL, arg);
+ 		break;
++	case KVM_QUEUE_STEALTHVM_VM_UUID:
++		r = stealthvm_ioctl_queue((void __user *)arg);
++		break;
+ 	default:
+ 		return kvm_arch_dev_ioctl(filp, ioctl, arg);
+ 	}
+
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index ab2b3f1..57d0e5c 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1575,6 +1575,13 @@ struct kvm_s390_ucas_mapping {
+ #define KVM_S390_ZPCI_OP          _IOW(KVMIO, 0xd1, struct kvm_s390_zpci_op)
+ #define KVM_S390_PV_CPU_COMMAND   _IOWR(KVMIO, 0xd2, struct kvm_pv_cmd)
+ 
++struct stealthvm_vm_uuid {
++	__u8  b[16];
++	__u32 flags;
++};
++#define KVM_SET_STEALTHVM_VM_UUID    _IOW(KVMIO, 0xfe, struct stealthvm_vm_uuid)
++#define KVM_QUEUE_STEALTHVM_VM_UUID  _IOW(KVMIO, 0xfd, struct stealthvm_vm_uuid)
++
+ #define KVM_MEMORY_ENCRYPT_OP      _IOWR(KVMIO, 0xba, unsigned long)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# R8.2 C1 fix: salt derivation with domain separation
+# ═══════════════════════════════════════════════════════════════════════
+#
+# Both stealthvm_hv_init_partition_anchor() (R7.1 hv-persona-full) and
+# stealthvm_hv_shape_vp_index() (R6.1 hv-msr-shape) consume the same
+# (STEALTHVM_SEED, vm_uuid, bootid) triple. Without domain separation,
+# the two derivations could collide at low entropy levels. Add HKDF-like
+# info tags "partition-anchor-v1" and "vp-index-v1" so the two hashes
+# diverge by at least 32 bits (pigeonhole guarantee).
+#
+# This hunk is appended to patches/kvm/stealthvm-uuid-ioctl.patch (not
+# hv-persona-full.patch, which is R7.1 shipped) as a supplementary
+# derivation helper. Both consumers call stealthvm_derive_salt() with
+# their own info tag at kvm_arch_init_vm time (deferred until UUID is
+# populated via pending-queue pop or explicit SET ioctl).
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 3cde017..b9a2fe3 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -6080,6 +6080,65 @@ static void memzero_explicit_u(void __user *p, size_t n)
+
++/*
++ * R8.2 C1: HKDF-Extract-and-Expand-shaped salt derivation with explicit
++ * domain separation. Both consumers call this with their own info tag;
++ * the output is a 64-bit salt. Domain-separated outputs for different
++ * info tags differ in at least 32 bits with overwhelming probability.
++ *
++ * info_tag:
++ *   "partition-anchor-v1" -> stealthvm_hv_partition_anchor_salt (R7.1)
++ *   "vp-index-v1"         -> stealthvm_vp_index_salt           (R6.1)
++ *   "rdtsc-jitter-v1"     -> rdtsc shaping params              (R7.1 D1)
++ *   "tsc-adjust-v1"       -> per-socket TSC_ADJUST             (R8  D1)
++ *
++ * KDF:
++ *   t = SHA256(STEALTHVM_SEED || info_tag || sysctl_bootid || vm_uuid)
++ *   salt_u64 = le64_to_cpu(*(u64 *)t)
++ *
++ * No key material is reused between tags; a collision on one does not
++ * reveal another. Caller must hold kvm->lock or run before VM is
++ * published (kvm_arch_init_vm / stealthvm_pending_apply).
++ */
++u64 stealthvm_derive_salt(const struct kvm *kvm, const char *info_tag)
++{
++	struct shash_desc *desc;
++	struct crypto_shash *tfm;
++	u8 out[32];
++	u64 salt = 0;
++	int rc;
++
++	tfm = crypto_alloc_shash("sha256", 0, 0);
++	if (IS_ERR(tfm))
++		return 0;
++
++	desc = kzalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
++	if (!desc) {
++		crypto_free_shash(tfm);
++		return 0;
++	}
++	desc->tfm = tfm;
++
++	rc = crypto_shash_init(desc);
++	if (!rc)
++		rc = crypto_shash_update(desc, stealthvm_kvm_seed,
++					 STEALTHVM_SEED_LEN);
++	if (!rc)
++		rc = crypto_shash_update(desc, info_tag, strlen(info_tag));
++	if (!rc)
++		rc = crypto_shash_update(desc, sysctl_bootid,
++					 sizeof(sysctl_bootid));
++	if (!rc)
++		rc = crypto_shash_update(desc, kvm->arch.stealthvm_vm_uuid.b, 16);
++	if (!rc)
++		rc = crypto_shash_final(desc, out);
++
++	if (!rc)
++		salt = le64_to_cpu(*(__le64 *)out);
++
++	memzero_explicit(out, sizeof(out));
++	kfree_sensitive(desc);
++	crypto_free_shash(tfm);
++	return salt;
++}
++EXPORT_SYMBOL_GPL(stealthvm_derive_salt);
++
++/*
++ * Convenience wrappers called by R6.1 hv-msr-shape and R7.1 hv-persona-full.
++ * Both consult the salt lazily (on first MSR/hypercall read) to avoid the
++ * kvm_arch_init_vm race where UUID is not yet set.
++ */
++u64 stealthvm_get_vp_index_salt(struct kvm *kvm)
++{
++	if (!kvm->arch.stealthvm_vp_index_salt_set &&
++	    kvm->arch.stealthvm_vm_uuid_set) {
++		kvm->arch.stealthvm_vp_index_salt =
++			stealthvm_derive_salt(kvm, "vp-index-v1");
++		kvm->arch.stealthvm_vp_index_salt_set = true;
++	}
++	return kvm->arch.stealthvm_vp_index_salt;
++}
++EXPORT_SYMBOL_GPL(stealthvm_get_vp_index_salt);

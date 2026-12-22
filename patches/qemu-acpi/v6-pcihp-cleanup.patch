@@ -1,0 +1,111 @@
+# StealthVM R8.1 D2b - v6-pcihp-cleanup (chipset-conditional)
+#
+# Eradicates QEMU's PCI-hotplug DSDT identifier surface (PCNT / _E01 /
+# Device(S00..S1F) / DEVNO / PRMV / OperationRegion(PCST)). When
+# STEALTHVM_PCIHP_MODE=static, emits Intel-shape RPxx Device() templates
+# whose count comes from module 22's chipset corpus and whose _ADR maps
+# through stealthvm_pcihp_rp_adr() to the real Intel PCH topology
+# (00:1C.0-7 / 00:1D.0-7 / 00:1B.0-7 / 00:1A.0-3).
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 5f6a7b8..7a8c9d0 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1500,6 +1500,154 @@ static int build_append_notify_method(Aml *device, const char *name,
+     return 0;
+ }
+ 
++#define STEALTHVM_PCIHP_MAX_RP      32
++#define STEALTHVM_PCIHP_PRW_GPE     0x09
++#define STEALTHVM_PCIHP_STA_PRESENT 0x0F
++
++static bool stealthvm_pcihp_mode_is(const char *want)
++{
++    const char *m = g_getenv("STEALTHVM_PCIHP_MODE");
++    if (!m || m[0] == '\0') {
++        if (g_strcmp0(want, "off") == 0) {
++            const char *d = g_getenv("STEALTHVM_DISABLE_PCIHP");
++            return d && d[0] == '1';
++        }
++        return false;
++    }
++    return g_strcmp0(m, want) == 0;
++}
++
++static uint64_t stealthvm_pcihp_rp_adr(unsigned idx)
++{
++    static const uint8_t dev_tab[4] = { 0x1C, 0x1D, 0x1B, 0x1A };
++    unsigned grp = idx >> 3;
++    unsigned fn  = idx & 0x7;
++    if (grp >= 4) { grp = 3; fn = (fn > 3) ? 3 : fn; }
++    else if (grp == 3 && fn > 3) fn = 3;
++    return ((uint64_t)dev_tab[grp] << 16) | (uint64_t)fn;
++}
++
++static void stealthvm_pcihp_cleanup(AcpiPmInfo *pm)
++{
++    if (!pm) return;
++    if (stealthvm_pcihp_mode_is("off") || stealthvm_pcihp_mode_is("static")) {
++        pm->pcihp_bridge_en = false;
++        pm->pcihp_root_en = false;
++    }
++}
++
++static void stealthvm_build_dsdt_pcihp_static(Aml *sb_scope)
++{
++    const char *cnt_s;
++    int cnt, i;
++    Aml *pci0_scope, *dev, *gpe_scope, *method, *prw_pkg;
++
++    if (!stealthvm_pcihp_mode_is("static")) return;
++    cnt_s = g_getenv("STEALTHVM_PCIHP_RP_COUNT");
++    cnt = (cnt_s && cnt_s[0] != '\0') ? atoi(cnt_s) : 1;
++    if (cnt <= 0) return;
++    if (cnt > STEALTHVM_PCIHP_MAX_RP) cnt = STEALTHVM_PCIHP_MAX_RP;
++
++    pci0_scope = aml_scope("PCI0");
++    for (i = 0; i < cnt; i++) {
++        char devname[8];
++        snprintf(devname, sizeof(devname), "RP%02X", i + 1);
++        dev = aml_device("%s", devname);
++        aml_append(dev, aml_name_decl("_ADR",
++                       aml_int(stealthvm_pcihp_rp_adr((unsigned)i))));
++        aml_append(dev, aml_name_decl("_UID", aml_int(i)));
++        aml_append(dev, aml_name_decl("_STA",
++                       aml_int(STEALTHVM_PCIHP_STA_PRESENT)));
++        prw_pkg = aml_package(2);
++        aml_append(prw_pkg, aml_int(STEALTHVM_PCIHP_PRW_GPE));
++        aml_append(prw_pkg, aml_int(4));
++        aml_append(dev, aml_name_decl("_PRW", prw_pkg));
++        aml_append(pci0_scope, dev);
++    }
++    aml_append(sb_scope, pci0_scope);
++
++    gpe_scope = aml_scope("\\_GPE");
++    method = aml_method("_E00", 0, AML_NOTSERIALIZED);
++    for (i = 0; i < cnt; i++) {
++        char path[24];
++        snprintf(path, sizeof(path), "\\_SB.PCI0.RP%02X", i + 1);
++        aml_append(method, aml_notify(aml_name("%s", path), aml_int(0x02)));
++    }
++    aml_append(gpe_scope, method);
++    aml_append(sb_scope, gpe_scope);
++}
++
+ static void
+ build_dsdt(GArray *table_data, BIOSLinker *linker,
+            AcpiPmInfo *pm, AcpiMiscInfo *misc,
+@@ -1560,6 +1708,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg;
+     uint64_t mem_base;
+     AcpiMcfgInfo mcfg;
+ 
++    stealthvm_pcihp_cleanup(pm);
++
+     if (!x86ms->fw_cfg) {
+         return;
+     }
+@@ -1718,6 +1868,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     stealthvm_build_dsdt_iommu(sb_scope);
++    stealthvm_build_dsdt_pcihp_static(sb_scope);
+     aml_append(dsdt, sb_scope);

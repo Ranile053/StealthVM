@@ -21,6 +21,7 @@
 | **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
 | **타이밍 / HV MSR / IOMMU** | TSC/LAPIC/HPET 일관성 + Hyper-V enlightenment MSR shaping + DMAR/IVRS 생성 | **R6.1 (모듈 16/17/18)** |
 | **RDTSC / PCI 토폴로지 / HV persona** | RDTSC bimodal jitter 평탄화 + TSC_DEADLINE VMX preemption-timer + PCI topology↔RMRR BDF 교차검증 + DSDT ACPI0030/AMDI0030 + Hyper-V TLFS v8 persona (HvCallGetVpIndexFromApicId, VP_ASSIST_PAGE, TIME_REF_COUNT, sgdt stub) | **R7.1 (모듈 19/20)** |
+| **Preempt-timer / pcihp / VM_UUID / MSR #GP** | VMX preemption-timer VMEXIT fire-latency, pcihp AML 식별자 제거, KVM_SET_STEALTHVM_VM_UUID ioctl + libvirt hook, MSR #GP selective shaping (HW whitelist) | **R8.1 (모듈 21/22/23)** |
 
 ## Quick Start
 
@@ -328,6 +329,36 @@ R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x10
         ├── stealthvm-rdtsc-shape-apply
         └── stealthvm-rdtsc-shape.service
 ```
+
+## R8.1 Bundle
+
+| Design | File(s) | Status |
+|---|---|---|
+| D1 preempt-timer latency | `patches/kvm/preempt-timer-latency.patch`, `patches/kvm/tsc-adjust-multisocket.patch`, `modules/21-preempt-timer-latency.sh` | shipped |
+| D2b pcihp eradication + Intel PCH topology | `patches/qemu-acpi/v6-pcihp-cleanup.patch`, `modules/22-pcihp-hardening.sh` | shipped |
+| D3 per-VM UUID -> KVM anchor | `patches/kvm/stealthvm-uuid-ioctl.patch`, `templates/stealthvm-set-vm-uuid.c`, `templates/libvirt-hooks/qemu.d/80-stealthvm-vm-uuid.sh`, `modules/23-vm-uuid-plumbing.sh` | shipped |
+| D4 KVM MSR #GP shaping | `patches/kvm/msr-gp-shaping.patch`, `templates/stealthvm-msr-model-corpus.sh`, `modules/01-base-setup.sh` (conditional) | shipped |
+
+### Apply order
+1. `modules/01-base-setup.sh` — conditional modprobe config (shaping only when patched kvm.ko loaded).
+2. `modules/02..20` — unchanged R7.1 flow.
+3. `modules/21-preempt-timer-latency.sh` — reads `/opt/stealthvm/rdtsc-env`.
+4. `modules/22-pcihp-hardening.sh` — reads `/opt/stealthvm/smbios-env`; emits XML + QEMU marker.
+5. `modules/23-vm-uuid-plumbing.sh` — installs `/usr/local/sbin/stealthvm-set-vm-uuid` + libvirt hook.
+
+Install via `./install.sh` -> `i`.
+
+### R7.1 README:308-312 closures
+- line 309 VMX preempt-timer fire-latency — closed by D1.
+- line 310 tsc-adjust.env orphan — closed by D1 (consumer in m16).
+- line 311 KVM MSR shaping — partial closure by D4; silent-drop on perf-MSR writes still open.
+- line 312 hv-persona-full.patch:373 build fail + shared anchor — closed by D3.
+
+### Verification
+- D1: `guest> perf stat -e msr/tsc_deadline_arm/ -I 1` — latency histogram multi-bin.
+- D2b: `guest> iasl -d /sys/firmware/acpi/tables/DSDT && grep -cE 'PCNT|_E01|DEVNO|PRMV' DSDT.dsl` -> 0; `grep 'Name (_ADR' DSDT.dsl` -> only 0x001{C,D,B,A}00xx.
+- D3: `guest> rdmsr 0x40000020` on two co-resident VMs returns values differing by more than boottime drift.
+- D4: `guest> rdmsr 0x606` -> 0x000A0E03 (ADL) or 0x000A1003 (Xeon-SP), not 0; `rdmsr 0xdeadbeef` -> #GP.
 
 ## Disclaimer
 

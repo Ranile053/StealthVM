@@ -453,3 +453,44 @@ STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
 # 0x40000080..0x40000085. Set 0 to preserve R6.1 TLFS v5 bits verbatim.
 STEALTHVM_HV_TLFS_V8=1
 STEALTHVM_HV_CRASH_RESET=1
+
+# ═══════════════════════════════════════════════════════════════
+# R8.1 — preempt-timer + pcihp + VM_UUID + MSR #GP shaping
+# ═══════════════════════════════════════════════════════════════
+
+# =============================================================================
+# R8.1 D1 — VMX preempt-timer fire-latency + TSC_ADJUST multisocket
+# =============================================================================
+# Reuses TSC_DEADLINE_FIRE_NS from rdtsc-env (m19) + tsc-adjust.env (m16).
+# Strict NO-OP until TSC_DEADLINE_FIRE_NS > 0 and KVM_PATCH=true.
+STEALTHVM_PREEMPT_TIMER_ENABLE="1"
+STEALTHVM_PREEMPT_TIMER_REQUIRE="strict"  # strict | warn
+STEALTHVM_TSC_ADJUST_APPLY="1"
+STEALTHVM_TSC_ADJUST_MAX_SOCKETS="8"
+
+# =============================================================================
+# R8.1 D2b — PCI hotplug eradication + Intel PCH topology emission
+# =============================================================================
+STEALTHVM_PCIHP_ENABLE="1"
+STEALTHVM_PCIHP_MODE="off"            # off | static | passthrough
+# When mode=static, RP count is auto-resolved from STEALTHVM_SMBIOS_CHIPSET
+# unless STEALTHVM_PCIHP_RP_COUNT is set explicitly.
+# STEALTHVM_PCIHP_RP_COUNT="28"
+# STEALTHVM_PCIHP_RP_COUNT_EXPLICIT is set automatically when the operator
+# pins a value; unset = chipset-driven lookup.
+
+# =============================================================================
+# R8.1 D3 — Per-VM UUID -> KVM partition anchor plumbing
+# =============================================================================
+STEALTHVM_VM_UUID_ENABLE="1"
+STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
+
+# =============================================================================
+# R8.1 D4 — KVM MSR #GP shaping (replaces ignore_msrs silent-zero)
+# =============================================================================
+# Strict NO-OP until KVM_PATCH=true and patched kvm.ko loaded.
+# Model: 0=auto (resolved via CPUID family/model), 1=SKX/CLX, 2=ICX,
+#        3=ADL/RPL, 4=SPR, 5=generic-CFL.
+STEALTHVM_MSR_GP_SHAPING_ENABLE="1"
+STEALTHVM_MSR_MODEL="0"
+STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000

@@ -1,0 +1,200 @@
+# StealthVM R8.1 D4 - msr-gp-shaping (model-conditional)
+#
+# Replaces R1's global ignore_msrs=1 silent-zero with selective #GP +
+# plausible-value emulation. Gated by stealthvm_msr_gp_shaping=1
+# (strict no-op at default). Allowlist is a MODEL-INDEPENDENT 12-MSR
+# floor (R8 original) PLUS a model-conditional extension resolved from
+# stealthvm_msr_model (0=auto, 1=SKX/CLX, 2=ICX, 3=ADL/RPL, 4=SPR,
+# 5=generic-CFL). Reads return plausible per-model values; writes to
+# locked-RW MSRs #GP.
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 3cde017..7b9eff2 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -210,6 +210,14 @@ MODULE_PARM_DESC(stealthvm_tsc_adjust_socket,
++static bool stealthvm_msr_gp_shaping __read_mostly;
++module_param_named(stealthvm_msr_gp_shaping, stealthvm_msr_gp_shaping, bool, 0644);
++MODULE_PARM_DESC(stealthvm_msr_gp_shaping,
++	"R8.1 D4: selective MSR #GP + plausible-value passthrough.");
++
++static unsigned int stealthvm_msr_model __read_mostly;
++module_param_named(stealthvm_msr_model, stealthvm_msr_model, uint, 0644);
++MODULE_PARM_DESC(stealthvm_msr_model,
++	"0=auto, 1=SKX/CLX, 2=ICX, 3=ADL/RPL, 4=SPR, 5=generic-CFL.");
++
++static unsigned int stealthvm_msr_energy_rate_mj_s __read_mostly = 15000;
++module_param_named(stealthvm_msr_energy_rate_mj_s,
++		   stealthvm_msr_energy_rate_mj_s, uint, 0644);
++
+ unsigned int min_timer_period_us = 200;
+@@ -1810,6 +1830,181 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
++/* Base 12-MSR floor (model-independent). */
++static const u32 stealthvm_msr_floor[] = {
++	0x17, 0x34, 0x1A0, 0x1A2, 0x1AD, 0x345,
++	0x3F8, 0x3F9, 0x3FA, 0x606, 0x60D, 0x611,
++};
++
++static unsigned int stealthvm_msr_model_resolved __read_mostly;
++
++static void stealthvm_msr_model_autodetect(void)
++{
++	unsigned int ea, eb, ec, ed, fam, mod;
++	if (stealthvm_msr_model) {
++		stealthvm_msr_model_resolved = stealthvm_msr_model;
++		return;
++	}
++	cpuid(1, &ea, &eb, &ec, &ed);
++	fam = ((ea >> 8) & 0xf) + ((ea >> 20) & 0xff);
++	mod = ((ea >> 4) & 0xf) | (((ea >> 16) & 0xf) << 4);
++	if (fam != 6) { stealthvm_msr_model_resolved = 5; return; }
++	switch (mod) {
++	case 0x55: stealthvm_msr_model_resolved = 1; break; /* SKX/CLX */
++	case 0x6A: case 0x6C: stealthvm_msr_model_resolved = 2; break; /* ICX */
++	case 0x97: case 0x9A: case 0xB7: case 0xBA:
++		stealthvm_msr_model_resolved = 3; break; /* ADL/RPL */
++	case 0x8F: stealthvm_msr_model_resolved = 4; break; /* SPR */
++	default:   stealthvm_msr_model_resolved = 5; break;
++	}
++}
++
++static bool stealthvm_msr_in_floor(u32 index)
++{
++	size_t i;
++	for (i = 0; i < ARRAY_SIZE(stealthvm_msr_floor); i++)
++		if (stealthvm_msr_floor[i] == index) return true;
++	return false;
++}
++
++static bool stealthvm_msr_in_model_ext(u32 index)
++{
++	switch (stealthvm_msr_model_resolved) {
++	case 1: /* SKX/CLX */
++		return index==0x610||index==0x614||index==0x619;
++	case 2: /* ICX */
++		return index==0x610||index==0x619||
++		       index==0x658||index==0x659||index==0x65A||index==0x65B;
++	case 3: /* ADL/RPL */
++		return index==0x610||index==0x619||index==0x64D||
++		       index==0x640||index==0x641||index==0x642||
++		       index==0x645||index==0x64E||index==0x6B0||index==0x6B1;
++	case 4: /* SPR */
++		return index==0x610||index==0x619||
++		       index==0x658||index==0x659||index==0x65A||index==0x65B||
++		       index==0x1AE;
++	case 5: default: /* generic-CFL */
++		return index==0x610||index==0x614||index==0x619||index==0x64D;
++	}
++}
++
++static u64 stealthvm_msr_plausible_read(struct kvm_vcpu *vcpu, u32 index)
++{
++	u64 host = 0;
++	switch (index) {
++	case 0x606: /* MSR_RAPL_POWER_UNIT */
++		switch (stealthvm_msr_model_resolved) {
++		case 1: case 2: case 4: return 0x000A1003ULL;
++		default:                return 0x000A0E03ULL;
++		}
++	case 0x610: /* MSR_RAPL_POWER_LIMIT */
++		switch (stealthvm_msr_model_resolved) {
++		case 3: return 0x00438348000148A0ULL; /* ADL/RPL 65/125W */
++		case 1: case 2: case 4: return 0x0042832C0001489CULL;
++		default: return 0x8000000080000000ULL;
++		}
++	case 0x1A2: return 0x00640000ULL; /* TEMPERATURE_TARGET 100C */
++	case 0x1AD: /* TURBO_RATIO_LIMIT -- per-model top-SKU bytes */
++		switch (stealthvm_msr_model_resolved) {
++		case 3: return 0x3030303030303434ULL; /* RPL ~5.4 GHz */
++		case 1: return 0x2828282828282A2CULL; /* SKX */
++		case 2: return 0x2A2A2A2A2A2A2A2AULL;
++		case 4: return 0x2929292929292A2AULL;
++		default: return 0x2E2E2E2E2E2E3030ULL; /* CFL ~4.8 GHz */
++		}
++	case 0x345: /* IA32_PERF_CAPABILITIES */
++		switch (stealthvm_msr_model_resolved) {
++		case 3: return 0x7133ULL;
++		case 4: return 0xF133ULL;
++		default: return 0x5133ULL;
++		}
++	case 0x8B: /* IA32_UCODE_REV */
++		switch (stealthvm_msr_model_resolved) {
++		case 1: return 0x02006F0500000000ULL;
++		case 2: return 0x0D0003E700000000ULL;
++		case 3: return 0x0000012C00000000ULL;
++		case 4: return 0x2B0005C000000000ULL;
++		default: return 0x000000F000000000ULL;
++		}
++	case 0x17: /* PLATFORM_ID -- bits 52:50 per model */
++		return ((u64)stealthvm_msr_model_resolved & 0x7ULL) << 50;
++	case 0x611: case 0x619: case 0x639: case 0x641: {
++		/* Monotonic per-VM energy counter. Seed from UUID; advance
++		 * by rate_mj_s * boottime_sec, add jitter from index. */
++		u64 seed = 0, now_s;
++		int i;
++		if (vcpu && vcpu->kvm && vcpu->kvm->arch.stealthvm_vm_uuid_set) {
++			for (i = 0; i < 8; i++)
++				seed = (seed << 8) | vcpu->kvm->arch.stealthvm_vm_uuid.b[i];
++		}
++		seed ^= ((u64)index) * 0x9E3779B97F4A7C15ULL;
++		now_s = ktime_get_boottime_ns() / NSEC_PER_SEC;
++		return seed + now_s * (u64)stealthvm_msr_energy_rate_mj_s;
++	}
++	default:
++		if (!rdmsrl_safe(index, &host))
++			return host;
++		return 0;
++	}
++}
++
++static int stealthvm_handle_unknown_msr_read(struct kvm_vcpu *vcpu,
++					      u32 index, u64 *data)
++{
++	if (!READ_ONCE(stealthvm_msr_gp_shaping))
++		return KVM_MSR_RET_INVALID;
++	if (!stealthvm_msr_model_resolved)
++		stealthvm_msr_model_autodetect();
++	if (!stealthvm_msr_in_floor(index) && !stealthvm_msr_in_model_ext(index))
++		return KVM_MSR_RET_INVALID;
++	*data = stealthvm_msr_plausible_read(vcpu, index);
++	return 0;
++}
++
++static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
++					       u32 index, u64 data)
++{
++	if (!READ_ONCE(stealthvm_msr_gp_shaping))
++		return KVM_MSR_RET_INVALID;
++	/* RO MSRs #GP on write (per SDM). */
++	switch (index) {
++	case 0x606: case 0x60D: case 0x611: case 0x619:
++	case 0x639: case 0x641: case 0x3F8: case 0x3F9: case 0x3FA:
++	case 0x17: case 0x8B: case 0x1A2: case 0x1AD: case 0x345:
++		return KVM_MSR_RET_INVALID;
++	}
++	/* RW on real HW: silently drop (post-boot writes are no-ops anyway). */
++	if (stealthvm_msr_in_floor(index) || stealthvm_msr_in_model_ext(index))
++		return 0;
++	return KVM_MSR_RET_INVALID;
++}
++
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+@@ -2143,6 +2338,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);
++		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
++						      &msr_info->data) == 0)
++			return 0;
+ 		return KVM_MSR_RET_INVALID;
+ 	}
+@@ -2382,6 +2581,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
++		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
++						       msr_info->data) == 0)
++			return 0;
+ 		return KVM_MSR_RET_INVALID;
+ 	}
