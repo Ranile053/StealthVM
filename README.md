@@ -62,19 +62,27 @@ StealthVM/
 │   ├── 01-base-setup.sh       # KVM/QEMU/libvirt 패키지 설치
 │   ├── 02-iommu-vfio.sh       # IOMMU + VFIO 설정 + initramfs
 │   ├── 03-ovmf-build.sh       # 커스텀 OVMF 빌드 (ACPI OEM 패치)
-│   ├── 04-tpm-setup.sh        # swtpm 설정 + 제조사 위조
-│   ├── 05-performance.sh      # CPU 핀닝, hugepages, 거버너
-│   ├── 06-xml-generate.sh     # 안티디텍트 libvirt XML 생성기
+│   ├── 04-tpm-setup.sh        # swtpm 설정 + 제조사 위조 (R4-D4 확장)
+│   ├── 05-performance.sh      # CPU 핀닝, hugepages, 거버너 (R4-D4 커널 cmdline/NUMA)
+│   ├── 06-xml-generate.sh     # 안티디텍트 libvirt XML 생성기 (R4 D1+D2+D3+D4 통합)
 │   ├── 07-deploy.sh           # VM 디스크 생성 + 정의 + 시작
 │   ├── 08-kvm-patch.sh        # KVM 소스 패치 (고급)
-│   └── 09-qemu-acpi-hardening.sh  # QEMU 소스 ACPI 하드닝 — AML 랜덤화·테이블 보강·host OEM 이식 (고급)
+│   ├── 09-qemu-acpi-hardening.sh  # QEMU 소스 ACPI 하드닝 (AML 랜덤화·host OEM)
+│   ├── 10-smbios-hardening.sh # R4-D1: Types 0/1/2/3/4/11/17/22 완전 하드닝 + 월별 프로필
+│   ├── 11-cpuid-hardening.sh  # R4-D2: 벤더/토폴로지/brand 교차검증 + PV-MSR enforce
+│   ├── 12-nic-hardening.sh    # R4-D3: OUI 풀 랜덤 MAC + macvtap passthrough + virtio 블랙리스트
+│   └── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
 ├── patches/
 │   └── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
 ├── scripts/
 │   └── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
 ├── templates/
-│   └── hooks/
-│       └── qemu               # libvirt QEMU 훅 스크립트
+│   ├── hooks/
+│   │   └── qemu               # libvirt QEMU 훅 스크립트
+│   └── tpm/                   # R4-D4: EK 인증서 주입, PCR0 reference, TPM 응답 지연 주입기
+│       ├── ek-cert-inject.sh
+│       ├── pcr0-reference.sh
+│       └── latency-inject.rs
 ├── guest/
 │   ├── verify.ps1             # 게스트 내 탐지 벡터 검증
 │   └── cleanup.ps1            # 게스트 VM 아티팩트 제거
@@ -119,6 +127,21 @@ KVM 소스 패치 가이드를 제공합니다:
 - CPUID Hyper-V MaxLeaf 제한
 - KVM PV MSR 완전 차단 (enforce_cpuid = true)
 - steal time 보고 비활성화
+
+### 09 — QEMU ACPI 하드닝 (R3, 고급)
+QEMU 소스를 직접 패치하여 ACPI 표면 지문을 제거합니다. AML 바이트 랜덤화, 누락된 테이블(HPET/MCFG/WAET 등) 보강, host OEM ID 이식, AML SHA256 해시 검증, TPM2 EventLog 플레이스홀더, DMAR/IVRS placeholders 등을 수행합니다.
+
+### 10 — SMBIOS 완전 하드닝 (R4-D1, 신규)
+Types 0/1/2/3/4/11/17/22 를 QEMU `-smbios` + libvirt sysinfo 로 완전 채웁니다. 월별 노트북 프로필 로테이션(Dell XPS 15 9510 / Lenovo ThinkPad T14 G3 / HP EliteBook 840 G9 / Samsung Galaxy Book 3 Pro) + `Default string`·`00000000`·`To be filled by O.E.M.` placeholder 검사. SMBIOS_SEED 로 재현 가능한 serial 생성.
+
+### 11 — CPUID 심화 은닉 (R4-D2, 신규)
+`host-passthrough` + preflight 교차검증: 호스트 CPU vendor ↔ `CPUID_VENDOR` ↔ `SMBIOS_CPU_MANUFACTURER` 가 일치해야 통과. VM_SOCKETS×VM_CORES×VM_THREADS 가 CPUID_BRAND 의 코어수와 일치해야 통과. 결과로 `-cpu host,kvm-pv-enforce-cpuid=on,model-id=...,tsc-frequency=...,-kvmclock,-kvm-asyncpf,...` 를 06 이 생성합니다.
+
+### 12 — NIC 하드닝 (R4-D3, 신규)
+IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택하여 MAC 생성. 물리 Ethernet 감지 시 `macvtap` passthrough, 없으면 e1000e 폴백. virtio-net 은 블랙리스트 — 06 의 `validate_xml()` 이 전수 재검사.
+
+### 13 — TPM / 타이밍 심화 (R4-D4, 신규)
+`TPM_PT_MANUFACTURER` 를 libtpms 재빌드로 실제 Infineon/STM/Nuvoton/Intel/AMD 값으로 교체 (설치 직후 `tpm2_getcap` readback 검증). EK 인증서 주입(`templates/tpm/ek-cert-inject.sh`), PCR0 reference 시드(`templates/tpm/pcr0-reference.sh`), 응답 지연 주입기(`templates/tpm/latency-inject.rs` -> LD_PRELOAD). 커널 cmdline 에 `tsc=reliable` + `isolcpus` + `hugepages` 삽입(선택적).
 
 ## Guest Scripts
 

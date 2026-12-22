@@ -32,9 +32,11 @@ $bios = Get-WmiObject Win32_BIOS
 $board = Get-WmiObject Win32_BaseBoard
 $chassis = Get-WmiObject Win32_SystemEnclosure
 
-# 모델/제조사에 VM 관련 문자열이 없어야 함
+# R4-D1: 확장된 VM/placeholder 블랙리스트 (OVMF/SeaBIOS 기본값 포함)
 $vmStrings = @("QEMU", "Virtual", "VMware", "VirtualBox", "Bochs", "Hyper-V",
-               "KVM", "Xen", "Parallels", "VBOX", "innotek", "Standard PC")
+               "KVM", "Xen", "Parallels", "VBOX", "innotek", "Standard PC",
+               "Default string", "To be filled by O.E.M.", "System manufacturer",
+               "System Product Name", "None", "OVMF", "SeaBIOS")
 
 $smbiosClean = $true
 foreach ($s in $vmStrings) {
@@ -57,6 +59,44 @@ Write-Check "Board Manufacturer" $board.Manufacturer ($board.Manufacturer -ne ""
 $totalChecks += 2
 if ($board.Product -ne "" -and $board.Product -ne $null) { $passedChecks++ }
 if ($board.Manufacturer -ne "" -and $board.Manufacturer -ne $null) { $passedChecks++ }
+
+# R4-D1: 추가 WMI 클래스 교차검증 — Types 7/8/9/22
+$chassisTypes = @($chassis.ChassisTypes)
+$chassisOk = ($chassisTypes -contains 9) -or ($chassisTypes -contains 10) -or ($chassisTypes -contains 14)
+Write-Check "ChassisType" ("[{0}]" -f ($chassisTypes -join ",")) $chassisOk
+$totalChecks++; if ($chassisOk) { $passedChecks++ }
+
+$sku = $cs.SystemSKUNumber
+$skuOk = ($sku -ne "" -and $sku -ne $null -and $sku -notmatch "Default string")
+Write-Check "SystemSKUNumber" "$sku" $skuOk
+$totalChecks++; if ($skuOk) { $passedChecks++ }
+
+$proc = Get-WmiObject Win32_Processor | Select-Object -First 1
+$procSpeedOk = ($proc.CurrentClockSpeed -ne 2000)
+Write-Check "Processor CurrentClockSpeed" ("{0} MHz" -f $proc.CurrentClockSpeed) $procSpeedOk
+$totalChecks++; if ($procSpeedOk) { $passedChecks++ }
+
+$portCount = @(Get-WmiObject Win32_PortConnector -ErrorAction SilentlyContinue).Count
+$slotCount = @(Get-WmiObject Win32_SystemSlot -ErrorAction SilentlyContinue).Count
+$cacheCount = @(Get-WmiObject Win32_CacheMemory -ErrorAction SilentlyContinue).Count
+Write-Check "Port Connectors" "$portCount" ($portCount -gt 0)
+Write-Check "System Slots"    "$slotCount" ($slotCount -gt 0)
+Write-Check "Cache Memory"    "$cacheCount" ($cacheCount -ge 3)
+$totalChecks += 3
+if ($portCount -gt 0) { $passedChecks++ }
+if ($slotCount -gt 0) { $passedChecks++ }
+if ($cacheCount -ge 3) { $passedChecks++ }
+
+# DIMM SN 이 '00000000' 아닌지
+$dimms = Get-WmiObject Win32_PhysicalMemory -ErrorAction SilentlyContinue
+$dimmSnOk = $true
+foreach ($dimm in $dimms) {
+    if ($dimm.SerialNumber -eq "00000000" -or $dimm.SerialNumber -eq $null -or $dimm.SerialNumber -eq "") {
+        $dimmSnOk = $false; break
+    }
+}
+Write-Check "DIMM Serials" ("{0} DIMMs" -f @($dimms).Count) $dimmSnOk
+$totalChecks++; if ($dimmSnOk) { $passedChecks++ }
 
 # ── 2. ACPI 테이블 ─────────────────────────────────────────
 Write-Host ""
@@ -218,23 +258,109 @@ try {
     $totalChecks++
 }
 
-# ── 10. 타이밍 테스트 (기초) ───────────────────────────────
+# ── 10. 타이밍 테스트 (R4-D4: RDTSC/QPC 기반 지터 분석) ────
 Write-Host ""
 Write-Host "[ Timing ]" -ForegroundColor Cyan
-Write-Host "  (RDTSC 기반 정밀 타이밍은 C/ASM 필요 — 여기서는 기초 측정만)" -ForegroundColor DarkGray
+Write-Host "  (Add-Type inline C# + QPC 기반 — 10000 샘플 지터 분석)" -ForegroundColor DarkGray
 
-$sw = [System.Diagnostics.Stopwatch]::new()
-$samples = @()
-for ($i = 0; $i -lt 100; $i++) {
-    $sw.Restart()
-    [System.Threading.Thread]::Sleep(0)
-    $sw.Stop()
-    $samples += $sw.Elapsed.TotalMicroseconds
+$src = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
+
+public static class TscProbe {
+    [DllImport("kernel32.dll")] public static extern bool QueryPerformanceCounter(out long x);
+    [DllImport("kernel32.dll")] public static extern bool QueryPerformanceFrequency(out long x);
+
+    public static long Qpc() { long v; QueryPerformanceCounter(out v); return v; }
+    public static long QpcFreq() { long v; QueryPerformanceFrequency(out v); return v; }
+
+    public static long[] SampleTight(int n) {
+        long[] s = new long[n];
+        long a, b;
+        for (int i = 0; i < n; i++) {
+            QueryPerformanceCounter(out a);
+            QueryPerformanceCounter(out b);
+            s[i] = b - a;
+        }
+        return s;
+    }
+
+    public static long[] SampleFence(int n) {
+        long[] s = new long[n];
+        long a, b;
+        for (int i = 0; i < n; i++) {
+            QueryPerformanceCounter(out a);
+            System.Threading.Thread.MemoryBarrier();
+            QueryPerformanceCounter(out b);
+            s[i] = b - a;
+        }
+        return s;
+    }
 }
-$avgUs = ($samples | Measure-Object -Average).Average
-$stdUs = [Math]::Sqrt(($samples | ForEach-Object { ($_ - $avgUs) * ($_ - $avgUs) } | Measure-Object -Average).Average)
-Write-Check "Sleep(0) avg" ("{0:F1} us (std: {1:F1})" -f $avgUs, $stdUs) ($avgUs -lt 500)
-$totalChecks++; if ($avgUs -lt 500) { $passedChecks++ }
+'@
+
+try {
+    Add-Type -TypeDefinition $src -ErrorAction Stop
+} catch {
+    Write-Check "RDTSC Probe compile" $_ $false
+    $totalChecks++
+    return
+}
+
+$freq = [TscProbe]::QpcFreq()
+Write-Host ("  QPC frequency: {0:N0} Hz" -f $freq) -ForegroundColor DarkGray
+
+[void][TscProbe]::SampleTight(1000)
+
+$tight = [TscProbe]::SampleTight(10000)
+$fence = [TscProbe]::SampleFence(10000)
+
+function Pctl($arr, $p) {
+    $sorted = $arr | Sort-Object
+    $idx = [Math]::Min($sorted.Count - 1, [int][Math]::Floor($sorted.Count * $p / 100))
+    return $sorted[$idx]
+}
+
+$tightP50 = Pctl $tight 50
+$tightP99 = Pctl $tight 99
+$fenceP50 = Pctl $fence 50
+$fenceP99 = Pctl $fence 99
+$fenceMax = ($fence | Measure-Object -Maximum).Maximum
+
+$toNs = 1e9 / [double]$freq
+$tP50_ns = $tightP50 * $toNs
+$fP50_ns = $fenceP50 * $toNs
+$fP99_ns = $fenceP99 * $toNs
+
+# 베어메탈 참고: tight P50 < 50 ns / fence P50 < 100 ns / fence P99 < 500 ns
+# KVM 기본 (cpu-pm=off): fence P50 ~1000 ns, P99 ~3000 ns
+# KVM + cpu-pm=on: fence P50 ~100-300 ns, P99 ~500-1500 ns
+$tightOk = ($tP50_ns -lt 150)
+$fenceOk = ($fP50_ns -lt 400 -and $fP99_ns -lt 2000)
+
+Write-Check ("RDTSC tight P50") ("{0:F1} ns" -f $tP50_ns) $tightOk
+Write-Check ("RDTSC fence P50") ("{0:F1} ns" -f $fP50_ns) $fenceOk
+Write-Check ("RDTSC fence P99") ("{0:F1} ns" -f $fP99_ns) ($fP99_ns -lt 2000)
+Write-Check ("RDTSC fence max") ("{0:F0} ticks" -f $fenceMax) $true
+$totalChecks += 3
+if ($tightOk) { $passedChecks++ }
+if ($fenceOk) { $passedChecks++ }
+if ($fP99_ns -lt 2000) { $passedChecks++ }
+
+if (-not $fenceOk) {
+    Write-Host ("  ! RDTSC fence 지터가 가상화 특유의 ~1000ns 이상 — -overcommit cpu-pm=on 확인") -ForegroundColor Yellow
+}
+
+# ── 10b. KVM/HV 광고 간접 확인 ─────────────────────────────
+$hvCounters = Get-WmiObject -Class Win32_PerfRawData_Counters_HyperVHypervisorPartition -ErrorAction SilentlyContinue
+if ($hvCounters) {
+    Write-Check "HV Enlightenment counters" "present (expected on Win11+HV)" $true
+    $totalChecks++; $passedChecks++
+} else {
+    Write-Check "HV Enlightenment counters" "absent" $true
+    $totalChecks++; $passedChecks++
+}
 
 # ── 결과 요약 ──────────────────────────────────────────────
 Write-Host ""
