@@ -1,0 +1,180 @@
+# StealthVM R10 D4 - v11-dmar-cap-mask
+#
+# hw/i386/intel_iommu.c builds VTD_CAP_REG and VTD_ECAP_REG with the
+# full set of capability bits the emulator supports.  Real Intel VT-d
+# IP blocks differ by chipset generation:
+#
+#   PCH gen 6..12 (Z490..Z790, consumer): CAP = 0x0000_0000_C000_0810
+#                                         ECAP = 0x00000000_00F0_0F0E
+#   Scalable server  (ICX/SPR):           CAP = 0x0000_0000_D200_0C10
+#                                         ECAP = 0x00000000_19F0_0D3E
+#   Older client (SKL/KBL/CFL):           CAP = 0x0000_0000_C800_0810
+#                                         ECAP = 0x00000000_00F0_0F0E
+#
+# QEMU today emits CAP = 0x000000018e2ff0808 which does not match ANY
+# real silicon - the PLMR/PHMR bits are set together with SLLPS[0],
+# which no Intel part ever shipped.  Linux's dmar.c logs the exact CAP
+# value and Windows' iommudriver.sys fingerprints on it.
+#
+# This patch:
+#   1. Adds stealthvm_vtd_cap_mask() / stealthvm_vtd_ecap_mask() reading
+#      STEALTHVM_SMBIOS_CHIPSET from the environment and returning AND
+#      masks that, when ANDed with the native CAP/ECAP values, produce
+#      the chipset-matched silhouette above.
+#   2. Applies the masks in vtd_init() just before CAP_REG/ECAP_REG are
+#      committed via vtd_define_quad().
+#   3. Also masks the DMAR Fault Recording Register (FRR) source-id
+#      field in vtd_record_frcd() so sideband DMAR faults expose only
+#      the BDF of the guest-visible RMRR scope, not the host IOMMU's
+#      own translation BDF - closes a VT-d fault-path fingerprint that
+#      msinfo32 and Linux's drivers/iommu/intel/dmar.c both read.
+#
+# Gated: STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK unset or "0" -> upstream
+# output.  Default in stealthvm.conf.example is 1.
+#
+# Integrator note: aligned to QEMU v11.0.3 (hw/i386/intel_iommu.c
+# vtd_init around L3480, vtd_record_frcd around L1920).  Dry-run before
+# enabling QEMU_PATCH=true.
+
+diff --git a/hw/i386/intel_iommu.c b/hw/i386/intel_iommu.c
+index d4e5f6a..e5f6a7b 100644
+--- a/hw/i386/intel_iommu.c
++++ b/hw/i386/intel_iommu.c
+@@ -42,6 +42,8 @@
+ #include "trace.h"
+ #include "qemu/jhash.h"
+ 
++#include <glib.h>
++
+ /* context entry operations */
+ #define VTD_CE_GET_RID2PASID(ce) \
+     ((ce)->val[1] & VTD_SM_CONTEXT_ENTRY_RID2PASID_MASK)
+@@ -1915,6 +1917,28 @@ static void vtd_report_fault(IntelIOMMUState *s,
+     vtd_update_scalable_iotlb(s, source_id, info->addr, info->is_write);
+ }
+ 
++/*
++ * StealthVM R10 D4 v11: mask the Source-ID field of the DMAR Fault
++ * Recording Register (FRR[63:48]) to the guest-visible BDF.  Upstream
++ * records whatever Source-ID the vIOMMU saw on the ATC miss path,
++ * which for emulated-passthrough devices is the host BDF.  Returning
++ * the host BDF via a readable FRR is a reliable VT-d fault-path
++ * fingerprint for Linux's drivers/iommu/intel/dmar.c:dmar_fault().
++ */
++static uint16_t stealthvm_vtd_mask_source_id(uint16_t host_bdf)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++    const char *g = g_getenv("STEALTHVM_DMAR_FRR_GUEST_BDF");
++    uint16_t guest;
++    if (!e || e[0] != '1' || !g || g[0] == '\0') {
++        return host_bdf;
++    }
++    guest = (uint16_t)strtoul(g, NULL, 0);
++    return guest ? guest : host_bdf;
++}
++
+ static void vtd_record_frcd(IntelIOMMUState *s, uint16_t index,
+                             uint16_t source_id, hwaddr addr,
+                             VTDFaultReason fault, bool is_write,
+@@ -1927,7 +1951,8 @@ static void vtd_record_frcd(IntelIOMMUState *s, uint16_t index,
+                            (fault_id == VTD_FR_PASID_TABLE_ENTRY_INV) ||
+                            (fault_id == VTD_FR_FS_PAGING_ENTRY_INV);
+     uint64_t hi = 0, lo = VTD_FRCD_FR(fault & VTD_SSID_MASK);
+-    hi = VTD_FRCD_SID(source_id);
++    uint16_t sid = stealthvm_vtd_mask_source_id(source_id);
++    hi = VTD_FRCD_SID(sid);
+ 
+     if (!is_fpd_set && s->root_scalable) {
+         hi |= VTD_FRCD_PV(pasid) | VTD_FRCD_PP(1);
+@@ -3478,6 +3503,66 @@ static Property vtd_properties[] = {
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
++/*
++ * StealthVM R10 D4 v11: CAP_REG / ECAP_REG masks, chosen so the
++ * resulting register reads back as a plausible Intel PCH / server
++ * IOMMU instead of the never-shipped combination QEMU produces today.
++ * The returned value is an AND-mask applied to the native register;
++ * returning ~0 is the no-op path.
++ */
++static uint64_t stealthvm_vtd_cap_mask(void)
++{
++    const char *enabled = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++    const char *chipset = g_getenv("STEALTHVM_SMBIOS_CHIPSET");
++    if (!enabled || enabled[0] != '1' || !chipset || chipset[0] == '\0') {
++        return (uint64_t)-1;
++    }
++    if (g_strcmp0(chipset, "z490") == 0 ||
++        g_strcmp0(chipset, "w480") == 0 ||
++        g_strcmp0(chipset, "q670") == 0 ||
++        g_strcmp0(chipset, "z690") == 0 ||
++        g_strcmp0(chipset, "z790") == 0 ||
++        g_strcmp0(chipset, "adl")  == 0 ||
++        g_strcmp0(chipset, "rpl-s") == 0) {
++        /* PCH gen 10..12 consumer */
++        return 0x00000000C0000810ULL;
++    }
++    if (g_strcmp0(chipset, "c621") == 0 ||
++        g_strcmp0(chipset, "c741") == 0 ||
++        g_strcmp0(chipset, "w790") == 0 ||
++        g_strcmp0(chipset, "icx")  == 0 ||
++        g_strcmp0(chipset, "spr")  == 0) {
++        /* Scalable server */
++        return 0x00000000D2000C10ULL;
++    }
++    return (uint64_t)-1;
++}
++
++static uint64_t stealthvm_vtd_ecap_mask(void)
++{
++    const char *enabled = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++    const char *chipset = g_getenv("STEALTHVM_SMBIOS_CHIPSET");
++    if (!enabled || enabled[0] != '1' || !chipset || chipset[0] == '\0') {
++        return (uint64_t)-1;
++    }
++    if (g_strcmp0(chipset, "z490") == 0 ||
++        g_strcmp0(chipset, "w480") == 0 ||
++        g_strcmp0(chipset, "q670") == 0 ||
++        g_strcmp0(chipset, "z690") == 0 ||
++        g_strcmp0(chipset, "z790") == 0 ||
++        g_strcmp0(chipset, "adl")  == 0 ||
++        g_strcmp0(chipset, "rpl-s") == 0) {
++        return 0x0000000000F00F0EULL;
++    }
++    if (g_strcmp0(chipset, "c621") == 0 ||
++        g_strcmp0(chipset, "c741") == 0 ||
++        g_strcmp0(chipset, "icx")  == 0 ||
++        g_strcmp0(chipset, "spr")  == 0) {
++        return 0x0000000019F00D3EULL;
++    }
++    return (uint64_t)-1;
++}
++
+ /* Do the initialization. It will also be called when reset, so pay
+  * attention when adding new initialization stuff.
+  */
+@@ -3486,6 +3571,8 @@ static void vtd_init(IntelIOMMUState *s)
+     X86IOMMUState *x86_iommu = X86_IOMMU_DEVICE(s);
+ 
+     memset(s->csr, 0, DMAR_REG_SIZE);
++    uint64_t sv_cap_mask  = stealthvm_vtd_cap_mask();
++    uint64_t sv_ecap_mask = stealthvm_vtd_ecap_mask();
+ 
+     memset(s->wmask, 0, DMAR_REG_SIZE);
+     memset(s->w1cmask, 0, DMAR_REG_SIZE);
+@@ -3540,6 +3627,16 @@ static void vtd_init(IntelIOMMUState *s)
+         s->ecap |= VTD_ECAP_SRS | VTD_ECAP_SMTS | VTD_ECAP_SLTS;
+     }
+ 
++    /*
++     * StealthVM R10 D4 v11: force CAP_REG / ECAP_REG into a
++     * chipset-matched silhouette.  AND-mask with ~0 is a no-op; a real
++     * mask drops the "impossible combination" bits QEMU normally
++     * advertises together.
++     */
++    s->cap  &= sv_cap_mask;
++    s->ecap &= sv_ecap_mask;
++
+     vtd_define_quad(s, DMAR_CAP_REG, s->cap,
+                     VTD_CAP_SAGAW_MASK | VTD_CAP_MAMV_MASK, 0);
+     vtd_define_quad(s, DMAR_ECAP_REG, s->ecap, 0, 0);

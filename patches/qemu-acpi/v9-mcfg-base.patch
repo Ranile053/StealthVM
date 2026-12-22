@@ -1,0 +1,113 @@
+# StealthVM R10 D4 - v9-mcfg-base
+#
+# build_mcfg() in hw/i386/acpi-build.c writes the MCFG (PCIe ECAM)
+# allocation structure using AcpiMcfgInfo.base.  QEMU upstream computes
+# that base from the PC machine's pci_hole64 start, which for q35 always
+# lands at 0xB0000000 for the default pci-hole64 size.  Real Intel
+# chipsets differ:
+#   - LGA1200 / Z490 / W480 / Q670 (consumer ADL-P persona):  0xB0000000
+#   - W580 workstation chipset:                               0xE0000000
+#   - Z790 consumer (RPL-S persona):                          0xE0000000
+#   - C621 / C741 server (SKX/ICX persona):                   0x80000000
+#
+# Windows' pci.sys and Linux's drivers/pci/pci-acpi.c read MCFG base
+# directly; it is a stable fingerprint across reboots.  Mismatching base
+# vs chipset persona (e.g. MCFG@0xB0000000 but SMBIOS says W580) is a
+# very reliable detector.
+#
+# This patch:
+#   1. Adds stealthvm_mcfg_base_for_persona() which reads
+#      STEALTHVM_SMBIOS_CHIPSET from the environment (seeded by
+#      modules/10-smbios-hardening.sh) and returns the matching base.
+#   2. Has build_mcfg() call it; when the override returns non-zero it
+#      replaces the computed mcfg->base_address before the ACPI header
+#      is laid down.
+#
+# Gated: STEALTHVM_ACPI_DEEP_MCFG_BASE unset or "0" -> upstream byte
+# output (no env read).  Default in stealthvm.conf.example is 1.
+#
+# Integrator note: aligned to QEMU v11.0.3 (build_mcfg around
+# L2410-L2470).  Dry-run before enabling QEMU_PATCH=true.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 9c0e2f3..a1d3f04 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -2404,6 +2404,54 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     acpi_table_end(linker, &table);
+ }
+ 
++/*
++ * StealthVM R10 D4 v9: pick an MCFG base address that matches the
++ * chipset persona we advertise via SMBIOS.  Called from build_mcfg()
++ * before the ACPI header is emitted.
++ *
++ * The chipset tag comes from /opt/stealthvm/smbios-env -> QEMU process
++ * environment (STEALTHVM_SMBIOS_CHIPSET).  modules/10-smbios-hardening
++ * canonicalises it to lowercase before export; we match that here.
++ *
++ *   adl-p / z490 / w480 / q670 -> 0xB0000000  (16 MiB ECAM)
++ *   w580 / z790 / b760         -> 0xE0000000  (16 MiB ECAM, newer PCH)
++ *   skx / clx / icx / spr      -> 0x80000000  (server tier)
++ *
++ * Returning 0 leaves QEMU's upstream computation untouched.
++ */
++static uint64_t stealthvm_mcfg_base_for_persona(void)
++{
++    const char *enabled = g_getenv("STEALTHVM_ACPI_DEEP_MCFG_BASE");
++    const char *chipset = g_getenv("STEALTHVM_SMBIOS_CHIPSET");
++
++    if (!enabled || enabled[0] != '1' || !chipset || chipset[0] == '\0') {
++        return 0;
++    }
++    if (g_strcmp0(chipset, "z490") == 0 ||
++        g_strcmp0(chipset, "w480") == 0 ||
++        g_strcmp0(chipset, "q670") == 0 ||
++        g_strcmp0(chipset, "h670") == 0 ||
++        g_strcmp0(chipset, "z690") == 0 ||
++        g_strcmp0(chipset, "adl")  == 0 ||
++        g_strcmp0(chipset, "adl-p") == 0) {
++        return 0xB0000000ULL;
++    }
++    if (g_strcmp0(chipset, "w580") == 0 ||
++        g_strcmp0(chipset, "z790") == 0 ||
++        g_strcmp0(chipset, "b760") == 0 ||
++        g_strcmp0(chipset, "rpl-s") == 0) {
++        return 0xE0000000ULL;
++    }
++    if (g_strcmp0(chipset, "c621") == 0 ||
++        g_strcmp0(chipset, "c741") == 0 ||
++        g_strcmp0(chipset, "c621a") == 0 ||
++        g_strcmp0(chipset, "w790") == 0 ||
++        g_strcmp0(chipset, "skx")  == 0 ||
++        g_strcmp0(chipset, "clx")  == 0 ||
++        g_strcmp0(chipset, "icx")  == 0 ||
++        g_strcmp0(chipset, "spr")  == 0) {
++        return 0x80000000ULL;
++    }
++    return 0;
++}
++
+ static void
+ build_mcfg(GArray *table_data, BIOSLinker *linker, AcpiMcfgInfo *info,
+            const char *oem_id, const char *oem_table_id)
+@@ -2415,10 +2463,19 @@ build_mcfg(GArray *table_data, BIOSLinker *linker, AcpiMcfgInfo *info,
+     AcpiTable table = { .sig = "MCFG", .rev = 1, .oem_id = oem_id,
+                         .oem_table_id = oem_table_id };
+ 
++    /*
++     * StealthVM R10 D4 v9: override the ECAM base with a chipset-matched
++     * value so pci.sys / drivers/pci/pci-acpi.c see the address that the
++     * SMBIOS persona promised.  No-op when the env is unset.
++     */
++    uint64_t sv_base = stealthvm_mcfg_base_for_persona();
++    if (sv_base) {
++        info->base = sv_base;
++    }
++
+     acpi_table_begin(&table, table_data);
+ 
+     /* Reserved */
+     build_append_int_noprefix(table_data, 0, 8);
+ 
+     bus_range.base = 0;

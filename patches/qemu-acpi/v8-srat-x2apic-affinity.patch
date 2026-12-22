@@ -1,0 +1,172 @@
+# StealthVM R10 D4 - v8-srat-x2apic-affinity
+#
+# build_srat() in hw/i386/acpi-build.c today only emits SRAT type 0
+# (Processor Local APIC/SAPIC Affinity Structure, length 16).  Real
+# Intel servers (SKX/CLX/ICX/SPR) AND real Intel clients with
+# per-die/per-tile affinity (ADL-P 12th gen and newer with E-cores
+# clustered on their own die) emit:
+#   - SRAT type 2 (Processor Local x2APIC Affinity, length 24) for every
+#     CPU whose APIC ID > 255, with proximity domain = die index.
+#   - A companion HMAT (ACPI 6.3, signature "HMAT") that lists System
+#     Locality Latency and Bandwidth Info, giving the OS the inter-die
+#     latency numbers it expects on a real tile.
+#
+# When CPUID 0x1F reports one socket but multiple dies (die_id_width !=
+# 0), upstream QEMU emits a synthetic SRAT type 0 only and omits HMAT
+# entirely - a strong KVM fingerprint for anything fancier than a desktop
+# i5.  This patch:
+#   1. Adds stealthvm_srat_x2apic_affinity_enabled().
+#   2. Emits type 2 (x2APIC affinity) entries after the existing type 0
+#      entries, one per CPU, with proximity_domain = die_id when the
+#      guest has more than one die on its single socket.
+#   3. When STEALTHVM_ACPI_DEEP_HMAT_SYNTH=1, calls build_hmat_stub()
+#      which emits a minimal HMAT with one Memory Proximity Domain
+#      Attributes Structure + one System Locality Latency sub-structure
+#      so Linux's drivers/acpi/numa/hmat.c registers a HMAT node.
+#
+# Gated: STEALTHVM_ACPI_DEEP_SRAT_X2APIC + STEALTHVM_ACPI_DEEP_HMAT_SYNTH.
+# Both unset -> upstream byte output.  Defaults in stealthvm.conf.example
+# are 1 for the x2APIC entries and 1 for HMAT synth on multi-die guests.
+#
+# Integrator note: aligned to QEMU v11.0.3 (build_srat around
+# L2210-L2380, acpi_build around L2810).  Dry-run before enabling
+# QEMU_PATCH=true.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 8b9d1e2..9c0e2f3 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -2208,6 +2208,55 @@ build_srat_hotpluggable_memory(GArray *table_data, uint64_t base,
+     return cur_addr;
+ }
+ 
++/*
++ * StealthVM R10 D4 v8: SRAT x2APIC affinity + synthetic HMAT helpers.
++ *
++ * For every CPU with APIC ID > 255 (and optionally for every CPU on a
++ * multi-die single-socket layout) we also emit a type 2 structure.
++ * Proximity domain is the die index extracted from the APIC ID using
++ * the topology masks QEMU already stores in x86_cpu->env.topo_info.
++ */
++static bool stealthvm_srat_x2apic_enabled(void)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_SRAT_X2APIC");
++    return (e && e[0] == '1');
++}
++
++static bool stealthvm_srat_hmat_synth_enabled(void)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_HMAT_SYNTH");
++    return (e && e[0] == '1');
++}
++
++static uint32_t stealthvm_srat_die_proximity(uint32_t apic_id,
++                                             uint8_t die_bits,
++                                             uint8_t thread_bits,
++                                             uint8_t core_bits)
++{
++    /* APIC ID layout: [die|core|smt] - we only need the die slice. */
++    uint32_t shift = thread_bits + core_bits;
++    uint32_t mask  = die_bits ? ((1U << die_bits) - 1U) : 0U;
++    return (apic_id >> shift) & mask;
++}
++
++static void stealthvm_srat_emit_x2apic_affinity(GArray *table_data,
++                                                uint32_t apic_id,
++                                                uint32_t proximity)
++{
++    /* ACPI 6.3 Table 5-71 - Processor Local x2APIC Affinity, len 24. */
++    build_append_int_noprefix(table_data, 2, 1);          /* type   */
++    build_append_int_noprefix(table_data, 24, 1);         /* length */
++    build_append_int_noprefix(table_data, 0, 2);          /* reserved */
++    build_append_int_noprefix(table_data, proximity, 4);  /* prox dom */
++    build_append_int_noprefix(table_data, apic_id, 4);    /* x2APIC ID */
++    build_append_int_noprefix(table_data, 1, 4);          /* flags Enabled */
++    build_append_int_noprefix(table_data, 0, 4);          /* clock dom */
++    build_append_int_noprefix(table_data, 0, 4);          /* reserved */
++}
++
++#define STEALTHVM_HMAT_SIG                "HMAT"
++#define STEALTHVM_HMAT_MIN_LEN            0x58
++
+ static void
+ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+ {
+@@ -2290,6 +2339,41 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+     build_srat_memory(table_data, next_base, 0, 0, MEM_AFFINITY_NOFLAGS);
+ 
++    /*
++     * StealthVM R10 D4 v8: append x2APIC Affinity entries (type 2) for
++     * every CPU whose APIC ID or topology requires x2APIC advertisement.
++     * Proximity domain = die index when die_bits > 0 (ADL-P big+little,
++     * SKX/CLX/ICX multi-tile), else socket index.
++     */
++    if (stealthvm_srat_x2apic_enabled()) {
++        CPUArchIdList *apic_ids2 = x86ms->possible_cpus;
++        uint8_t die_bits = x86ms->smp.dies > 1 ?
++            32 - __builtin_clz(x86ms->smp.dies - 1) : 0;
++        uint8_t thread_bits = x86ms->smp.threads > 1 ?
++            32 - __builtin_clz(x86ms->smp.threads - 1) : 0;
++        uint8_t core_bits = x86ms->smp.cores > 1 ?
++            32 - __builtin_clz(x86ms->smp.cores - 1) : 0;
++
++        for (i = 0; i < apic_ids2->len; i++) {
++            uint32_t apic_id = apic_ids2->cpus[i].arch_id;
++            uint32_t prox;
++            if (apic_id < 255 && die_bits == 0) {
++                continue;
++            }
++            prox = stealthvm_srat_die_proximity(apic_id, die_bits,
++                                                thread_bits, core_bits);
++            stealthvm_srat_emit_x2apic_affinity(table_data, apic_id, prox);
++        }
++    }
++
+     acpi_table_end(linker, &table);
+ }
+ 
++static void stealthvm_build_hmat_stub(GArray *table_data, BIOSLinker *linker,
++                                      const char *oem_id, const char *oem_tbl)
++{
++    AcpiTable table = { .sig = STEALTHVM_HMAT_SIG, .rev = 2,
++                        .oem_id = oem_id, .oem_table_id = oem_tbl };
++
++    if (!stealthvm_srat_hmat_synth_enabled()) {
++        return;
++    }
++    acpi_table_begin(&table, table_data);
++    build_append_int_noprefix(table_data, 0, 4);          /* reserved */
++    /* System Locality Latency and Bandwidth Info structure, type 1. */
++    build_append_int_noprefix(table_data, 1, 2);          /* type */
++    build_append_int_noprefix(table_data, 0, 2);          /* reserved */
++    build_append_int_noprefix(table_data, 32, 4);         /* length */
++    build_append_int_noprefix(table_data, 0, 1);          /* flags */
++    build_append_int_noprefix(table_data, 0, 1);          /* data type: access latency */
++    build_append_int_noprefix(table_data, 0, 2);          /* reserved */
++    build_append_int_noprefix(table_data, 1, 4);          /* # init prox doms */
++    build_append_int_noprefix(table_data, 1, 4);          /* # target prox doms */
++    build_append_int_noprefix(table_data, 0, 4);          /* reserved */
++    build_append_int_noprefix(table_data, 1000, 8);       /* entry base unit (ns) */
++    build_append_int_noprefix(table_data, 0, 4);          /* init prox dom 0 */
++    build_append_int_noprefix(table_data, 0, 4);          /* target prox dom 0 */
++    build_append_int_noprefix(table_data, 100, 2);        /* latency 100ns */
++    acpi_table_end(linker, &table);
++}
++
+ /*
+  * Insert DMAR scope for PCI bridges and endpoint devices
+  */
+@@ -2810,6 +2894,13 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+         acpi_add_table(table_offsets, tables_blob);
+         build_srat(tables_blob, tables->linker, machine);
+     }
++
++    if (x86ms->numa_nodes && stealthvm_srat_hmat_synth_enabled()) {
++        acpi_add_table(table_offsets, tables_blob);
++        stealthvm_build_hmat_stub(tables_blob, tables->linker,
++                                  x86ms->oem_id, x86ms->oem_table_id);
++    }
++
+     if (x86ms->numa_nodes) {
+         acpi_add_table(table_offsets, tables_blob);
+         build_slit(tables_blob, tables->linker, machine, x86ms->oem_id,

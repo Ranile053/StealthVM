@@ -1,0 +1,113 @@
+# StealthVM R10 D3 (e) -- hv-crash-ctl
+#
+# Apply AFTER patches/kvm/hv-persona-full.patch.
+#
+# R7.1 D3 ships stealthvm_hv_crash_simulate_reset(): on CRASH_CTL
+# write with the NOTIFY bit set, it clears the partition anchor and
+# re-seeds via sha256(seed|uuid|boot_id). That is more aggressive
+# than TLFS v9 permits: real Hyper-V on CRASH_CTL NOTIFY logs the
+# event to the host event log (facility=Microsoft-Windows-Hyper-V-Worker)
+# and KEEPS the partition clock. A guest that BSODs and then re-reads
+# HV_X64_MSR_TIME_REF_COUNT reads a monotonic continuation, not a
+# fresh epoch. Resetting the anchor is detectable by guest tooling
+# (Windows kernel debugger sees time jump backward across kdump).
+#
+# Module param (0444 bool, default true):
+#   stealthvm_hv_crash_v9_passthrough
+#     true  -> log P0..P4 (ratelimited) and KEEP the anchor
+#     false -> R7.1 behavior (anchor re-seed; kept for debugging)
+#
+#   stealthvm_hv_crash_log_ratelimit_sec (0444 uint, default 60):
+#     seconds between CRASH_CTL kmsg entries, per-VM.
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -180,6 +180,19 @@ MODULE_PARM_DESC(stealthvm_hv_cpuid_40000006,
+ 	"R10 D3: CPUID 0x40000006.EAX = reference HV implementation-features mask (0x533).");
+ 
++static bool stealthvm_hv_crash_v9_passthrough __read_mostly = true;
++module_param_named(stealthvm_hv_crash_v9_passthrough,
++		   stealthvm_hv_crash_v9_passthrough, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_crash_v9_passthrough,
++	"R10 D3: on CRASH_CTL NOTIFY, log to kmsg and PRESERVE partition anchor (true); false restores R7.1 reset-anchor behavior.");
++
++static unsigned int stealthvm_hv_crash_log_ratelimit_sec __read_mostly = 60;
++module_param_named(stealthvm_hv_crash_log_ratelimit_sec,
++		   stealthvm_hv_crash_log_ratelimit_sec, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_crash_log_ratelimit_sec,
++	"R10 D3: per-VM ratelimit (seconds) for CRASH_CTL NOTIFY kmsg entries.");
++
++#define STEALTHVM_HV_EVENTLOG_FACILITY	"kvm-hv"
++#define STEALTHVM_HV_EVENTLOG_EVTID	0x1001
+ static bool stealthvm_hv_cpuid_40000005 __read_mostly = true;
+@@ -1478,6 +1491,9 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 	case HV_X64_MSR_CRASH_CTL:
+ 		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
+ 			hv->stealthvm_hv_crash_ctl = data;
+-			if (data & STEALTHVM_HV_CRASH_CTL_NOTIFY)
+-				stealthvm_hv_crash_simulate_reset(vcpu->kvm);
++			if (data & STEALTHVM_HV_CRASH_CTL_NOTIFY) {
++				if (READ_ONCE(stealthvm_hv_crash_v9_passthrough))
++					stealthvm_hv_crash_log_eventlog(vcpu->kvm);
++				else
++					stealthvm_hv_crash_simulate_reset(vcpu->kvm);
++			}
+ 			break;
+ 		}
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1240,6 +1240,8 @@ struct kvm_hv {
+ 	bool stealthvm_hv_ref_tsc_live;
++
++	unsigned long stealthvm_hv_crash_last_log_jiffies;
+ };
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -2900,3 +2913,43 @@ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entri
+ 	e->edx = 0;
+ }
++
++/* R10 D3 (e): TLFS v9 CRASH_CTL NOTIFY -> host event log (kmsg).
++ * Real Hyper-V never resets the partition clock on this path; we
++ * only log, and only once per stealthvm_hv_crash_log_ratelimit_sec
++ * per VM so a looping guest BSOD cannot DoS dmesg. The log format
++ * mirrors a Windows event log record so a forensic analyst sees a
++ * recognizable shape rather than a bare pr_info() line. */
++static void stealthvm_hv_crash_log_eventlog(struct kvm *kvm)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	unsigned int rate_sec;
++	unsigned long now = jiffies, last;
++	u64 p0, p1, p2, p3, p4;
++
++	rate_sec = READ_ONCE(stealthvm_hv_crash_log_ratelimit_sec);
++	if (rate_sec == 0) rate_sec = 60;
++
++	last = READ_ONCE(hv->stealthvm_hv_crash_last_log_jiffies);
++	if (last && time_before(now, last + rate_sec * HZ))
++		goto clear;
++	WRITE_ONCE(hv->stealthvm_hv_crash_last_log_jiffies, now ? now : 1UL);
++
++	p0 = hv->stealthvm_hv_crash_p[0]; p1 = hv->stealthvm_hv_crash_p[1];
++	p2 = hv->stealthvm_hv_crash_p[2]; p3 = hv->stealthvm_hv_crash_p[3];
++	p4 = hv->stealthvm_hv_crash_p[4];
++
++	/* Single structured line, facility+evtid prefixed, P0..P4 hex. */
++	pr_info("stealthvm_hv: %s evt=0x%04x partition=%pU BSOD P0=0x%016llx P1=0x%016llx P2=0x%016llx P3=0x%016llx P4=0x%016llx\n",
++		STEALTHVM_HV_EVENTLOG_FACILITY, STEALTHVM_HV_EVENTLOG_EVTID,
++		kvm->arch.stealthvm_vm_uuid.b, p0, p1, p2, p3, p4);
++
++clear:
++	/* Per TLFS v9 the hypervisor MAY clear P0..P4 after reading them.
++	 * Real Hyper-V does clear; a probe that reads P0 after a NOTIFY
++	 * write expects to read 0. */
++	hv->stealthvm_hv_crash_p[0] = 0;
++	hv->stealthvm_hv_crash_p[1] = 0;
++	hv->stealthvm_hv_crash_p[2] = 0;
++	hv->stealthvm_hv_crash_p[3] = 0;
++	hv->stealthvm_hv_crash_p[4] = 0;
++	hv->stealthvm_hv_crash_ctl   = 0;
++}

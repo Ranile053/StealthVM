@@ -1,0 +1,112 @@
+# StealthVM R10 D2 - nested-vmx-preempt-disable (amendment to R9 D1)
+#
+# Depends on patches/kvm/nested-vmx-msr-mask.patch (R9 D1) already applied.
+#
+# R9 D1 promised a pre-Haswell auto-disable in README X1 and the
+# "Known compatibility boundaries" prose, but the code shipped with a
+# hard-coded STEALTHVM_NESTED_MISC_RATE = 5ULL unconditionally overwriting
+# msrs->misc_low bits [4:0]. On a pre-Haswell host (rate=0 or 1) L1
+# would then see rate=5 and program VMCS preempt-timer with a budget
+# that decrements >=16x slower than host HW -- timers fire catastrophically
+# late.
+#
+# Fix:
+#   1. Make STEALTHVM_NESTED_MISC_RATE a module param (default 5, clamp
+#      to 1..7; value 0 means pass-through / no override).
+#   2. At late_initcall time, rdmsrl_safe(IA32_VMX_MISC) on the boot CPU;
+#      if (host_rate < 5) AND (profile != OFF) AND (misc_rate != 0), force
+#      stealthvm_nested_vmx_mask_profile = OFF and pr_err once. This
+#      prevents a half-masked state where ARCH_CAP is shaped to a Haswell+
+#      profile but preempt-timer rate is a lie against host HW.
+#
+# The pr_err (not pr_warn_once) is intentional -- a mis-deploy on legacy
+# HW is not routine. Operator must either set stealthvm_nested_vmx_misc_rate=0
+# explicitly (pass-through, matches host) or set stealthvm_nested_vmx_mask_profile=0.
+#
+# Target: Linux v6.6..v6.12. Applied by modules/24-fastpath-nested.sh.
+
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index b3f1e02..c4a5d13 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -68,10 +68,15 @@ MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
+ 	"R9 D1 / R10 D2: nested-VMX capability-MSR mask. 0=off 1=adl 2=skx 3=icx 4=spr.");
+ 
+-/* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
+-#define STEALTHVM_NESTED_MISC_RATE         5ULL
+-#define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
++/* Haswell-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
++#define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
++#define STEALTHVM_NESTED_MISC_RATE_DEFAULT 5U
++
++static unsigned int stealthvm_nested_vmx_misc_rate __read_mostly = STEALTHVM_NESTED_MISC_RATE_DEFAULT;
++module_param_named(stealthvm_nested_vmx_misc_rate,
++		   stealthvm_nested_vmx_misc_rate, uint, 0644);
++MODULE_PARM_DESC(stealthvm_nested_vmx_misc_rate,
++	"R10 D2: override IA32_VMX_MISC[4:0] preempt-timer rate (0=pass-through, 1..7=override, >7 clamped). Default 5 (Haswell+).");
+@@ -171,7 +176,10 @@ static inline u64 stealthvm_nested_ept_cap_clear_mask(void)
+ static void stealthvm_nested_vmx_mask_apply(struct nested_vmx_msrs *msrs)
+ {
+ 	unsigned int profile = READ_ONCE(stealthvm_nested_vmx_mask_profile);
++	unsigned int misc_rate = READ_ONCE(stealthvm_nested_vmx_misc_rate);
+ 	u32 clear_mask;
+ 	u32 lo, hi;
+ 
+ 	if (profile == STEALTHVM_NESTED_PROFILE_OFF ||
+ 	    profile > STEALTHVM_NESTED_PROFILE_MAX)
+ 		return;
+ 
+-	/* IA32_VMX_MISC bits [4:0] - preempt-timer rate. */
+-	lo = msrs->misc_low & ~(u32)STEALTHVM_NESTED_MISC_RATE_MASK;
+-	lo |= (u32)STEALTHVM_NESTED_MISC_RATE;
+-	msrs->misc_low = lo;
++	/* IA32_VMX_MISC bits [4:0] - preempt-timer rate.
++	 * misc_rate==0 means pass-through (leave host-derived rate alone).
++	 * Non-zero values are clamped to 1..7 and overwrite bits [4:0]. */
++	if (misc_rate != 0) {
++		unsigned int r = min(misc_rate, 7U);
++		lo = msrs->misc_low & ~(u32)STEALTHVM_NESTED_MISC_RATE_MASK;
++		lo |= (u32)r;
++		msrs->misc_low = lo;
++	}
+@@ -208,6 +216,41 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
+ }
+ EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
+ 
++/*
++ * R10 D2 pre-Haswell auto-disable.
++ *
++ * On a host whose IA32_VMX_MISC[4:0] is < 5, overwriting misc_low[4:0] to
++ * a Haswell+ rate would feed L1 a lie that materially miscalibrates its
++ * preempt-timer. If the operator opted into profile shaping on such a
++ * host, this is a mis-deploy: force profile = OFF and emit pr_err.
++ *
++ * Operator must either:
++ *   - set stealthvm_nested_vmx_misc_rate=0 (pass-through, host-honest), or
++ *   - set stealthvm_nested_vmx_mask_profile=0 (strict upstream), or
++ *   - run on a Haswell+ host.
++ */
++static int __init stealthvm_nested_vmx_init(void)
++{
++	u64 host_vmx_misc = 0;
++	unsigned int host_rate, misc_rate, profile;
++
++	if (rdmsrl_safe(MSR_IA32_VMX_MISC, &host_vmx_misc))
++		return 0; /* no VMX; nothing to do */
++
++	host_rate = (unsigned int)(host_vmx_misc & STEALTHVM_NESTED_MISC_RATE_MASK);
++	misc_rate = READ_ONCE(stealthvm_nested_vmx_misc_rate);
++	profile   = READ_ONCE(stealthvm_nested_vmx_mask_profile);
++
++	if (host_rate < STEALTHVM_NESTED_MISC_RATE_DEFAULT &&
++	    profile != STEALTHVM_NESTED_PROFILE_OFF &&
++	    misc_rate != 0) {
++		WRITE_ONCE(stealthvm_nested_vmx_mask_profile, STEALTHVM_NESTED_PROFILE_OFF);
++		pr_err("stealthvm: host IA32_VMX_MISC rate=%u < 5 (pre-Haswell); forced stealthvm_nested_vmx_mask_profile=0. Set stealthvm_nested_vmx_misc_rate=0 for pass-through, or disable profile shaping.\n",
++		       host_rate);
++	}
++	return 0;
++}
++late_initcall(stealthvm_nested_vmx_init);
++
+ @@ -1842,6 +1943,13 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)
