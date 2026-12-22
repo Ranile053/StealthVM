@@ -215,3 +215,30 @@ stealthvm_profile_self_test() {
     echo ok
     return 0
 }
+
+# --- R11 C2: vendor_rewrite gate (shared helper for AMD modules 33/34/35/36) ---
+# Returns 0 iff R3 vendor_rewrite is active (i.e. the user has opted into AMD vendor
+# rewrite at profile scope). All AMD modules should guard themselves with this
+# so they never run on a profile that is still advertising Intel in SMBIOS/CPUID.
+stealthvm_require_vendor_rewrite_active() {
+    local caller="${1:-$(basename "${BASH_SOURCE[1]:-stealthvm}")}"
+    local pname="${STEALTHVM_PROFILE_NAME:-}"
+    if [[ -z "$pname" ]]; then
+        echo "[$caller] vendor_rewrite gate: STEALTHVM_PROFILE_NAME unset; skipping AMD step" >&2
+        return 1
+    fi
+    case "$pname" in
+        amd-*|genoa-*|bergamo-*|siena-*|turin-*)
+            # Explicit AMD base-family profile: gate open.
+            : ;;
+        *)
+            echo "[$caller] vendor_rewrite gate: profile '$pname' is not an AMD base-family profile; skipping AMD step" >&2
+            return 1 ;;
+    esac
+    # Require R3 vendor_rewrite flag in profile-env to be set.
+    if [[ "${STEALTHVM_VENDOR_REWRITE:-0}" != "1" ]]; then
+        echo "[$caller] vendor_rewrite gate: STEALTHVM_VENDOR_REWRITE!=1; skipping AMD step (run R3 vendor_rewrite first)" >&2
+        return 1
+    fi
+    return 0
+}
