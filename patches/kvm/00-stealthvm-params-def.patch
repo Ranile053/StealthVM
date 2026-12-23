@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000041 Mon Sep 17 00:00:00 2001
+From: StealthVM R13 G4 <stealthvm@local>
+Subject: [PATCH] KVM: x86: add arch/x86/kvm/stealthvm_params.c (single
+ source of truth)
+
+R13 G4 (B3 + B4 fix) -- add the missing translation unit that owns
+storage for every StealthVM module parameter declared extern in
+<linux/stealthvm-params.h>.  Without this TU, kvm.ko modpost fails with
+"undefined reference to stealthvm_hv_fastpath_xmm" (and every other
+R12.1 D1 knob + the R11 D2 AMD persona set + stealthvm_amd_persona_enabled).
+
+B3 fix: ship arch/x86/kvm/stealthvm_params.c as the sole non-static
+definer for every stealthvm_hv_* / stealthvm_amd_* / stealthvm_persona_*
+symbol listed in <linux/stealthvm-params.h>.  Every symbol is
+EXPORT_SYMBOL_GPL so kvm-intel.ko (eVMCS trace, enlighten_vmentry
+observer) and kvm-amd.ko (MSR shaping, CPPC, RAPL, CPUID persona) can
+link against them without a second declaring TU.
+
+B4 fix: the five R12.1 D1 knobs (hv_fastpath_xmm, hv_evmcs_trace,
+hv_directhypercall, hv_enlighten_vmentry_mode, hv_amd_nested_tlb) are
+declared `int` in the header and are defined `int` here.  G5 will
+remove the sibling `static unsigned int` definitions from
+hv-directhypercall-toggle.patch, hv-enlighten-vmentry-mode.patch and
+hv-amd-nested-enlightened-tlb.patch so Kconfig=y compiles without
+"conflicting types" GCC errors.
+
+B5 fix: the five module_param_named() entries for the Hyper-V
+diagnostic knobs are guarded by #if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH).
+A =n build therefore shows no new entries under
+/sys/module/kvm/parameters/ -- byte-for-byte upstream surface.
+
+B9-N rename: userspace-visible sysfs names drop the stealthvm_ prefix
+per the R12.1 validator namespace carve-out.  The internal C symbols
+keep the stealthvm_ prefix for cross-TU uniqueness.
+
+AMD persona (R11 D2):
+  * stealthvm_amd_persona and the ten persona_* fields are defined here.
+  * module_param_named(amd_persona, ..., bool, 0444) -- 0444 locks
+    the boot-time value; writers get -EPERM after insmod.
+  * stealthvm_amd_persona_enabled() returns READ_ONCE(stealthvm_amd_persona)
+    so cross-TU callers observe a stable read.
+
+R11 D1 phantom externs (stealthvm_hv_nested_hypercalls,
+stealthvm_hv_nested_debug, stealthvm_hv_direct_synic,
+stealthvm_hv_vp_assist_nested_ctrl, stealthvm_hv_evmcs_v2) are defined
+with zero initializer so any surviving reader links cleanly; the
+phantoms are retained in the header until the R12 cleanup sweep.
+---
+ arch/x86/kvm/stealthvm_params.c | 211 ++++++++++++++++++++++++++++++++
+ 1 file changed, 211 insertions(+)
+ create mode 100644 arch/x86/kvm/stealthvm_params.c
+
+diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
+new file mode 100644
+--- /dev/null
++++ b/arch/x86/kvm/stealthvm_params.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * arch/x86/kvm/stealthvm_params.c -- sole owner of every StealthVM
++ * module parameter listed extern in <linux/stealthvm-params.h>.
++ *
++ * R13 G4 fixes B3 (undefined externs) and B4 (type clash with
++ * static unsigned int defs that previously lived in hyperv.c D1c/D1d/D1e
++ * patches) by moving all storage to this single TU.
++ *
++ * Every symbol is EXPORT_SYMBOL_GPL-exported so kvm-intel.ko and
++ * kvm-amd.ko can READ_ONCE() the knobs without redeclaring them.
++ *
++ * Userspace-visible sysfs names drop the "stealthvm_" prefix per the
++ * R12.1 B9-N validator namespace carve-out: operators see
++ *   /sys/module/kvm/parameters/hv_fastpath_xmm
++ *   /sys/module/kvm/parameters/amd_persona
++ *   /sys/module/kvm/parameters/persona_family
++ * and never the internal C symbol name.
++ */
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/stealthvm-params.h>
++
++/* -----------------------------------------------------------------
++ * R11 D1: Hyper-V nested enlightenments (phantoms retained for link
++ * stability; R12 cleanup sweep may drop them).
++ * ----------------------------------------------------------------- */
++bool stealthvm_hv_nested_hypercalls __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_nested_hypercalls);
++
++bool stealthvm_hv_nested_debug __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_nested_debug);
++
++bool stealthvm_hv_direct_synic __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_direct_synic);
++
++bool stealthvm_hv_vp_assist_nested_ctrl __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_vp_assist_nested_ctrl);
++
++bool stealthvm_hv_evmcs_v2 __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_evmcs_v2);
++
++/* -----------------------------------------------------------------
++ * R12.1 D1: diagnostic Hyper-V knobs (five). All typed `int` to
++ * match the header; module_param_named() types are `int` to match.
++ * module_param_named entries live under CONFIG_KVM_HYPERV_STEALTH so
++ * a stock =n build exposes no new sysfs entries.
++ * ----------------------------------------------------------------- */
++int stealthvm_hv_fastpath_xmm __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_fastpath_xmm);
++
++int stealthvm_hv_evmcs_trace __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_evmcs_trace);
++
++int stealthvm_hv_directhypercall __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_directhypercall);
++
++int stealthvm_hv_enlighten_vmentry_mode __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_enlighten_vmentry_mode);
++
++int stealthvm_hv_amd_nested_tlb __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_hv_amd_nested_tlb);
++
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++module_param_named(hv_fastpath_xmm, stealthvm_hv_fastpath_xmm, int, 0644);
++MODULE_PARM_DESC(hv_fastpath_xmm,
++	"R12 D1a: fast-path XMM decision classifier trace (0=off, 1=on).");
++
++module_param_named(hv_evmcs_trace, stealthvm_hv_evmcs_trace, int, 0644);
++MODULE_PARM_DESC(hv_evmcs_trace,
++	"R12 D1b: eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace level "
++	"(0=off, 1=count+trace, 2=+pr_debug_ratelimited).");
++
++module_param_named(hv_directhypercall, stealthvm_hv_directhypercall,
++		   int, 0644);
++MODULE_PARM_DESC(hv_directhypercall,
++	"R12 D1c: DirectHypercall policy "
++	"(0=hide, 1=advertise+honor cached VP_ASSIST_PAGE, "
++	"2=advertise+trap/force re-read).");
++
++module_param_named(hv_enlighten_vmentry_mode,
++		   stealthvm_hv_enlighten_vmentry_mode, int, 0644);
++MODULE_PARM_DESC(hv_enlighten_vmentry_mode,
++	"R12 D1d: VP_ASSIST_PAGE.enlighten_vmentry observation mode "
++	"(0=off, 1=mirror/count+trace). Mode 2 was dropped in R12.1.");
++
++module_param_named(hv_amd_nested_tlb, stealthvm_hv_amd_nested_tlb,
++		   int, 0644);
++MODULE_PARM_DESC(hv_amd_nested_tlb,
++	"R12 D1e: advertise CPUID 0x4000000A EAX bit 22 "
++	"HV_X64_NESTED_ENLIGHTENED_TLB "
++	"(0=off, 1=gate-by-AMD-persona, 2=force-on).");
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
++/* -----------------------------------------------------------------
++ * R11 D2: AMD persona CPUID synthesis.
++ * amd_persona is 0444 (locked after insmod); the persona_* geometry
++ * fields are 0444 as well so a probe cannot flip them post-boot.
++ * ----------------------------------------------------------------- */
++bool stealthvm_amd_persona __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_persona);
++module_param_named(amd_persona, stealthvm_amd_persona, bool, 0444);
++MODULE_PARM_DESC(amd_persona,
++	"R11 D2: enable AMD persona CPUID/MSR synthesis (locked after insmod).");
++
++unsigned int stealthvm_persona_family __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_family);
++module_param_named(persona_family, stealthvm_persona_family, uint, 0444);
++
++unsigned int stealthvm_persona_model __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_model);
++module_param_named(persona_model, stealthvm_persona_model, uint, 0444);
++
++unsigned int stealthvm_persona_stepping __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_stepping);
++module_param_named(persona_stepping, stealthvm_persona_stepping, uint, 0444);
++
++unsigned int stealthvm_persona_cores __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_cores);
++module_param_named(persona_cores, stealthvm_persona_cores, uint, 0444);
++
++unsigned int stealthvm_persona_threads __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_threads);
++module_param_named(persona_threads, stealthvm_persona_threads, uint, 0444);
++
++unsigned int stealthvm_persona_ccds __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_ccds);
++module_param_named(persona_ccds, stealthvm_persona_ccds, uint, 0444);
++
++unsigned int stealthvm_persona_cores_per_ccd __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_cores_per_ccd);
++module_param_named(persona_cores_per_ccd,
++		   stealthvm_persona_cores_per_ccd, uint, 0444);
++
++unsigned int stealthvm_persona_l3_per_ccd_mb __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_l3_per_ccd_mb);
++module_param_named(persona_l3_per_ccd_mb,
++		   stealthvm_persona_l3_per_ccd_mb, uint, 0444);
++
++unsigned int stealthvm_persona_cbit __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_cbit);
++module_param_named(persona_cbit, stealthvm_persona_cbit, uint, 0444);
++
++unsigned int stealthvm_persona_pa_reduction __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_persona_pa_reduction);
++module_param_named(persona_pa_reduction,
++		   stealthvm_persona_pa_reduction, uint, 0444);
++
++/* R11 D2 accessor: returns a stable READ_ONCE of the boot-locked flag. */
++bool stealthvm_amd_persona_enabled(void)
++{
++	return READ_ONCE(stealthvm_amd_persona);
++}
++EXPORT_SYMBOL_GPL(stealthvm_amd_persona_enabled);
++
++/* -----------------------------------------------------------------
++ * R11 D3: AMD MSR shaping + intel_msr_ignore.
++ * ----------------------------------------------------------------- */
++u64 stealthvm_amd_patch_level __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_patch_level);
++module_param_named(amd_patch_level, stealthvm_amd_patch_level, ullong, 0444);
++
++unsigned int stealthvm_amd_rapl_tdp_w __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_rapl_tdp_w);
++module_param_named(amd_rapl_tdp_w, stealthvm_amd_rapl_tdp_w, uint, 0644);
++
++bool stealthvm_intel_msr_ignore __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_intel_msr_ignore);
++module_param_named(intel_msr_ignore, stealthvm_intel_msr_ignore, bool, 0644);
++
++/* -----------------------------------------------------------------
++ * R11 D5: AMD microcode / RAPL / CPPC.
++ * ----------------------------------------------------------------- */
++bool stealthvm_amd_microcode __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_microcode);
++module_param_named(amd_microcode, stealthvm_amd_microcode, bool, 0644);
++
++unsigned int stealthvm_amd_microcode_revision __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_microcode_revision);
++module_param_named(amd_microcode_revision,
++		   stealthvm_amd_microcode_revision, uint, 0644);
++
++bool stealthvm_amd_rapl __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_rapl);
++module_param_named(amd_rapl, stealthvm_amd_rapl, bool, 0644);
++
++bool stealthvm_amd_rapl_taskspec __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_rapl_taskspec);
++module_param_named(amd_rapl_taskspec, stealthvm_amd_rapl_taskspec, bool, 0644);
++
++bool stealthvm_amd_rapl_canonical __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_rapl_canonical);
++module_param_named(amd_rapl_canonical,
++		   stealthvm_amd_rapl_canonical, bool, 0644);
++
++bool stealthvm_amd_cppc __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_cppc);
++module_param_named(amd_cppc, stealthvm_amd_cppc, bool, 0644);
++
++unsigned int stealthvm_amd_cppc_lowest __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_lowest);
++module_param_named(amd_cppc_lowest, stealthvm_amd_cppc_lowest, uint, 0644);
++
++unsigned int stealthvm_amd_cppc_nominal __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_nominal);
++module_param_named(amd_cppc_nominal, stealthvm_amd_cppc_nominal, uint, 0644);
++
++unsigned int stealthvm_amd_cppc_highest __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_highest);
++module_param_named(amd_cppc_highest, stealthvm_amd_cppc_highest, uint, 0644);
+--
+2.44.0

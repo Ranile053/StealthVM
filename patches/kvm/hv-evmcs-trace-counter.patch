@@ -1,55 +1,58 @@
-KVM: x86: Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace counters
+From 0000000000000000000000000000000000000013 Mon Sep 17 00:00:00 2001
+From: StealthVM R12 D1b <stealthvm@local>
+Subject: [PATCH] KVM: x86: Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15)
+ trace counters (gated by CONFIG_KVM_HYPERV_STEALTH)
 
-Expose per-vCPU counters that track how L1 marks Hyper-V enlightened
-VMCS field groups "clean" at nested VMENTER:
-  * bit 15 (ENLIGHTENMENTSCONTROL) set:
-      partition_assist_page / hv_vm_id / hv_vp_id clean this entry
-  * clean_fields == 0xFFFF:
-      VMware-Tools-in-nested all-clean signature (no mutation)
-  * total eVMCS nested VMENTERs processed on this vcpu
+R13 G5: every userspace-visible surface this patch introduces is wrapped
+under `#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)` so that a =n build is
+byte-for-byte upstream (per the Kconfig gate promise in
+patches/kvm/kconfig-hv-stealth.patch).  Storage for the
+`stealthvm_hv_evmcs_trace` knob is NOT defined here -- R13 G4 owns
+arch/x86/kvm/stealthvm_params.c, which ships the definition
+unconditionally plus the module_param_named() exposure inside the gate.
+
+Observation surface:
+  * per-vCPU counters tracking how L1 marks Hyper-V enlightened VMCS
+    field groups "clean" at nested VMENTER:
+      - bit 15 (ENLIGHTENMENTSCONTROL) set: partition_assist_page /
+        hv_vm_id / hv_vp_id clean this entry
+      - clean_fields == 0xFFFF: VMware-Tools-in-nested all-clean
+        signature (no mutation)
+      - total eVMCS nested VMENTERs processed on this vcpu
+  * tracepoint (CONFIG_KVM_HYPERV_STEALTH):
+      trace_kvm_hv_evmcs_dirty(u32 hv_clean_fields, u64 vmentry_count)
+  * UAPI readout via new vcpu-fd ioctl (CONFIG_KVM_HYPERV_STEALTH):
+      KVM_GET_HV_EVMCS_STATS _IOR(KVMIO, 0xFA, struct kvm_hv_evmcs_stats)
+      On AMD-SVM builds the ioctl returns -ENOTTY (counters never tick;
+      the increment site is in arch/x86/kvm/vmx/nested.c and never runs
+      on SVM), so userspace cleanly detects "feature not present".
 
 The sample is a single u32 load piggybacked on the load the subsequent
 copy_enlightened_to_vmcs12() is about to issue; counters are bumped at
 the real guest VMENTER path in nested_vmx_run() (vmx/nested.c), NOT at
-the state-save/restore companion call site (which passes
-clean_fields=0; see the comment at that call site explaining that L1
-is not obliged to keep hv_clean_fields up to date while not in guest
-mode).
-
-Userspace reads the counters via a new vcpu-fd ioctl:
-
-  KVM_GET_HV_EVMCS_STATS  _IOR(KVMIO, 0xFA, struct kvm_hv_evmcs_stats)
-
-On AMD-SVM builds the ioctl returns -ENOTTY (counters never tick, the
-increment site is in arch/x86/kvm/vmx/nested.c and never runs on SVM),
-so userspace cleanly detects "feature not present" rather than reading
-zero counters.
-
-A new tracepoint (gated by CONFIG_KVM_HYPERV_STEALTH):
-  trace_kvm_hv_evmcs_dirty(u32 hv_clean_fields, u64 vmentry_count)
-
-A knob gates the hot-path work:
-  /sys/module/kvm/parameters/hv_evmcs_trace
-    0 -> off: counters frozen, tracepoint suppressed (default)
-    1 -> count + fire tracepoint every L1 eVMCS VMENTER
-    2 -> same as 1 + pr_debug_ratelimited per VMENTER
+the state-save/restore companion call site (clean_fields=0 there).
 
 A _Static_assert pins offsetof(struct hv_enlightened_vmcs,
 hv_clean_fields) == 0x338 against the v6.6 TLFS layout at
-arch/x86/include/asm/hyperv-tlfs.h:591; a silent TLFS reshuffle
-that shifts the eVMCS header fails the build loudly.
+arch/x86/include/asm/hyperv-tlfs.h:591; a silent TLFS reshuffle that
+shifts the eVMCS header fails the build loudly.
 
-Does NOT bump KVM_EVMCS_VERSION (vmx/hyperv.h:21 stays 1) and does
-NOT add a new HV_VMX_ENLIGHTENED_CLEAN_FIELD_* bit (bits 0..15 are
-full per hyperv-tlfs.h:621-639); only observes the bits L1 writes.
-
-The kernel-visible C variable is stealthvm_hv_evmcs_trace (internal
-to kvm.ko, exported to kvm-intel.ko) but the userspace-visible sysfs
-knob is module_param_named() to hv_evmcs_trace, and all UAPI names
-drop the project prefix.
+Does NOT bump KVM_EVMCS_VERSION (vmx/hyperv.h:21 stays 1) and does NOT
+add a new HV_VMX_ENLIGHTENED_CLEAN_FIELD_* bit; only observes the bits
+L1 writes.  No change to KVM_EVMCS_VERSION, no new hypercall code, no
+mutation of any u64 HV_STATUS return path.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ---
+ arch/x86/include/asm/kvm_host.h  | 14 +++++++
+ arch/x86/kvm/hyperv.c            | 42 +++++++++++++++++++
+ arch/x86/kvm/hyperv.h            | 10 +++++
+ arch/x86/kvm/trace.h             | 42 +++++++++++++++++++
+ arch/x86/kvm/vmx/nested.c        | 48 ++++++++++++++++++++++
+ arch/x86/kvm/x86.c               |  5 +++
+ include/uapi/linux/kvm.h         | 17 ++++++++
+ 7 files changed, 178 insertions(+)
+
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
@@ -72,33 +75,16 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 +		u64 total_vmentries; /* evmcs VMENTERs processed */
 +	} evmcs_stats;
  };
- 
+
  struct kvm_hypervisor_cpuid {
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -891,6 +891,58 @@
+@@ -891,6 +891,47 @@
  		}
  }
- 
-+/*
-+ * Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace knob.
-+ *
-+ *   0 -> counters frozen, tracepoint suppressed (default)
-+ *   1 -> counter increments + tracepoint fire every L1 eVMCS VMENTER
-+ *   2 -> same as 1, plus pr_debug_ratelimited at the VMENTER site
-+ *
-+ * Kernel symbol stays stealthvm_hv_evmcs_trace (internal to the
-+ * kvm.ko/kvm-intel.ko pair) but the userspace-visible sysfs name
-+ * is renamed via module_param_named() so /sys/module/kvm/parameters
-+ * shows the clean "hv_evmcs_trace".
-+ */
-+int stealthvm_hv_evmcs_trace __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_evmcs_trace);
-+module_param_named(hv_evmcs_trace, stealthvm_hv_evmcs_trace, int, 0644);
-+MODULE_PARM_DESC(hv_evmcs_trace,
-+	"KVM Hyper-V eVMCS ENLIGHTENMENTSCONTROL trace level (0=off, 1=count+trace, 2=+pr_debug)");
-+
+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * KVM_GET_HV_EVMCS_STATS handler. Snapshots the per-vcpu evmcs_stats
 + * counters that vmx/nested.c maintains at the real nested VMENTER.
@@ -108,6 +94,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 + * On AMD builds return -ENOTTY so userspace cleanly detects "feature
 + * not present" instead of reading zero counters. Returns -EFAULT on
 + * copy failure.
++ *
++ * Storage for stealthvm_hv_evmcs_trace is NOT defined here: R13 G4
++ * owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
++ * module_param_named). The extern is declared in hyperv.h inside the
++ * same Kconfig gate as this handler.
 + */
 +int stealthvm_hv_evmcs_get_stats_ioctl(struct kvm_vcpu *vcpu, void __user *argp)
 +{
@@ -132,6 +123,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_hv_evmcs_get_stats_ioctl);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
 +
  void kvm_hv_vcpu_uninit(struct kvm_vcpu *vcpu)
  {
@@ -139,17 +131,20 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
 --- a/arch/x86/kvm/hyperv.h
 +++ b/arch/x86/kvm/hyperv.h
-@@ -178,6 +178,14 @@
+@@ -178,6 +178,17 @@
  int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  		     struct kvm_cpuid_entry2 __user *entries);
- 
-+/* Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace counter knob
-+ * (internal kvm.ko symbol; userspace sees /sys/module/kvm/parameters/hv_evmcs_trace).
+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/* Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace counter extern.
++ * Storage lives in arch/x86/kvm/stealthvm_params.c per R13 G4; the
++ * Kconfig gate here only guards the declarations that the eVMCS
++ * observability code consults.
 + */
 +extern int stealthvm_hv_evmcs_trace;
-+
 +/* Vcpu-fd handler for KVM_GET_HV_EVMCS_STATS (ioctl 0xFA). */
 +int stealthvm_hv_evmcs_get_stats_ioctl(struct kvm_vcpu *vcpu, void __user *argp);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
 +
  static inline struct kvm_vcpu_hv_tlb_flush_fifo *kvm_hv_get_tlb_flush_fifo(struct kvm_vcpu *vcpu,
  									   bool is_guest_mode)
@@ -157,11 +152,11 @@ diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
 diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 --- a/arch/x86/kvm/trace.h
 +++ b/arch/x86/kvm/trace.h
-@@ -109,6 +109,42 @@
- 	TP_printk("result 0x%llx", __entry->result)
+@@ -149,6 +149,42 @@
  );
- 
-+#ifdef CONFIG_KVM_HYPERV_STEALTH
+ #endif /* CONFIG_KVM_HYPERV_STEALTH */
+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) + 0xFFFF all-clean
 + * dirty-mask tracepoint. Fired from arch/x86/kvm/vmx/nested.c on
@@ -203,17 +198,17 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -3585,6 +3585,51 @@
+@@ -3585,6 +3585,50 @@
  		return nested_vmx_failInvalid(vcpu);
- 
+
  	if (evmptr_is_valid(vmx->nested.hv_evmcs_vmptr)) {
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +		/*
-+		 * Sample ENLIGHTENMENTSCONTROL (bit 15) and the 0xFFFF
-+		 * all-clean VMware-Tools-in-nested signature out of
++		 * R12 D1b: Sample ENLIGHTENMENTSCONTROL (bit 15) and the
++		 * 0xFFFF all-clean VMware-Tools-in-nested signature out of
 +		 * evmcs->hv_clean_fields BEFORE copy_enlightened_to_vmcs12()
 +		 * reads it. The copy itself is read-only on hv_clean_fields
-+		 * (see copy_enlightened_to_vmcs12() above in this file:
-+		 * every branch is `(hv_clean_fields & BIT)`), so sampling
++		 * (every branch is `(hv_clean_fields & BIT)`), so sampling
 +		 * here cannot change behaviour of the eVMCS copy path.
 +		 *
 +		 * Pin offsetof(struct hv_enlightened_vmcs, hv_clean_fields)
@@ -229,7 +224,6 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +		_Static_assert(offsetof(struct hv_enlightened_vmcs,
 +					hv_clean_fields) == 0x338,
 +			       "hv_enlightened_vmcs layout drift vs v6.6 hyperv-tlfs.h:591");
-+#ifdef CONFIG_KVM_HYPERV_STEALTH
 +		if (stealthvm_hv_evmcs_trace) {
 +			u32 hv_clean = vmx->nested.hv_evmcs->hv_clean_fields;
 +			struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(&vmx->vcpu);
@@ -258,23 +252,26 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6072,6 +6072,9 @@
+@@ -6072,6 +6072,11 @@
  	case KVM_SET_DEVICE_ATTR:
  		r = kvm_vcpu_ioctl_device_attr(vcpu, ioctl, argp);
  		break;
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +	case KVM_GET_HV_EVMCS_STATS:
 +		r = stealthvm_hv_evmcs_get_stats_ioctl(vcpu, argp);
 +		break;
++#endif
  	default:
  		r = -EINVAL;
  	}
 diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
-@@ -2256,4 +2256,19 @@
+@@ -2256,4 +2256,21 @@
  /* flags for kvm_s390_zpci_op->u.reg_aen.flags */
  #define KVM_S390_ZPCIOP_REGAEN_HOST    (1 << 0)
- 
+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * KVM Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) + 0xFFFF all-clean
 + * trace counters, reported on the vcpu-fd via KVM_GET_HV_EVMCS_STATS.
@@ -289,5 +286,8 @@ diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 +
 +#define KVM_GET_HV_EVMCS_STATS \
 +	_IOR(KVMIO, 0xFA, struct kvm_hv_evmcs_stats)
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
 +
  #endif /* __LINUX_KVM_H */
+--
+2.44.0

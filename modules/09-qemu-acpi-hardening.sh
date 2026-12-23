@@ -96,29 +96,131 @@ apply_autovirt_base() {
 }
 
 apply_stealthvm_acpi() {
-    log_step "StealthVM ACPI 하드닝 패치 적용 (v2 cumulative + v3 delta)"
-    cd "$QEMU_DIR"
+    # R13 B6 fix: sentinel-driven loop over every shipped QEMU patch
+    # across patches/qemu-acpi/ + qemu-smbios/ + qemu-amd-pci/ + qemu-memory/.
+    # Pre-R13 this function only applied v2-cumulative + v3-delta, orphaning
+    # v4..v17 (14 ACPI patches), the AMD SMBIOS (v1-amd-genoa), the AMD-PCI
+    # pair (v1-amd-root-complex, v2-amd-psp), and both qemu-memory patches.
+    # The sentinels emitted by m18/m22/m31/m33/m35/m36 now gate per-patch
+    # application so unrelated patches are skipped (not failed) when their
+    # orchestrator module hasn't been run yet.
+    log_step "StealthVM QEMU 패치 적용 (sentinel-driven loop: qemu-acpi / smbios / amd-pci / memory)"
 
-    # v2 cumulative (R1+R2 머지됨, AutoVirt 베이스 위에 쌓임)
-    local v2="$PATCH_DIR/v2-cumulative.patch"
-    local v3="$PATCH_DIR/v3-delta.patch"
+    local qemu_src="${STEALTHVM_QEMU_SRC:-$QEMU_DIR}"
+    [[ -d "$qemu_src" ]] || die "QEMU 소스 트리 없음: $qemu_src"
+    cd "$qemu_src"
 
-    [[ -f "$v2" ]] || die "v2 패치 없음: $v2"
-    [[ -f "$v3" ]] || die "v3 패치 없음: $v3"
+    # Sentinel/env file prefix (m18/m22/m31/m35/m36 all write under this).
+    local prefix="${STEALTHVM_PREFIX:-/opt/stealthvm}"
 
-    log_info "v2 cumulative 적용 ($(wc -l < "$v2") 라인)"
-    patch -p1 --forward < "$v2" || die "v2 패치 실패"
+    # Per-patch gate map: basename -> sentinel path ("-" = always apply).
+    # Sources of truth:
+    #   iommu-env               : modules/18-iommu-acpi.sh:302 (write_env_file)
+    #   .pcihp-cleanup-apply    : modules/22-pcihp-hardening.sh:128 (pcihp_delegate_qemu)
+    #   acpi-deep-env           : modules/31-acpi-deep-tables.sh:40 (acpi_write_env)
+    #   profile-env             : modules/33-amd-smbios.sh (profile-env SMBIOS extension)
+    #   .amd-acpi-apply         : modules/35-amd-acpi-deep.sh:232 (ad_sentinel)
+    #   .amd-platform-apply     : modules/36-amd-platform.sh:193 (ap_sentinel)
+    declare -A gate_for=(
+        # qemu-acpi: v2 cumulative + v3 delta are the base AutoVirt stack
+        ["v2-cumulative.patch"]="-"
+        ["v3-delta.patch"]="-"
+        # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
+        ["v4-iommu.patch"]="$prefix/iommu-env"
+        ["v5-dsdt-iommu.patch"]="$prefix/iommu-env"
+        # v6 needs m22 pcihp cleanup sentinel
+        ["v6-pcihp-cleanup.patch"]="$prefix/.pcihp-cleanup-apply"
+        # v7..v12: m31 ACPI deep (MADT x2APIC, SRAT x2APIC, MCFG base,
+        # OEM uniformity, DMAR cap-mask, BERT+PPTT)
+        ["v7-madt-x2apic.patch"]="$prefix/acpi-deep-env"
+        ["v8-srat-x2apic-affinity.patch"]="$prefix/acpi-deep-env"
+        ["v9-mcfg-base.patch"]="$prefix/acpi-deep-env"
+        ["v10-oem-uniformity.patch"]="$prefix/acpi-deep-env"
+        ["v11-dmar-cap-mask.patch"]="$prefix/acpi-deep-env"
+        ["v12-bert-pptt.patch"]="$prefix/acpi-deep-env"
+        # v13..v17: m35 AMD ACPI deep (SRAT-CCD, HMAT-CCD, PPTT,
+        # IVRS cap-mask, AMD MCFG+IVRS)
+        ["v13-amd-srat-ccd.patch"]="$prefix/.amd-acpi-apply"
+        ["v14-amd-hmat-ccd.patch"]="$prefix/.amd-acpi-apply"
+        ["v15-amd-pptt.patch"]="$prefix/.amd-acpi-apply"
+        ["v16-ivrs-cap-mask.patch"]="$prefix/.amd-acpi-apply"
+        ["v17-amd-mcfg-ivrs.patch"]="$prefix/.amd-acpi-apply"
+        # qemu-smbios: v1-amd-genoa needs m33 profile-env SMBIOS extension
+        ["v1-amd-genoa.patch"]="$prefix/profile-env"
+        # qemu-amd-pci: AMD root complex + PSP both gated by m36
+        ["v1-amd-root-complex.patch"]="$prefix/.amd-platform-apply"
+        ["v2-amd-psp.patch"]="$prefix/.amd-platform-apply"
+        # qemu-memory: m14 also applies these (idempotent with --forward)
+        ["e820-normalize.patch"]="-"
+        ["pci-hole-randomize.patch"]="-"
+    )
 
-    log_info "v3 delta 적용 ($(wc -l < "$v3") 라인)"
-    patch -p1 --forward < "$v3" || die "v3 패치 실패"
+    local -a applied=() idempotent=() gated=() skipped=()
+    local -a dirs=(qemu-acpi qemu-smbios qemu-amd-pci qemu-memory)
+    local d pdir p base gate patch_out patch_rc
+
+    for d in "${dirs[@]}"; do
+        pdir="$SCRIPT_DIR/patches/$d"
+        [[ -d "$pdir" ]] || { log_info "  디렉토리 없음: patches/$d (skip)"; continue; }
+
+        shopt -s nullglob
+        local -a patches=("$pdir"/*.patch)
+        shopt -u nullglob
+        (( ${#patches[@]} > 0 )) || continue
+
+        for p in "${patches[@]}"; do
+            base="$(basename "$p")"
+            gate="${gate_for[$base]:-}"
+
+            # Gate check: a non-"-" sentinel path must exist on disk.
+            if [[ -n "$gate" && "$gate" != "-" && ! -e "$gate" ]]; then
+                log_info "  gated:  $d/$base (sentinel absent: $gate)"
+                gated+=("$d/$base")
+                continue
+            fi
+            # Unknown patch (not in gate_for): still attempt, warn once.
+            if [[ -z "$gate" ]]; then
+                log_warn "  gate_for[$base] 미정의 — 시도 (future patch?)"
+            fi
+
+            log_info "  적용: $d/$base"
+            patch_out=$(patch -p1 --forward --fuzz=3 -r - --no-backup-if-mismatch \
+                              < "$p" 2>&1) && patch_rc=0 || patch_rc=$?
+
+            if (( patch_rc == 0 )); then
+                applied+=("$d/$base")
+            elif grep -qiE 'Reversed \(or previously applied\)|already applied|Skipping patch' \
+                    <<<"$patch_out"; then
+                idempotent+=("$d/$base")
+                log_info "    (이미 적용됨 — idempotent)"
+            else
+                skipped+=("$d/$base")
+                log_warn "    실패 (rc=$patch_rc): $d/$base"
+                # Emit first non-empty failure line for operator triage.
+                local first_err
+                first_err=$(printf '%s\n' "$patch_out" \
+                            | grep -m1 -E 'FAILED|rejected|No such file|patch:' \
+                            || true)
+                [[ -n "$first_err" ]] && log_warn "    → $first_err"
+            fi
+        done
+    done
 
     # DSL 템플릿 배치 (spoof_acpi가 host-OEM 센티넬을 치환함)
-    sudo mkdir -p "$QEMU_DIR/patches/QEMU"
-    cp "$PATCH_DIR/fake_battery.dsl.tmpl"    "$QEMU_DIR/patches/QEMU/fake_battery.dsl.tmpl"
-    cp "$PATCH_DIR/spoofed_devices.dsl.tmpl" "$QEMU_DIR/patches/QEMU/spoofed_devices.dsl.tmpl"
+    sudo mkdir -p "$qemu_src/patches/QEMU"
+    cp "$PATCH_DIR/fake_battery.dsl.tmpl"    "$qemu_src/patches/QEMU/fake_battery.dsl.tmpl"
+    cp "$PATCH_DIR/spoofed_devices.dsl.tmpl" "$qemu_src/patches/QEMU/spoofed_devices.dsl.tmpl"
 
-    touch "$QEMU_DIR/.autovirt-applied"
-    log_ok "ACPI 패치 적용 완료"
+    touch "$qemu_src/.autovirt-applied"
+
+    log_ok "QEMU applied=${#applied[@]} idempotent=${#idempotent[@]} gated=${#gated[@]} skipped=${#skipped[@]}"
+    local s
+    for s in "${skipped[@]}"; do log_warn "  skipped: $s"; done
+    # Hard-fail only when a known/un-gated patch failed to apply — a gated
+    # skip is legitimate (operator chose not to run that orchestrator).
+    if (( ${#skipped[@]} > 0 )); then
+        die "QEMU 패치 ${#skipped[@]}개 적용 실패 — 위 로그 확인"
+    fi
 }
 
 run_spoof_acpi() {

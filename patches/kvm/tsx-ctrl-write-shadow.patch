@@ -34,6 +34,15 @@ Mask is 0x3 == (IA32_TSX_CTRL_RTM_DISABLE | IA32_TSX_CTRL_TSX_CPUID_CLEAR).
 Bits [63:2] are architecturally reserved and silently dropped on write,
 mirroring real SKL/ADL/SPR silicon (SDM Vol 4, Table 2-2, Oct 2024).
 
+Stacks on R9 D4 (patches/kvm/sidechan-msrs.patch). R9 added a read-only
+`case MSR_IA32_TSX_CTRL:` shim near MSR_IA32_ARCH_CAPABILITIES inside
+kvm_get_msr_common that the R10 shadow supersedes. To keep GCC from
+tripping on "duplicate case value '0x122'", the kvm_get_msr_common
+modification is split into two hunks: the first REMOVES the R9 shim
+(applies only after R9 is stacked), the second ADDS the R10 shadow
+read near MSR_MISC_FEATURES_ENABLES. kvm_set_msr_common is untouched
+by R9 so its hunk is independent.
+
 Companion: patches/kvm/mcu-opt-ctrl-shadow.patch applies the same
 shadow pattern to IA32_MCU_OPT_CTRL (MSR 0x123), feature-gated on
 ARCH_CAP bit 9 (RNGDS_MITG_DIS supported), mask = (BIT(0) | BIT(4))
@@ -42,14 +51,14 @@ after this one so both shadows share the same reset hook ordering.
 
 Signed-off-by: StealthVM <stealthvm@invalid>
 ---
- arch/x86/include/asm/kvm_host.h |  8 ++++++
- arch/x86/kvm/x86.c              | 54 +++++++++++++++++++++++++++++++--
- 2 files changed, 60 insertions(+), 2 deletions(-)
+ arch/x86/include/asm/kvm_host.h |  8 +++++++
+ arch/x86/kvm/x86.c              | 63 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 69 insertions(+), 2 deletions(-)
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -870,6 +870,14 @@ struct kvm_vcpu_arch {
+@@ -870,5 +870,14 @@ struct kvm_vcpu_arch {
  	u64 msr_kvm_poll_control;
  
 +	/*
@@ -68,7 +77,7 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -195,6 +195,30 @@ module_param(force_emulation_prefix, bool, 0644);
+@@ -195,6 +195,31 @@ module_param(force_emulation_prefix, bool, 0644);
  int __read_mostly pi_inject_timer = -1;
  module_param(pi_inject_timer, bint, 0644);
  
@@ -100,7 +109,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  /* Enable/disable PMU virtualization */
  bool __read_mostly enable_pmu = true;
  EXPORT_SYMBOL_GPL(enable_pmu);
-@@ -3680,6 +3704,21 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3680,5 +3705,20 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		vcpu->arch.msr_misc_features_enables = data;
  		break;
 +	case MSR_IA32_TSX_CTRL:
@@ -121,7 +130,25 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  #ifdef CONFIG_X86_64
  	case MSR_IA32_XFD:
  		if (!msr_info->host_initiated &&
-@@ -4032,6 +4071,15 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4120,17 +4160,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case MSR_IA32_ARCH_CAPABILITIES:
+ 		if (!msr_info->host_initiated &&
+ 		    !guest_cpuid_has(vcpu, X86_FEATURE_ARCH_CAPABILITIES))
+ 			return 1;
+ 		if (stealthvm_sidechan_arch_caps_apply(vcpu, msr_info))
+ 			return 0;
+ 		msr_info->data = vcpu->arch.arch_capabilities;
+ 		break;
+-	case MSR_IA32_TSX_CTRL:
+-		if (!msr_info->host_initiated &&
+-		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
+-			return 1;
+-		if (stealthvm_sidechan_tsx_ctrl_apply(vcpu, msr_info))
+-			return 0;
+-		msr_info->data = vcpu->arch.ia32_tsx_ctrl;
+-		break;
+ 	case MSR_IA32_PERF_CAPABILITIES:
+@@ -4352,5 +4384,14 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		msr_info->data = vcpu->arch.msr_misc_features_enables;
  		break;
 +	case MSR_IA32_TSX_CTRL:
@@ -136,7 +163,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case MSR_K7_HWCR:
  		msr_info->data = vcpu->arch.msr_hwcr;
  		break;
-@@ -12345,6 +12393,10 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+@@ -12345,6 +12386,10 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
  	vcpu->arch.msr_misc_features_enables = 0;
  	vcpu->arch.ia32_misc_enable_msr = MSR_IA32_MISC_ENABLE_PEBS_UNAVAIL;
  
