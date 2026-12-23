@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000014 Mon Sep 17 00:00:00 2001
 From: StealthVM R12 D1c <noreply@anthropic.com>
 Date: Mon, 22 Dec 2026 00:00:00 +0000
 Subject: [PATCH] KVM: x86: hyperv: gate HV_X64_NESTED_DIRECT_FLUSH advertise
@@ -11,11 +11,13 @@ bitfield inside struct hv_nested_enlightenments_control.features
 (hyperv-tlfs.h:393-402) in its own VP_ASSIST_PAGE, which KVM already
 caches per vCPU in struct kvm_vcpu_hv.vp_assist_page
 (arch/x86/include/asm/kvm_host.h:668) via kvm_hv_get_assist_page()
-(arch/x86/kvm/hyperv.c:922). Today arch/x86/kvm/hyperv.c:2831
-advertises the bit unconditionally.
+(arch/x86/kvm/hyperv.c:922). v6.6 upstream arch/x86/kvm/hyperv.c:2831
+advertises the bit unconditionally; this patch gates it on the
+stealthvm_hv_directhypercall policy knob while PRESERVING upstream
+byte semantics when CONFIG_KVM_HYPERV_STEALTH=n.
 
-Introduce a tri-state module_param (hv_directhypercall) exposed to
-userspace as /sys/module/kvm/parameters/hv_directhypercall:
+Tri-state policy exposed by R13 G4 via
+/sys/module/kvm/parameters/hv_directhypercall:
 
   0 = off:             do not advertise HV_X64_NESTED_DIRECT_FLUSH;
                        the cached opt-in bit is ignored. This is the
@@ -39,23 +41,25 @@ userspace as /sys/module/kvm/parameters/hv_directhypercall:
                        HV_STATUS_INVALID_HYPERCALL_INPUT instead of
                        proceeding on stale cached state.
 
+R13 G5 Kconfig gate: every new userspace-visible surface this patch
+adds (the helper, the two hypercall-dispatch call sites, the CPUID
+gate and the kvm_hv_directhypercall tracepoint) is wrapped under
+`#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)`; when the Kconfig option
+is off the file is byte-for-byte upstream (unconditional
+`ent->eax |= HV_X64_NESTED_DIRECT_FLUSH` preserved via an `#else`
+branch).
+
+Storage for stealthvm_hv_directhypercall is NOT defined here: R13 G4
+owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
+module_param_named). The extern reaches hyperv.c through
+<linux/stealthvm-params.h>, included at the top of hyperv.c under
+the same CONFIG_KVM_HYPERV_STEALTH gate by R12 D1a.
+
 Vendor-agnostic: the HV_X64_NESTED_DIRECT_FLUSH CPUID bit and the
 VP_ASSIST_PAGE opt-in it gates are Hyper-V TLFS features advertised
 from the shared kvm_get_hv_cpuid() path and consumed from the shared
-VP_ASSIST_PAGE cache; the module_param gates both unconditionally, so
-no VMX/SVM-specific gate is required or added.
-
-Sysfs symbol naming: the C symbol keeps the stealthvm_ prefix for
-cross-TU uniqueness; module_param_named() exposes it to userspace as
-the clean name hv_directhypercall. No fingerprint-leaking stealthvm_
-string reaches /sys/module/kvm/parameters.
-
-The kvm_hv_directhypercall tracepoint added to arch/x86/kvm/trace.h
-uses the upstream kvm_hv_* prefix (matching kvm_hv_flush_tlb,
-kvm_hv_send_ipi, etc.). Registration gating via a dedicated
-CONFIG_KVM_HYPERV_STEALTH Kconfig is a follow-up concern tracked in
-the integration notes; this patch registers unconditionally so it is
-self-contained and buildable without a Kconfig prerequisite.
+VP_ASSIST_PAGE cache; the module_param gates both unconditionally,
+so no VMX/SVM-specific gate is required or added.
 
 TLFS struct layout is pinned with six static_assert()s next to the
 helper so a future TLFS revision reshuffling hv_vp_assist_page or
@@ -64,57 +68,18 @@ silently reading the wrong bit.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ---
- arch/x86/kvm/hyperv.c | 136 ++++++++++++++++++++++++++++++++++++++++-
- arch/x86/kvm/trace.h  |  26 ++++++++
- 2 files changed, 161 insertions(+), 1 deletion(-)
+ arch/x86/kvm/hyperv.c | 132 ++++++++++++++++++++++++++++++++++++++++-
+ arch/x86/kvm/trace.h  |  31 ++++++++++
+ 2 files changed, 162 insertions(+), 1 deletion(-)
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -44,6 +44,39 @@
- 
- #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
- 
-+/*
-+ * StealthVM policy for the Hyper-V "DirectHypercall" nested enlightenment
-+ * (CPUID 0x4000000A EAX bit 17, HV_X64_NESTED_DIRECT_FLUSH).
-+ *
-+ *   0 = off:             do not advertise; cached opt-in bit is ignored.
-+ *   1 = advertise+honor: advertise; honor the cached opt-in via the fast
-+ *                        path (no VP_ASSIST_PAGE re-read per hypercall).
-+ *                        Upstream u64 HV_STATUS return value for every
-+ *                        (hc.code, hc.fast) tuple is unchanged.
-+ *   2 = advertise+trap:  advertise; when the cached opt-in is set, force
-+ *                        kvm_hv_get_assist_page() before each eligible
-+ *                        hypercall so the L1 guest cannot distinguish the
-+ *                        opt-in from a plain trap via cache-hit timing.
-+ *                        FAIL-CLOSED on refresh error: the handler returns
-+ *                        HV_STATUS_INVALID_HYPERCALL_INPUT instead of
-+ *                        proceeding on stale cached state.
-+ *
-+ * Vendor-agnostic: HV_X64_NESTED_DIRECT_FLUSH and the VP_ASSIST_PAGE opt-in
-+ * it gates are Hyper-V TLFS features advertised and consumed on both Intel
-+ * and AMD; no vendor-specific gate is used.
-+ *
-+ * Sysfs: the C symbol keeps the stealthvm_ prefix for cross-TU uniqueness;
-+ * module_param_named() below exposes it to userspace as the clean name
-+ * /sys/module/kvm/parameters/hv_directhypercall.
-+ */
-+static unsigned int stealthvm_hv_directhypercall;
-+module_param_named(hv_directhypercall, stealthvm_hv_directhypercall, uint,
-+		   0644);
-+MODULE_PARM_DESC(hv_directhypercall,
-+		 "StealthVM Hyper-V directhypercall policy: "
-+		 "0=off, 1=advertise+honor, 2=advertise+trap "
-+		 "(fail-closed on VP_ASSIST_PAGE refresh error)");
-+
- /*
-  * As per Hyper-V TLFS, extended hypercalls start from 0x8001
-  * (HvExtCallQueryCapabilities). Response of this hypercalls is a 64 bit value
-@@ -930,6 +963,74 @@
+@@ -930,6 +930,80 @@
  				     &hv_vcpu->vp_assist_page, sizeof(struct hv_vp_assist_page));
  }
  EXPORT_SYMBOL_GPL(kvm_hv_get_assist_page);
 +
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * TLFS struct-layout pins: if any of these fire during build the Hyper-V
 + * TLFS layout drifted and the cached-bit read in
@@ -147,6 +112,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 + * state (fail-closed). In modes 0 and 1 the function never calls
 + * kvm_hv_get_assist_page(), so the upstream u64 HV_STATUS return value
 + * for every (hc.code, hc.fast) tuple is unchanged bit-for-bit.
++ *
++ * Storage for stealthvm_hv_directhypercall is NOT defined here: R13 G4
++ * owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
++ * module_param_named). The extern is pulled in via
++ * <linux/stealthvm-params.h> that R12 D1a includes under the same
++ * CONFIG_KVM_HYPERV_STEALTH gate.
 + */
 +static u64 stealthvm_hv_directhypercall_fast(struct kvm_vcpu *vcpu)
 +{
@@ -171,9 +142,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	/*
 +	 * Mode 2: force a VP_ASSIST_PAGE refresh so the L1 guest cannot
 +	 * distinguish the opt-in from a plain trap via cache-hit timing.
-+	 * FAIL-CLOSED: on refresh failure, propagate
-+	 * HV_STATUS_INVALID_HYPERCALL_INPUT to the hypercall exit instead
-+	 * of letting the caller proceed on stale cached state.
++	 * FAIL-CLOSED on refresh failure.
 +	 */
 +	if (requested && mode == 2) {
 +		if (kvm_hv_get_assist_page(vcpu))
@@ -182,13 +151,15 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +	return HV_STATUS_SUCCESS;
 +}
- 
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
+
  static void stimer_prepare_msg(struct kvm_vcpu_hv_stimer *stimer)
  {
-@@ -1975,6 +2076,16 @@
+@@ -1975,6 +1975,18 @@
  	 */
  	BUILD_BUG_ON(KVM_HV_MAX_SPARSE_VCPU_SET_BITS > HV_MAX_SPARSE_VCPU_BANKS);
- 
+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +	/*
 +	 * StealthVM DirectHypercall policy dispatch; see
 +	 * stealthvm_hv_directhypercall_fast() for the mode table. Mode 2
@@ -198,15 +169,17 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	 */
 +	if (stealthvm_hv_directhypercall_fast(vcpu) != HV_STATUS_SUCCESS)
 +		return HV_STATUS_INVALID_HYPERCALL_INPUT;
++#endif
 +
  	/*
  	 * 'Slow' hypercall's first parameter is the address in guest's memory
  	 * where hypercall parameters are placed. This is either a GPA or a
-@@ -2172,6 +2283,14 @@
+@@ -2172,6 +2172,16 @@
  	u64 valid_bank_mask;
  	u32 vector;
  	bool all_cpus;
 +
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +	/*
 +	 * StealthVM DirectHypercall policy dispatch; see
 +	 * stealthvm_hv_directhypercall_fast() for the mode table and
@@ -214,36 +187,42 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	 */
 +	if (stealthvm_hv_directhypercall_fast(vcpu) != HV_STATUS_SUCCESS)
 +		return HV_STATUS_INVALID_HYPERCALL_INPUT;
- 
++#endif
+
  	if (hc->code == HVCALL_SEND_IPI) {
  		if (!hc->fast) {
-@@ -2828,7 +2947,17 @@
- 
+@@ -2828,7 +2828,21 @@
+
  		case HYPERV_CPUID_NESTED_FEATURES:
  			ent->eax = evmcs_ver;
 -			ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +			/*
-+			 * HV_X64_NESTED_DIRECT_FLUSH (CPUID 0x4000000A EAX bit
-+			 * 17, hyperv-tlfs.h:145) is the handshake for the
-+			 * VP_ASSIST_PAGE features.directhypercall opt-in. Gate
-+			 * on the StealthVM policy: mode 0 hides the feature;
-+			 * modes 1 and 2 advertise it (mode 2 still forces a
-+			 * trap-equivalent refresh in the handler; see
-+			 * stealthvm_hv_directhypercall_fast()).
++			 * R12 D1c + R13 G5: Gate HV_X64_NESTED_DIRECT_FLUSH
++			 * (CPUID 0x4000000A EAX bit 17, hyperv-tlfs.h:145)
++			 * on the StealthVM DirectHypercall policy: mode 0
++			 * hides the bit; modes 1-2 advertise it (mode 2
++			 * still forces a trap-equivalent refresh in the
++			 * handler; see stealthvm_hv_directhypercall_fast()).
 +			 */
 +			if (READ_ONCE(stealthvm_hv_directhypercall) != 0)
 +				ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
++#else
++			/* CONFIG_KVM_HYPERV_STEALTH=n: v6.6 upstream path. */
++			ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
++#endif
  			ent->eax |= HV_X64_NESTED_MSR_BITMAP;
  			ent->ebx |= HV_X64_NESTED_EVMCS1_PERF_GLOBAL_CTRL;
  			break;
 diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 --- a/arch/x86/kvm/trace.h
 +++ b/arch/x86/kvm/trace.h
-@@ -1643,6 +1643,35 @@
+@@ -1643,6 +1643,37 @@
  		  __entry->vector, __entry->format,
  		  __entry->valid_bank_mask)
  );
 +
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * Hyper-V DirectHypercall policy dispatch tracepoint.
 + *
@@ -272,8 +251,9 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 +	TP_printk("vcpu %u requested %u honored %u",
 +		  __entry->vcpu_id, __entry->requested, __entry->honored)
 +);
- 
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
+
  TRACE_EVENT(kvm_pv_tlb_flush,
  	TP_PROTO(unsigned int vcpu_id, bool need_flush_tlb),
--- 
+--
 2.44.0

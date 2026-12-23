@@ -4,18 +4,33 @@
  *
  * All stealthvm_hv_* and stealthvm_amd_* KVM/KVM-Intel/KVM-AMD module
  * parameters declared here as extern. Sole defining translation unit is
- * arch/x86/kvm/stealthvm_params.c -- every other file reads these via
- * this header and NEVER re-declares them 'static'.
+ * arch/x86/kvm/stealthvm_params.c (added by patches/kvm/00-stealthvm-params-def.patch;
+ * wired into kvm.ko via arch/x86/kvm/Makefile in kconfig-hv-stealth.patch) --
+ * every other file reads these via this header and NEVER re-declares them
+ * 'static' or in a sibling definition. Every symbol is EXPORT_SYMBOL_GPL
+ * so kvm-intel.ko and kvm-amd.ko can READ_ONCE() the knobs cleanly.
  *
  * R12.1 rename rule (B9-N1..N5 adversarial validation fix):
- *   - Kernel symbol names stay stealthvm_hv_*  (internal only, never
- *     escape as userspace-visible identifiers).
- *   - module_param_named() renames each to hv_* so sysfs shows
- *     /sys/module/kvm/parameters/hv_X instead of
- *     /sys/module/kvm/parameters/stealthvm_hv_X.
+ *   - Kernel symbol names stay stealthvm_hv_* / stealthvm_amd_* /
+ *     stealthvm_persona_* (internal only, never escape as
+ *     userspace-visible identifiers).
+ *   - module_param_named() renames each to drop the stealthvm_ prefix:
+ *       stealthvm_hv_fastpath_xmm   -> /sys/module/kvm/parameters/hv_fastpath_xmm
+ *       stealthvm_amd_persona       -> /sys/module/kvm/parameters/amd_persona
+ *       stealthvm_persona_family    -> /sys/module/kvm/parameters/persona_family
+ *     so a userspace probe cannot fingerprint the project by listing
+ *     /sys/module/kvm/parameters/stealthvm_*.
  *   - UAPI ioctls and struct names drop the 'stealthvm' token entirely
  *     (see include/uapi/linux/kvm.h for KVM_GET_HV_EVMCS_STATS and
  *     KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE).
+ *
+ * R13 G4 (B3/B4 fix): the storage for every extern below lives in
+ * stealthvm_params.c as `int` (for the five R12.1 D1 Hyper-V diagnostic
+ * knobs), `bool`, `unsigned int` or `u64` matching the declarations.
+ * sibling patches that previously carried their own
+ * `static unsigned int` definitions in hyperv.c or x86.c for these
+ * knobs are being removed in R13 G5; this header is the sole public
+ * declaration.
  */
 #ifndef _LINUX_STEALTHVM_PARAMS_H
 #define _LINUX_STEALTHVM_PARAMS_H

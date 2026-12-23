@@ -5,7 +5,7 @@
 | 탐지 벡터 | Vanguard (vgk.sys) | EAC (EasyAntiCheat_EOS.sys) | StealthVM 대응 |
 |-----------|:------------------:|:---------------------------:|:--------------:|
 | CPUID leaf 0x1 ECX[31] | ✅ 검사 | ✅ 검사 | `kvm=off` + Hyper-V |
-| CPUID leaf 0x40000000 | ✅ 벤더 확인 | ✅ 벤더 확인 | `hv_vendor_id` |
+| CPUID leaf 0x40000000 | ✅ 벤더 확인 | ✅ 벤더 확인 | `hv_vendor_id` (+ ✅ R12 D1e: HV_X64_NESTED_ENLIGHTENED_TLB 비트 on AMD persona) |
 | KVM MSR (0x4B564D00) | ✅ 직접 읽기 | ⚠️ 간접 | `ignore_msrs` + `kvm=off` |
 | RDTSC 타이밍 | ✅ 통계 분석 | ⚠️ 기본 | CPU 핀닝 + hugepages |
 | SMBIOS Model/Mfr | ✅ WMI 쿼리 | ✅ WMI 쿼리 | 전체 SMBIOS 위조 |
@@ -95,3 +95,27 @@ TPM2_Quote (Remote Attestation)
 - Storage: SATA SSD (sata bus로 연결)
 - NIC: e1000e 에뮬레이션 + MAC 위조
 - TPM: swtpm (소스 패치)
+
+---
+
+## R5–R13 추가 벡터 상태 (addendum)
+
+위 매트릭스는 R1–R4 시점에 작성되었다. R5 이후에 새로 식별된 (또는 R12 D1·R13
+빌드 교정으로 실제 "닫힌") 탐지 벡터를 아래에 추적한다. 전체 R5–R12 상세 벡터
+매트릭스는 M25(DETECTION-VECTORS.md 가 R4 에서 멈춤)으로 남아 있으며 R14 작업
+항목이다.
+
+| 탐지 벡터 (Vector) | 노출 경로 (Surface) | 상태 (Status) |
+|--------------------|---------------------|---------------|
+| Hyper-V nested hypercall u64 status drift (HVCALL_POST_MESSAGE / RETRIEVE_DEBUG_DATA 범위) | `hv_fastpath_xmm` 통합 reject (R12 D1a) | ✅ R12 (fast-path classifier) |
+| eVMCS clean_fields 0xFFFF VMware-Tools-in-nested 시그니처 | `hv_evmcs_trace` 카운터 + 0xFA ioctl (R12 D1b) | ✅ R12 (관측 전용) |
+| DirectHypercall VP_ASSIST cache 타이밍 왕복 차 | `hv_directhypercall` 정책 디스패처 (R12 D1c) | ✅ R12 (fingerprint test mode 지원) |
+| `enlighten_vmentry` 전환 횟수 관측성 | `hv_enlighten_vmentry_mode` 카운터 + 0xF9 ioctl (R12 D1d) | ✅ R12 (R12.1: mode 2 force-slow 제거) |
+| AMD persona CPUID 0x4000000A EAX bit 22 (NESTED_ENLIGHTENED_TLB) 부재 | `hv_amd_nested_tlb` + vendor_rewrite 게이트 (R12 D1e) | ✅ R12 (AMD persona 전용 advertise) |
+| `/sys/module/kvm/parameters/hv_*` 4종 지문 (`=n` 빌드에서도 노출) | B09/M19 — 4개 `module_param_named` 가 `CONFIG_KVM_HYPERV_STEALTH` 밖 | 🔧 R13 blocker (B09·B10 에서 일괄 ifdef wrap) |
+| `/sys/kernel/tracing/events/kvm/kvm_hv_directhypercall`, `kvm_hv_enlighten_vmentry` 노출 | B10 — 두 `TRACE_EVENT` 미게이트 | 🔧 R13 blocker (B10 수정) |
+| UAPI `ioctl(fd, 0xFA, ...)` / `0xF9` 성공 응답 (`=n` 빌드 지문) | B11 — define/case/handler 3단 모두 미게이트 | 🔧 R13 blocker (B11 수정) |
+| `kvm_get_msr_common` 중복 `case MSR_IA32_TSX_CTRL` → `=y` build break | B27 — R9 sidechan + R10 tsx-ctrl-write-shadow 충돌 | 🔧 R13 blocker (B27 R10 패치에서 R9 case `-` 선행 삭제) |
+| `/opt/stealthvm/profile-env` 미생성 → downstream guard 무한 대기 | B19 — `modules/00-profile-env.sh` 파일 부재 | 🔧 R13 blocker (B19 추출 + install.sh dispatch) |
+
+범례: ✅ = 소스 레벨 종결, 🔧 = R13 수정 예정 (닫는 그룹은 r13-release-notes.md 참조).

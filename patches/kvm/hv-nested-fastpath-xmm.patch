@@ -203,7 +203,7 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
  	TP_printk("result 0x%llx", __entry->result)
  );
  
-+#ifdef CONFIG_KVM_HYPERV_STEALTH
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * R12 D1a: single tracepoint at the fast-path decision in
 + * kvm_hv_hypercall(). action_taken values are defined by

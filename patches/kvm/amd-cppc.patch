@@ -27,25 +27,18 @@
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -285,6 +285,32 @@ static u64 stealthvm_amd_rapl_pkg_energy(struct kvm_vcpu *vcpu)
+@@ -41,6 +41,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/export.h>
+ #include <linux/moduleparam.h>
++#include <linux/stealthvm-params.h>	/* R13.1 A3-cppc: stealthvm_amd_cppc* externs defined in 00-stealthvm-params-def TU */
+ #include <linux/mman.h>
+ #include <linux/highmem.h>
+ #include <linux/iommu.h>
+@@ -285,5 +286,16 @@ static u64 stealthvm_amd_rapl_pkg_energy(struct kvm_vcpu *vcpu)
  	return secs * 23592960ULL;
  }
  
-+/* ---- StealthVM R11 D5 (e): AMD CPPC MSR shaping ---- */
-+static bool stealthvm_amd_cppc __read_mostly = false;
-+module_param_named(stealthvm_amd_cppc, stealthvm_amd_cppc, bool, 0644);
-+MODULE_PARM_DESC(stealthvm_amd_cppc,
-+	"R11 D5: emit AMD CPPC MSRs 0xC00102B0..B4. Default off.");
-+
-+static unsigned int stealthvm_amd_cppc_lowest   __read_mostly = 0x18;
-+static unsigned int stealthvm_amd_cppc_nominal  __read_mostly = 0x5A;
-+static unsigned int stealthvm_amd_cppc_highest  __read_mostly = 0xA0;
-+module_param_named(stealthvm_amd_cppc_lowest,   stealthvm_amd_cppc_lowest,   uint, 0644);
-+module_param_named(stealthvm_amd_cppc_nominal,  stealthvm_amd_cppc_nominal,  uint, 0644);
-+module_param_named(stealthvm_amd_cppc_highest,  stealthvm_amd_cppc_highest,  uint, 0644);
-+MODULE_PARM_DESC(stealthvm_amd_cppc_lowest,  "R11 D5: CPPC_CAP1 lowest_perf (0..255)");
-+MODULE_PARM_DESC(stealthvm_amd_cppc_nominal, "R11 D5: CPPC_CAP1 nominal_perf");
-+MODULE_PARM_DESC(stealthvm_amd_cppc_highest, "R11 D5: CPPC_CAP1 highest_perf");
 +
 +#define MSR_AMD_CPPC_CAP1   0xC00102B0U
 +#define MSR_AMD_CPPC_ENABLE 0xC00102B1U
@@ -59,7 +52,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +
  static bool __read_mostly report_ignored_msrs = true;
  
-@@ -3860,6 +3886,52 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3860,5 +3872,49 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case 0xC001029AU:
  	case 0xC001029BU:
  		/* ...RAPL canonical handled above... */
@@ -109,7 +102,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		}
 +		return 1;
  	default:
-@@ -4120,6 +4192,24 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4120,6 +4176,22 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case MSR_IA32_ARCH_CAPABILITIES:
  		if (!msr_info->host_initiated)
  			return 1;

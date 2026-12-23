@@ -5,13 +5,29 @@ Subject: [PATCH] KVM: x86: AMD-vendor MSR shaping + cross-vendor shim + sysfs
 Intercept MSR range [0xC001_0000, 0xC001_FFFF] ∪ {0x8B} when
 stealthvm_amd_persona=1 and return Zen4-shaped values. Cross-vendor
 shim gates R8.1 Intel MSR table. sysfs knobs under /sys/kernel/stealthvm.
+
+R12.1 G6 (B8 fix) -- stealthvm_amd_persona storage + EXPORT_SYMBOL_GPL
++ stealthvm_amd_persona_enabled() are NOT defined here. They live in
+arch/x86/kvm/stealthvm_params.c (unified single storage per R11.1 C1 +
+R12.1 D1). svm.c and stealthvm_sysfs.c read the symbol via the extern
+declaration in <linux/stealthvm-params.h>.
+
+R13.1 A2 (msr-corpus sibling cleanup) -- stealthvm_amd_patch_level,
+stealthvm_amd_rapl_tdp_w and stealthvm_intel_msr_ignore storage +
+EXPORT_SYMBOL_GPL also removed from this corpus. They are now defined
+unconditionally (with module_param_named) in G4's unified TU
+arch/x86/kvm/stealthvm_params.c via
+patches/kvm/00-stealthvm-params-def.patch. svm.c, stealthvm_msr_gp.c
+and stealthvm_sysfs.c read these via <linux/stealthvm-params.h>
+(the svm.c #include was added by R12.1 G6 and already covers the reads
+in all three TUs modified by this corpus).
 ---
  arch/x86/kvm/svm/svm.h        |  28 +++++
  arch/x86/kvm/svm/svm.c        | 189 ++++++++++++++++++++++++++++++++++
  arch/x86/kvm/x86.c            |  27 +++++
  arch/x86/kvm/stealthvm_msr_gp.c |  11 ++
- arch/x86/kvm/stealthvm_sysfs.c  |  36 +++++++
- 5 files changed, 291 insertions(+)
+ arch/x86/kvm/stealthvm_sysfs.c  |  33 +++++++
+ 5 files changed, 288 insertions(+)
 
 diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 --- a/arch/x86/kvm/svm/svm.h
@@ -46,28 +62,23 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  MODULE_LICENSE("GPL");
  MODULE_INFO(version, "1");
  
-+extern bool stealthvm_amd_persona_enabled(void);
++#include <linux/stealthvm-params.h>	/* R12.1 G6: unified stealthvm_amd_* externs */
 +
  #ifdef MODULE
  static const struct x86_cpu_id svm_cpu_id[] = {
  	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
-@@ -200,6 +202,189 @@ static void svm_set_dr6(struct kvm_vcpu *vcpu, unsigned long value)
- 
+@@ -200,1 +202,133 @@ static void svm_set_dr6(struct kvm_vcpu *vcpu, unsigned long value)
+
 +#define STLV_HWCR_RESERVED        (GENMASK_ULL(63, 32) | BIT_ULL(31) | BIT_ULL(11))
 +#define STLV_LS_CFG_RESERVED      (GENMASK_ULL(63, 32))
 +#define STLV_DE_CFG_RESERVED      (GENMASK_ULL(63, 32))
 +#define STLV_BU_CFG2_RESERVED     (GENMASK_ULL(63, 32))
 +#define STLV_IC_CFG_RESERVED      (GENMASK_ULL(63, 32))
 +
-+u64 stealthvm_amd_patch_level __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_patch_level);
-+u32 stealthvm_amd_rapl_tdp_w __read_mostly = 360;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_rapl_tdp_w);
-+bool stealthvm_amd_persona __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_persona);
-+
-+bool stealthvm_amd_persona_enabled(void) { return stealthvm_amd_persona; }
-+EXPORT_SYMBOL_GPL(stealthvm_amd_persona_enabled);
++/* R12.1 G6 (B8): stealthvm_amd_persona storage + EXPORT_SYMBOL_GPL +     */
++/* stealthvm_amd_persona_enabled() definition unified in                  */
++/* arch/x86/kvm/stealthvm_params.c (single module param knob amd_persona).*/
++/* This TU reads via <linux/stealthvm-params.h> (included above).         */
 +
 +static void stealthvm_amd_shim_init(struct vcpu_svm *svm)
 +{
@@ -229,13 +240,13 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 diff --git a/arch/x86/kvm/stealthvm_msr_gp.c b/arch/x86/kvm/stealthvm_msr_gp.c
 --- a/arch/x86/kvm/stealthvm_msr_gp.c
 +++ b/arch/x86/kvm/stealthvm_msr_gp.c
-@@ -12,6 +12,9 @@
+@@ -12,7 +12,10 @@
++#include <linux/stealthvm-params.h>	/* R13.1 A2: stealthvm_intel_msr_ignore extern (defined in 00-stealthvm-params-def TU) */
++
  /* R8.1 msr-gp-shaping: Intel-specific MSRs that should return shaped
   * values on an Intel persona.
   */
- 
-+bool stealthvm_intel_msr_ignore __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_intel_msr_ignore);
+
 +
  static const struct {
  	u32 msr;
@@ -254,14 +265,11 @@ diff --git a/arch/x86/kvm/stealthvm_msr_gp.c b/arch/x86/kvm/stealthvm_msr_gp.c
 diff --git a/arch/x86/kvm/stealthvm_sysfs.c b/arch/x86/kvm/stealthvm_sysfs.c
 --- a/arch/x86/kvm/stealthvm_sysfs.c
 +++ b/arch/x86/kvm/stealthvm_sysfs.c
-@@ -48,6 +48,38 @@ static ssize_t vendor_rewrite_store(struct kobject *kobj,
+@@ -48,6 +48,35 @@ static ssize_t vendor_rewrite_store(struct kobject *kobj,
  }
  static struct kobj_attribute vendor_rewrite_attr = __ATTR_RW(vendor_rewrite);
  
-+extern bool stealthvm_amd_persona;
-+extern u64  stealthvm_amd_patch_level;
-+extern u32  stealthvm_amd_rapl_tdp_w;
-+extern bool stealthvm_intel_msr_ignore;
++#include <linux/stealthvm-params.h>	/* R12.1 G6: stealthvm_amd_persona + friends externs */
 +
 +static ssize_t amd_persona_show(struct kobject *k, struct kobj_attribute *a, char *b)
 +{ return sysfs_emit(b, "%d\n", stealthvm_amd_persona ? 1 : 0); }

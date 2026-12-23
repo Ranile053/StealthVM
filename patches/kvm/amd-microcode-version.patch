@@ -18,14 +18,36 @@
 # silicon Zen4 2024-2025 Genoa production range 0x0A101148..0x0A10115E.
 # An operator can override via module param without recompiling.
 #
+# R13.1 A5 (D5 sibling cleanup) -- stealthvm_amd_microcode_revision
+# storage + its module_param_named(amd_microcode_revision, ..., uint,
+# 0644) now live in arch/x86/kvm/stealthvm_params.c (R13 G4 single
+# source of truth). This TU reads the extern via
+# <linux/stealthvm-params.h> included at the top of x86.c. G4
+# initializes the revision to 0 (not the historical 0x0A605112F
+# default this sibling patch baked in), so operators who want a Zen4-
+# shaped value must pass kvm.amd_microcode_revision=<value> at insmod
+# or boot -- the AUDIT CONFLICT value is no longer baked into the
+# kernel text, the operator picks it. stealthvm_amd_microcode_enable
+# stays defined locally in x86.c; the header-declared
+# stealthvm_amd_microcode has zero consumers (a separate M5 name-
+# drift sweep tracked for R14).
+#
 # Module params:
-#   stealthvm_amd_microcode_enable (bool, default false)
-#   stealthvm_amd_microcode_revision (uint, default 0x0A605112F)
+#   stealthvm_amd_microcode_enable (bool, default false; local to x86.c)
+#   amd_microcode_revision         (uint, default 0;    owned by R13 G4 TU)
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -230,6 +230,24 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
+@@ -62,6 +62,7 @@
+ #include <linux/entry-kvm.h>
+ #include <linux/suspend.h>
+ #include <linux/smp.h>
++#include <linux/stealthvm-params.h>	/* R13.1 A5: unified stealthvm_amd_* externs (R13 G4 TU) */
+ 
+ #include <trace/events/ipi.h>
+ #include <trace/events/kvm.h>
+@@ -230,5 +231,18 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
  	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
  
 +/* ---- StealthVM R11 D5 (a): AMD microcode revision shaping ---- */
@@ -40,16 +62,11 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 + * dumps from amd-genoa-msr-cpuid corpus suggest 0x0A101148..0x0A10115E
 + * for 2024-2025 Genoa production; override via module param when a
 + * specific dump is available. */
-+static unsigned int stealthvm_amd_microcode_revision __read_mostly = 0x0A605112FU;
-+module_param_named(stealthvm_amd_microcode_revision,
-+		   stealthvm_amd_microcode_revision, uint, 0644);
-+MODULE_PARM_DESC(stealthvm_amd_microcode_revision,
-+	"R11 D5: patch level returned for guest RDMSR(0x8B).");
 +
  static bool __read_mostly report_ignored_msrs = true;
  module_param(report_ignored_msrs, bool, 0644);
  
-@@ -3700,6 +3718,16 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3700,4 +3714,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case MSR_IA32_UCODE_REV:
 +		/* R11 D5 (a): MSR 0x8B is MSR_AMD64_PATCH_LEVEL on AMD;
 +		 * shared number with Intel's IA32_UCODE_REV. Host-initiated

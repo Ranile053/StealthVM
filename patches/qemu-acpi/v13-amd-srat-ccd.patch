@@ -12,14 +12,38 @@
 #   - Guard: refuses to run when STEALTHVM_SRAT_X2APIC_FORCE != 1 (zen4
 #     without x2APIC parity is itself a detect) and when an Intel profile
 #     name (adl/rpl/skx/icx/spr) is set at the same time.
+#
+# R13 G9 linkage fixes (V2-report R13-caused subset):
+#   1. Adds '#include "hw/acpi/stealthvm.h"' so the extern env/HMAT/SRAT
+#      helpers that v12.5 moved into hw/acpi/stealthvm.c are declared at
+#      every call site in this TU (QEMU compiles with
+#      -Wimplicit-function-declaration -Werror).
+#   2. Adds a 'static void stealthvm_build_amd_hmat_slit(GArray *,
+#      BIOSLinker *, MachineState *);' forward declaration near the include
+#      block so v13's build_srat() can call the function that v14 defines
+#      further down in the same TU.
+#   3. Hunk-1 anchor no longer references the non-existent
+#      'static bool stealthvm_env_flag(const char *key)' context (v12.5
+#      moved that function to hw/acpi/stealthvm.c as an extern); the
+#      helpers block now anchors on the pre-existing upstream function
+#      'static void acpi_align_size(GArray *blob, unsigned align)' instead.
+#
+# Integrator note: the hunk-0 include anchor is '#include
+# "hw/acpi/aml-build.h"', chosen conservatively because no v6.6
+# acpi-build.c corpus was available at reanchor time; aml-build.h is
+# load-bearing for every ACPI table builder and has been in that TU
+# unchanged since QEMU 4.x, so the fuzz match is stable.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -195,6 +195,62 @@ static bool stealthvm_env_flag(const char *key)
-     return env && env[0] == '1' && env[1] == '\0';
- }
-
+@@ -40,1 +40,5 @@
+ #include "hw/acpi/aml-build.h"
++#include "hw/acpi/stealthvm.h"
++
++/* R13 v13: forward decl; v14 defines it as 'static void' later in this TU. */
++static void stealthvm_build_amd_hmat_slit(GArray *, BIOSLinker *, MachineState *);
+@@ -195,2 +199,69 @@
 +/* R11 D4: AMD CCD helpers -- read from m35-written env. */
 +static bool stealthvm_amd_profile_set(void)
 +{
@@ -89,22 +113,22 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
  static void acpi_align_size(GArray *blob, unsigned align)
  {
-@@ -2160,6 +2216,7 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+@@ -2160,4 +2231,5 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
      stealthvm_srat_parity_guard();
 +    stealthvm_amd_parity_guard();
      acpi_table_begin(&table, table_data);
-
+ 
      build_append_int_noprefix(table_data, 1, 4); /* Reserved */
-@@ -2184,10 +2241,15 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+@@ -2184,6 +2256,7 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
              continue;
          }
-
+ 
 -        if (apic_id < 255 && !stealthvm_srat_x2apic_forced()) {
 +        if (apic_id < 255 && !stealthvm_srat_x2apic_forced() &&
 +            !stealthvm_amd_profile_set()) {
              /* Upstream legacy -- Type 0 (Processor Local APIC Affinity). */
              build_append_int_noprefix(table_data, 0, 1);
-@@ -2201,8 +2263,14 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+@@ -2201,8 +2274,14 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
              build_append_int_noprefix(table_data, 0, 4);
          } else {
              /* Type 2 (Processor x2APIC Affinity, 24 B). */
@@ -121,10 +145,10 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
              build_append_int_noprefix(table_data, 2, 1);
              build_append_int_noprefix(table_data,
                                        STEALTHVM_SRAT_X2APIC_LEN, 1);
-@@ -2217,10 +2285,33 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+@@ -2217,9 +2296,33 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
          }
      }
-
+ 
 +    /* R11 D4: per-channel Memory Affinity (Type 1, 40 B). */
 +    if (stealthvm_amd_profile_set()) {
 +        uint32_t nchan = stealthvm_env_u32("STEALTHVM_AMD_DIMM_CHANNELS", 12);
@@ -146,7 +170,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    }
 +
      acpi_table_end(linker, &table);
-
+ 
      if (stealthvm_hmat_enabled()) {
          stealthvm_build_hmat(table_data, linker, machine);
      }

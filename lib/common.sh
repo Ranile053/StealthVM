@@ -157,3 +157,76 @@ gen_mac() {
     local oui="${1:-00:1B:21}"
     printf '%s:%02X:%02X:%02X\n' "$oui" $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256))
 }
+
+# =============================================================================
+# R13 C1 — missing helpers (log_module_start / log_module_end / require_cmd)
+# =============================================================================
+#
+# These three helpers are called by modules/16-timing-hardening.sh and
+# modules/18-iommu-acpi.sh (both source lib/common.sh) but were never
+# defined here, so those modules would die with "command not found" the
+# moment they were run. R13 C1 restores the helpers without touching any
+# pre-existing function above. Semantics:
+#
+#   log_module_start NAME [DESCRIPTION...]
+#       Emit a colored "▶ START: NAME [— DESCRIPTION]" banner and record a
+#       per-module start timestamp (from $SECONDS) into a shell variable
+#       named _STEALTHVM_MODULE_START_<SAFE_NAME>, so log_module_end can
+#       report elapsed seconds. NAME is sanitized to [A-Za-z0-9_] for the
+#       variable name (module names like "16-timing-hardening" are fine).
+#       Calling start twice for the same NAME resets the clock.
+#
+#   log_module_end NAME
+#       Emit a colored "✔ END: NAME (Ns)" banner. If log_module_start was
+#       not called for this NAME, N is reported as 0 rather than failing —
+#       modules may legitimately call end from a trap even when start did
+#       not run (e.g. early-exit path).
+#
+#   require_cmd CMD [CMD...]
+#       Variadic. Verifies every argument is on PATH. On failure, logs the
+#       full list of missing commands via log_err and exits 127 (POSIX
+#       "command not found"). This matches the actual call sites:
+#           require_cmd cpuid awk sed install mktemp sha256sum   (m16)
+#       The task brief suggested a `CMD [PKG]` signature, but every real
+#       caller passes a list of commands, so variadic is the correct shape.
+
+log_module_start() {
+    local name="${1:-unknown}"
+    shift || true
+    local desc="${*:-}"
+    local safe
+    safe=$(printf '%s' "${name}" | tr -c 'A-Za-z0-9_' '_')
+    # Record start time in a NAME-scoped variable so nested modules don't
+    # clobber each other.
+    printf -v "_STEALTHVM_MODULE_START_${safe}" '%s' "${SECONDS}"
+    if [[ -n "${desc}" ]]; then
+        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC} — ${desc}"
+    else
+        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC}"
+    fi
+}
+
+log_module_end() {
+    local name="${1:-unknown}"
+    local safe
+    safe=$(printf '%s' "${name}" | tr -c 'A-Za-z0-9_' '_')
+    local var="_STEALTHVM_MODULE_START_${safe}"
+    local start="${!var:-}"
+    local elapsed=0
+    if [[ "${start}" =~ ^[0-9]+$ ]]; then
+        elapsed=$(( SECONDS - start ))
+    fi
+    echo -e "${GREEN}✔ END: ${name} (${elapsed}s)${NC}"
+}
+
+require_cmd() {
+    local cmd
+    local -a miss=()
+    for cmd in "$@"; do
+        command -v "${cmd}" >/dev/null 2>&1 || miss+=("${cmd}")
+    done
+    if (( ${#miss[@]} > 0 )); then
+        log_err "missing required command(s): ${miss[*]}"
+        exit 127
+    fi
+}

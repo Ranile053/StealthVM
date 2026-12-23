@@ -1,0 +1,270 @@
+# StealthVM R13 D1 -- v12.5-env-helpers
+#
+# Subject: [PATCH v12.5] qemu-acpi: add shared env + ACPI helper definitions
+#
+# Prerequisite for the v13/v14/v15/v17 AMD patches, which reference a
+# handful of helper symbols that no earlier patch defined:
+#
+#   bool        stealthvm_env_flag(const char *name);
+#   uint32_t    stealthvm_env_u32(const char *name, uint32_t def);
+#   uint64_t    stealthvm_env_u64(const char *name, uint64_t def);
+#   bool        stealthvm_hmat_enabled(void);
+#   bool        stealthvm_srat_x2apic_forced(void);
+#   void        stealthvm_srat_parity_guard(void);
+#   uint32_t    stealthvm_srat_prox_for(uint32_t apic_id);
+#   uint64_t    stealthvm_mcfg_base(uint64_t upstream_default);
+#   void        stealthvm_build_hmat(GArray *, BIOSLinker *, MachineState *);
+#   void        stealthvm_build_pptt(GArray *, BIOSLinker *, MachineState *);
+#
+# v13 contexts them as "static bool stealthvm_env_flag(const char *key)"
+# but no preceding patch (v2..v12) adds them; v13 therefore fails to
+# apply with "patch: **** malformed patch" on the context hunk, and the
+# D4 AMD stack cannot land.  v15 additionally invokes
+# stealthvm_build_pptt() with a MachineState * while v12's private copy
+# expects X86MachineState * -- a C pointer-type incompatibility.
+#
+# This patch supplies the missing definitions in a brand-new TU:
+#
+#   include/hw/acpi/stealthvm.h  -- public declarations
+#   hw/acpi/stealthvm.c          -- env readers + minimal HMAT/PPTT stubs
+#   hw/acpi/meson.build          -- compile stealthvm.c into the acpi TU
+#
+# The HMAT/PPTT stubs emit header-only tables (OEM "STLTHVM") so that the
+# D4 downstream (v14 overrides HMAT, v15 overrides PPTT for AMD) can
+# reference the same 3-arg public API.  v15's remaining call-site
+# (non-AMD path) is adjusted in a one-hunk follow-up to the v15 patch.
+#
+# Integrator note: new files only + one meson.build line.  Dry-run:
+#   mkdir -p qemu/hw/acpi qemu/include/hw/acpi
+#   : > qemu/hw/acpi/meson.build
+#   (cd qemu && git init -q && git add -A && git commit -qm base)
+#   (cd qemu && git apply --check ../patches/qemu-acpi/v12.5-env-helpers.patch)
+
+diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
+--- a/hw/acpi/meson.build
++++ b/hw/acpi/meson.build
+@@ -1,6 +1,7 @@
+ acpi_ss = ss.source_set()
+ acpi_ss.add(files(
+   'acpi_interface.c',
++  'stealthvm.c',
+   'aml-build.c',
+   'bios-linker-loader.c',
+   'utils.c',
+diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
+new file mode 100644
+index 0000000..b7e4a5c
+--- /dev/null
++++ b/hw/acpi/stealthvm.c
+@@ -0,0 +1,152 @@
++/*
++ * StealthVM R13 v12.5: shared env + minimal ACPI helpers.
++ *
++ * Centralises env-variable readers and the minimal HMAT/PPTT stubs that
++ * v13/v14/v15/v17 reference.  Keeps the helper API in one translation
++ * unit so downstream patches can link against a single source of truth.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/acpi/acpi-defs.h"
++#include "hw/acpi/aml-build.h"
++#include "hw/acpi/bios-linker-loader.h"
++#include "hw/acpi/stealthvm.h"
++#include "hw/boards.h"
++#include "sysemu/numa.h"
++
++#include <stdlib.h>
++
++bool stealthvm_env_flag(const char *name)
++{
++    const char *env = g_getenv(name);
++    if (!env || !*env) {
++        return false;
++    }
++    return strtol(env, NULL, 10) != 0;
++}
++
++uint32_t stealthvm_env_u32(const char *name, uint32_t def)
++{
++    const char *env = g_getenv(name);
++    if (!env || !*env) {
++        return def;
++    }
++    return (uint32_t)strtoul(env, NULL, 0);
++}
++
++uint64_t stealthvm_env_u64(const char *name, uint64_t def)
++{
++    const char *env = g_getenv(name);
++    if (!env || !*env) {
++        return def;
++    }
++    return (uint64_t)strtoull(env, NULL, 0);
++}
++
++bool stealthvm_hmat_enabled(void)
++{
++    return stealthvm_env_flag("STEALTHVM_HMAT");
++}
++
++bool stealthvm_srat_x2apic_forced(void)
++{
++    return stealthvm_env_flag("STEALTHVM_SRAT_X2APIC_FORCE");
++}
++
++/*
++ * SRAT parity guard: when STEALTHVM_SRAT_PARITY is unset or non-zero,
++ * downstream code (v13's amd_parity_guard) refuses to run on topologies
++ * whose x2APIC layout does not match the declared die/CCD plan.  This
++ * base helper is intentionally a no-op; callers compose it with their
++ * vendor-specific checks.  Returning void keeps the API small for the
++ * v13/v14/v17 context lines that only test for the symbol's existence.
++ */
++void stealthvm_srat_parity_guard(void)
++{
++    /* Composition point. v13 adds stealthvm_amd_parity_guard() after. */
++}
++
++uint32_t stealthvm_srat_prox_for(uint32_t apic_id)
++{
++    MachineState *ms = MACHINE(qdev_get_machine());
++    uint32_t nr_cpus = 1;
++    uint32_t nr_nodes = 1;
++    uint32_t per_node;
++
++    if (ms) {
++        if (ms->smp.max_cpus) {
++            nr_cpus = ms->smp.max_cpus;
++        }
++        if (ms->numa_state && ms->numa_state->num_nodes) {
++            nr_nodes = ms->numa_state->num_nodes;
++        }
++    }
++
++    per_node = nr_cpus / nr_nodes;
++    if (!per_node) {
++        per_node = 1;
++    }
++    return apic_id / per_node;
++}
++
++uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
++{
++    uint64_t base = stealthvm_env_u64("STEALTHVM_MCFG_BASE", upstream_default);
++
++    if (base != upstream_default) {
++        if (base < 0x40000000ULL || base > 0xFC000000ULL ||
++            (base & 0xFFFFFULL)) {
++            error_report("STEALTHVM_MCFG_BASE=0x%" PRIx64 " out of range "
++                         "[0x40000000, 0xFC000000] or unaligned; "
++                         "falling back to 0x%" PRIx64,
++                         base, upstream_default);
++            base = upstream_default;
++        }
++    }
++    return base;
++}
++
++void stealthvm_build_hmat(GArray *table_data, BIOSLinker *linker,
++                          MachineState *machine)
++{
++    /*
++     * Minimal HMAT (40-byte std header + 4-byte reserved).  v14's AMD
++     * builder overwrites with richer per-CCD content; this exists so
++     * the Intel path and the link step have something to call.
++     */
++    AcpiTable table = {
++        .sig = "HMAT",
++        .rev = 2,
++        .oem_id = "STLTHVM",
++        .oem_table_id = "STLTHMAT",
++    };
++    (void)machine;
++    acpi_table_begin(&table, table_data);
++    build_append_int_noprefix(table_data, 0, 4); /* reserved */
++    acpi_table_end(linker, &table);
++}
++
++void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
++                          MachineState *machine)
++{
++    /*
++     * Minimal PPTT stub (header only).  v15 overrides for AMD CCD
++     * topologies; v12's in-TU copy (five-arg X86MachineState *) covers
++     * the Intel multi-die case.  Keeping a 3-arg MachineState * public
++     * signature keeps the Intel/AMD branches symmetric at the acpi_build
++     * call-site.
++     */
++    AcpiTable table = {
++        .sig = "PPTT",
++        .rev = 2,
++        .oem_id = "STLTHVM",
++        .oem_table_id = "STLTHPPT",
++    };
++    (void)machine;
++    acpi_table_begin(&table, table_data);
++    acpi_table_end(linker, &table);
++}
+diff --git a/include/hw/acpi/stealthvm.h b/include/hw/acpi/stealthvm.h
+new file mode 100644
+index 0000000..a1b2c3d
+--- /dev/null
++++ b/include/hw/acpi/stealthvm.h
+@@ -0,0 +1,53 @@
++/*
++ * StealthVM R13 v12.5: shared env + ACPI helper declarations.
++ *
++ * Declared in include/hw/acpi/ so downstream acpi-build.c TUs can
++ * include a stable header rather than re-declaring the symbols.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ACPI_STEALTHVM_H
++#define HW_ACPI_STEALTHVM_H
++
++#include "qemu/osdep.h"
++
++struct MachineState;
++struct BIOSLinker;
++
++/* Environment-variable readers. */
++bool stealthvm_env_flag(const char *name);
++uint32_t stealthvm_env_u32(const char *name, uint32_t def);
++uint64_t stealthvm_env_u64(const char *name, uint64_t def);
++
++/* HMAT helpers. */
++bool stealthvm_hmat_enabled(void);
++void stealthvm_build_hmat(GArray *table_data,
++                          struct BIOSLinker *linker,
++                          struct MachineState *machine);
++
++/* SRAT helpers. */
++bool stealthvm_srat_x2apic_forced(void);
++void stealthvm_srat_parity_guard(void);
++uint32_t stealthvm_srat_prox_for(uint32_t apic_id);
++
++/* MCFG helpers. */
++uint64_t stealthvm_mcfg_base(uint64_t upstream_default);
++
++/* PPTT helpers. */
++void stealthvm_build_pptt(GArray *table_data,
++                          struct BIOSLinker *linker,
++                          struct MachineState *machine);
++
++/* Env variable names consumed by the helpers above (documentation). */
++#define STEALTHVM_ENV_HMAT              "STEALTHVM_HMAT"
++#define STEALTHVM_ENV_SRAT_X2APIC_FORCE "STEALTHVM_SRAT_X2APIC_FORCE"
++#define STEALTHVM_ENV_SRAT_PARITY       "STEALTHVM_SRAT_PARITY"
++#define STEALTHVM_ENV_MCFG_BASE         "STEALTHVM_MCFG_BASE"
++
++/* OEM strings embedded in the minimal stubs. */
++#define STEALTHVM_STUB_OEM_ID           "STLTHVM"
++#define STEALTHVM_STUB_HMAT_OEM_TABLE   "STLTHMAT"
++#define STEALTHVM_STUB_PPTT_OEM_TABLE   "STLTHPPT"
++
++#endif /* HW_ACPI_STEALTHVM_H */

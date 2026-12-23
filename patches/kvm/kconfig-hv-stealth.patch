@@ -1,8 +1,11 @@
 From 0000000000000000000000000000000000000017 Mon Sep 17 00:00:00 2001
 From: StealthVM R12.1 C1 <stealthvm@local>
-Subject: [PATCH] KVM: x86: Kconfig: gate StealthVM Hyper-V nested shaping
+Subject: [PATCH] KVM: x86: Kconfig+Makefile: gate StealthVM Hyper-V
+ nested shaping + wire up stealthvm_params.o
 
-R12.1 C1 -- add CONFIG_KVM_HYPERV_STEALTH to arch/x86/kvm/Kconfig.
+R12.1 C1 + R13 G4 -- add CONFIG_KVM_HYPERV_STEALTH to
+arch/x86/kvm/Kconfig AND wire arch/x86/kvm/stealthvm_params.o into
+kvm.ko via arch/x86/kvm/Makefile.
 
 The symbol gates:
 
@@ -34,9 +37,19 @@ Kconfig placement is after KVM_HYPERV (the parent switch that gates
 arch/x86/kvm/hyperv.c itself) so KVM_HYPERV_STEALTH is unreachable
 when the base Hyper-V emulation is off.
 
+R13 G4: the Makefile change below adds stealthvm_params.o to kvm-y.
+The new TU owns storage for every StealthVM module parameter listed
+extern in <linux/stealthvm-params.h>; placing it in kvm-y (vs
+kvm-$(CONFIG_KVM_HYPERV_STEALTH)) means the storage symbols exist
+unconditionally, so cross-TU readers link cleanly even in a
+=n build.  The module_param_named() entries inside the TU remain
+gated by CONFIG_KVM_HYPERV_STEALTH so the sysfs surface is still
+byte-for-byte upstream when the option is off (per B5).
+
 ---
- arch/x86/kvm/Kconfig | 22 ++++++++++++++++++++++
- 1 file changed, 22 insertions(+)
+ arch/x86/kvm/Kconfig  | 22 ++++++++++++++++++++++
+ arch/x86/kvm/Makefile |  1 +
+ 2 files changed, 23 insertions(+)
 
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 --- a/arch/x86/kvm/Kconfig
@@ -69,5 +82,15 @@ diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 +	  If unsure, say N.
 +
  endif # VIRTUALIZATION
--- 
+diff --git a/arch/x86/kvm/Makefile b/arch/x86/kvm/Makefile
+--- a/arch/x86/kvm/Makefile
++++ b/arch/x86/kvm/Makefile
+@@ -20,5 +20,6 @@ include $(srctree)/virt/kvm/Makefile.kvm
+ kvm-$(CONFIG_X86_64) += mmu/tdp_iter.o mmu/tdp_mmu.o
+ 
+ kvm-y			+= cpuid.o smm.o pmu.o mtrr.o
++kvm-y			+= stealthvm_params.o
+ 
+ kvm-intel-y		+= vmx/vmx.o vmx/vmenter.o vmx/pmu_intel.o \
+--
 2.44.0

@@ -1,8 +1,9 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000016 Mon Sep 17 00:00:00 2001
 From: R12 D1e <noreply@localhost>
 Date: Mon, 22 Dec 2026 00:00:00 +0000
 Subject: [PATCH] KVM: x86/hyperv: advertise HV_X64_NESTED_ENLIGHTENED_TLB
  (CPUID 0x4000000A EAX bit 22) under an AMD persona
+ (gated by CONFIG_KVM_HYPERV_STEALTH)
 
 v6.6 upstream kvm_get_hv_cpuid() HYPERV_CPUID_NESTED_FEATURES case at
 arch/x86/kvm/hyperv.c:2829 composes only HV_X64_NESTED_DIRECT_FLUSH
@@ -14,10 +15,16 @@ EAX bit 22 to HV_X64_NESTED_ENLIGHTENED_TLB with the header comment
 spoofed AuthenticAMD CPUID that omits it is a cross-vendor fingerprint.
 
 This patch adds a gated, boot-locked knob
-(/sys/module/kvm/parameters/hv_amd_nested_tlb) that conditionally sets
-bit 22 only when the R11 D2 AMD persona is enabled (mode 1) or when
-operator explicitly forces it for diagnostics (mode 2).  Mode 0 is the
-default and preserves exact v6.6 upstream behavior.
+(/sys/module/kvm/parameters/hv_amd_nested_tlb, R13 G4-owned) that
+conditionally sets bit 22 only when the R11 D2 AMD persona is enabled
+(mode 1) or when operator explicitly forces it for diagnostics (mode 2).
+Mode 0 is the default and preserves exact v6.6 upstream behavior.
+
+R13 G5 Kconfig gate: every new userspace-visible surface this patch
+adds (the gate helper, the static_asserts, the link-time dep marker,
+and the CPUID conditional set) is wrapped under
+`#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)`; when the Kconfig option
+is off the file is byte-for-byte upstream (bit 22 is never set).
 
 The runtime consumers of bit 22 (HvFlushGuestPhysicalAddressSpace /
 HvFlushGuestPhysicalAddressList, hypercall codes 0x0002 / 0x0003) are
@@ -25,32 +32,33 @@ already dispatched by kvm_hv_flush_tlb at arch/x86/kvm/hyperv.c:1949,
 so no new HVCALL_* code is introduced and no existing u64 hypercall
 handler's return status is changed.
 
-The module parameter is published to userspace via module_param_named()
-WITHOUT the project-internal 'stealthvm_' prefix per R12 validator
-B9-N1, so sysfs shows /sys/module/kvm/parameters/hv_amd_nested_tlb and
-not /sys/module/kvm/parameters/stealthvm_hv_amd_nested_tlb.
+Storage for stealthvm_hv_amd_nested_tlb is NOT defined here: R13 G4
+owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
+module_param_named).  The extern is pulled in via
+<linux/stealthvm-params.h> included by R12 D1a under the same
+CONFIG_KVM_HYPERV_STEALTH gate.
 
 Build dependency: stealthvm_amd_persona_enabled() is declared in
 include/linux/stealthvm-params.h (R11 C1) and defined in
-arch/x86/kvm/stealthvm_params.c (R11 D2).  This patch adds an explicit
-extern + a __used function-pointer reference so a missing R11 D2 fails
-loudly at link time with
+arch/x86/kvm/stealthvm_params.c (R11 D2 / R13 G4).  This patch adds a
+__used function-pointer reference so a missing definition fails loudly
+at link time with
   ld: undefined reference to `stealthvm_amd_persona_enabled'
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ---
- arch/x86/kvm/hyperv.c | 100 ++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 100 insertions(+)
+ arch/x86/kvm/hyperv.c | 103 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 103 insertions(+)
 
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -45,6 +45,93 @@
+@@ -45,6 +45,81 @@
  #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
- 
+
  /*
-+ * R12 D1e: advertise HV_X64_NESTED_ENLIGHTENED_TLB (CPUID 0x4000000A
-+ * EAX bit 22) under an AMD persona.
++ * R12 D1e + R13 G5: advertise HV_X64_NESTED_ENLIGHTENED_TLB (CPUID
++ * 0x4000000A EAX bit 22) under an AMD persona.
 + *
 + * TLFS v9 S10.5.5 "Enlightened TLB Flush": arch/x86/include/asm/
 + * hyperv-tlfs.h:159 defines HV_X64_NESTED_ENLIGHTENED_TLB as BIT(22)
@@ -74,22 +82,13 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 + *        kvm.ko insmod time; locked 0444).
 + *   2 -- force-on (diagnostic; leaks bit 22 under an Intel persona).
 + *
-+ * The module parameter is published to userspace WITHOUT the
-+ * project-internal 'stealthvm_' prefix (sysfs path
-+ * /sys/module/kvm/parameters/hv_amd_nested_tlb) so the knob name
-+ * does not itself fingerprint the project (R12 validator B9-N1).
-+ * The internal storage keeps the stealthvm_ prefix for cross-file
-+ * symbol hygiene.
++ * Storage for stealthvm_hv_amd_nested_tlb is NOT defined here: R13 G4
++ * owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
++ * module_param_named).  The extern reaches this TU via
++ * <linux/stealthvm-params.h> included by R12 D1a under the same
++ * CONFIG_KVM_HYPERV_STEALTH gate.
 + */
-+static unsigned int stealthvm_hv_amd_nested_tlb __read_mostly;
-+module_param_named(hv_amd_nested_tlb, stealthvm_hv_amd_nested_tlb,
-+		   uint, 0644);
-+MODULE_PARM_DESC(hv_amd_nested_tlb,
-+	"KVM: advertise CPUID 0x4000000A EAX bit 22 (HV_X64_NESTED_ENLIGHTENED_TLB). "
-+	"0=off (default, upstream behavior), "
-+	"1=gate-by-AMD-persona, "
-+	"2=force-on (diagnostic).");
-+
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +/*
 + * TLFS v9 S10.5.5 anchor-pin: compile-time check that
 + * HV_X64_NESTED_ENLIGHTENED_TLB stays at bit 22.  A future TLFS
@@ -100,12 +99,13 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	"HV_X64_NESTED_ENLIGHTENED_TLB must be CPUID 0x4000000A EAX bit 22 per TLFS v9 S10.5.5 (hyperv-tlfs.h:159)");
 +
 +/*
-+ * R12 D1e hard build-time dependency on R11 D2.
++ * R12 D1e hard build-time dependency on R11 D2 / R13 G4.
 + * stealthvm_amd_persona_enabled() is DECLARED in
 + * <linux/stealthvm-params.h> (R11 C1) and DEFINED in
-+ * arch/x86/kvm/stealthvm_params.c (R11 D2).  The explicit extern
-+ * below + the __used function-pointer reference force the linker to
-+ * resolve the symbol -- if R11 D2 is missing the build fails with:
++ * arch/x86/kvm/stealthvm_params.c (R11 D2 / R13 G4).  The explicit
++ * extern below + the __used function-pointer reference force the
++ * linker to resolve the symbol -- if the defining TU is missing the
++ * build fails with:
 + *   ld: undefined reference to `stealthvm_amd_persona_enabled'
 + * which is exactly the loud failure the R12 validator asked for.
 + */
@@ -118,44 +118,40 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +{
 +	unsigned int mode = READ_ONCE(stealthvm_hv_amd_nested_tlb);
 +
-+	/*
-+	 * vcpu is unused here but kept in the signature so a future
-+	 * gate that needs per-VM state (for example a per-VM vendor
-+	 * field written by the R11 AMD-persona ioctl) can add it
-+	 * without churning the only call site in the CPUID synthesizer
-+	 * at v6.6 line 2829 (inside kvm_get_hv_cpuid at line 2708).
-+	 */
++	/* vcpu reserved for a future per-VM gate (kept in the signature
++	 * so the only call site in the CPUID synthesizer need not churn). */
 +	(void)vcpu;
 +
 +	if (mode == 0)
 +		return false;
 +	if (mode >= 2)
 +		return true;
-+	/* mode == 1: gate by boot-locked AMD persona (R11 D2). */
++	/* mode == 1: gate by boot-locked AMD persona (R11 D2 / R13 G4). */
 +	return stealthvm_amd_persona_enabled();
 +}
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
 +
 +/*
   * As per Hyper-V TLFS, extended hypercalls start from 0x8001
   * (HvExtCallQueryCapabilities). Response of this hypercalls is a 64 bit value
   * where each bit tells which extended hypercall is available besides
-@@ -2830,6 +2917,19 @@
+@@ -2830,6 +2830,17 @@
  			ent->eax = evmcs_ver;
  			ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
  			ent->eax |= HV_X64_NESTED_MSR_BITMAP;
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +			/*
 +			 * R12 D1e: HV_X64_NESTED_ENLIGHTENED_TLB (bit 22,
 +			 * hyperv-tlfs.h:159) is AMD-only per TLFS v9
 +			 * S10.5.5 "Enlightened TLB Flush" and v6.6
 +			 * upstream never sets it.  Advertise it only
-+			 * when the AMD persona is active so an Intel
-+			 * persona does not leak a bit a real Intel host
-+			 * would never set.  See the gate helper, the
-+			 * module_param and the R11 D2 build dependency
-+			 * marker near KVM_HV_MAX_SPARSE_VCPU_SET_BITS.
++			 * when the gate helper's policy permits.
 +			 */
 +			if (stealthvm_advertise_hv_amd_nested_tlb(vcpu))
 +				ent->eax |= HV_X64_NESTED_ENLIGHTENED_TLB;
++#endif
  			ent->ebx |= HV_X64_NESTED_EVMCS1_PERF_GLOBAL_CTRL;
  			break;
- 
+
+--
+2.44.0

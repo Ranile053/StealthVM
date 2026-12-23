@@ -569,98 +569,92 @@ STEALTHVM_SIDECHAN_ENABLE="1"
 STEALTHVM_SIDECHAN_PROFILE="adl"
 
 # R10 vars (from workflow delta, applied verbatim):
---- a/stealthvm.conf.example
-+++ b/stealthvm.conf.example
-@@ -567,3 +567,91 @@ STEALTHVM_ANCHOR_SET_WAIT_MS="3000"
- # kept for operators who have not run modules/11 yet.
- STEALTHVM_SIDECHAN_ENABLE="1"
- STEALTHVM_SIDECHAN_PROFILE="adl"
-+
-+# ===============================================================
-+# R10 D1 - Unified profile (single source of truth) + anchor hardening
-+# ===============================================================
-+# modules/11-cpuid-hardening.sh writes /opt/stealthvm/profile-env (0600
-+# root:root) from STEALTHVM_PROFILE below via templates/profile-corpus.sh
-+# -> all downstream shaping modules (24 fastpath, 25 perf-MSR, 27 anchor,
-+# 28 sidechan, 29 coherence, 30 HV v9, 31 ACPI deep) source it at runtime.
-+#
-+# If STEALTHVM_PROFILE is set here, the individual R9.1 knobs
-+# (STEALTHVM_PROFILE_NAME, _INT, _ARCH_CAP, _TSX_CTRL, _VMX_MISC_RATE,
-+# STEALTHVM_NESTED_VMX_MASK_PROFILE, STEALTHVM_SIDECHAN_PROFILE) are
-+# IGNORED and OVERWRITTEN at install time to match.
-+#
-+# Accepted values (resolved via templates/profile-corpus.sh profile_resolve):
-+#   auto    -> derive from CPUID_BRAND via the 11-cpuid-hardening table
-+#   off     -> strict upstream (NO-OP for every shaping stack)
-+#   adl | adl-p | rpl | rpl-s        -> client (CPUID 0x906A3 / 0xB06F2)
-+#   skx | skx-sp | clx | clx-sp      -> SKX/CLX SP server
-+#   icx | icx-sp                     -> ICX SP server
-+#   spr | spr-sp                     -> SPR-SP (requires R10 D2 patches)
-+STEALTHVM_PROFILE="auto"
-+
-+# --- R10 D1 - Anchor-helper + cookie hardening (module 27) ---
-+# Cookie dir is now a tmpfs under /run (cleared on reboot).
-+STEALTHVM_ANCHOR_COOKIE_DIR="/run/stealthvm/anchor-cookies"
-+STEALTHVM_ANCHOR_UUID_ENFORCE="1"
-+STEALTHVM_ANCHOR_HELPER_ABI_TAG="auto"
-+STEALTHVM_ANCHOR_HELPER_REBUILD="if-changed"
-+STEALTHVM_ANCHOR_COOKIE_GC_ENABLE="1"
-+
-+# --- R10 D1 - Cross-stack coherence (install-time preflight) ---
-+STEALTHVM_ABI_PREFLIGHT="1"
-+
-+# ===============================================================
-+# R10 D2 - SPR nested-VMX + TSX/MCU write-shadow + preempt-disable
-+# ===============================================================
-+# Gated writes to IA32_TSX_CTRL (MSR 0x122). 0 = R9 D4 static corpus,
-+# 1 = per-vCPU write-shadow (closes fingerprint where WRMSR+RDMSR of
-+# the same guest returns the corpus value instead of what was written).
-+STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE="0"
-+STEALTHVM_TSX_CTRL_RESET_VALUE="0x0"
-+
-+# Gated writes to IA32_MCU_OPT_CTRL (MSR 0x123). 0 = upstream (returns
-+# #GP when ARCH_CAP bit 9 clear), 1 = feature-gated shadow.
-+STEALTHVM_SIDECHAN_MCU_OPT_CTRL_SHAPE="0"
-+STEALTHVM_MCU_OPT_CTRL_RESET_VALUE="0x0"
-+
-+# Pre-Haswell auto-disable. Reads IA32_VMX_MISC at module-init time; if
-+# host rate < 5 AND profile != OFF AND misc_rate != 0, forces profile=OFF
-+# with a pr_err. Set misc_rate=0 for pass-through on legacy HW.
-+# (STEALTHVM_NESTED_VMX_MISC_RATE already documented above.)
-+
-+# ===============================================================
-+# R10 D3 - Hyper-V TLFS v9 persona (module 30)
-+# ===============================================================
-+# Enables HV_X64_MSR_REFERENCE_TSC page writeback, STIMER0..3 default
-+# config, SYNIC SIMP/SIEFP placement at profile-stable GPAs, CPUID leaves
-+# 0x40000005 / 0x40000006 (implementation limits + hardware features),
-+# and CRASH_CTL trap. Strict NO-OP until KVM_PATCH=true.
-+STEALTHVM_HV_V9_ENABLE="1"
-+STEALTHVM_HV_V9_REFERENCE_TSC="1"
-+STEALTHVM_HV_V9_STIMER_DEFAULTS="1"
-+STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP="1"
-+STEALTHVM_HV_V9_CPUID_40000005_6="1"
-+STEALTHVM_HV_V9_CRASH_CTL="1"
-+# Pin SIMP/SIEFP GPA bases (profile-stable, host-neutral). 0 = kernel
-+# default; non-zero = exact placement (requires KVM_PATCH=true).
-+STEALTHVM_HV_V9_SIMP_GPA="0x0"
-+STEALTHVM_HV_V9_SIEFP_GPA="0x0"
-+
-+# ===============================================================
-+# R10 D4 - ACPI v7-v12 deep tables (module 31)
-+# ===============================================================
-+# Enables QEMU ACPI v7..v12 patch application via modules/09 re-run:
-+#   v7  MADT x2APIC entries (CPU_ID > 255 topology)
-+#   v8  SRAT x2APIC affinity (NUMA with large core counts)
-+#   v9  MCFG base alignment (ECAM base at profile-stable GPA)
-+#   v10 OEM table-id uniformity (all 10 tables share OEM id/revision)
-+#   v11 DMAR cap-mask (strip VT-d capability bits that fingerprint KVM)
-+#   v12 BERT + PPTT (Boot Error Record Table + Processor Properties
-+#       Topology Table; real HW ships these, synthetic ACPI omits them)
-+STEALTHVM_ACPI_DEEP_ENABLE="1"
-+STEALTHVM_ACPI_DEEP_MADT_X2APIC="1"
-+STEALTHVM_ACPI_DEEP_SRAT_X2APIC="1"
-+STEALTHVM_ACPI_DEEP_MCFG_BASE="1"
-+STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY="1"
-+STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK="1"
-+STEALTHVM_ACPI_DEEP_BERT_PPTT="1"
+
+# ===============================================================
+# R10 D1 - Unified profile (single source of truth) + anchor hardening
+# ===============================================================
+# modules/11-cpuid-hardening.sh writes /opt/stealthvm/profile-env (0600
+# root:root) from STEALTHVM_PROFILE below via templates/profile-corpus.sh
+# -> all downstream shaping modules (24 fastpath, 25 perf-MSR, 27 anchor,
+# 28 sidechan, 29 coherence, 30 HV v9, 31 ACPI deep) source it at runtime.
+#
+# If STEALTHVM_PROFILE is set here, the individual R9.1 knobs
+# (STEALTHVM_PROFILE_NAME, _INT, _ARCH_CAP, _TSX_CTRL, _VMX_MISC_RATE,
+# STEALTHVM_NESTED_VMX_MASK_PROFILE, STEALTHVM_SIDECHAN_PROFILE) are
+# IGNORED and OVERWRITTEN at install time to match.
+#
+# Accepted values (resolved via templates/profile-corpus.sh profile_resolve):
+#   auto    -> derive from CPUID_BRAND via the 11-cpuid-hardening table
+#   off     -> strict upstream (NO-OP for every shaping stack)
+#   adl | adl-p | rpl | rpl-s        -> client (CPUID 0x906A3 / 0xB06F2)
+#   skx | skx-sp | clx | clx-sp      -> SKX/CLX SP server
+#   icx | icx-sp                     -> ICX SP server
+#   spr | spr-sp                     -> SPR-SP (requires R10 D2 patches)
+STEALTHVM_PROFILE="auto"
+
+# --- R10 D1 - Anchor-helper + cookie hardening (module 27) ---
+# Cookie dir is now a tmpfs under /run (cleared on reboot).
+STEALTHVM_ANCHOR_COOKIE_DIR="/run/stealthvm/anchor-cookies"
+STEALTHVM_ANCHOR_UUID_ENFORCE="1"
+STEALTHVM_ANCHOR_HELPER_ABI_TAG="auto"
+STEALTHVM_ANCHOR_HELPER_REBUILD="if-changed"
+STEALTHVM_ANCHOR_COOKIE_GC_ENABLE="1"
+
+# --- R10 D1 - Cross-stack coherence (install-time preflight) ---
+STEALTHVM_ABI_PREFLIGHT="1"
+
+# ===============================================================
+# R10 D2 - SPR nested-VMX + TSX/MCU write-shadow + preempt-disable
+# ===============================================================
+# Gated writes to IA32_TSX_CTRL (MSR 0x122). 0 = R9 D4 static corpus,
+# 1 = per-vCPU write-shadow (closes fingerprint where WRMSR+RDMSR of
+# the same guest returns the corpus value instead of what was written).
+STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE="0"
+STEALTHVM_TSX_CTRL_RESET_VALUE="0x0"
+
+# Gated writes to IA32_MCU_OPT_CTRL (MSR 0x123). 0 = upstream (returns
+# #GP when ARCH_CAP bit 9 clear), 1 = feature-gated shadow.
+STEALTHVM_SIDECHAN_MCU_OPT_CTRL_SHAPE="0"
+STEALTHVM_MCU_OPT_CTRL_RESET_VALUE="0x0"
+
+# Pre-Haswell auto-disable. Reads IA32_VMX_MISC at module-init time; if
+# host rate < 5 AND profile != OFF AND misc_rate != 0, forces profile=OFF
+# with a pr_err. Set misc_rate=0 for pass-through on legacy HW.
+# (STEALTHVM_NESTED_VMX_MISC_RATE already documented above.)
+
+# ===============================================================
+# R10 D3 - Hyper-V TLFS v9 persona (module 30)
+# ===============================================================
+# Enables HV_X64_MSR_REFERENCE_TSC page writeback, STIMER0..3 default
+# config, SYNIC SIMP/SIEFP placement at profile-stable GPAs, CPUID leaves
+# 0x40000005 / 0x40000006 (implementation limits + hardware features),
+# and CRASH_CTL trap. Strict NO-OP until KVM_PATCH=true.
+STEALTHVM_HV_V9_ENABLE="1"
+STEALTHVM_HV_V9_REFERENCE_TSC="1"
+STEALTHVM_HV_V9_STIMER_DEFAULTS="1"
+STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP="1"
+STEALTHVM_HV_V9_CPUID_40000005_6="1"
+STEALTHVM_HV_V9_CRASH_CTL="1"
+# Pin SIMP/SIEFP GPA bases (profile-stable, host-neutral). 0 = kernel
+# default; non-zero = exact placement (requires KVM_PATCH=true).
+STEALTHVM_HV_V9_SIMP_GPA="0x0"
+STEALTHVM_HV_V9_SIEFP_GPA="0x0"
+
+# ===============================================================
+# R10 D4 - ACPI v7-v12 deep tables (module 31)
+# ===============================================================
+# Enables QEMU ACPI v7..v12 patch application via modules/09 re-run:
+#   v7  MADT x2APIC entries (CPU_ID > 255 topology)
+#   v8  SRAT x2APIC affinity (NUMA with large core counts)
+#   v9  MCFG base alignment (ECAM base at profile-stable GPA)
+#   v10 OEM table-id uniformity (all 10 tables share OEM id/revision)
+#   v11 DMAR cap-mask (strip VT-d capability bits that fingerprint KVM)
+#   v12 BERT + PPTT (Boot Error Record Table + Processor Properties
+#       Topology Table; real HW ships these, synthetic ACPI omits them)
+STEALTHVM_ACPI_DEEP_ENABLE="1"
+STEALTHVM_ACPI_DEEP_MADT_X2APIC="1"
+STEALTHVM_ACPI_DEEP_SRAT_X2APIC="1"
+STEALTHVM_ACPI_DEEP_MCFG_BASE="1"
+STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY="1"
+STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK="1"
+STEALTHVM_ACPI_DEEP_BERT_PPTT="1"
