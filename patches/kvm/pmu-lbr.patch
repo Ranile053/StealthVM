@@ -26,14 +26,14 @@ same way it would on bare metal (currently #GP, so no ABI change).
 
 Target: Linux v6.6..v6.12.  Applied by modules/08-kvm-patch.sh via 15.
 ----
- arch/x86/kvm/x86.c   | 69 ++++++++++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/x86.c   | 81 ++++++++++++++++++++++++++++++++++++++++++++
  arch/x86/kvm/cpuid.c | 25 ++++++++++++++++
- 2 files changed, 94 insertions(+)
+ 2 files changed, 106 insertions(+)
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -241,6 +241,32 @@
+@@ -241,6 +241,44 @@
  u64 __read_mostly host_arch_capabilities;
  EXPORT_SYMBOL_GPL(host_arch_capabilities);
 
@@ -45,13 +45,25 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +bool         stealthvm_hide_ds_without_lbr __read_mostly = true;
 +static bool  stealthvm_lock_perf_msrs __read_mostly = true;
 +module_param_named(stealthvm_perf_caps,     stealthvm_perf_caps,     ullong, 0644);
++MODULE_PARM_DESC(stealthvm_perf_caps,
++	"R5.1 D4: MSR_IA32_PERF_CAPABILITIES (0x345) override (0=passthrough; SKL+ default 0x6C7FA83).");
 +module_param_named(stealthvm_platform_info, stealthvm_platform_info, ullong, 0644);
++MODULE_PARM_DESC(stealthvm_platform_info,
++	"R5.1 D4: MSR_PLATFORM_INFO (0xCE) override (0=passthrough; bits 15:8=Max Non-Turbo, 47:40=Max Eff, 55:48=Min Op).");
 +module_param_named(stealthvm_turbo_ratio,   stealthvm_turbo_ratio,   ullong, 0644);
++MODULE_PARM_DESC(stealthvm_turbo_ratio,
++	"R5.1 D4: MSR_TURBO_RATIO_LIMIT (0x1AD) per-core ratio bins (0=passthrough / #GP when absent).");
 +module_param_named(stealthvm_pmu_version,   stealthvm_pmu_version,   uint,   0644);
++MODULE_PARM_DESC(stealthvm_pmu_version,
++	"R5.1 D4: PMU version pin via CPUID 0xA.EAX[7:0] (3=SKL+ architectural PMU; 0=passthrough).");
 +module_param_named(stealthvm_hide_ds_without_lbr,
 +		   stealthvm_hide_ds_without_lbr, bool, 0644);
++MODULE_PARM_DESC(stealthvm_hide_ds_without_lbr,
++	"R5.1 D4: clear CPUID.1:EDX[21] DS when CPUID.7:EDX[20] LBR is also cleared.");
 +module_param_named(stealthvm_lock_perf_msrs,
 +		   stealthvm_lock_perf_msrs, bool, 0644);
++MODULE_PARM_DESC(stealthvm_lock_perf_msrs,
++	"R5.1 D4: BIOS-locked semantics - silently drop guest writes to 0x345/0xCE/0x1AD (host writes bypass lock).");
 +EXPORT_SYMBOL_GPL(stealthvm_pmu_version);
 +EXPORT_SYMBOL_GPL(stealthvm_hide_ds_without_lbr);
 +
@@ -66,7 +78,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  const struct _kvm_stats_desc kvm_vm_stats_desc[] = {
  	KVM_GENERIC_VM_STATS(),
  	STATS_DESC_COUNTER(VM, mmu_shadow_zapped),
-@@ -3654,6 +3680,9 @@
+@@ -3654,6 +3692,9 @@
  		vcpu->arch.arch_capabilities = data;
  		break;
  	case MSR_IA32_PERF_CAPABILITIES:
@@ -76,7 +88,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  		if (!msr_info->host_initiated)
  			return 1;
  		if (data & ~kvm_caps.supported_perf_cap)
-@@ -3943,12 +3972,25 @@
+@@ -3943,12 +3984,25 @@
  		vcpu->arch.osvw.status = data;
  		break;
  	case MSR_PLATFORM_INFO:
@@ -102,7 +114,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case MSR_MISC_FEATURES_ENABLES:
  		if (data & ~MSR_MISC_FEATURES_ENABLES_CPUID_FAULT ||
  		    (data & MSR_MISC_FEATURES_ENABLES_CPUID_FAULT &&
-@@ -4100,6 +4142,13 @@
+@@ -4100,6 +4154,13 @@
  		if (!msr_info->host_initiated &&
  		    !guest_cpuid_has(vcpu, X86_FEATURE_PDCM))
  			return 1;
@@ -116,7 +128,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  		msr_info->data = vcpu->arch.perf_capabilities;
  		break;
  	case MSR_IA32_POWER_CTL:
-@@ -4310,8 +4359,28 @@
+@@ -4310,8 +4371,28 @@
  		if (!msr_info->host_initiated &&
  		    !vcpu->kvm->arch.guest_can_read_msr_platform_info)
  			return 1;

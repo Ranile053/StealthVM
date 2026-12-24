@@ -1,0 +1,519 @@
+#!/usr/bin/env bash
+# tests/check-kvm-symbol-collisions.sh -- StealthVM R19 F7
+#
+# Static (pre-build) grep/awk-based checker over patches/kvm/*.patch that
+# catches the "dry-run apply succeeds, make fails" class of regressions
+# R18 F6 fixed. Runs without `make` (which is impossible on Windows CI),
+# by parsing the patches themselves and inspecting their `+` additions.
+#
+# Invariants enforced (one per class of GCC/ld break observed historically):
+#
+#   S1. Duplicate variable definition of the same C symbol in the same
+#       translation unit (= same +target file under arch/x86/kvm/).
+#       Example (pre-R18 F6): pmu-lbr.patch + perf-msrs-gp-shaping.patch
+#       both defined stealthvm_lock_perf_msrs in x86.c.
+#
+#   S2. Storage-class conflict: the same C symbol declared or defined
+#       with incompatible storage classes in two patches touching the
+#       same TU. Covers:
+#         (a) static definition vs non-static (file-scope) definition
+#             [pre-R18 F6: stealthvm_lock_perf_msrs]
+#         (b) static definition vs extern declaration in the same TU
+#             [pre-R18 F6: stealthvm_hv_seed; `static char X[128]` vs
+#             `extern u8 X[]` in the same hyperv.c TU]
+#       Produces GCC
+#         "static declaration of 'X' follows non-static declaration".
+#
+#   S3. Duplicate module_param*() registration of the same sysfs name
+#       within the same TU. Produces duplicate __param_<name> under
+#       /sys/module/kvm/parameters/ -- modpost warn + runtime ambiguity.
+#
+#   S4. Duplicate EXPORT_SYMBOL[_GPL]() of the same C symbol anywhere in
+#       the patch set. Produces duplicate __ksymtab_<name> ELF sections
+#       -> modpost error.
+#
+#   S5. Extern function declaration ("extern RET NAME(args);") with no
+#       function definition anywhere in the patch set. This is the
+#       class R18 F6 fixed for stealthvm_hv_shape_vp_index (declared +
+#       called in hv-persona-full.patch but defined by no patch; the
+#       actual helper was stealthvm_hv_vpindex in hv-msr-shape.patch).
+#       Produces link-time
+#         "undefined reference to 'NAME'".
+#
+# Scope: +target files matching arch/x86/kvm/*.c (including the vmx/
+# and svm/ subdirs). Headers (.h) and files outside arch/x86/kvm/ are
+# intentionally out of scope -- their collision class is different
+# (multi-TU extern redeclarations that modpost catches independently).
+#
+# Exit:
+#   0 - clean
+#   1 - at least one issue detected
+#   2 - setup error (missing dirs, etc.)
+#
+# Intended wiring: CI pre-build gate, same tier as
+# tests/conf-example-lint.sh.
+#
+# R19 F7: initial drop.
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+PATCH_DIR="${PATCH_DIR_OVERRIDE:-${REPO_ROOT}/patches/kvm}"
+
+fail_count=0
+pass_count=0
+
+info() { printf 'ok  : %s\n' "$*"; pass_count=$((pass_count+1)); }
+err()  { printf 'FAIL: %s\n' "$*" >&2; fail_count=$((fail_count+1)); }
+
+if [[ ! -d "$PATCH_DIR" ]]; then
+    err "missing patches dir: $PATCH_DIR"
+    exit 2
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/check-kvm-symcol.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+RECORDS="$WORK/records.tsv"
+: >"$RECORDS"
+
+# ---------------------------------------------------------------------
+# Parse a single patch and emit records to $RECORDS.
+#
+# Record columns (TAB-separated):
+#   kind   file   name   patch   lineno
+#
+# kinds:
+#   STATIC_DEF      static file-scope variable definition
+#   NONSTATIC_DEF   non-static file-scope variable definition
+#   EXTERN_VAR      "extern TYPE NAME;" variable declaration (participates
+#                   in S2 when the same TU also contains a STATIC_DEF).
+#   FUNC_DEF        function definition (has body)
+#   EXTERN_FUNC     "extern TYPE NAME(args);" declaration
+#   MODULE_PARAM    module_param*( first-arg )
+#   EXPORT_SYMBOL   EXPORT_SYMBOL[_GPL]( name )
+#
+# File scope is identified heuristically: a declaration starts at
+# column 0 immediately after the `+` prefix. Continuation lines of
+# multi-line signatures are allowed to be indented.
+# ---------------------------------------------------------------------
+parse_patch() {
+    local patch="$1"
+    local patch_base
+    patch_base="$(basename "$patch")"
+
+    awk -v patch="$patch_base" -v out="$RECORDS" '
+    function emit(kind, file, name, lineno) {
+        if (file == "" || name == "") return
+        printf "%s\t%s\t%s\t%s\t%d\n", kind, file, name, patch, lineno >> out
+    }
+
+    # Count "(" and ")" in a string.
+    function count_char(s, ch,    i, c, n) {
+        n = 0
+        for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) n++
+        return n
+    }
+
+    # Return text after the LAST ")" in s, or "" if none.
+    function sig_tail(s,    i) {
+        for (i = length(s); i >= 1; i--) if (substr(s, i, 1) == ")") return substr(s, i + 1)
+        return ""
+    }
+
+    function parens_balanced(s) {
+        return (count_char(s, "(") > 0 && count_char(s, "(") == count_char(s, ")"))
+    }
+
+    # Extract the identifier immediately before the first "(" in s.
+    function name_before_paren(s,    nm) {
+        if (match(s, /[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/)) {
+            nm = substr(s, RSTART, RLENGTH)
+            sub(/[ \t]*\(.*$/, "", nm)
+            return nm
+        }
+        return ""
+    }
+
+    # Process buffered "+" lines of the current file block.
+    function process_buffer(    i, j, text, nm, tail, sig_buf, sig_start_i, sig_name, sig_is_extern, in_sig) {
+        if (n == 0 || cur_file == "") return
+
+        # ---- Pass A: function definitions and extern/forward decls ----
+        in_sig = 0
+        sig_buf = ""; sig_start_i = 0; sig_name = ""; sig_is_extern = 0
+
+        for (i = 1; i <= n; i++) {
+            text = plines[i]
+
+            # Skip comment lines (full-line only)
+            if (text ~ /^[ \t]*(\/\*|\*|\/\/)/) continue
+
+            if (in_sig) {
+                sig_buf = sig_buf " " text
+                if (parens_balanced(sig_buf)) {
+                    tail = sig_tail(sig_buf)
+                    if (sig_is_extern) {
+                        emit("EXTERN_FUNC", cur_file, sig_name, plinenos[sig_start_i])
+                    } else if (tail ~ /^[ \t]*;/) {
+                        # forward decl - do not emit FUNC_DEF; forward
+                        # decls do not define the symbol, and emitting
+                        # one would mask S5 bugs.
+                    } else if (tail ~ /^[ \t]*\{/ ||
+                               (i + 1 <= n && plines[i + 1] ~ /^[ \t]*\{/)) {
+                        emit("FUNC_DEF", cur_file, sig_name, plinenos[sig_start_i])
+                    }
+                    in_sig = 0; sig_buf = ""; sig_name = ""; sig_is_extern = 0; sig_start_i = 0
+                }
+                continue
+            }
+
+            # Only start a sig at column 0 (file scope).
+            if (text ~ /^[ \t]/) continue
+            if (text ~ /^static_assert/) continue
+
+            # extern function decl (may span multiple lines)
+            if (match(text, /^extern[ \t]+/)) {
+                rest = substr(text, RLENGTH + 1)
+                nm = name_before_paren(rest)
+                if (nm != "") {
+                    sig_buf = text; sig_name = nm; sig_is_extern = 1; sig_start_i = i
+                    if (parens_balanced(sig_buf) && sig_tail(sig_buf) ~ /^[ \t]*;/) {
+                        emit("EXTERN_FUNC", cur_file, sig_name, plinenos[sig_start_i])
+                        sig_buf = ""; sig_name = ""; sig_is_extern = 0; sig_start_i = 0
+                    } else {
+                        in_sig = 1
+                    }
+                }
+                continue
+            }
+
+            # Function sig candidate at file scope. Must START with a
+            # recognized type-ish token to avoid picking up random text.
+            # Infix modifiers like __init / __ro_after_init may appear
+            # between the base type and the function name.
+            if (match(text,
+                /^((static|const|inline|__always_inline|__maybe_unused|noinline|notrace|__init|__exit|extern)[ \t]+)*(unsigned[ \t]+|signed[ \t]+)?(long[ \t]+long[ \t]+|long[ \t]+|short[ \t]+)?(char|short|int|long|bool|u8|u16|u32|u64|uint|ulong|ullong|uchar|ushort|void|size_t|ssize_t|fastpath_t|atomic_t|atomic64_t)[ \t]+(\*+[ \t]*)?(__[a-zA-Z_0-9]+[ \t]+)*[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/) ||
+                match(text,
+                /^((static|const|inline|__always_inline|__maybe_unused|noinline|notrace|__init|__exit|extern)[ \t]+)*(struct|enum|union)[ \t]+[A-Za-z_][A-Za-z_0-9]*[ \t]+(\*+[ \t]*)?(__[a-zA-Z_0-9]+[ \t]+)*[A-Za-z_][A-Za-z_0-9]*[ \t]*\(/)) {
+
+                nm = name_before_paren(text)
+                if (nm == "" || nm == "if" || nm == "for" || nm == "while" || nm == "switch" || nm == "return") continue
+
+                sig_buf = text; sig_name = nm; sig_is_extern = 0; sig_start_i = i
+                if (parens_balanced(sig_buf)) {
+                    tail = sig_tail(sig_buf)
+                    if (tail ~ /^[ \t]*;/) {
+                        # forward decl - do not emit
+                    } else if (tail ~ /^[ \t]*\{/ ||
+                               (i + 1 <= n && plines[i + 1] ~ /^[ \t]*\{/)) {
+                        emit("FUNC_DEF", cur_file, sig_name, plinenos[sig_start_i])
+                    }
+                    sig_buf = ""; sig_name = ""; sig_is_extern = 0; sig_start_i = 0
+                } else {
+                    in_sig = 1
+                }
+            }
+        }
+
+        # ---- Pass B: variables, module_param, EXPORT_SYMBOL ----
+        for (i = 1; i <= n; i++) {
+            text = plines[i]
+            if (text ~ /^[ \t]*(\/\*|\*|\/\/)/) continue
+            # Require column 0 (file-scope).
+            if (text ~ /^[ \t]/) continue
+            parse_single_line(text, i)
+        }
+    }
+
+    function parse_single_line(text, i,    nm, p, idx, type_match, rest, storage, pidx, sidx) {
+        if (text ~ /^static_assert/) return
+
+        # EXPORT_SYMBOL[_GPL](name);
+        if (match(text, /^EXPORT_SYMBOL(_GPL)?[ \t]*\([ \t]*[A-Za-z_][A-Za-z_0-9]*[ \t]*\)/)) {
+            nm = text
+            sub(/^EXPORT_SYMBOL(_GPL)?[ \t]*\([ \t]*/, "", nm)
+            sub(/[ \t]*\).*$/, "", nm)
+            emit("EXPORT_SYMBOL", cur_file, nm, plinenos[i])
+            return
+        }
+
+        # module_param[_named|_cb|_string|_array|_ops|_hw|_unsafe_bool|_arr]*
+        if (match(text, /^module_param[A-Za-z_]*[ \t]*\(/)) {
+            # Content after the "("
+            p = substr(text, RLENGTH + 1)
+            sub(/^[ \t]+/, "", p)
+            idx = index(p, ",")
+            if (idx == 0) return
+            nm = substr(p, 1, idx - 1)
+            sub(/[ \t]+$/, "", nm)
+            if (nm == "") return
+            emit("MODULE_PARAM", cur_file, nm, plinenos[i])
+            return
+        }
+
+        # Variable definitions (and extern variable decls).
+        storage = ""
+        if (match(text, /^static[ \t]+/)) {
+            storage = "static"
+            text = substr(text, RLENGTH + 1)
+        } else if (match(text, /^extern[ \t]+/)) {
+            storage = "extern"
+            text = substr(text, RLENGTH + 1)
+        }
+
+        # A function line has "(" before ";" -- that is handled in Pass A.
+        pidx = index(text, "(")
+        sidx = index(text, ";")
+        if (pidx > 0 && (sidx == 0 || pidx < sidx)) return
+
+        # Skip leading type-qualifiers.
+        while (match(text, /^(const|volatile|register)[ \t]+/)) text = substr(text, RLENGTH + 1)
+
+        # Must start with a primitive type or struct/enum/union.
+        if (!match(text, /^(unsigned[ \t]+|signed[ \t]+)?(long[ \t]+long[ \t]+|long[ \t]+|short[ \t]+)?(char|short|int|long|bool|u8|u16|u32|u64|uint|ulong|ullong|uchar|ushort|void|size_t|ssize_t|fastpath_t|atomic_t|atomic64_t)([ \t]+\*+[ \t]*|[ \t]+)/) &&
+            !match(text, /^(struct|enum|union)[ \t]+[A-Za-z_][A-Za-z_0-9]*([ \t]+\*+[ \t]*|[ \t]+)/)) {
+            return
+        }
+        type_match = substr(text, RSTART, RLENGTH)
+        rest = substr(text, RSTART + RLENGTH)
+
+        # Skip __attr-before-name tokens.
+        while (match(rest, /^__[a-z_]+[ \t]+/)) rest = substr(rest, RLENGTH + 1)
+        # Skip pointer stars.
+        while (match(rest, /^\*[ \t]*/)) rest = substr(rest, RLENGTH + 1)
+
+        if (!match(rest, /^[A-Za-z_][A-Za-z_0-9]*/)) return
+        nm = substr(rest, RSTART, RLENGTH)
+
+        # Skip function pointers like "static int (*foo)(...)" - starts with "(" after type.
+        # Already excluded by the "(" before ";" check above.
+
+        if (storage == "static") {
+            emit("STATIC_DEF", cur_file, nm, plinenos[i])
+        } else if (storage == "extern") {
+            emit("EXTERN_VAR", cur_file, nm, plinenos[i])
+        } else {
+            emit("NONSTATIC_DEF", cur_file, nm, plinenos[i])
+        }
+    }
+
+    BEGIN { cur_file = ""; tracking = 0; n = 0 }
+
+    # Start of a new file block: process previous and reset.
+    /^diff --git / {
+        process_buffer()
+        n = 0
+        cur_file = ""
+        tracking = 0
+        for (i = 1; i <= NF; i++) if ($i ~ /^b\//) { cur_file = substr($i, 3); break }
+        if (cur_file ~ /^arch\/x86\/kvm\/.*\.c$/) tracking = 1
+        next
+    }
+
+    # Skip diff hunk headers.
+    /^@@/        { next }
+    /^\+\+\+ /   { next }
+    /^--- /      { next }
+
+    /^\+/ {
+        if (!tracking) next
+        n++
+        plines[n] = substr($0, 2)
+        plinenos[n] = NR
+    }
+
+    END { process_buffer() }
+    ' "$patch"
+}
+
+# ---------------------------------------------------------------------
+# Step 1: Parse every patch.
+# ---------------------------------------------------------------------
+patch_count=0
+for patch in "$PATCH_DIR"/*.patch; do
+    [[ -f "$patch" ]] || continue
+    parse_patch "$patch"
+    patch_count=$((patch_count + 1))
+done
+
+if [[ $patch_count -eq 0 ]]; then
+    err "no *.patch files found in $PATCH_DIR"
+    exit 2
+fi
+printf 'info: parsed %d patch(es) under %s\n' "$patch_count" "$PATCH_DIR"
+
+# ---------------------------------------------------------------------
+# Step 2: Deduplicate records (one patch may legitimately re-declare
+# in multiple hunks at the same line; collapse exact duplicates).
+# ---------------------------------------------------------------------
+sort -u -o "$WORK/records_sorted.tsv" "$RECORDS"
+
+# ---------------------------------------------------------------------
+# Step 3: S1 + S2 - duplicate / storage-class-conflicting defs in same TU.
+#
+# S2 also covers the "extern decl in TU A + static def in TU A" case,
+# which raises the same GCC diagnostic as a static/non-static split
+# (see R18 F6 stealthvm_hv_seed).
+# ---------------------------------------------------------------------
+dup_report="$WORK/dupdefs.tsv"
+: >"$dup_report"
+
+awk -F'\t' '
+$1 == "STATIC_DEF" || $1 == "NONSTATIC_DEF" || $1 == "EXTERN_VAR" {
+    key = $2 SUBSEP $3
+    patches[key]  = (key in patches) ? patches[key] " " $4  : $4
+    kinds[key]    = (key in kinds)   ? kinds[key]   " " $1  : $1
+    count[key]++
+}
+END {
+    for (k in count) {
+        if (count[k] > 1) {
+            split(k, parts, SUBSEP)
+            printf "%s\t%s\t%d\t%s\t%s\n", parts[1], parts[2], count[k], kinds[k], patches[k]
+        }
+    }
+}
+' "$WORK/records_sorted.tsv" > "$dup_report"
+
+while IFS=$'\t' read -r file name count kinds patches; do
+    [[ -z "$file" ]] && continue
+    # Collapse duplicate patch names (same patch, same symbol twice).
+    uniq_patches=$(printf '%s\n' $patches | sort -u | paste -sd' ' -)
+    uniq_patch_count=$(printf '%s\n' $patches | sort -u | wc -l | tr -d ' ')
+    has_static=0;    [[ "$kinds" == *"STATIC_DEF"*    ]] && has_static=1
+    has_nonstatic=0; [[ "$kinds" == *"NONSTATIC_DEF"* ]] && has_nonstatic=1
+    has_extern=0;    [[ "$kinds" == *"EXTERN_VAR"*    ]] && has_extern=1
+
+    # Pure extern-only duplicates (same name declared extern in two patches
+    # with no definition anywhere in the same TU) are not a build break
+    # by themselves -- they are legitimate when the definition lives in
+    # a different TU (e.g. 00-stealthvm-params-def.patch). Skip them.
+    if [[ $has_static -eq 0 && $has_nonstatic -eq 0 ]]; then
+        continue
+    fi
+
+    if [[ "$uniq_patch_count" -le 1 ]]; then
+        # Same patch declares the same name twice: still a problem but
+        # distinct from cross-patch collisions. Report as "intra-patch".
+        err "S1 intra-patch duplicate: $file: '$name' declared $count times in $uniq_patches ($kinds)"
+        continue
+    fi
+    if [[ $has_static -eq 1 && ($has_nonstatic -eq 1 || $has_extern -eq 1) ]]; then
+        err "S2 storage-class conflict: $file: '$name' has incompatible storage classes across: $uniq_patches ($kinds)"
+    elif [[ $has_nonstatic -eq 1 && $has_extern -eq 1 && $has_static -eq 0 ]]; then
+        # extern decl and non-static def in same TU: redundant but
+        # not strictly a compile error. Report as S1 duplicate.
+        err "S1 duplicate declaration: $file: '$name' declared $count times across: $uniq_patches ($kinds)"
+    else
+        err "S1 duplicate definition: $file: '$name' defined $count times across: $uniq_patches"
+    fi
+done < "$dup_report"
+
+# ---------------------------------------------------------------------
+# Step 4: S3 - duplicate module_param registration in the same TU.
+# ---------------------------------------------------------------------
+mp_report="$WORK/dup_mparam.tsv"
+: >"$mp_report"
+
+awk -F'\t' '
+$1 == "MODULE_PARAM" {
+    key = $2 SUBSEP $3
+    patches[key] = (key in patches) ? patches[key] " " $4 : $4
+    count[key]++
+}
+END {
+    for (k in count) {
+        if (count[k] > 1) {
+            split(k, parts, SUBSEP)
+            printf "%s\t%s\t%d\t%s\n", parts[1], parts[2], count[k], patches[k]
+        }
+    }
+}
+' "$WORK/records_sorted.tsv" > "$mp_report"
+
+while IFS=$'\t' read -r file name count patches; do
+    [[ -z "$file" ]] && continue
+    uniq_patches=$(printf '%s\n' $patches | sort -u | paste -sd' ' -)
+    uniq_patch_count=$(printf '%s\n' $patches | sort -u | wc -l | tr -d ' ')
+    if [[ "$uniq_patch_count" -le 1 ]]; then
+        err "S3 intra-patch duplicate module_param: $file: '$name' registered $count times in $uniq_patches"
+    else
+        err "S3 duplicate module_param: $file: '$name' registered $count times across: $uniq_patches"
+    fi
+done < "$mp_report"
+
+# ---------------------------------------------------------------------
+# Step 5: S4 - duplicate EXPORT_SYMBOL[_GPL] anywhere.
+# ---------------------------------------------------------------------
+ex_report="$WORK/dup_export.tsv"
+: >"$ex_report"
+
+awk -F'\t' '
+$1 == "EXPORT_SYMBOL" {
+    key = $3
+    files[key]   = (key in files)   ? files[key]   " " $2 : $2
+    patches[key] = (key in patches) ? patches[key] " " $4 : $4
+    count[key]++
+}
+END {
+    for (k in count) {
+        if (count[k] > 1) {
+            printf "%s\t%d\t%s\t%s\n", k, count[k], files[k], patches[k]
+        }
+    }
+}
+' "$WORK/records_sorted.tsv" > "$ex_report"
+
+while IFS=$'\t' read -r name count files patches; do
+    [[ -z "$name" ]] && continue
+    uniq_files=$(printf '%s\n' $files | sort -u | paste -sd' ' -)
+    uniq_patches=$(printf '%s\n' $patches | sort -u | paste -sd' ' -)
+    uniq_patch_count=$(printf '%s\n' $patches | sort -u | wc -l | tr -d ' ')
+    if [[ "$uniq_patch_count" -le 1 ]]; then
+        err "S4 intra-patch duplicate EXPORT_SYMBOL: '$name' exported $count times in $uniq_patches (files: $uniq_files)"
+    else
+        err "S4 duplicate EXPORT_SYMBOL: '$name' exported $count times across patches: $uniq_patches (files: $uniq_files)"
+    fi
+done < "$ex_report"
+
+# ---------------------------------------------------------------------
+# Step 6: S5 - extern function with no matching definition.
+#
+# Cross-file / cross-patch: extern decl in one TU may be defined in
+# another TU via a different patch, so we check FUNC_DEF globally.
+# ---------------------------------------------------------------------
+undef_report="$WORK/undef_externs.tsv"
+: >"$undef_report"
+
+awk -F'\t' '
+$1 == "FUNC_DEF" { defs[$3] = 1 }
+$1 == "EXTERN_FUNC" {
+    key = $3
+    occ[key] = (key in occ) ? occ[key] " " $4 "(" $2 ":L" $5 ")" : $4 "(" $2 ":L" $5 ")"
+}
+END {
+    for (name in occ) {
+        if (!(name in defs)) printf "%s\t%s\n", name, occ[name]
+    }
+}
+' "$WORK/records_sorted.tsv" > "$undef_report"
+
+while IFS=$'\t' read -r name occurrences; do
+    [[ -z "$name" ]] && continue
+    err "S5 undefined extern func: '$name' declared but no patch defines it (at: $occurrences)"
+done < "$undef_report"
+
+# ---------------------------------------------------------------------
+# Summary.
+# ---------------------------------------------------------------------
+printf '\n'
+if [[ $fail_count -eq 0 ]]; then
+    info "no symbol collisions or undefined externs found in $PATCH_DIR"
+    exit 0
+else
+    printf 'FAIL: %d issue(s) detected (%d patches, %d invariants checked)\n' \
+        "$fail_count" "$patch_count" 5 >&2
+    exit 1
+fi

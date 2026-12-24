@@ -39,15 +39,7 @@
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -62,6 +62,7 @@
- #include <linux/entry-kvm.h>
- #include <linux/suspend.h>
- #include <linux/smp.h>
-+#include <linux/stealthvm-params.h>	/* R13.1 A5: unified stealthvm_amd_* externs (R13 G4 TU) */
- 
- #include <trace/events/ipi.h>
- #include <trace/events/kvm.h>
-@@ -230,5 +231,18 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
+@@ -230,5 +230,18 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
  	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
  
 +/* ---- StealthVM R11 D5 (a): AMD microcode revision shaping ---- */
@@ -66,7 +58,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  static bool __read_mostly report_ignored_msrs = true;
  module_param(report_ignored_msrs, bool, 0644);
  
-@@ -3700,4 +3714,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3700,4 +3713,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case MSR_IA32_UCODE_REV:
 +		/* R11 D5 (a): MSR 0x8B is MSR_AMD64_PATCH_LEVEL on AMD;
 +		 * shared number with Intel's IA32_UCODE_REV. Host-initiated

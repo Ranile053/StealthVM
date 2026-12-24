@@ -126,6 +126,10 @@ profile_amd_genoa_9654() {
     STEALTHVM_PROFILE_UCODE_REV=0x0A10115E
     STEALTHVM_PROFILE_CBIT_POS=51
     STEALTHVM_PROFILE_PA_REDUCTION=5
+    # R19 F6: TDP in microwatts, feeds kvm.ko param stealthvm_amd_rapl_tdp_uw
+    # declared by patches/kvm/amd-rapl.patch. 360 W matches the patch's
+    # STEALTHVM_PROFILE_TDP_UW_DEFAULT (Genoa 9654 reference silicon).
+    STEALTHVM_PROFILE_TDP_UW=360000000
     STEALTHVM_SMBIOS_BIOS_VENDOR="Dell Inc."
     STEALTHVM_SMBIOS_BIOS_VERSION="1.8.2"
     STEALTHVM_SMBIOS_BIOS_DATE="09/15/2024"
@@ -185,6 +189,8 @@ profile_amd_bergamo_9754() {
     STEALTHVM_PROFILE_UCODE_REV=0x0AA00215
     STEALTHVM_PROFILE_CBIT_POS=51
     STEALTHVM_PROFILE_PA_REDUCTION=5
+    # R19 F6: 360 W Bergamo 9754 (Zen4c cloud-density flagship).
+    STEALTHVM_PROFILE_TDP_UW=360000000
     STEALTHVM_SMBIOS_BIOS_VENDOR="American Megatrends International, LLC."
     STEALTHVM_SMBIOS_BIOS_VERSION="2.1"
     STEALTHVM_SMBIOS_BIOS_DATE="11/20/2024"
@@ -217,6 +223,9 @@ profile_amd_siena_8534pn() {
     STEALTHVM_PROFILE_CORES_PER_CCD=16
     STEALTHVM_PROFILE_L3_TOTAL_MB=128
     STEALTHVM_PROFILE_UCODE_REV=0x0AA00218
+    # R19 F6: 200 W Siena 8534PN (SP6 network-edge SKU, overrides the
+    # 360 W Bergamo base this helper inherits from).
+    STEALTHVM_PROFILE_TDP_UW=200000000
     STEALTHVM_SMBIOS_CPU_VERSION="AMD EPYC 8534PN 64-Core Processor"
     STEALTHVM_SMBIOS_CPU_MAX_SPEED=2000
     STEALTHVM_SMBIOS_CPU_CUR_SPEED=2000
@@ -238,6 +247,8 @@ profile_amd_turin_9755() {
     STEALTHVM_PROFILE_UCODE_REV=0x0B002016
     STEALTHVM_PROFILE_CBIT_POS=51
     STEALTHVM_PROFILE_PA_REDUCTION=5
+    # R19 F6: 500 W Turin 9755 (Zen5 flagship, highest TDP of the corpus).
+    STEALTHVM_PROFILE_TDP_UW=500000000
     STEALTHVM_SMBIOS_BIOS_VENDOR="Dell Inc."
     STEALTHVM_SMBIOS_BIOS_VERSION="2.0.3"
     STEALTHVM_SMBIOS_BIOS_DATE="10/01/2025"
@@ -317,10 +328,49 @@ profile_amd_base() {
 # way. R14: AMD submodel names flow through verbatim; the AMD base
 # families (genoa/bergamo/siena/turin) and the ints 5..8 resolve to
 # the family's flagship SKU so downstream shaping has a concrete row.
+#
+# R18 V3-01 (F4-intel-submodel-sku): before the base-family case the
+# resolver checks templates/profile-corpus.d/intel/<name>.env; if the
+# overlay file exists it is sourced (so modules can later consume
+# STEALTHVM_PROFILE_SKU / STEALTHVM_PROFILE_TDP_UW from the shell
+# environment) and resolution continues against STEALTHVM_PROFILE_BASE.
+# A final adl-p-*|rpl-*|skx-*|clx-*|icx-*|spr-* case strips the SKU
+# suffix for inputs that have no overlay on disk, so an operator who
+# types a yet-uncataloged submodel still lands on a valid base row.
 # -------------------------------------------------------------------
 profile_resolve() {
     local in="${1:-}"
     in="${in,,}"
+
+    # R18 V3-01: per-SKU overlay. STEALTHVM_PROFILE_CORPUS_INTEL lets a
+    # test or an out-of-tree harness point at a different overlay dir;
+    # production installs leave it unset and we use the directory next
+    # to this script (templates/profile-corpus.d/intel). The sourced
+    # file is expected to export STEALTHVM_PROFILE_BASE (one of the
+    # canonical base-family names below) and may export any other
+    # STEALTHVM_PROFILE_* metadata (SKU, TDP_UW, ...) that downstream
+    # modules consume; we drive only the resolution step here.
+    local __corpus_intel \
+          __base_before="${STEALTHVM_PROFILE_BASE:-}" \
+          __base_after=""
+    __corpus_intel="${STEALTHVM_PROFILE_CORPUS_INTEL:-$(dirname "${BASH_SOURCE[0]}")/profile-corpus.d/intel}"
+    if [[ -f "${__corpus_intel}/${in}.env" ]]; then
+        # Clear the sentinel so we can tell whether the overlay set it,
+        # vs it just happening to be set in the caller's environment
+        # from some unrelated earlier operation.
+        STEALTHVM_PROFILE_BASE=""
+        # shellcheck disable=SC1090
+        source "${__corpus_intel}/${in}.env"
+        __base_after="${STEALTHVM_PROFILE_BASE:-}"
+        if [[ -n "${__base_after}" ]]; then
+            in="${__base_after,,}"
+        elif [[ -n "${__base_before}" ]]; then
+            # Overlay did not set BASE; restore the caller's prior value
+            # so we do not silently clobber it.
+            STEALTHVM_PROFILE_BASE="${__base_before}"
+        fi
+    fi
+
     case "${in}" in
         ''|off|none|disable|disabled|0)      printf 'off\n'    ; return 0 ;;
         1|adl|alderlake|adl-s|adl-p)         printf 'adl-p\n'  ; return 0 ;;
@@ -337,6 +387,19 @@ profile_resolve() {
         6|bergamo|bergamo-9754)              printf 'bergamo-9754\n' ; return 0 ;;
         7|siena|siena-8534pn)                printf 'siena-8534pn\n' ; return 0 ;;
         8|turin|turin-9755)                  printf 'turin-9755\n'   ; return 0 ;;
+        # R18 V3-01: last-resort fallback for Intel submodel SKUs that
+        # don't have (yet) a per-SKU overlay in profile-corpus.d/intel.
+        # Strip the submodel suffix and route to the base-family row
+        # whose VMX/ARCH_CAP/CTLS2 shape the submodel inherits. Kept
+        # AFTER the base-family patterns above so an exact match on
+        # adl-p / rpl-s / skx-sp / clx-sp / icx-sp / spr-sp still wins
+        # (bash case picks the first matching pattern).
+        adl-p-*)                             printf 'adl-p\n'  ; return 0 ;;
+        rpl-*)                               printf 'rpl-s\n'  ; return 0 ;;
+        skx-*)                               printf 'skx-sp\n' ; return 0 ;;
+        clx-*)                               printf 'clx-sp\n' ; return 0 ;;
+        icx-*)                               printf 'icx-sp\n' ; return 0 ;;
+        spr-*)                               printf 'spr-sp\n' ; return 0 ;;
     esac
     # Allow raw canonical Intel names too.
     if [[ -n "${STEALTHVM_PROFILE_ROWS[${in}]:-}" ]]; then

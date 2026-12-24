@@ -147,6 +147,11 @@ hv_preflight() {
 # ---------------------------------------------------------------------------
 hv_write_modprobe_conf() {
     local tsc_hz apic_hz guest_strict stub_style vp_shape ref_tsc tlfs5
+    local crash_reset crash_v9_passthrough crash_log_ratelimit_sec
+    local get_vp_idx guest_os_id_vendor_check
+    local ipi_latency ipi_lat_ns_min ipi_lat_ns_max
+    local ref_tsc_v9 stimer_persona synic_simp_v9
+    local time_ref_partition vp_assist_full
 
     tsc_hz=$(hv_resolve_tsc_freq_hz)
     apic_hz=$(hv_resolve_apic_freq_hz)
@@ -164,6 +169,27 @@ hv_write_modprobe_conf() {
     esac
     ref_tsc="${STEALTHVM_HV_REF_TSC_RECOMPUTE}"
     tlfs5="${STEALTHVM_HV_NESTED_TLFS5}"
+
+    # R19 F2: resolve the 13 additional kvm module_param_named knobs that
+    # R18 F4 left as TODO.  Each knob reads STEALTHVM_HV_* from the environment
+    # and falls back to the module_param default documented in
+    # patches/kvm/hv-{crash-ctl,persona-full,reference-tsc,stimer-defaults,
+    # synic-simp-siefp}.patch so an operator who does NOT set the env var in
+    # stealthvm.conf still gets the kvm.ko-default behaviour spelled out in
+    # /etc/modprobe.d/kvm-stealthvm.conf.
+    crash_reset="${STEALTHVM_HV_CRASH_RESET:-1}"
+    crash_v9_passthrough="${STEALTHVM_HV_CRASH_V9_PASSTHROUGH:-1}"
+    crash_log_ratelimit_sec="${STEALTHVM_HV_CRASH_LOG_RATELIMIT_SEC:-60}"
+    get_vp_idx="${STEALTHVM_HV_GET_VP_IDX:-1}"
+    guest_os_id_vendor_check="${STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK:-1}"
+    ipi_latency="${STEALTHVM_HV_IPI_LATENCY:-1}"
+    ipi_lat_ns_min="${STEALTHVM_HV_IPI_LATENCY_NS_MIN:-500}"
+    ipi_lat_ns_max="${STEALTHVM_HV_IPI_LATENCY_NS_MAX:-2000}"
+    ref_tsc_v9="${STEALTHVM_HV_REF_TSC_V9:-1}"
+    stimer_persona="${STEALTHVM_HV_STIMER_PERSONA:-0}"
+    synic_simp_v9="${STEALTHVM_HV_SYNIC_SIMP_V9:-1}"
+    time_ref_partition="${STEALTHVM_HV_TIME_REF_PARTITION:-1}"
+    vp_assist_full="${STEALTHVM_HV_VP_ASSIST_FULL:-1}"
 
     log "writing ${MODPROBE_CONF} (non-secret params; tsc=${tsc_hz} apic=${apic_hz})"
 
@@ -184,20 +210,7 @@ hv_write_modprobe_conf() {
 # NOT written here; they are stuffed into /sys/module/kvm/parameters/* by
 # stealthvm-hv-salt.service at boot. Mode 0600 so even the non-secret knobs
 # are not world-readable, in case a future param becomes sensitive.
-# TODO(R19): the following kvm module_param_named knobs are documented in
-# stealthvm.conf.example (STEALTHVM_HV_*) but no module currently emits a
-# modprobe/sysfs line for them, so their kvm.ko defaults stand:
-#   stealthvm_hv_crash_reset, stealthvm_hv_crash_v9_passthrough,
-#   stealthvm_hv_crash_log_ratelimit_sec, stealthvm_hv_get_vp_idx,
-#   stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_ipi_latency,
-#   stealthvm_hv_ipi_lat_ns_min, stealthvm_hv_ipi_lat_ns_max,
-#   stealthvm_hv_ref_tsc_v9, stealthvm_hv_stimer_persona,
-#   stealthvm_hv_synic_simp_v9, stealthvm_hv_time_ref_partition,
-#   stealthvm_hv_vp_assist_full.
-# These are safe as long as operators do not expect the env-var to flow;
-# R19 is to fold them into the single `options kvm ...` line below once the
-# owning sub-modules land their resolve-and-emit logic.
-options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_hv_apic_freq_hz=${apic_hz} stealthvm_hv_guest_os_id_strict=${guest_strict} stealthvm_hv_hypercall_microsoft=${stub_style} stealthvm_hv_vp_index_crc=${vp_shape} stealthvm_hv_ref_tsc_recompute=${ref_tsc} stealthvm_hv_tlfs5=${tlfs5}
+options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_hv_apic_freq_hz=${apic_hz} stealthvm_hv_guest_os_id_strict=${guest_strict} stealthvm_hv_hypercall_microsoft=${stub_style} stealthvm_hv_vp_index_crc=${vp_shape} stealthvm_hv_ref_tsc_recompute=${ref_tsc} stealthvm_hv_tlfs5=${tlfs5} stealthvm_hv_crash_reset=${crash_reset} stealthvm_hv_crash_v9_passthrough=${crash_v9_passthrough} stealthvm_hv_crash_log_ratelimit_sec=${crash_log_ratelimit_sec} stealthvm_hv_get_vp_idx=${get_vp_idx} stealthvm_hv_guest_os_id_vendor_check=${guest_os_id_vendor_check} stealthvm_hv_ipi_latency=${ipi_latency} stealthvm_hv_ipi_lat_ns_min=${ipi_lat_ns_min} stealthvm_hv_ipi_lat_ns_max=${ipi_lat_ns_max} stealthvm_hv_ref_tsc_v9=${ref_tsc_v9} stealthvm_hv_stimer_persona=${stimer_persona} stealthvm_hv_synic_simp_v9=${synic_simp_v9} stealthvm_hv_time_ref_partition=${time_ref_partition} stealthvm_hv_vp_assist_full=${vp_assist_full}
 EOF
     } > "${tmp}"
     install -m 0600 -o root -g root "${tmp}" "${MODPROBE_CONF}"

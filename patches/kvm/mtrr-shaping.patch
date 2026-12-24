@@ -18,8 +18,8 @@ in x86.c is deferred to a sibling patch so the mtrr.c changes can land
 clean against the v6.6 tree (stealthvm_mtrr_* / stealthvm_smrr_*
 storage is static to this TU, not yet mirrored in stealthvm_params.c).
 ----
- arch/x86/kvm/mtrr.c | 73 ++++++++++++++++++++++++++++++++++++++++++---
- 1 file changed, 68 insertions(+), 5 deletions(-)
+ arch/x86/kvm/mtrr.c | 83 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 78 insertions(+), 5 deletions(-)
 
 diff --git a/arch/x86/kvm/mtrr.c b/arch/x86/kvm/mtrr.c
 index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
@@ -33,7 +33,7 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
  #include <asm/mtrr.h>
  
  #include "cpuid.h"
-@@ -25,6 +26,34 @@
+@@ -25,6 +26,44 @@
  #define IA32_MTRR_DEF_TYPE_FE		(1ULL << 10)
  #define IA32_MTRR_DEF_TYPE_TYPE_MASK	(0xff)
  
@@ -60,15 +60,25 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 +static ullong stealthvm_smrr_base __read_mostly = 0xAB800000ULL;
 +static ullong stealthvm_smrr_mask __read_mostly = 0xFF800000ULL;
 +module_param_named(stealthvm_mtrr_vcnt, stealthvm_mtrr_vcnt, uint,   0644);
++MODULE_PARM_DESC(stealthvm_mtrr_vcnt,
++	"R5.1 D2: MSR_MTRRcap VCNT override (0=KVM_NR_VAR_MTRR; e.g. 12 for SPR/EMR).");
 +module_param_named(stealthvm_mtrr_smrr, stealthvm_mtrr_smrr, int,    0644);
++MODULE_PARM_DESC(stealthvm_mtrr_smrr,
++	"R5.1 D2: MSR_MTRRcap SMRR bit 11 (-1=track guest CPUID vendor, 0=force off, 1=force on).");
 +module_param_named(stealthvm_mtrr_wc,   stealthvm_mtrr_wc,   int,    0644);
++MODULE_PARM_DESC(stealthvm_mtrr_wc,
++	"R5.1 D2: MSR_MTRRcap WC bit 10 (-1=passthrough, 0=force off, 1=force on; AMD Zen2+ wants 1).");
 +module_param_named(stealthvm_smrr_base, stealthvm_smrr_base, ullong, 0644);
++MODULE_PARM_DESC(stealthvm_smrr_base,
++	"R5.1 D2: MSR_IA32_SMRR_PHYSBASE (0x1F2) value (Intel-only; default 0xAB800000 from BIOS 2019-2024 pool).");
 +module_param_named(stealthvm_smrr_mask, stealthvm_smrr_mask, ullong, 0644);
++MODULE_PARM_DESC(stealthvm_smrr_mask,
++	"R5.1 D2: MSR_IA32_SMRR_PHYSMASK (0x1F3) value (V=1 forced; default 0xFF800000).");
 +
  static bool is_mtrr_base_msr(unsigned int msr)
  {
  	/* MTRR base MSRs use even numbers, masks use odd numbers. */
-@@ -55,6 +84,8 @@
+@@ -55,6 +94,8 @@
  	case MSR_MTRRfix4K_F0000:
  	case MSR_MTRRfix4K_F8000:
  	case MSR_MTRRdefType:
@@ -77,7 +87,7 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
  		return true;
  	}
  	return false;
-@@ -401,18 +432,57 @@
+@@ -401,18 +442,57 @@
  	/* MSR_MTRRcap is a readonly MSR. */
  	if (msr == MSR_MTRRcap) {
  		/*
