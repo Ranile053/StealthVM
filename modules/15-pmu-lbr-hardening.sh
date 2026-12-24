@@ -372,7 +372,14 @@ options kvm ignore_msrs=1 report_ignored_msrs=0 enable_pmu=1
 options kvm   stealthvm_mtrr_vcnt=${R5_MTRR_VCNT_RESOLVED}
 options kvm   stealthvm_mtrr_smrr=${R5_MTRR_SMRR_RESOLVED}
 options kvm   stealthvm_mtrr_wc=${R5_MTRR_WC_RESOLVED}
-options kvm   stealthvm_pat_default=${R5_PAT_RESOLVED}
+# R18 F4: the CR_PAT default/mask shaping was split out of mtrr-shaping.patch
+# and no in-tree patch currently exposes stealthvm_pat_default via
+# module_param*, so modprobe would silently drop this option. Keep the
+# resolved value materialised below for the follow-up patch; do not emit a
+# modprobe line until that patch lands.
+# TODO(R19): re-enable once a cr-pat-shaping.patch declares
+#   module_param_named(stealthvm_pat_default, ...).
+# options kvm   stealthvm_pat_default=${R5_PAT_RESOLVED}
 options kvm   stealthvm_smrr_base=${R5_SMRR_BASE_RESOLVED}
 options kvm   stealthvm_smrr_mask=${R5_SMRR_MASK_RESOLVED}
 

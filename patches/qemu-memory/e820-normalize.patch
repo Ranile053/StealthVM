@@ -1,12 +1,18 @@
 From: StealthVM R5.1 D1-e820
 Subject: [PATCH] hw/i386/pc.c: UEFI-style E820 overlay + CSM/resmem-end kill
 
-R5 → R5.1: STEALTHVM_MEMLAYOUT_NO_RESMEM_END is tri-state (on|off|auto);
+R5 -> R5.1: STEALTHVM_MEMLAYOUT_NO_RESMEM_END is tri-state (on|off|auto);
 only "on"/"1" force-suppress etc/reserved-memory-end. "auto"/"off"/absent
 fall back to stock QEMU behaviour (expose iff res_mem_end != 0), so the
 inverse fingerprint (advertise reserved memory but silently drop the
 fw_cfg file) is avoided. Logic kept in stealthvm_resmem_end_suppressed()
 so no other hunks move.
+
+R18 F1: rewrote all 4 hunks against real QEMU 11.0.3 context (no elision
+markers) with balanced pre/post context so patch -F0 accepts them.
+Also replaces the pre-existing g_memdup2 pattern with the 11.0.3 val-based
+cpu_to_le64(ROUND_UP(...)) path, and wraps the multi-line
+memory_region_add_subregion_overlap call verbatim.
 
 Targets: QEMU v11.0.3 on top of patches/qemu-acpi/*.
 Applied by modules/14-memory-layout-hardening.sh.
@@ -17,9 +23,7 @@ Applied by modules/14-memory-layout-hardening.sh.
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
-@@ -85,5 +85,101 @@
- #define AMD_HT_START         0xfd00000000UL
- #define AMD_HT_END           0xffffffffffUL
+@@ -730,6 +730,102 @@
  #define AMD_ABOVE_1TB_START  (AMD_HT_END + 1)
  #define AMD_HT_SIZE          (AMD_ABOVE_1TB_START - AMD_HT_START)
  
@@ -70,14 +74,14 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 +}
 +
 +/* R5.1: tri-state on|off|auto.  Only "on"/"1" force-suppress;
-+ * auto/off/absent → return false so the stock `if (res_mem_end)` gate
++ * auto/off/absent -> return false so the stock `if (res_mem_end)` gate
 + * naturally emits fw_cfg iff a reserved region actually exists. */
 +static bool stealthvm_resmem_end_suppressed(void)
 +{
 +    const char *s = getenv("STEALTHVM_MEMLAYOUT_NO_RESMEM_END");
 +    if (s == NULL || s[0] == '\0') return false;
 +    if (strcmp(s, "on") == 0 || strcmp(s, "1") == 0) return true;
-+    /* "auto", "off", unknown → match stock */
++    /* "auto", "off", unknown -> match stock */
 +    return false;
 +}
 +
@@ -119,11 +123,11 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 +    e820_add_entry(me_base, me_sz, E820_RESERVED);
 +}
 +
-@@ -945,9 +1041,12 @@
-     e820_add_entry(0, x86ms->below_4g_mem_size, E820_RAM);
-     if (x86ms->above_4g_mem_size > 0) {
-         /* ... stock above-4G alias ... */
-         e820_add_entry(x86ms->above_4g_mem_start, x86ms->above_4g_mem_size, E820_RAM);
+ void pc_memory_init(PCMachineState *pcms,
+                     MemoryRegion *system_memory,
+                     MemoryRegion *rom_memory,
+@@ -808,6 +904,9 @@
+                        E820_RAM);
      }
  
 +    /* StealthVM R5.1 D1: UEFI-style overlay (no-op unless env is set). */
@@ -132,27 +136,36 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
      if (pcms->sgx_epc.size != 0) {
          e820_add_entry(pcms->sgx_epc.base, pcms->sgx_epc.size, E820_RESERVED);
      }
-@@ -1250,4 +1349,7 @@
-     option_rom_mr = g_malloc(sizeof(*option_rom_mr));
-     memory_region_init_ram(option_rom_mr, NULL, "pc.rom", PC_ROM_SIZE, &error_fatal);
-     if (pcmc->pci_enabled) memory_region_set_readonly(option_rom_mr, true);
--    memory_region_add_subregion_overlap(rom_memory, PC_ROM_MIN_VGA, option_rom_mr, 1);
-+    /* StealthVM R5.1 D1: skip legacy BIOS shadow on UEFI-only personas. */
-+    if (!stealthvm_memlayout_enabled() || stealthvm_csm_wanted()) {
-+        memory_region_add_subregion_overlap(rom_memory, PC_ROM_MIN_VGA, option_rom_mr, 1);
-+    }
-@@ -1450,5 +1552,8 @@
+@@ -877,10 +976,13 @@
+                 memory_region_set_readonly(option_rom_mr, true);
+             }
+         }
+-        memory_region_add_subregion_overlap(rom_memory,
+-                                            PC_ROM_MIN_VGA,
+-                                            option_rom_mr,
+-                                            1);
++        /* StealthVM R5.1 D1: skip legacy BIOS shadow on UEFI-only personas. */
++        if (!stealthvm_memlayout_enabled() || stealthvm_csm_wanted()) {
++            memory_region_add_subregion_overlap(rom_memory,
++                                                PC_ROM_MIN_VGA,
++                                                option_rom_mr,
++                                                1);
++        }
+     }
+ 
+     fw_cfg = fw_cfg_arch_create(machine,
+@@ -897,8 +999,11 @@
+         res_mem_end = 0;
+     }
+ 
 -    if (res_mem_end) {
--        fw_cfg_add_file(fw_cfg, "etc/reserved-memory-end",
--                        g_memdup2(&res_mem_end, sizeof(res_mem_end)),
--                        sizeof(res_mem_end));
-+    /* R5.1: only "on"/"1" force-suppress; auto/off/absent → stock */
++    /* R5.1: only "on"/"1" force-suppress; auto/off/absent -> stock */
 +    if (res_mem_end &&
 +        !(stealthvm_memlayout_enabled() &&
 +          stealthvm_resmem_end_suppressed())) {
-+        fw_cfg_add_file(fw_cfg, "etc/reserved-memory-end",
-+                        g_memdup2(&res_mem_end, sizeof(res_mem_end)),
-+                        sizeof(res_mem_end));
+         uint64_t *val = g_malloc(sizeof(*val));
+         *val = cpu_to_le64(ROUND_UP(res_mem_end, 1 * GiB));
+         fw_cfg_add_file(fw_cfg, "etc/reserved-memory-end", val, sizeof(*val));
      }
 -- 
 2.44.0

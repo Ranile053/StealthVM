@@ -184,6 +184,19 @@ hv_write_modprobe_conf() {
 # NOT written here; they are stuffed into /sys/module/kvm/parameters/* by
 # stealthvm-hv-salt.service at boot. Mode 0600 so even the non-secret knobs
 # are not world-readable, in case a future param becomes sensitive.
+# TODO(R19): the following kvm module_param_named knobs are documented in
+# stealthvm.conf.example (STEALTHVM_HV_*) but no module currently emits a
+# modprobe/sysfs line for them, so their kvm.ko defaults stand:
+#   stealthvm_hv_crash_reset, stealthvm_hv_crash_v9_passthrough,
+#   stealthvm_hv_crash_log_ratelimit_sec, stealthvm_hv_get_vp_idx,
+#   stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_ipi_latency,
+#   stealthvm_hv_ipi_lat_ns_min, stealthvm_hv_ipi_lat_ns_max,
+#   stealthvm_hv_ref_tsc_v9, stealthvm_hv_stimer_persona,
+#   stealthvm_hv_synic_simp_v9, stealthvm_hv_time_ref_partition,
+#   stealthvm_hv_vp_assist_full.
+# These are safe as long as operators do not expect the env-var to flow;
+# R19 is to fold them into the single `options kvm ...` line below once the
+# owning sub-modules land their resolve-and-emit logic.
 options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_hv_apic_freq_hz=${apic_hz} stealthvm_hv_guest_os_id_strict=${guest_strict} stealthvm_hv_hypercall_microsoft=${stub_style} stealthvm_hv_vp_index_crc=${vp_shape} stealthvm_hv_ref_tsc_recompute=${ref_tsc} stealthvm_hv_tlfs5=${tlfs5}
 EOF
     } > "${tmp}"

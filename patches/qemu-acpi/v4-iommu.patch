@@ -14,13 +14,12 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 index 3c2a1b5..9d4e8f1 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -40,6 +40,8 @@
+@@ -40,6 +40,7 @@
  #include "hw/acpi/hmat.h"
  #include "hw/acpi/vmgenid.h"
  #include "hw/acpi/viot.h"
 +#include "qemu/cutils.h"
-+#include "qemu/error-report.h"
- 
+
  #include "hw/acpi/aml-build.h"
  #include "hw/acpi/utils.h"
 @@ -62,6 +64,69 @@

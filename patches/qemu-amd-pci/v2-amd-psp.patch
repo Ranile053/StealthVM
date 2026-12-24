@@ -70,7 +70,7 @@ new file mode 100644
 index 0000000..a1b4c8e
 --- /dev/null
 +++ b/include/hw/misc/amd_psp.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,61 @@
 +/*
 + * AMD Genoa PSP/CCP crypto PCI device surface.
 + *
@@ -137,7 +137,7 @@ new file mode 100644
 index 0000000..b2d5e0a
 --- /dev/null
 +++ b/hw/misc/amd_psp.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,212 @@
 +/*
 + * AMD Genoa PSP/CCP crypto PCI endpoint.
 + *
@@ -364,7 +364,7 @@ diff --git a/hw/misc/meson.build b/hw/misc/meson.build
 diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
 --- a/hw/misc/Kconfig
 +++ b/hw/misc/Kconfig
-@@ -218,3 +218,10 @@ config IOSB
+@@ -218,2 +218,10 @@ config IOSB
  config XLNX_VERSAL_TRNG
      bool
 +
@@ -378,7 +378,7 @@ diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
 diff --git a/hw/i386/Kconfig b/hw/i386/Kconfig
 --- a/hw/i386/Kconfig
 +++ b/hw/i386/Kconfig
-@@ -141,3 +141,4 @@ config Q35
+@@ -141,2 +141,3 @@ config Q35
      select VMMOUSE
      select XEN_IGD_PASSTHROUGH
 +    select AMD_PSP

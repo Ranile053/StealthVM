@@ -161,6 +161,9 @@ ACPI_CREATOR_ID="AMI "
 QEMU_ACPI_BUILD="false"
 QEMU_ACPI_VERSION="11.0.3"
 QEMU_BUILD_TYPE="release"
+# ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt-base.patch
+# (optional) AutoVirt third-party base patch applied before v2-cumulative.patch.
+# See patches/qemu-acpi/README.md for context.
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 

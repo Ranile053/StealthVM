@@ -179,7 +179,7 @@ index ab2b3f1..57d0e5c 100644
 # ═══════════════════════════════════════════════════════════════════════
 #
 # Both stealthvm_hv_init_partition_anchor() (R7.1 hv-persona-full) and
-# stealthvm_hv_shape_vp_index() (R6.1 hv-msr-shape) consume the same
+# stealthvm_hv_vpindex() (R6.1 hv-msr-shape) consume the same
 # (STEALTHVM_SEED, vm_uuid, bootid) triple. Without domain separation,
 # the two derivations could collide at low entropy levels. Add HKDF-like
 # info tags "partition-anchor-v1" and "vp-index-v1" so the two hashes
