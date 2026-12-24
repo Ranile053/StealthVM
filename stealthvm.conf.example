@@ -458,8 +458,12 @@ STEALTHVM_DSDT_IOMMU_SEGMENT=0
 # ── R7.1 D3: Hyper-V persona (module 17 extension) ───────────
 STEALTHVM_HV_GET_VP_IDX=1
 STEALTHVM_HV_IPI_LATENCY=1
-STEALTHVM_HV_IPI_LATENCY_NS_MIN=500
-STEALTHVM_HV_IPI_LATENCY_NS_MAX=2000
+# R20 F3: renamed from STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX} to match the
+# kernel param stealthvm_hv_ipi_lat_ns_{min,max} in
+# patches/kvm/hv-persona-full.patch.  Module 17 still honours the legacy
+# names as a fallback so an in-place conf upgrade keeps working behaviour.
+STEALTHVM_HV_IPI_LAT_NS_MIN=500
+STEALTHVM_HV_IPI_LAT_NS_MAX=2000
 STEALTHVM_HV_VP_ASSIST_FULL=1
 STEALTHVM_HV_TIME_REF_PARTITION=1
 STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
@@ -733,3 +737,60 @@ STEALTHVM_ACPI_DEEP_BERT_PPTT="1"
 #   below at 0 for Intel builds, or set it to 1 here to force the
 #   zero-write pass on every install.
 STEALTHVM_AMD_IBS_SHADOW_RESET="0"
+
+# ===============================================================
+# R20 - AMD RAPL operator overrides (modules/38-amd-rapl.sh)
+# ===============================================================
+# AMD RAPL emulation (patches/kvm/amd-rapl.patch +
+# patches/kvm/00-stealthvm-params-def.patch) exposes three operator-time
+# knobs under /sys/module/kvm/parameters/ once the patched kvm.ko is
+# loaded. modules/36-amd-platform.sh writes the initial values to
+# /etc/modprobe.d/stealthvm-amd.conf so kvm.ko picks them up at insmod
+# (R19 F6 wired the per-profile STEALTHVM_PROFILE_TDP_UW into the m36
+# printf line); R20 F4 ships modules/38-amd-rapl.sh as the dedicated
+# operator-time override layer on top. m38 short-circuits on any non-AMD
+# profile and on any profile where R3 vendor rewrite has not been opted
+# in, so leaving the values below untouched on an Intel build is a
+# strict no-op.
+#
+# Separation of concerns (R20 F4):
+#   m36 modprobe.d     bootstrap values that kvm.ko reads at insmod.
+#                      Per-profile TDP seeded from templates/profile-
+#                      corpus.sh STEALTHVM_PROFILE_TDP_UW rows.
+#   m38 sysfs push     operator-time overrides written live, without a
+#                      kvm.ko reload. Lost on the next kvm.ko reload;
+#                      rerun m38 to re-pin.
+#
+# OPERATOR CONTRACT
+#   STEALTHVM_AMD_RAPL_TDP_UW     Empty by default. When set, m38 writes
+#                                 the value verbatim to
+#                                 /sys/module/kvm/parameters/stealthvm_
+#                                 amd_rapl_tdp_uw and the AMD RAPL
+#                                 energy accumulator starts advancing at
+#                                 the new rate on the next guest read of
+#                                 MSR 0xC001029A/B. Empty = kvm.ko
+#                                 default (= per-profile corpus value
+#                                 seeded through m36) stays in effect.
+#                                 Example overrides (microwatts):
+#                                   360000000   # Genoa 9654 (default)
+#                                   280000000   # Milan 7763
+#                                   400000000   # Bergamo 9754 OEM lift
+#                                   500000000   # Turin 9755 flagship
+#   STEALTHVM_AMD_RAPL_TASKSPEC   Default 0 (off). "1" enables per-task
+#                                 energy accounting in kvm.ko
+#                                 (independent of the master amd_rapl
+#                                 toggle); handy when debugging RAPL
+#                                 leaks per guest task. Written to
+#                                 /sys/module/kvm/parameters/amd_rapl_
+#                                 taskspec.
+#   STEALTHVM_AMD_RAPL_CANONICAL  Default 1 (on). "1" keeps the
+#                                 canonical AMD Milan RAPL UNIT values
+#                                 (0x000A1003); "0" falls back to host
+#                                 passthrough (what amd_energy /
+#                                 powercap-userspace would expect only
+#                                 on a Rome/Milan host). Written to
+#                                 /sys/module/kvm/parameters/amd_rapl_
+#                                 canonical.
+STEALTHVM_AMD_RAPL_TDP_UW=""
+STEALTHVM_AMD_RAPL_TASKSPEC="0"
+STEALTHVM_AMD_RAPL_CANONICAL="1"

@@ -117,6 +117,26 @@ real symbol is `stealthvm_hv_vpindex`.
 Forward declarations (`static TYPE NAME(args);`) are *not* counted
 as definitions. Only bodies (signature followed by `{`) satisfy S5.
 
+### S6. Every MODULE_PARM_DESC has a module_param in the same patch
+
+For every `+MODULE_PARM_DESC(name, "...")` line a patch adds, the
+same patch MUST also add at least one `+module_param*(name, ...)`
+whose first (sysfs-name) argument matches. The macro expands to a
+`__MODULE_INFO(parm, name##type, ...)` modinfo entry; when the
+matching `module_param()` is not co-located in the same patch (the
+refactor that moves param registration into
+`00-stealthvm-params-def.patch` is the common trigger), modinfo
+prints a phantom parm entry that modprobe silently ignores. The
+build is not broken, but the orphan line pollutes `modinfo -p kvm`
+output and masks genuine param coverage during audits.
+
+The key is **patch + sysfs-name**, not file + sysfs-name: the
+invariant intentionally fires when the matching `module_param` has
+migrated to a different patch file, because that is the regression
+shape we want to catch. Two patches cannot DESC the same sysfs name
+without also registering it via `module_param*()` (S3 catches the
+dup-param case).
+
 ## Scope
 
 - `+target` file set: any `.c` file under `arch/x86/kvm/`, including
@@ -145,10 +165,11 @@ unless noted otherwise:
 - `+TYPE NAME(args)` followed by `{` — `FUNC_DEF`
 - `+extern TYPE NAME(args);` (possibly multi-line) — `EXTERN_FUNC`
 - `+module_param*(first_arg, …)` — `MODULE_PARAM`
+- `+MODULE_PARM_DESC(first_arg, …)` — `MODULE_PARM_DESC` (R20 F6, S6)
 - `+EXPORT_SYMBOL[_GPL](name);` — `EXPORT_SYMBOL`
 
-`static_assert(…)` and `MODULE_PARM_DESC(…)` are explicitly skipped.
-Comment-only `+` lines are skipped before pattern matching.
+`static_assert(…)` is explicitly skipped. Comment-only `+` lines are
+skipped before pattern matching.
 
 ## Exit codes
 
@@ -197,3 +218,139 @@ pre-build CI tier.
 - R19 F7: initial drop. Validates the four R18 F6 regressions
   statically (37 patches scanned, 0 issues). Simulated regressions
   of each pre-R18 duplicate / undefined-extern seed are detected.
+- R20 F6: added S6 (`MODULE_PARM_DESC` without a sibling
+  `module_param*()` in the same patch). 37 patches still scan clean.
+  Simulated regressions where DESC migrates to a feature patch while
+  `module_param*()` lives in `00-stealthvm-params-def.patch` are
+  detected. See the R20 F6 section below for the companion QEMU
+  hunk-count checker and the `install.sh --self-check` integration.
+
+# QEMU patch set — hunk-count invariants validated statically (R20 F6)
+
+## Motivation
+
+`patches/qemu-{acpi,memory,smbios,amd-pci}/*.patch` are applied with
+`patch -F0` against the QEMU 11.0.3 tree before the module build runs
+upstream. R18 V3 shipped qemu-acpi hunks whose `@@ -A,B +C,D @@`
+header counts did not match the body, and R19 F1 only partially
+cleaned them up: `patch` still applied the hunks "with offset N"
+because the surrounding context was unambiguous, so the regression
+went unreported downstream until a reviewer noticed the counts were
+off. `tests/check-qemu-patch-counts.sh` is the static pre-apply gate
+that catches this class of drift.
+
+## Invariant it enforces
+
+For every unified-diff hunk header
+```
+@@ -A,B +C,D @@ [optional function hint]
+```
+the body MUST contain exactly:
+
+- `B` pre-image lines, where `pre = (context lines) + (delete lines)`
+- `D` post-image lines, where `post = (context lines) + (add lines)`
+
+Missing comma-count is interpreted per unified-diff: bare `@@ -A +C,D @@`
+means `B = 1`, bare `@@ -A,B +C @@` means `D = 1`. A new-file hunk
+header `@@ -0,0 +1,N @@` is handled the same way (`B = 0`, no
+pre-image lines allowed).
+
+Body line classification:
+
+| Prefix | Category | Counts toward |
+| --- | --- | --- |
+| ` ` (space) | context | `pre` and `post` |
+| `+` | add | `post` only |
+| `-` | delete | `pre` only |
+| `\` | "no newline at EOF" marker | neither (ignored) |
+| truly empty | blank context | `pre` and `post` (IFF followed by another body line — otherwise treated as inter-hunk separator) |
+
+Hunk-body termination:
+
+- next `@@` header → end current hunk, start next
+- next `diff --git ` → end current hunk, move on to next file
+- a line of exactly `-- ` or `--` while in a hunk → end of patch
+  (git format-patch mbox signature marker)
+- any other non-body prefix → end current hunk
+
+Empty lines are buffered: an empty line that immediately precedes a
+body-prefixed line is a blank context line (contributes to `pre` and
+`post`); an empty line that immediately precedes a hunk-terminator is
+discarded (it was the separator, not a body line).
+
+## Scope
+
+- Every `*.patch` under `patches/qemu-acpi/`, `patches/qemu-memory/`,
+  `patches/qemu-smbios/`, `patches/qemu-amd-pci/` (overrideable via
+  `QEMU_SUBDIRS=" …"` and `PATCH_ROOT_OVERRIDE=…`).
+- `patches/kvm/*.patch` is deliberately out of scope: those hunks are
+  machine-generated by `git format-patch` and already pass the R15/R16
+  text-level arithmetic suites.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | every hunk's declared counts match its body |
+| 1 | at least one hunk count mismatch (diagnostics on stderr) |
+| 2 | setup error (no patches/qemu-*/ dirs, no *.patch files) |
+
+## Running
+
+```
+# Default: inspect the four qemu-* subdirs under ./patches/
+bash tests/check-qemu-patch-counts.sh
+
+# Only check qemu-smbios + qemu-amd-pci:
+QEMU_SUBDIRS="qemu-smbios qemu-amd-pci" bash tests/check-qemu-patch-counts.sh
+
+# Point at a copy (e.g. git worktree, regression test corpus):
+PATCH_ROOT_OVERRIDE=/path/to/patches bash tests/check-qemu-patch-counts.sh
+```
+
+Pair with `bash -n tests/check-qemu-patch-counts.sh` (no changes
+expected) and `tests/check-kvm-symbol-collisions.sh` as a pre-build
+CI tier; `install.sh --self-check` runs both.
+
+## install.sh integration
+
+`install.sh --self-check` runs both static checkers and exits
+non-zero if either reports an issue:
+
+```
+# Just verify the patch tree (no apply, no build):
+bash install.sh --self-check
+
+# Full install: self-check runs FIRST and aborts on failure.
+bash install.sh --full
+```
+
+The `--full` path fails fast before any `patch` or `make` invocation
+when either static invariant is violated, matching the R20 F6
+"catch it before the kernel tree sees it" posture.
+
+## Known limitations
+
+- A single line of exactly `-- ` or `--` inside a hunk body (for
+  example a Markdown horizontal rule in a `.md` file being patched)
+  would be mis-classified as the mbox signature marker and end the
+  hunk early. The targeted qemu C / Kconfig / Meson TUs do not emit
+  such lines, so the heuristic is safe for the current scope.
+- A hunk body line beginning with `+++ ` or `--- ` (three pluses /
+  three dashes + space) is handled as an add/delete by first-char.
+  The special-case file-header rules fire only when NOT in a hunk,
+  so the body prefix is never mis-read as a header.
+- Hunks with grossly wrong counts (e.g. declared `+10` but body has
+  100 adds) are reported as single mismatches; the checker does not
+  attempt to decide whether the header or the body is "correct".
+  The diagnostic shows both the header-declared counts and the body-
+  actual counts so a reviewer can tell which side needs fixing.
+
+## Changelog
+
+- R20 F6: initial drop of `tests/check-qemu-patch-counts.sh`. Scans
+  `patches/qemu-{acpi,memory,smbios,amd-pci}/*.patch` (22 patches /
+  ~90 hunks as of R20 F6). Passes clean on qemu-smbios, qemu-memory,
+  qemu-amd-pci. Reports any remaining qemu-acpi v6..v17 mismatches
+  that R20 F1 left unfixed. Wired into `install.sh --self-check`
+  alongside the updated `tests/check-kvm-symbol-collisions.sh` (S6).

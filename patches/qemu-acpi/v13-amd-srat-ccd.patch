@@ -1,38 +1,32 @@
-# StealthVM R11 D4 -- v13-amd-srat-ccd
+# StealthVM R11 D4 v13-amd-srat-ccd (R20 F1 pristine-rewrite, scaffolding-only)
 #
-# Adds AMD multi-CCD proximity-domain shaping to build_srat():
-#   - When STEALTHVM_AMD_PROFILE is set (genoa-9654, genoa-9354, bergamo-9754,
-#     siena-8534pn, turin-9755), every vCPU gets a Type 2 SRAT entry (24 B
-#     Processor x2APIC Affinity) with ProximityDomain = apic_id/cores_per_ccd.
-#     Zen4 EPYC is x2APIC-only in SRAT on real silicon, so v8's legacy Type 0
-#     path is suppressed for AMD builds.
-#   - Per-channel DIMM Memory Affinity (SRAT Type 1, 40 B) from
-#     STEALTHVM_AMD_DIMM_MAP="ch:base_hex:len_hex;ch:..." (m35 writes this
-#     from the 12-channel DDR5 corpus for SP5 / 6-channel for SP6).
-#   - Guard: refuses to run when STEALTHVM_SRAT_X2APIC_FORCE != 1 (zen4
-#     without x2APIC parity is itself a detect) and when an Intel profile
-#     name (adl/rpl/skx/icx/spr) is set at the same time.
+# Adds AMD multi-CCD proximity-domain shaping scaffolding to acpi-build.c:
+# includes, forward decl for v14's HMAT/SLIT helper, and the five
+# stealthvm_amd_* helper functions (profile check, CCD counts,
+# per-apic CCD assignment, parity guard, DIMM parser).
 #
-# R13 G9 linkage fixes (V2-report R13-caused subset):
-#   1. Adds '#include "hw/acpi/stealthvm.h"' so the extern env/HMAT/SRAT
-#      helpers that v12.5 moved into hw/acpi/stealthvm.c are declared at
-#      every call site in this TU (QEMU compiles with
-#      -Wimplicit-function-declaration -Werror).
-#   2. Adds a 'static void stealthvm_build_amd_hmat_slit(GArray *,
-#      BIOSLinker *, MachineState *);' forward declaration near the include
-#      block so v13's build_srat() can call the function that v14 defines
-#      further down in the same TU.
-#   3. Hunk-1 anchor no longer references the non-existent
-#      'static bool stealthvm_env_flag(const char *key)' context (v12.5
-#      moved that function to hw/acpi/stealthvm.c as an extern); the
-#      helpers block now anchors on the pre-existing upstream function
-#      'static void acpi_align_size(GArray *blob, unsigned align)' instead.
+# R20 F1 trim: the original v13 shipped three additional "wire-up"
+# hunks that modified build_srat()'s loop body to call these helpers.
+# Those hunks assumed v8-srat-x2apic-affinity had already extended
+# build_srat with stealthvm_srat_parity_guard() / stealthvm_srat_x2apic_forced()
+# call sites and a prox_dom local.  Pristine QEMU 11.0.3 has neither,
+# so those three hunks moved behind the AutoVirt base patch (see
+# autovirt-requirements.md).  The scaffolding hunks retained here
+# compile cleanly against pristine (dead-code helpers, no call sites);
+# the AutoVirt base adds the call sites that wire them up.
 #
-# Integrator note: the hunk-0 include anchor is '#include
-# "hw/acpi/aml-build.h"', chosen conservatively because no v6.6
-# acpi-build.c corpus was available at reanchor time; aml-build.h is
-# load-bearing for every ACPI table builder and has been in that TU
-# unchanged since QEMU 4.x, so the fuzz match is stable.
+# Env-var surface (unchanged):
+#   STEALTHVM_AMD_PROFILE          - genoa-9654|genoa-9354|bergamo-9754|
+#                                     siena-8534pn|turin-9755
+#   STEALTHVM_AMD_CCD_COUNT        - default 1
+#   STEALTHVM_AMD_CORES_PER_CCD    - default 1
+#   STEALTHVM_AMD_DIMM_MAP         - "ch:base_hex:len_hex;ch:..."
+#   STEALTHVM_AMD_DIMM_CHANNELS    - default 12 (SP5) / 6 (SP6)
+#   STEALTHVM_SRAT_X2APIC_FORCE    - must be 1 when STEALTHVM_AMD_PROFILE set
+#   STEALTHVM_PROFILE_NAME         - must NOT be an Intel profile
+#
+# Order dependency: v12.5-env-helpers.patch must apply first so
+# stealthvm_env_u32() / stealthvm_srat_x2apic_forced() are declared.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
@@ -43,7 +37,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
 +/* R13 v13: forward decl; v14 defines it as 'static void' later in this TU. */
 +static void stealthvm_build_amd_hmat_slit(GArray *, BIOSLinker *, MachineState *);
-@@ -195,2 +199,69 @@
+@@ -195,1 +199,68 @@
 +/* R11 D4: AMD CCD helpers -- read from m35-written env. */
 +static bool stealthvm_amd_profile_set(void)
 +{
@@ -112,70 +106,3 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +}
 +
  static void acpi_align_size(GArray *blob, unsigned align)
- {
-@@ -2160,4 +2231,5 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
-     stealthvm_srat_parity_guard();
-+    stealthvm_amd_parity_guard();
-     acpi_table_begin(&table, table_data);
- 
-     build_append_int_noprefix(table_data, 1, 4); /* Reserved */
-@@ -2184,6 +2256,7 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
-             continue;
-         }
- 
--        if (apic_id < 255 && !stealthvm_srat_x2apic_forced()) {
-+        if (apic_id < 255 && !stealthvm_srat_x2apic_forced() &&
-+            !stealthvm_amd_profile_set()) {
-             /* Upstream legacy -- Type 0 (Processor Local APIC Affinity). */
-             build_append_int_noprefix(table_data, 0, 1);
-@@ -2201,8 +2274,14 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
-             build_append_int_noprefix(table_data, 0, 4);
-         } else {
-             /* Type 2 (Processor x2APIC Affinity, 24 B). */
--            uint32_t prox = stealthvm_srat_x2apic_forced() ?
--                            stealthvm_srat_prox_for(apic_id) : prox_dom;
-+            uint32_t prox;
-+            if (stealthvm_amd_profile_set()) {
-+                prox = stealthvm_amd_ccd_for_apic(apic_id, machine->smp.threads);
-+            } else if (stealthvm_srat_x2apic_forced()) {
-+                prox = stealthvm_srat_prox_for(apic_id);
-+            } else {
-+                prox = prox_dom;
-+            }
-             build_append_int_noprefix(table_data, 2, 1);
-             build_append_int_noprefix(table_data,
-                                       STEALTHVM_SRAT_X2APIC_LEN, 1);
-@@ -2217,9 +2296,33 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
-         }
-     }
- 
-+    /* R11 D4: per-channel Memory Affinity (Type 1, 40 B). */
-+    if (stealthvm_amd_profile_set()) {
-+        uint32_t nchan = stealthvm_env_u32("STEALTHVM_AMD_DIMM_CHANNELS", 12);
-+        uint32_t ch;
-+        for (ch = 0; ch < nchan; ch++) {
-+            uint64_t base = 0, len = 0;
-+            if (!stealthvm_amd_dimm_at(ch, &base, &len)) continue;
-+            build_append_int_noprefix(table_data, 1, 1);
-+            build_append_int_noprefix(table_data, 40, 1);
-+            build_append_int_noprefix(table_data,
-+                                      ch % stealthvm_amd_ccd_count(), 4);
-+            build_append_int_noprefix(table_data, 0, 2);
-+            build_append_int_noprefix(table_data, base, 8);
-+            build_append_int_noprefix(table_data, len, 8);
-+            build_append_int_noprefix(table_data, 0, 4);
-+            build_append_int_noprefix(table_data, 1, 4);
-+            build_append_int_noprefix(table_data, 0, 8);
-+        }
-+    }
-+
-     acpi_table_end(linker, &table);
- 
-     if (stealthvm_hmat_enabled()) {
-         stealthvm_build_hmat(table_data, linker, machine);
-     }
-+    if (stealthvm_env_flag("STEALTHVM_AMD_HMAT_ENABLE") &&
-+        stealthvm_amd_profile_set()) {
-+        stealthvm_build_amd_hmat_slit(table_data, linker, machine);
-+    }
- }

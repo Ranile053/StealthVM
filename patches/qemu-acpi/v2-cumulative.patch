@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 --- a/include/hw/nvram/fw_cfg.h
 +++ b/include/hw/nvram/fw_cfg.h
@@ -529,7 +540,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
 --- a/hw/acpi/pcihp.c
 +++ b/hw/acpi/pcihp.c
-@@ -699,57 +699,128 @@ void build_append_pcihp_resources(Aml *scope /* \_SB.PCI0 */,
+@@ -699,58 +699,129 @@ void build_append_pcihp_resources(Aml *scope /* \_SB.PCI0 */,
      aml_append(scope, dev);
  }
  
@@ -708,3 +719,4 @@ diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
  bool build_append_notification_callback(Aml *parent_scope, const PCIBus *bus)
  {
      Aml *method;
+ 

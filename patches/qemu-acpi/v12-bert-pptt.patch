@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 # StealthVM R10 D4 - v12-bert-pptt
 #
 # Real Intel platforms since ~2019 ship two ACPI tables that QEMU's
@@ -54,7 +65,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 index a1d3f04..b2e4f05 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -2470,6 +2470,166 @@ build_mcfg(GArray *table_data, BIOSLinker *linker, AcpiMcfgInfo *info,
+@@ -2470,6 +2470,156 @@ build_mcfg(GArray *table_data, BIOSLinker *linker, AcpiMcfgInfo *info,
      acpi_table_end(linker, &table);
  }
  
@@ -211,7 +222,7 @@ index a1d3f04..b2e4f05 100644
  static void
  build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
                 const char *oem_table_id)
-@@ -2884,6 +3044,18 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -2884,7 +3044,22 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
          build_mcfg(tables_blob, tables->linker, &mcfg,
                     x86ms->oem_id, x86ms->oem_table_id);
      }
@@ -233,3 +244,4 @@ index a1d3f04..b2e4f05 100644
      if (acpi_has_iommu()) {
          IommuType IOMMUType = x86_iommu_get_type();
          if (IOMMUType == TYPE_AMD) {
+ 

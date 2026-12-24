@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 # StealthVM R11 D4 -- v15-amd-pptt
 #
 # Four-level AMD PPTT replaces v12's three-level Intel when
@@ -14,10 +25,10 @@
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -3060,6 +3060,133 @@ static void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
+@@ -3060,4 +3060,91 @@ static void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
      acpi_table_end(linker, &table);
  }
-
+ 
 +static void stealthvm_build_amd_pptt(GArray *table_data, BIOSLinker *linker,
 +                                      MachineState *machine,
 +                                      const char *oem_id,
@@ -106,7 +117,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +}
 +
  static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-@@ -3195,6 +3322,16 @@ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -3195,7 +3322,17 @@ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
      acpi_add_table(table_offsets, tables_blob);
      stealthvm_build_bert(tables_blob, tables->linker,
                           x86ms->oem_id, x86ms->oem_table_id);
@@ -125,3 +136,4 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +         */
 +        stealthvm_build_pptt(tables_blob, tables->linker, machine);
 +    }
+ 

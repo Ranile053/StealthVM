@@ -54,9 +54,9 @@ hv_push_sysfs() {
     [[ -d "${SYSFS_BASE}" ]] || { log "kvm sysfs absent (patch not loaded); skipping live push"; return 0; }
     local k v
     for pair in \
-        stealthvm_hv_v9_reference_tsc="${STEALTHVM_HV_V9_REFERENCE_TSC}" \
-        stealthvm_hv_v9_stimer_defaults="${STEALTHVM_HV_V9_STIMER_DEFAULTS}" \
-        stealthvm_hv_v9_synic_shape="${STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP}" \
+        stealthvm_hv_ref_tsc_v9="${STEALTHVM_HV_V9_REFERENCE_TSC}" \
+        stealthvm_hv_stimer_persona="${STEALTHVM_HV_V9_STIMER_DEFAULTS}" \
+        stealthvm_hv_synic_simp_v9="${STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP}" \
         stealthvm_hv_v9_cpuid_ext="${STEALTHVM_HV_V9_CPUID_40000005_6}" \
         stealthvm_hv_v9_crash_ctl="${STEALTHVM_HV_V9_CRASH_CTL}"; do
         k="${pair%%=*}"; v="${pair#*=}"

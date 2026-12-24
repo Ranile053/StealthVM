@@ -12,10 +12,10 @@
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -270,6 +270,10 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
+@@ -270,5 +270,10 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
      return found;
  }
-
+ 
 +#define STEALTHVM_AMD_SLIT_LOCAL  10
 +#define STEALTHVM_AMD_SLIT_XCCD   17
 +#define STEALTHVM_AMD_SLIT_XSOCK  28
@@ -23,10 +23,10 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
  static void acpi_align_size(GArray *blob, unsigned align)
  {
-@@ -2900,6 +2904,160 @@ static void stealthvm_build_hmat(GArray *table_data, BIOSLinker *linker,
+@@ -2900,5 +2904,100 @@ static void stealthvm_build_hmat(GArray *table_data, BIOSLinker *linker,
      acpi_table_end(linker, &table);
  }
-
+ 
 +static void stealthvm_build_amd_hmat_slit(GArray *table_data,
 +                                           BIOSLinker *linker,
 +                                           MachineState *machine)
@@ -123,3 +123,4 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +}
 +
  static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+ 

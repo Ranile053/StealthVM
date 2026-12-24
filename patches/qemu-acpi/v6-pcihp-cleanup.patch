@@ -11,7 +11,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 index 5f6a7b8..7a8c9d0 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1500,6 +1500,154 @@ static int build_append_notify_method(Aml *device, const char *name,
+@@ -1500,6 +1500,83 @@ static int build_append_notify_method(Aml *device, const char *name,
      return 0;
  }
  
@@ -95,7 +95,7 @@ index 5f6a7b8..7a8c9d0 100644
  static void
  build_dsdt(GArray *table_data, BIOSLinker *linker,
             AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -1560,6 +1708,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -1560,7 +1708,9 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
      Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg;
      uint64_t mem_base;
      AcpiMcfgInfo mcfg;
@@ -105,7 +105,8 @@ index 5f6a7b8..7a8c9d0 100644
      if (!x86ms->fw_cfg) {
          return;
      }
-@@ -1718,6 +1868,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -1718,3 +1868,4 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
      stealthvm_build_dsdt_iommu(sb_scope);
 +    stealthvm_build_dsdt_pcihp_static(sb_scope);
      aml_append(dsdt, sb_scope);
+ 
