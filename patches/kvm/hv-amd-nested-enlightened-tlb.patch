@@ -135,7 +135,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
   * As per Hyper-V TLFS, extended hypercalls start from 0x8001
   * (HvExtCallQueryCapabilities). Response of this hypercalls is a 64 bit value
   * where each bit tells which extended hypercall is available besides
-@@ -2830,6 +2830,17 @@
+@@ -2830,6 +2830,17 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  			ent->eax = evmcs_ver;
  			ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
  			ent->eax |= HV_X64_NESTED_MSR_BITMAP;

@@ -16,6 +16,9 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/profile-env.sh
+# R16 F8: audit-nit vendor_rewrite gate uses stealthvm_require_vendor_rewrite_active.
+. "${STEALTHVM_ROOT}/lib/profile-env.sh"
 
 MODULE_NAME="35-amd-acpi-deep"
 MODULE_TAG="[amd-acpi]"
@@ -270,6 +273,13 @@ main() {
     [[ "${VM_VCPUS}" =~ ^[0-9]+$ ]] || die_m "VM_VCPUS='${VM_VCPUS}' not numeric"
 
     ad_load_profile
+    # R16 F8: audit-nit vendor_rewrite gate (shared helper from lib/profile-env.sh).
+    # STEALTHVM_VENDOR_REWRITE=1 is set in profile-env when the resolved profile
+    # is AMD base-family; the gate refuses to plant AMD ACPI tables otherwise.
+    if ! stealthvm_require_vendor_rewrite_active "${MODULE_NAME}"; then
+        log "vendor_rewrite gate closed; skipping AMD ACPI step"
+        exit 0
+    fi
     ad_load_iommu_oem
     [[ -n "${STEALTHVM_AMD_PROFILE:-}" ]] \
         || die_m "STEALTHVM_AMD_PROFILE not set; nothing to do (set in /opt/stealthvm/profile-env or env)"

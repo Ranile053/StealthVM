@@ -32,10 +32,9 @@
 # matching real silicon reserved-bit behavior across Nehalem..SPR.
 
 diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
-index 1e7be1f..1b5a8c7 100644
 --- a/arch/x86/kvm/x86.h
 +++ b/arch/x86/kvm/x86.h
-@@ -510,4 +510,11 @@ int kvm_sev_es_string_io(struct kvm_vcpu *vcpu, unsigned int size,
+@@ -540,4 +540,11 @@
  			 unsigned int port, void *data,  unsigned int count,
  			 int in);
  
@@ -48,30 +47,40 @@ index 1e7be1f..1b5a8c7 100644
 +
  #endif
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 2c92407..9a3f12c 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -187,6 +187,15 @@ bool __read_mostly stealthvm_lock_perf_msrs = true;
- EXPORT_SYMBOL_GPL(stealthvm_lock_perf_msrs);
- module_param(stealthvm_lock_perf_msrs, bool, 0644);
+@@ -185,6 +185,29 @@
+ static int __read_mostly force_emulation_prefix;
+ module_param(force_emulation_prefix, int, 0644);
  
 +/*
-+ * StealthVM R9 D2: perf-MSR #GP shaping. When false (default) R5.1
-+ * pmu-lbr.patch silent-drop is authoritative. When true, the pre-
-+ * dispatch gate in kvm_{get,set}_msr_common() fires first and raises
-+ * #GP on locked writes as real silicon does.
++ * StealthVM R9 D2: perf-MSR BIOS-lock + #GP shaping.
++ *
++ * stealthvm_lock_perf_msrs (default true) matches real-silicon behaviour
++ * where the BIOS has locked MSR_IA32_PERF_CAPABILITIES / PLATFORM_INFO /
++ * TURBO_RATIO_LIMIT; guest writes are silently dropped. Host-initiated
++ * writes always bypass so live-migration can restore state.
++ *
++ * stealthvm_perf_msr_gp_shaping (default false) controls the pre-dispatch
++ * #GP gate in kvm_{set,get}_msr_common(). When true, locked perf MSRs
++ * #GP on guest access regardless of which explicit case in the switch
++ * would otherwise claim them.
 + */
-+bool __read_mostly stealthvm_perf_msr_gp_shaping = false;
++bool __read_mostly stealthvm_lock_perf_msrs = true;
++EXPORT_SYMBOL_GPL(stealthvm_lock_perf_msrs);
++module_param(stealthvm_lock_perf_msrs, bool, 0644);
++
++bool __read_mostly stealthvm_perf_msr_gp_shaping;
 +EXPORT_SYMBOL_GPL(stealthvm_perf_msr_gp_shaping);
 +module_param(stealthvm_perf_msr_gp_shaping, bool, 0644);
 +MODULE_PARM_DESC(stealthvm_perf_msr_gp_shaping,
 +	"Enforce #GP on locked perf-MSR WRMSR/RDMSR (default off)");
 +
- static bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, 0644);
+ int __read_mostly pi_inject_timer = -1;
+ module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
  
-@@ -1932,6 +1941,172 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
- 	return r;
+@@ -1696,6 +1719,131 @@
+ 	return 0;
  }
  
 +/* ---- StealthVM R9 D2 masks (SKU-independent stable bits) ---- */
@@ -199,14 +208,13 @@ index 2c92407..9a3f12c 100644
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_perf_msr_read_gp);
 +
- /*
-  * Read or write a bunch of msrs. All parameters are kernel addresses.
-  */
-@@ -3390,6 +3565,13 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	bool pr = false;
+ static int do_get_msr_feature(struct kvm_vcpu *vcpu, unsigned index, u64 *data)
+ {
+ 	struct kvm_msr_entry msr;
+@@ -3631,6 +3779,14 @@
  	u32 msr = msr_info->index;
  	u64 data = msr_info->data;
-+
+ 
 +	/*
 +	 * StealthVM R9 D2 pre-dispatch #GP gate. Runs before the switch
 +	 * so locked perf MSRs #GP regardless of which explicit case claims
@@ -215,14 +223,16 @@ index 2c92407..9a3f12c 100644
 +	if (stealthvm_perf_msr_write_gp(vcpu, msr_info))
 +		return 1;
 +
- 	int r;
+ 	if (msr && msr == vcpu->kvm->arch.xen_hvm_config.msr)
+ 		return kvm_xen_write_hypercall_page(vcpu, data);
  
- 	switch (msr) {
-@@ -3680,6 +3862,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4048,6 +4204,9 @@
+ 
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
 +	if (stealthvm_perf_msr_read_gp(vcpu, msr_info->index))
 +		return 1;
 +
  	switch (msr_info->index) {
  	case MSR_IA32_PLATFORM_ID:
- 	case MSR_EBC_FREQUENCY_ID:
+ 	case MSR_IA32_EBL_CR_POWERON:

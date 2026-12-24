@@ -3,6 +3,17 @@
 #  StealthVM 설정 파일
 #  이 파일을 stealthvm.conf 로 복사한 뒤 환경에 맞게 수정
 #  cp stealthvm.conf.example stealthvm.conf
+#
+#  ── 오버라이드 레이아웃 (R11+) ────────────────────────────
+#  릴리스-전용 또는 플랫폼-전용 키는 이 파일을 건드리지 말고
+#  `conf/stealthvm.conf.d/*.conf` 아래 조각 파일로 분리하세요.
+#  install.sh 와 모듈들은 stealthvm.conf 를 로드한 뒤 conf.d/
+#  조각을 **lexical 순서**로 (파일명 글로브 정렬) 덮어씌워 읽습니다.
+#  권장 네이밍: `NN-<topic>.conf` (예: 00-base, 30-r11-amd,
+#  32-hv-nested). 낮은 NN 이 먼저 로드되고, 뒤 조각이 앞 값을
+#  덮어씁니다. 현재 공급되는 조각:
+#    conf/stealthvm.conf.d/30-r11-amd.conf    — R11 AMD EPYC 번들
+#    conf/stealthvm.conf.d/32-hv-nested.conf  — R12 Hyper-V TLFS v9
 # ═══════════════════════════════════════════════════════════════
 
 # ── VM 기본 설정 ────────────────────────────────────────────
@@ -246,8 +257,11 @@ PMU_LBR_HARDENING="false"
 STEALTHVM_MEMLAYOUT_SEED=""
 # CSM/BIOS shadow (0xC0000-0xDFFFF option_rom) 노출. "off" (기본) → UEFI-only.
 STEALTHVM_MEMLAYOUT_CSM="off"
-# fw_cfg "etc/reserved-memory-end" 서명 억제. "on" (기본, UEFI 모드) → 숨김.
-STEALTHVM_MEMLAYOUT_NO_RESMEM_END="on"
+# etc/reserved-memory-end 억제 정책 (tri-state, R5.1 에서 "on"→"auto" 로 완화).
+#   auto (기본) — pc.c 패치가 res_mem_end != 0 일 때만 fw_cfg 노출 (= 스톡 동작)
+#   on          — 항상 억제 (스톡 q35+reserved 와 불일치 → 지문 위험)
+#   off         — 명시적으로 스톡 동작
+STEALTHVM_MEMLAYOUT_NO_RESMEM_END="auto"
 # 매 실행 재추첨 — true 로 바꾸면 월 중간에도 memlayout 재생성.
 STEALTHVM_MEMLAYOUT_REROLL="false"
 
@@ -332,11 +346,8 @@ GUEST_OS_PROFILE="windows"
 # 을 자동 도출. 모듈 14/15 는 각각 "memlayout"/"smrr" salt 로 분리.
 #STEALTHVM_SEED="your-build-secret"
 
-# etc/reserved-memory-end 억제 정책 (tri-state).
-#   auto (기본) — pc.c 패치가 res_mem_end != 0 일 때만 fw_cfg 노출 (= 스톡)
-#   on          — 항상 억제 (스톡 q35+reserved 와 불일치 → 지문 위험)
-#   off         — 명시적으로 스톡 동작
-STEALTHVM_MEMLAYOUT_NO_RESMEM_END="auto"
+# (STEALTHVM_MEMLAYOUT_NO_RESMEM_END 는 위 R5 D1-e820 블록에서 tri-state 로 선언.
+#  과거 R5 기본값 "on" → R5.1 에서 "auto" 로 완화. 중복 선언 제거: R16 F7 B.)
 
 # SMRR 풀 override (설정 시 두 값을 함께).
 #STEALTHVM_SMRR_BASE="0xAB800000"

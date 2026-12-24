@@ -261,6 +261,14 @@ profile_amd_turin_9755() {
 #   helper. Returns 0 on hit, 1 on miss (so callers can fall through to
 #   the Intel resolver). The ints below the case match the AMD row table
 #   in lib/profile-env.sh (genoa=5, bergamo=6, siena=7, turin=8).
+#
+#   R16 F7 F: after a successful AMD row lookup, export
+#   STEALTHVM_VENDOR_REWRITE=1 into the current shell so
+#   profile_export_env_amd() emits it into /opt/stealthvm/profile-env.
+#   lib/profile-env.sh::stealthvm_require_vendor_rewrite_active() reads
+#   that scalar to gate modules 33/34/35/36 -- without a writer the gate
+#   was always refusing AMD even on valid AMD profiles. Intel rows leave
+#   the scalar unset so the gate still refuses them.
 profile_lookup_amd() {
     case "$1" in
         genoa-9654)    profile_amd_genoa_9654 ;;
@@ -270,6 +278,8 @@ profile_lookup_amd() {
         turin-9755)    profile_amd_turin_9755 ;;
         *) return 1 ;;
     esac
+    # AMD persona is active -> vendor_rewrite is required / meaningful.
+    STEALTHVM_VENDOR_REWRITE=1
 }
 
 # profile_amd_int <amd-canonical-name>

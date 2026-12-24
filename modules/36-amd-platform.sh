@@ -24,6 +24,9 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/profile-env.sh
+# R16 F8: audit-nit vendor_rewrite gate uses stealthvm_require_vendor_rewrite_active.
+. "${STEALTHVM_ROOT}/lib/profile-env.sh"
 # shellcheck source=../templates/amd-pci-topology.sh
 . "${STEALTHVM_ROOT}/templates/amd-pci-topology.sh"
 
@@ -228,6 +231,15 @@ main() {
 
     ap_load_profile
     ap_check_amd_profile_set
+    # R16 F8: audit-nit vendor_rewrite gate (shared helper from lib/profile-env.sh).
+    # ap_check_amd_profile_set already filters non-AMD profiles with exit 0;
+    # this adds the STEALTHVM_VENDOR_REWRITE=1 scalar check so m36 never writes
+    # AMD modprobe/libvirt artifacts on a profile where R3 vendor rewrite was
+    # not opted in.
+    if ! stealthvm_require_vendor_rewrite_active "${MODULE_NAME}"; then
+        log "vendor_rewrite gate closed; skipping AMD platform step"
+        exit 0
+    fi
     ap_validate_invariants
     ap_write_modprobe
     ap_write_env

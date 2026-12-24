@@ -1,5 +1,27 @@
 #!/usr/bin/env bash
 # StealthVM — 공통 유틸리티
+#
+# ── 경로 규약 (R16 F7 E) ────────────────────────────────────
+# 모듈/스크립트는 다음 두 변수를 혼용합니다. 혼동하지 않도록 구분:
+#
+#   STEALTHVM_ROOT
+#     리포지토리 루트 (환경 변수로 전달될 수도 있음, 미설정 시
+#     `BASH_SOURCE[0]/..` 등으로 유도). 공용 템플릿·코퍼스 접근에
+#     사용. 대표 패턴:
+#         STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+#         . "${STEALTHVM_ROOT}/lib/common.sh"
+#
+#   SCRIPT_DIR
+#     **지금 실행 중인 스크립트**의 디렉터리. 각 모듈이 자신의
+#     헤더에서 지역적으로 계산. 상대 리소스(같은 모듈과 동일 디렉터리
+#     내 파일) 접근용. 대표 패턴:
+#         SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+#
+# 두 값은 **다를 수 있습니다**: modules/*.sh 가 lib/common.sh 를
+# source 하면, 그 모듈의 SCRIPT_DIR = <repo>/modules 이지만
+# STEALTHVM_ROOT = <repo> 입니다. 모듈이 다른 모듈·템플릿·patches
+# 를 참조할 때는 반드시 STEALTHVM_ROOT 를 사용하세요.
+# ────────────────────────────────────────────────────────────
 set -euo pipefail
 
 # ── 색상 / 로깅 ────────────────────────────────────────────

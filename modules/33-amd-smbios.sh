@@ -387,6 +387,14 @@ amd_write_summary() {
 main() {
     log "begin"
     amd_persona_gate
+    # R16 F8: audit-nit vendor_rewrite gate (shared helper from lib/profile-env.sh).
+    # amd_persona_gate already filters Intel personas with exit 0; this adds the
+    # STEALTHVM_VENDOR_REWRITE=1 scalar check so m33 never plants AMD SMBIOS
+    # artifacts on a profile where R3 vendor rewrite was not opted in.
+    if ! stealthvm_require_vendor_rewrite_active "${MODULE_NAME}"; then
+        log "vendor_rewrite gate closed; skipping AMD SMBIOS step"
+        exit 0
+    fi
     amd_smbios_apply_profile
     amd_write_libvirt_override
     amd_write_profile_env

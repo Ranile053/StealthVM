@@ -75,13 +75,13 @@ HV_STATUS_* hypercall return path.
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ----
  arch/x86/include/asm/kvm_host.h  |  12 ++++
- arch/x86/kvm/hyperv.c            | 111 +++++++++++++++++++++++++++++++
+ arch/x86/kvm/hyperv.c            | 107 +++++++++++++++++++++++++++++++
  arch/x86/kvm/hyperv.h            |   7 ++
  arch/x86/kvm/trace.h             |  27 ++++++++
  arch/x86/kvm/vmx/hyperv.c        |  10 +++
  arch/x86/kvm/x86.c               |   5 ++
  include/uapi/linux/kvm.h         |  35 ++++++++++
- 7 files changed, 207 insertions(+)
+ 7 files changed, 203 insertions(+)
 
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
@@ -106,7 +106,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
  struct kvm_hypervisor_cpuid {
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -42,6 +42,36 @@
+@@ -42,6 +42,32 @@
  #include "irq.h"
  #include "fpu.h"
 
@@ -127,10 +127,6 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 + * reaches this TU via <linux/stealthvm-params.h> included by R12 D1a
 + * under the same CONFIG_KVM_HYPERV_STEALTH gate.
 + */
-+_Static_assert(offsetof(struct hv_vp_assist_page, nested_control) == 32,
-+	       "TLFS v9: hv_vp_assist_page.nested_control at offset 32");
-+_Static_assert(offsetof(struct hv_vp_assist_page, enlighten_vmentry) == 40,
-+	       "TLFS v9: hv_vp_assist_page.enlighten_vmentry at offset 40");
 +_Static_assert(sizeof(((struct hv_vp_assist_page *)0)->enlighten_vmentry) == 1,
 +	       "TLFS v9: EnlightenedVMEntry is a single byte");
 +_Static_assert(offsetof(struct hv_vp_assist_page, current_nested_vmcs) == 48,

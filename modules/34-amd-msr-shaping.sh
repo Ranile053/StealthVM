@@ -41,8 +41,25 @@ for knob in amd_persona amd_patch_level amd_rapl_tdp_w intel_msr_ignore; do
 done
 
 if [[ "$(cat "${SYSFS}/vendor_rewrite" 2>/dev/null || echo 0)" != "1" ]]; then
-  log_err "${MODULE_NAME}: R3 vendor rewrite not active; AMD persona would be incoherent"
-  exit 65
+  # R16 F7 C: honour STEALTHVM_ALLOW_CROSS_VENDOR as an operator-attested
+  # bypass. Semantics per conf/stealthvm.conf.d/30-r11-amd.conf: Intel host
+  # running AMD persona (full R13 MSR shim not yet shipped). When set, this
+  # downgrades the hard refusal to a warning so the operator can drive the
+  # remainder of the AMD stack at their own risk.
+  if [[ "${STEALTHVM_ALLOW_CROSS_VENDOR:-0}" == "1" ]]; then
+    log_warn "${MODULE_NAME}: R3 vendor rewrite not active, but STEALTHVM_ALLOW_CROSS_VENDOR=1 -- continuing on operator attestation (R13 MSR shim still deferred)"
+  else
+    log_err "${MODULE_NAME}: R3 vendor rewrite not active; AMD persona would be incoherent"
+    exit 65
+  fi
+fi
+
+# R16 F7 C: STEALTHVM_AMD_IBS_SHADOW_RESET reader shim. The IBS
+# shadow-reset shaping module has not landed yet; keep the operator knob
+# wired up so the stable interface documented in conf/stealthvm.conf.d/
+# 30-r11-amd.conf is observable and the TODO note there can be closed.
+if [[ "${STEALTHVM_AMD_IBS_SHADOW_RESET:-0}" == "1" ]]; then
+  log_info "${MODULE_NAME}: STEALTHVM_AMD_IBS_SHADOW_RESET=1 noted; IBS shadow-reset shaping is deferred (no kernel-side consumer yet; knob reserved for the forthcoming AMD IBS module)"
 fi
 
 AMD_CORPUS="${STEALTHVM_ROOT}/templates/profile-corpus.d/amd-msr/${STEALTHVM_PROFILE_NAME}.env"

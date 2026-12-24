@@ -21,13 +21,13 @@ Targets: QEMU v11.0.3. Applied by modules/14-memory-layout-hardening.sh.
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@
+@@ -45,3 +45,5 @@
  #include "hw/qdev-properties.h"
  #include "hw/i386/pc.h"
  #include "hw/pci-host/q35.h"
 +#include <stdlib.h>
 +#include <errno.h>
-@@
+@@ -200,8 +202,42 @@
  static void q35_host_initfn(Object *obj)
  {
      Q35PCIHost *s = Q35_HOST_DEVICE(obj);
@@ -73,11 +73,11 @@ diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
-@@
+@@ -45,1 +45,3 @@
  #include "qemu/osdep.h"
 +#include <stdlib.h>
 +#include <errno.h>
-@@
+@@ -1800,7 +1802,26 @@
  static void pc_machine_initfn(Object *obj)
  {
      PCMachineState *pcms = PC_MACHINE(obj);

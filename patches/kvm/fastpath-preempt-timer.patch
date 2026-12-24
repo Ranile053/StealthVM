@@ -29,9 +29,9 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 index 2d917a3..a1b2c3d 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -217,6 +217,37 @@ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
- 
- RCU_LEAKCHECK_DEFINE;
+@@ -140,6 +140,38 @@
+ extern bool __read_mostly allow_smaller_maxphyaddr;
+ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
  
 +/*
 + * StealthVM R9 D1: force VMX fastpath exits (preempt-timer, WRMSR
@@ -65,12 +65,10 @@ index 2d917a3..a1b2c3d 100644
 +	       kvm_rcx_read(vcpu) == MSR_IA32_TSC_DEADLINE;
 +}
 +
- u8 kvm_vmx_preemption_timer_rate __ro_after_init = 5;
- EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
- 
-@@ -6059,8 +6090,14 @@ static int handle_pml_full(struct kvm_vcpu *vcpu)
- 	return 1;
- }
+ #define KVM_VM_CR0_ALWAYS_OFF (X86_CR0_NW | X86_CR0_CD)
+ #define KVM_VM_CR0_ALWAYS_ON_UNRESTRICTED_GUEST X86_CR0_NE
+ #define KVM_VM_CR0_ALWAYS_ON				\
+@@ -5994,6 +6026,13 @@
  
  static fastpath_t handle_fastpath_preemption_timer(struct kvm_vcpu *vcpu)
  {
@@ -84,9 +82,7 @@ index 2d917a3..a1b2c3d 100644
  	struct vcpu_vmx *vmx = to_vmx(vcpu);
  
  	if (!vmx->req_immediate_exit &&
-@@ -6080,8 +6117,17 @@ static fastpath_t vmx_exit_handlers_fastpath(struct kvm_vcpu *vcpu)
- {
- 	switch (to_vmx(vcpu)->exit_reason.basic) {
+@@ -7217,2 +7256,10 @@
  	case EXIT_REASON_MSR_WRITE:
 +		/*
 +		 * R9 D1: WRMSR fastpath bypasses R7.1 arm-side ndelay()
@@ -97,8 +93,7 @@ index 2d917a3..a1b2c3d 100644
 +		if (stealthvm_fastpath_shape_msr(vcpu))
 +			return EXIT_FASTPATH_NONE;
  		return handle_fastpath_set_msr_irqoff(vcpu);
+@@ -7219,2 +7266,3 @@
  	case EXIT_REASON_PREEMPTION_TIMER:
 +		/* Gate applied inside handle_fastpath_preemption_timer(). */
  		return handle_fastpath_preemption_timer(vcpu);
- 	default:
- 		return EXIT_FASTPATH_NONE;

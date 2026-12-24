@@ -61,20 +61,23 @@ from the shared kvm_get_hv_cpuid() path and consumed from the shared
 VP_ASSIST_PAGE cache; the module_param gates both unconditionally,
 so no VMX/SVM-specific gate is required or added.
 
-TLFS struct layout is pinned with six static_assert()s next to the
-helper so a future TLFS revision reshuffling hv_vp_assist_page or
+TLFS struct layout is pinned with four static_assert()s next to the
+helper so a future TLFS revision reshuffling
 hv_nested_enlightenments_control fires a build error rather than
-silently reading the wrong bit.
+silently reading the wrong bit. The offsetof() checks on
+hv_vp_assist_page.nested_control and hv_vp_assist_page.enlighten_vmentry
+live in the canonical hv-persona-full patch alongside the TLFS layout
+contract and are not duplicated here.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ----
- arch/x86/kvm/hyperv.c | 132 ++++++++++++++++++++++++++++++++++++++++-
+ arch/x86/kvm/hyperv.c | 128 ++++++++++++++++++++++++++++++++++++++++-
  arch/x86/kvm/trace.h  |  31 ++++++++++
- 2 files changed, 162 insertions(+), 1 deletion(-)
+ 2 files changed, 158 insertions(+), 1 deletion(-)
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -930,6 +930,80 @@
+@@ -930,6 +930,76 @@
  				     &hv_vcpu->vp_assist_page, sizeof(struct hv_vp_assist_page));
  }
  EXPORT_SYMBOL_GPL(kvm_hv_get_assist_page);
@@ -85,8 +88,6 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 + * TLFS layout drifted and the cached-bit read in
 + * stealthvm_hv_directhypercall_fast() below is no longer valid.
 + */
-+static_assert(offsetof(struct hv_vp_assist_page, nested_control) == 32,
-+	      "hv_vp_assist_page.nested_control moved; verify hyperv-tlfs.h:412");
 +static_assert(offsetof(struct hv_nested_enlightenments_control, features) == 0,
 +	      "features sub-struct must be first; verify hyperv-tlfs.h:394");
 +static_assert(sizeof(struct hv_nested_enlightenments_control) == 8,
@@ -95,8 +96,6 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	      "features wrapper must be u32 to hold the directhypercall:1 bitfield");
 +static_assert(HV_X64_NESTED_DIRECT_FLUSH == (1u << 17),
 +	      "HV_X64_NESTED_DIRECT_FLUSH must stay at CPUID 0x4000000A EAX bit 17");
-+static_assert(offsetof(struct hv_vp_assist_page, enlighten_vmentry) == 40,
-+	      "enlighten_vmentry must sit immediately after the 8-byte nested_control");
 +
 +/*
 + * stealthvm_hv_directhypercall_fast - resolve the DirectHypercall policy
@@ -191,7 +190,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 
  	if (hc->code == HVCALL_SEND_IPI) {
  		if (!hc->fast) {
-@@ -2828,7 +2828,21 @@
+@@ -2828,7 +2828,21 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
 
  		case HYPERV_CPUID_NESTED_FEATURES:
  			ent->eax = evmcs_ver;
