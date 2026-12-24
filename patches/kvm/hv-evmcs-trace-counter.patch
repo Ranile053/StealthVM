@@ -43,15 +43,15 @@ L1 writes.  No change to KVM_EVMCS_VERSION, no new hypercall code, no
 mutation of any u64 HV_STATUS return path.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
----
+----
  arch/x86/include/asm/kvm_host.h  | 14 +++++++
  arch/x86/kvm/hyperv.c            | 42 +++++++++++++++++++
- arch/x86/kvm/hyperv.h            | 10 +++++
+ arch/x86/kvm/hyperv.h            |  5 +++
  arch/x86/kvm/trace.h             | 42 +++++++++++++++++++
  arch/x86/kvm/vmx/nested.c        | 48 ++++++++++++++++++++++
  arch/x86/kvm/x86.c               |  5 +++
  include/uapi/linux/kvm.h         | 17 ++++++++
- 7 files changed, 178 insertions(+)
+ 7 files changed, 173 insertions(+)
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
@@ -131,17 +131,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
 --- a/arch/x86/kvm/hyperv.h
 +++ b/arch/x86/kvm/hyperv.h
-@@ -178,6 +178,17 @@
+@@ -178,6 +178,11 @@
  int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  		     struct kvm_cpuid_entry2 __user *entries);
 
 +#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
-+/* Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) trace counter extern.
-+ * Storage lives in arch/x86/kvm/stealthvm_params.c per R13 G4; the
-+ * Kconfig gate here only guards the declarations that the eVMCS
-+ * observability code consults.
-+ */
-+extern int stealthvm_hv_evmcs_trace;
 +/* Vcpu-fd handler for KVM_GET_HV_EVMCS_STATS (ioctl 0xFA). */
 +int stealthvm_hv_evmcs_get_stats_ioctl(struct kvm_vcpu *vcpu, void __user *argp);
 +#endif /* CONFIG_KVM_HYPERV_STEALTH */

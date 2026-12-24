@@ -71,7 +71,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		int *nent, int maxnent);
 +
  #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
-@@ -2459,5 +2478,13 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
+@@ -2459,5 +2478,13 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  		stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
  
 +	/* R10 D3 (d): canonicalize 0x40000005 / 0x40000006. */

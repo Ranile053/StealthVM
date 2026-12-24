@@ -23,21 +23,30 @@
 # Default persona (Genoa 9654 2.4 GHz base / 3.7 GHz boost):
 #   lowest=0x18 (24, ~1.0 GHz) lowest_nonlin=0x40 (64) nominal=0x5A (90)
 #   highest=0xA0 (160, 3.7 GHz boost)
+#
+# R15 F5 (R14 F6 M23): STEALTHVM_CPPC_REQ_SHADOW uses dedicated
+# stealthvm_amd_cppc_req_shadow field in kvm_vcpu_arch (was aliased to
+# msr_misc_features_enables, crosstalking with MSR 0x140 PLATFORM_INFO).
+# Patch regenerated against snapshot+00-stealthvm-params-def+amd-cpuid-persona
+# baseline so hunk 4 (set_msr CPPC_REQ/ENABLE) applies with -F0.
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -870,4 +870,11 @@ struct kvm_vcpu_arch {
- 	u64 msr_misc_features_enables;
-
+@@ -931,6 +931,13 @@
+ 	struct kvm_vcpu_hv *hyperv;
  	struct kvm_vcpu_xen xen;
-+
+ 
 +	/*
 +	 * R13.1 G10 M23: per-vCPU shadow for AMD CPPC_REQ (0xC00102B3).
 +	 * R11 D5 (e) aliased this to msr_misc_features_enables, causing
 +	 * crosstalk with MSR 0x140 (platform info). Split into its own field.
 +	 */
 +	u64 stealthvm_amd_cppc_req_shadow;
++
+ 	cpumask_var_t wbinvd_dirty_mask;
+ 
+ 	unsigned long last_retry_eip;
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
@@ -50,9 +59,9 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  #include <linux/mman.h>
  #include <linux/highmem.h>
  #include <linux/iommu.h>
-@@ -285,5 +286,17 @@ static u64 stealthvm_amd_rapl_pkg_energy(struct kvm_vcpu *vcpu)
- 	return secs * 23592960ULL;
- }
+@@ -147,6 +148,18 @@
+ static bool __read_mostly ignore_msrs = 0;
+ module_param(ignore_msrs, bool, S_IRUGO | S_IWUSR);
  
 +
 +#define MSR_AMD_CPPC_CAP1   0xC00102B0U
@@ -66,13 +75,36 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 + * D5(e), which crosstalked with MSR 0x140 / PLATFORM_INFO). */
 +#define STEALTHVM_CPPC_REQ_SHADOW(v) ((v)->arch.stealthvm_amd_cppc_req_shadow)
 +
- static bool __read_mostly report_ignored_msrs = true;
- 
-@@ -3860,5 +3872,49 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	case 0xC001029AU:
- 	case 0xC001029BU:
- 		/* ...RAPL canonical handled above... */
+ bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
+ EXPORT_SYMBOL_GPL(report_ignored_msrs);
+@@ -3978,6 +3991,22 @@
+ 		vcpu->arch.guest_fpu.xfd_err = data;
  		break;
+ #endif
++
++	/* R11 D5 (e): CPPC RW MSRs. */
++	case MSR_AMD_CPPC_REQ:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			STEALTHVM_CPPC_REQ_SHADOW(vcpu) = data;
++			return 0;
++		}
++		return 1;
++	case MSR_AMD_CPPC_ENABLE:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			/* Write accepted, no side effect in stub. */
++			return 0;
++		}
++		return 1;
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
+@@ -4334,6 +4363,50 @@
+ 		msr_info->data = vcpu->arch.guest_fpu.xfd_err;
+ 		break;
+ #endif
 +
 +	/* R11 D5 (e): CPPC MSRs. */
 +	case MSR_AMD_CPPC_CAP1:
@@ -118,26 +150,5 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		}
 +		return 1;
  	default:
-@@ -4120,6 +4176,22 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	case MSR_IA32_ARCH_CAPABILITIES:
- 		if (!msr_info->host_initiated)
- 			return 1;
- 		vcpu->arch.arch_capabilities = data;
- 		break;
-+
-+	/* R11 D5 (e): CPPC RW MSRs. */
-+	case MSR_AMD_CPPC_REQ:
-+		if (!msr_info->host_initiated &&
-+		    READ_ONCE(stealthvm_amd_cppc)) {
-+			STEALTHVM_CPPC_REQ_SHADOW(vcpu) = data;
-+			return 0;
-+		}
-+		return 1;
-+	case MSR_AMD_CPPC_ENABLE:
-+		if (!msr_info->host_initiated &&
-+		    READ_ONCE(stealthvm_amd_cppc)) {
-+			/* Write accepted, no side effect in stub. */
-+			return 0;
-+		}
-+		return 1;
- 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);

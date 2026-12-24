@@ -56,7 +56,7 @@ Build gating:
 
 static_assert pins (R10 D1 style) catch struct kvm_hv_hcall layout
 drift at build time.
----
+----
  arch/x86/kvm/hyperv.c | 110 ++++++++++++++++++++++++++++++++++++++++++
  arch/x86/kvm/trace.h  |  41 ++++++++++++++++
  2 files changed, 151 insertions(+)

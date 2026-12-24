@@ -40,7 +40,7 @@ co_preflight() {
     : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME}"
     : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT}"
     case "${STEALTHVM_PROFILE_NAME}:${STEALTHVM_PROFILE_INT}" in
-        adl:1|adl-p:1|rpl-s:1|skx:2|skx-sp:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
+        adl:1|adl-p:1|rpl:1|rpl-s:1|skx:2|skx-sp:2|clx:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
         off:0) log "profile=off; coherence gate is a no-op"; exit 0 ;;
         *) die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT}" ;;
     esac

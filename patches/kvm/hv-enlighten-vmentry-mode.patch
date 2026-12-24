@@ -73,15 +73,15 @@ HV_VMX_ENLIGHTENED_CLEAN_FIELD_* bit, no change to any u64
 HV_STATUS_* hypercall return path.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
----
+----
  arch/x86/include/asm/kvm_host.h  |  12 ++++
- arch/x86/kvm/hyperv.c            | 108 +++++++++++++++++++++++++++++++
+ arch/x86/kvm/hyperv.c            | 111 +++++++++++++++++++++++++++++++
  arch/x86/kvm/hyperv.h            |   7 ++
  arch/x86/kvm/trace.h             |  27 ++++++++
  arch/x86/kvm/vmx/hyperv.c        |  10 +++
  arch/x86/kvm/x86.c               |   5 ++
  include/uapi/linux/kvm.h         |  35 ++++++++++
- 7 files changed, 204 insertions(+)
+ 7 files changed, 207 insertions(+)
 
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
@@ -186,7 +186,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
  static void stimer_prepare_msg(struct kvm_vcpu_hv_stimer *stimer)
  {
  	struct hv_message *msg = &stimer->msg;
-@@ -2694,6 +2694,40 @@
+@@ -2694,6 +2694,43 @@
  	return 0;
  }
 
@@ -207,8 +207,11 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 +	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
 +	struct kvm_hv_enlighten_vmentry_state state = { 0 };
 +
++	/* Match KVM_GET_HV_EVMCS_STATS (sibling ioctl): "feature not
++	 * present" is reported as -ENOTTY, not -ENOENT, so userspace
++	 * can cleanly detect absence across both HV readout ioctls. */
 +	if (!hv_vcpu)
-+		return -ENOENT;
++		return -ENOTTY;
 +
 +	state.transitions  = READ_ONCE(hv_vcpu->hv_enlighten_vmentry.transitions);
 +	state.observations = READ_ONCE(hv_vcpu->hv_enlighten_vmentry.observations);

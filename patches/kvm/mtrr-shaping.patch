@@ -17,7 +17,7 @@ The CR_PAT default/mask shaping that previously co-habited this patch
 in x86.c is deferred to a sibling patch so the mtrr.c changes can land
 clean against the v6.6 tree (stealthvm_mtrr_* / stealthvm_smrr_*
 storage is static to this TU, not yet mirrored in stealthvm_params.c).
----
+----
  arch/x86/kvm/mtrr.c | 73 ++++++++++++++++++++++++++++++++++++++++++---
  1 file changed, 68 insertions(+), 5 deletions(-)
 

@@ -45,7 +45,7 @@ stealthvm_hv_nested_debug, stealthvm_hv_direct_synic,
 stealthvm_hv_vp_assist_nested_ctrl, stealthvm_hv_evmcs_v2) are defined
 with zero initializer so any surviving reader links cleanly; the
 phantoms are retained in the header until the R12 cleanup sweep.
----
+----
  arch/x86/kvm/stealthvm_params.c | 211 ++++++++++++++++++++++++++++++++
  1 file changed, 211 insertions(+)
  create mode 100644 arch/x86/kvm/stealthvm_params.c

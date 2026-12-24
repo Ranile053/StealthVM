@@ -132,18 +132,18 @@ index 238afd7..d2e4b9a 100644
  		int i = 0;
  		u64 addr;
  
-@@ -1359,6 +1440,11 @@
- 			/* orl $0x80000000, %eax */
- 			instructions[i++] = 0x0d;
- 			instructions[i++] = 0x00;
-+        if (stealthvm_hv_is_active() && stealthvm_hv_ref_tsc_recompute &&
-+            (data & HV_X64_MSR_TSC_REFERENCE_ENABLE))
-+            (void)stealthvm_hv_setup_tsc_page(kvm,
-+                                              data & PAGE_MASK);
+@@ -1378,6 +1459,11 @@
+ 		break;
+ 	}
+ 	case HV_X64_MSR_REFERENCE_TSC:
++		if (stealthvm_hv_is_active() && stealthvm_hv_ref_tsc_recompute &&
++		    (data & HV_X64_MSR_TSC_REFERENCE_ENABLE))
++			(void)stealthvm_hv_setup_tsc_page(kvm,
++							  data & PAGE_MASK);
 +
- 			instructions[i++] = 0x00;
- 			instructions[i++] = 0x00;
- 			instructions[i++] = 0x80;
+ 		hv->hv_tsc_page = data;
+ 		if (hv->hv_tsc_page & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
+ 			if (!host)
 @@ -1557,6 +1643,10 @@
  	case HV_X64_MSR_STIMER2_COUNT:
  	case HV_X64_MSR_STIMER3_COUNT: {
