@@ -44,7 +44,7 @@ diff --git a/hw/pci-host/amd_sp5.c b/hw/pci-host/amd_sp5.c
 new file mode 100644
 --- /dev/null
 +++ b/hw/pci-host/amd_sp5.c
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,72 @@
 +/*
 + * StealthVM R11 D5 (b): AMD SP5 (Genoa/Bergamo) PCI root complex.
 + * Minimal host bridge shaped to match real Zen4 EPYC SP5 platforms.
@@ -121,7 +121,7 @@ new file mode 100644
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@ -45,6 +45,19 @@
+@@ -45,4 +45,13 @@
  #include "qapi/error.h"
  #include "qapi/visitor.h"
  #include "qom/object.h"
@@ -135,7 +135,7 @@ diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 +    pci_config_set_revision(mch->config, 0x01);
 +}
  
-@@ -620,6 +633,7 @@ static void mch_realize(PCIDevice *d, Error **errp)
+@@ -620,4 +633,5 @@ static void mch_realize(PCIDevice *d, Error **errp)
      }
  
      mch_init_pcie_window(mch, &mch->pci_hole);

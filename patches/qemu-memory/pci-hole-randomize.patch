@@ -1,40 +1,45 @@
 From: StealthVM R5.1 D3-pci-hole-mcfg
 Subject: [PATCH] q35 + pc: env-driven PCI MMIO hole + MCFG/ECAM base
 
-Two hunks (R5 → R5.1 unchanged — module 14 is where the vendor-matched
+Two hunks (R5 -> R5.1 unchanged -- module 14 is where the vendor-matched
 ECAM base pool and power-of-2 hole64 pool are now computed; this patch
 consumes whatever the env file sets):
 
- 1. hw/pci-host/q35.c: in q35_host_initfn() after PCIEXBAR default is
-    seeded, read STEALTHVM_ECAM_BASE/_SIZE from env and overwrite.
+ 1. hw/pci-host/q35.c: in q35_host_initfn() read STEALTHVM_ECAM_BASE/_SIZE
+    from env and overwrite the PCIEXBAR defaults the DEFINE_PROP_UINT64
+    entry seeded before instance_init was invoked.
  2. hw/i386/pc.c: in pc_machine_initfn() read STEALTHVM_MAX_RAM_BELOW_4G
     and STEALTHVM_PCI_HOLE64_SIZE and override pcms/pcmc defaults.
 
 Values that fail validation fall back to stock with stderr warning.
 
+R18 F1: rewrote all 4 hunks against real QEMU 11.0.3 context (no elision
+markers), used the actual include order (hw/i386/pc.h is already present
+in q35.c so stdlib/errno slot after qdev-properties.h), and kept the
+balanced pre/post context patch -F0 demands.
+
 Targets: QEMU v11.0.3. Applied by modules/14-memory-layout-hardening.sh.
 ---
- hw/pci-host/q35.c | 80 +++++++++++++++++++++++++++++++++++++++++++++
- hw/i386/pc.c      | 44 ++++++++++++++++++++++++
- 2 files changed, 124 insertions(+)
+ hw/pci-host/q35.c | 36 +++++++++++++++++++++++++++++++++
+ hw/i386/pc.c      | 21 ++++++++++++++++++++
+ 2 files changed, 57 insertions(+)
 
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@ -45,3 +45,5 @@
- #include "hw/qdev-properties.h"
+@@ -33,6 +33,8 @@
  #include "hw/i386/pc.h"
  #include "hw/pci-host/q35.h"
+ #include "hw/core/qdev-properties.h"
 +#include <stdlib.h>
 +#include <errno.h>
-@@ -200,8 +202,42 @@
- static void q35_host_initfn(Object *obj)
- {
-     Q35PCIHost *s = Q35_HOST_DEVICE(obj);
-     PCIHostState *phb = PCI_HOST_BRIDGE(obj);
-     PCIExpressHost *pehb = PCIE_HOST_BRIDGE(obj);
-     /* ... stock init ... */
-     pehb->base_addr = MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT;
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+ #include "qapi/visitor.h"
+@@ -249,7 +251,41 @@
+     object_property_add_link(obj, PCI_HOST_PROP_IO_MEM, TYPE_MEMORY_REGION,
+                              (Object **) &s->mch.address_space_io,
+                              qdev_prop_allow_set_link_before_realize, 0);
 +    stealthvm_apply_q35_env(s, pehb);
  }
 +
@@ -70,20 +75,25 @@ diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 +    }
 +    fprintf(stderr, "stealthvm: q35 ECAM remapped base=0x%" PRIx64 " size=0x%" PRIx64 "\n", new_base, new_size);
 +}
+ 
+ static const TypeInfo q35_host_info = {
+     .name       = TYPE_Q35_HOST_DEVICE,
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
-@@ -45,1 +45,3 @@
+@@ -23,6 +23,8 @@
+  */
+ 
  #include "qemu/osdep.h"
 +#include <stdlib.h>
 +#include <errno.h>
-@@ -1800,7 +1802,26 @@
- static void pc_machine_initfn(Object *obj)
- {
-     PCMachineState *pcms = PC_MACHINE(obj);
-     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
-     /* ... stock body ... */
-     pcms->max_ram_below_4g = 0;
+ #include "qemu/units.h"
+ #include "exec/target_page.h"
+ #include "hw/i386/pc.h"
+@@ -1605,6 +1607,25 @@
+     if (pcmc->pci_enabled) {
+         cxl_machine_init(obj, &pcms->cxl_devices_state);
+     }
 +    {
 +        const char *env_mrb4g  = getenv("STEALTHVM_MAX_RAM_BELOW_4G");
 +        const char *env_hole64 = getenv("STEALTHVM_PCI_HOLE64_SIZE");
@@ -104,5 +114,7 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 +        }
 +    }
  }
+ 
+ static void pc_machine_reset(MachineState *machine, ResetType type)
 -- 
 2.44.0

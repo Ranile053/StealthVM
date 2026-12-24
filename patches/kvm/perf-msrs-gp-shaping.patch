@@ -49,27 +49,19 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -185,6 +185,29 @@
+@@ -185,6 +185,21 @@
  static int __read_mostly force_emulation_prefix;
  module_param(force_emulation_prefix, int, 0644);
- 
+
 +/*
-+ * StealthVM R9 D2: perf-MSR BIOS-lock + #GP shaping.
++ * StealthVM R9 D2: perf-MSR #GP shaping gate.
 + *
-+ * stealthvm_lock_perf_msrs (default true) matches real-silicon behaviour
-+ * where the BIOS has locked MSR_IA32_PERF_CAPABILITIES / PLATFORM_INFO /
-+ * TURBO_RATIO_LIMIT; guest writes are silently dropped. Host-initiated
-+ * writes always bypass so live-migration can restore state.
-+ *
-+ * stealthvm_perf_msr_gp_shaping (default false) controls the pre-dispatch
-+ * #GP gate in kvm_{set,get}_msr_common(). When true, locked perf MSRs
-+ * #GP on guest access regardless of which explicit case in the switch
-+ * would otherwise claim them.
++ * R18 F6: stealthvm_lock_perf_msrs is defined (file-static) and wired to
++ * module_param by R5.1 D4 (pmu-lbr.patch) in this same TU; a second
++ * definition here would be a redefinition.  Only the new R9 D2 #GP gate
++ * (stealthvm_perf_msr_gp_shaping, default false -> back-compat with
++ * R5.1 silent-drop) is introduced here.
 + */
-+bool __read_mostly stealthvm_lock_perf_msrs = true;
-+EXPORT_SYMBOL_GPL(stealthvm_lock_perf_msrs);
-+module_param(stealthvm_lock_perf_msrs, bool, 0644);
-+
 +bool __read_mostly stealthvm_perf_msr_gp_shaping;
 +EXPORT_SYMBOL_GPL(stealthvm_perf_msr_gp_shaping);
 +module_param(stealthvm_perf_msr_gp_shaping, bool, 0644);

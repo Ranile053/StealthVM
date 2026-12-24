@@ -12,7 +12,7 @@ processor_characteristics.
 diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 --- a/hw/smbios/smbios.c
 +++ b/hw/smbios/smbios.c
-@@ -45,6 +45,25 @@
+@@ -45,6 +45,41 @@
  #include "qemu/uuid.h"
  #include "hw/smbios/smbios.h"
  
@@ -54,7 +54,7 @@ diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
  static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
                                        SmbiosEntryPointType ep_type,
                                        Error **errp)
-@@ -612,10 +643,27 @@ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
+@@ -612,11 +643,27 @@ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
      SMBIOS_TABLE_SET_STR(4, processor_version_str,
                           type4.version ?: "Not Specified");
      t->voltage = 0;

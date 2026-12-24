@@ -2,7 +2,7 @@
 #
 # Adds (all gated on stealthvm_hv_enable=1 AND per-feature knob):
 #  - HvCallGetVpIndexFromApicId (0x0074) - VpIndex routed through
-#    stealthvm_hv_shape_vp_index() (R6.1 symbol) when crc knob is set
+#    stealthvm_hv_vpindex() (R6.1 symbol, hv-msr-shape) when crc knob is set
 #  - HvCallSendSyntheticClusterIpi(Ex) latency + recipient unshape
 #  - HV_X64_MSR_VP_ASSIST_PAGE full layout + shaped VpIndex at 0x08
 #  - HV_X64_MSR_TIME_REF_COUNT rebased on sha256(seed|uuid|boot_id) anchor
@@ -44,7 +44,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <crypto/hash.h>
  
  #include <asm/apicdef.h>
-@@ -108,6 +112,61 @@
+@@ -108,6 +112,67 @@
  static bool stealthvm_hv_tlfs5 __read_mostly = true;
  module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
 
@@ -90,8 +90,14 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#define STEALTHVM_HV_VP_ASSIST_SNCX_OFF               0x20
 +#define STEALTHVM_HV_CRASH_CTL_NOTIFY                 0x8000000000000000ULL
 +
-+extern u32 stealthvm_hv_shape_vp_index(u32 raw_idx); /* R6.1 symbol */
-+extern u8  stealthvm_hv_seed[];                       /* R6.1 symbol */
++/*
++ * R18 F6: both stealthvm_hv_vpindex() and stealthvm_hv_seed[] are defined
++ * file-static in this same TU (arch/x86/kvm/hyperv.c) by R6.1 hv-msr-shape;
++ * the earlier extern decls both got the name/type wrong (the function is
++ * stealthvm_hv_vpindex, not stealthvm_hv_shape_vp_index, and the seed is a
++ * char[128], not a u8[]).  No extern is needed inside a TU that already
++ * owns the definition.
++ */
 +#define STEALTHVM_HV_SEED_LEN 32
 +
 +static int  stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa);
@@ -207,7 +213,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		kvm_for_each_vcpu(i, target, kvm) {
 +			if (kvm_apic_id(target->arch.apic) == apic_id) {
 +				if (READ_ONCE(stealthvm_hv_vp_index_crc))
-+					found_idx = stealthvm_hv_shape_vp_index((u32)target->vcpu_idx);
++					found_idx = stealthvm_hv_vpindex((u32)target->vcpu_idx);
 +				else
 +					found_idx = (u32)target->vcpu_idx;
 +				break;
@@ -246,7 +252,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	page[0x00] = 0x01;
 +
 +	if (READ_ONCE(stealthvm_hv_vp_index_crc))
-+		shaped_vp_idx = stealthvm_hv_shape_vp_index((u32)vcpu->vcpu_idx);
++		shaped_vp_idx = stealthvm_hv_vpindex((u32)vcpu->vcpu_idx);
 +	else
 +		shaped_vp_idx = (u32)vcpu->vcpu_idx;
 +	put_unaligned_le32(shaped_vp_idx, &page[STEALTHVM_HV_VP_ASSIST_VPIDX_OFF]);
@@ -333,7 +339,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +		raw_vp = (u32)-1;
 +		kvm_for_each_vcpu(i, tv, kvm) {
-+			if (stealthvm_hv_shape_vp_index((u32)tv->vcpu_idx) == shaped_vp) {
++			if (stealthvm_hv_vpindex((u32)tv->vcpu_idx) == shaped_vp) {
 +				raw_vp = (u32)tv->vcpu_idx;
 +				break;
 +			}

@@ -78,17 +78,37 @@ apply_autovirt_base() {
     # 직접 포함하지 않는다. 사용자가 ACPI_AUTOVIRT_BASE_PATCH 를 통해 경로를
     # 지정했거나, 저장소에 patches/qemu-acpi/autovirt-base.patch 가 있을 때만
     # 적용한다. v2-cumulative.patch는 이 베이스 위에 쌓인다는 걸 전제.
+    #
+    # R18 F3: wire ACPI_AUTOVIRT_BASE_PATCH env-var into module 09
+    # (see patches/qemu-acpi/README.md, "Optional AutoVirt base"). The env-var
+    # path uses `patch -F3` + soft-warn (so a fuzzy re-anchor does NOT abort the
+    # whole install); the repo-local fallback keeps the strict `die` contract.
     log_step "AutoVirt 베이스 패치 (선택)"
     cd "$QEMU_DIR"
 
-    local base="${ACPI_AUTOVIRT_BASE_PATCH:-$PATCH_DIR/autovirt-base.patch}"
+    # Idempotency grep-guard: on install.sh re-run the sentinel skips re-patch
+    # (patch(1) without --forward would otherwise prompt "Assume -R?" and fail).
+    local sentinel="$QEMU_DIR/.autovirt-base-applied"
+    if [[ -f "$sentinel" ]]; then
+        log_info "AutoVirt base patch 이미 적용됨 (sentinel: $sentinel) — skip"
+        return 0
+    fi
 
-    if [[ -f "$base" ]]; then
-        log_info "베이스 패치 적용: $base"
-        git apply --check "$base" 2>/dev/null && git apply "$base" || \
-            patch -p1 --forward < "$base" || \
+    # R18 F3 env-var wiring — takes precedence over the repo-local fallback.
+    if [[ -n "${ACPI_AUTOVIRT_BASE_PATCH:-}" && -r "${ACPI_AUTOVIRT_BASE_PATCH}" ]]; then
+        log_info "Applying AutoVirt base patch: ${ACPI_AUTOVIRT_BASE_PATCH}"
+        patch -p1 -d "${QEMU_DIR}" -F3 < "${ACPI_AUTOVIRT_BASE_PATCH}" || log_warn "AutoVirt base patch had fuzz/rejects"
+        touch "$sentinel"
+    elif [[ -n "${ACPI_AUTOVIRT_BASE_PATCH:-}" ]]; then
+        log_warn "ACPI_AUTOVIRT_BASE_PATCH set but unreadable: ${ACPI_AUTOVIRT_BASE_PATCH}"
+    elif [[ -f "$PATCH_DIR/autovirt-base.patch" ]]; then
+        # Repo-local fallback (strict: die on failure, preserves pre-R18 contract).
+        log_info "베이스 패치 적용: $PATCH_DIR/autovirt-base.patch"
+        git apply --check "$PATCH_DIR/autovirt-base.patch" 2>/dev/null && git apply "$PATCH_DIR/autovirt-base.patch" || \
+            patch -p1 --forward < "$PATCH_DIR/autovirt-base.patch" || \
             die "AutoVirt 베이스 패치 실패"
         log_ok "AutoVirt 베이스 적용 완료"
+        touch "$sentinel"
     else
         log_warn "AutoVirt 베이스 패치 없음 — v2 패치가 베이스 심볼을 못 찾으면 실패할 수 있음"
         log_warn "  (ACPI_AUTOVIRT_BASE_PATCH=<경로> 로 지정하거나 patches/qemu-acpi/autovirt-base.patch 배치)"

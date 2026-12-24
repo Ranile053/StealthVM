@@ -5,9 +5,11 @@
 # (EXIT_REASON 52). ndelay() is legal here (VMEXIT handler context:
 # preemption / IRQs enabled).
 #
-# Self-contained: defines stealthvm_tsc_deadline_fire_ns module param in
-# lapic.c with the stealthvm_tsc_deadline_fire_delay helper. Strict NO-OP
-# until the param is set non-zero.
+# R18 F6: adds the stealthvm_tsc_deadline_fire_delay helper to lapic.c and
+# the one call site in vmx.c.  Consumes stealthvm_tsc_deadline_fire_ns
+# (module_param owned by R7 D1 tsc-deadline-latency.patch; previously this
+# patch redefined it, which broke the kvm.ko build when both patches were
+# applied).  Strict NO-OP until the param is set non-zero.
 #
 # R17 F6 scope note (why this patch intentionally does NOT touch
 # arch/x86/kvm/vmx/nested.c):
@@ -69,29 +71,28 @@ diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
 index d4f6a98..e8f721c 100644
 --- a/arch/x86/kvm/lapic.c
 +++ b/arch/x86/kvm/lapic.c
-@@ -27,6 +27,8 @@
+@@ -27,6 +27,7 @@
  #include <linux/export.h>
  #include <linux/math64.h>
  #include <linux/slab.h>
-+#include <linux/moduleparam.h>
 +#include <linux/random.h>
  #include <asm/processor.h>
  #include <asm/mce.h>
  #include <asm/msr.h>
-@@ -51,6 +53,33 @@
+@@ -51,6 +52,33 @@
  #define mod_64(x, y) ((x) % (y))
  #endif
- 
+
 +/*
 + * R8.1 D1: process-context fire-latency shaping for the VMX preempt-
 + * timer path. Called from handle_preemption_timer(); 0..31 ns jitter
 + * prevents histogram quantization to a single bin.
++ *
++ * R18 F6: stealthvm_tsc_deadline_fire_ns is the module_param already
++ * defined by R7 D1 (tsc-deadline-latency.patch) in this same TU; a
++ * second definition here used to redefine it and broke the kvm.ko
++ * build.  Only the helper that reads it lives here now.
 + */
-+static uint stealthvm_tsc_deadline_fire_ns __read_mostly;
-+module_param(stealthvm_tsc_deadline_fire_ns, uint, 0644);
-+MODULE_PARM_DESC(stealthvm_tsc_deadline_fire_ns,
-+		 "ns to ndelay on VMX preempt-timer fire path (0 disables)");
-+
 +void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu)
 +{
 +	u32 ns, jitter, total;
