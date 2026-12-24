@@ -448,32 +448,178 @@ behaviour.
   stealthvm_hv_init_partition_anchor; R9.1 D3 only affects migration.
 
 ## R10 — anchor-helper ABI + SPR + TSX/MCU write-shadow + HV v9 + ACPI v7-v12
-+
-+### Overview
-+
-+R10 closes the four classes of fingerprint the R9.1 audit surfaced:
-+
-+1. **D1 — anchor-helper ABI lockstep.** `templates/stealthvm-anchor-helper.c` is rewritten against the real UAPI (`struct stealthvm_anchor_state = { u8 vm_uuid[16]; u64 elapsed_ns; u32 flags; u32 version }`, 32B v=1). SET writes `version=1` before the ioctl (the R9 draft left it zero, so the kernel's mandatory `version != STEALTHVM_ANCHOR_STATE_VERSION` check returned `-EINVAL` on every migration — dest TRC silently reset). `tests/anchor-helper-abi-test.sh` + `tests/anchor-helper-abi-check.c` + `tests/anchor-abi-manifest.expected` + `templates/uapi-stealthvm-anchor.h` form a CI harness that fails the install if helper source and kernel UAPI drift. Cookies move to `/run/stealthvm/anchor-cookies` (tmpfs, cleared on reboot) with a systemd-tmpfiles entry and a `stealthvm-anchor-cookie-gc.timer` enforcing `STEALTHVM_ANCHOR_COOKIE_TTL_SEC`. UUID mismatch on SET exits 42 before the ioctl.
-+
-+2. **D2 — SPR nested-VMX + TSX/MCU write-shadow + preempt-disable + cross-module coherence.** `patches/kvm/nested-vmx-msr-mask-spr.patch` adds profile=4 (clear BIT(31) only; preserve BUS_LOCK_DETECTION). `patches/kvm/tsx-ctrl-write-shadow.patch` adds a per-vCPU u32 shadow for MSR 0x122 so `wrmsr 0x122 <v>; rdmsr 0x122` returns `<v & 0x3>` instead of the R9 D4 static corpus constant. `patches/kvm/mcu-opt-ctrl-shadow.patch` adds a feature-gated u64 shadow for MSR 0x123 (bit [0] RNGDS_MITG_DIS) — profiles that clear ARCH_CAP bit 9 still #GP. `patches/kvm/nested-vmx-preempt-disable.patch` reads IA32_VMX_MISC at `late_initcall` time and forces profile=OFF with `pr_err` when host rate < 5 (closes the pre-Haswell auto-disable gap README X1 already promised). `modules/29-profile-coherence.sh` runs after 24/28 and halts the install when STEALTHVM_PROFILE_* in `/opt/stealthvm/profile-env` disagrees with `/opt/stealthvm/fastpath-env`, `/opt/stealthvm/sidechan-env`, or `/opt/stealthvm/smbios-env`'s chipset tag.
-+
-+3. **D3 — Hyper-V TLFS v9 persona.** Five patches (`hv-reference-tsc`, `hv-stimer-defaults`, `hv-synic-simp-siefp`, `hv-cpuid-40000005-6`, `hv-crash-ctl`) extend `patches/kvm/hv-persona-full.patch`. `modules/30-hv-v9-persona.sh` pushes per-profile GPA placements (SIMP/SIEFP) and STIMER defaults from `templates/hv-v9/{reference-tsc-corpus.sh,stimer-corpus.sh}`.
-+
-+4. **D4 — ACPI deep tables v7–v12.** Six QEMU ACPI patches (`v7-madt-x2apic`, `v8-srat-x2apic-affinity`, `v9-mcfg-base`, `v10-oem-uniformity`, `v11-dmar-cap-mask`, `v12-bert-pptt`). `modules/31-acpi-deep-tables.sh` toggles each via `STEALTHVM_ACPI_DEEP_*` and ties them into the module 09 QEMU patch pass.
-+
-+### Install
-+
-+```bash
-+./install.sh    # option k) R10 bundle
-+```
-+
-+This runs modules in the order **11 → ABI preflight → 24 → 25 → 26 → 27 → 28 → 29 → 30 → 31 → 06**. Option j (R9.1) is left unchanged for operators who do not want D2-D4.
-+
-+### Defaults
-+
-+Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFILE=auto` derives the profile from `CPUID_BRAND` via the mapping table in `modules/11-cpuid-hardening.sh`. Rollback: set `STEALTHVM_PROFILE=off`, `STEALTHVM_ANCHOR_MIGRATION_UNINSTALL=1`, `systemctl disable stealthvm-anchor-cookie-gc.timer`.
-+
-+### Apply order
-+
-+- **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
-+- **QEMU ACPI patches:** v2-cumulative → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v9-mcfg-base → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt.
+
+### Overview
+
+R10 closes the four classes of fingerprint the R9.1 audit surfaced:
+
+1. **D1 — anchor-helper ABI lockstep.** `templates/stealthvm-anchor-helper.c` is rewritten against the real UAPI (`struct stealthvm_anchor_state = { u8 vm_uuid[16]; u64 elapsed_ns; u32 flags; u32 version }`, 32B v=1). SET writes `version=1` before the ioctl (the R9 draft left it zero, so the kernel's mandatory `version != STEALTHVM_ANCHOR_STATE_VERSION` check returned `-EINVAL` on every migration — dest TRC silently reset). `tests/anchor-helper-abi-test.sh` + `tests/anchor-helper-abi-check.c` + `tests/anchor-abi-manifest.expected` + `templates/uapi-stealthvm-anchor.h` form a CI harness that fails the install if helper source and kernel UAPI drift. Cookies move to `/run/stealthvm/anchor-cookies` (tmpfs, cleared on reboot) with a systemd-tmpfiles entry and a `stealthvm-anchor-cookie-gc.timer` enforcing `STEALTHVM_ANCHOR_COOKIE_TTL_SEC`. UUID mismatch on SET exits 42 before the ioctl.
+
+2. **D2 — SPR nested-VMX + TSX/MCU write-shadow + preempt-disable + cross-module coherence.** `patches/kvm/nested-vmx-msr-mask-spr.patch` adds profile=4 (clear BIT(31) only; preserve BUS_LOCK_DETECTION). `patches/kvm/tsx-ctrl-write-shadow.patch` adds a per-vCPU u32 shadow for MSR 0x122 so `wrmsr 0x122 <v>; rdmsr 0x122` returns `<v & 0x3>` instead of the R9 D4 static corpus constant. `patches/kvm/mcu-opt-ctrl-shadow.patch` adds a feature-gated u64 shadow for MSR 0x123 (bit [0] RNGDS_MITG_DIS) — profiles that clear ARCH_CAP bit 9 still #GP. `patches/kvm/nested-vmx-preempt-disable.patch` reads IA32_VMX_MISC at `late_initcall` time and forces profile=OFF with `pr_err` when host rate < 5 (closes the pre-Haswell auto-disable gap README X1 already promised). `modules/29-profile-coherence.sh` runs after 24/28 and halts the install when STEALTHVM_PROFILE_* in `/opt/stealthvm/profile-env` disagrees with `/opt/stealthvm/fastpath-env`, `/opt/stealthvm/sidechan-env`, or `/opt/stealthvm/smbios-env`'s chipset tag.
+
+3. **D3 — Hyper-V TLFS v9 persona.** Five patches (`hv-reference-tsc`, `hv-stimer-defaults`, `hv-synic-simp-siefp`, `hv-cpuid-40000005-6`, `hv-crash-ctl`) extend `patches/kvm/hv-persona-full.patch`. `modules/30-hv-v9-persona.sh` pushes per-profile GPA placements (SIMP/SIEFP) and STIMER defaults from `templates/hv-v9/{reference-tsc-corpus.sh,stimer-corpus.sh}`.
+
+4. **D4 — ACPI deep tables v7–v12.** Six QEMU ACPI patches (`v7-madt-x2apic`, `v8-srat-x2apic-affinity`, `v9-mcfg-base`, `v10-oem-uniformity`, `v11-dmar-cap-mask`, `v12-bert-pptt`). `modules/31-acpi-deep-tables.sh` toggles each via `STEALTHVM_ACPI_DEEP_*` and ties them into the module 09 QEMU patch pass.
+
+### Install
+
+```bash
+./install.sh    # option k) R10 bundle
+```
+
+This runs modules in the order **11 → ABI preflight → 24 → 25 → 26 → 27 → 28 → 29 → 30 → 31 → 06**. Option j (R9.1) is left unchanged for operators who do not want D2-D4.
+
+### Defaults
+
+Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFILE=auto` derives the profile from `CPUID_BRAND` via the mapping table in `modules/11-cpuid-hardening.sh`. Rollback: set `STEALTHVM_PROFILE=off`, `STEALTHVM_ANCHOR_MIGRATION_UNINSTALL=1`, `systemctl disable stealthvm-anchor-cookie-gc.timer`.
+
+### Apply order
+
+- **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
+- **QEMU ACPI patches:** v2-cumulative → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v9-mcfg-base → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt.
+
+## R11 — AMD Zen4/Zen5 persona corpus
+
+R11 ships a full AMD-side persona for the SMBIOS/ACPI/MSR surfaces that had been Intel-only through R10, letting the stealth stack wear an EPYC Genoa, Bergamo, Siena, or Turin face instead of only an Intel Xeon/ADL persona.
+
+### Profiles
+
+`STEALTHVM_PROFILE_NAME` picks the AMD SKU:
+
+- `genoa-9654` / `genoa-9354` — Zen4 Genoa (96c / 32c, SP5).
+- `bergamo-9754` — Zen4c Bergamo (128c, SP5).
+- `siena-8534pn` — Zen4 Siena (64c, SP6).
+- `turin-9755` — Zen5 Turin (128c, SP5).
+
+### D2 — persona externs (central storage)
+
+The old per-module file-scope copies of the AMD persona variables are now resolved against single-definition storage in `patches/kvm/stealthvm_params.c`. Ten R11 externs live there:
+
+- `stealthvm_amd_persona`
+- `stealthvm_amd_cpuid_vendor`
+- `stealthvm_amd_cpuid_brand`
+- `stealthvm_amd_cpuid_fms`
+- `stealthvm_amd_topology`
+- `stealthvm_amd_cache_topology`
+- `stealthvm_amd_ccd_layout`
+- `stealthvm_amd_core_count`
+- `stealthvm_amd_thread_count`
+- `stealthvm_amd_socket`
+
+All modules (24/25/27/28/29/30 that touch AMD paths) now `extern` these instead of redeclaring, closing the duplicate-storage fingerprint R10 D2 cross-module coherence check flagged.
+
+### D5 — microcode / RAPL / CPPC externs
+
+Three further external symbols land in `stealthvm_params.c` for the AMD performance/power surfaces:
+
+- `stealthvm_amd_microcode_revision` — matches the SKU's shipped microcode revision.
+- `stealthvm_amd_rapl` — RAPL energy-reporting MSR corpus (MSR_RAPL_POWER_UNIT, MSR_PKG_ENERGY_STATUS, MSR_CORE_ENERGY_STATUS).
+- `stealthvm_amd_cppc` / `stealthvm_amd_cppc_caps` / `stealthvm_amd_cppc_req` — Collaborative Processor Performance Control (MSR 0xC00102B0..0xC00102B3) with per-SKU nominal/highest/lowest/guaranteed performance tuples.
+
+### SMBIOS Type 4 shaping
+
+`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0xB3` (Zen), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
+
+### ACPI deep tables
+
+`modules/35-amd-acpi-deep.sh` wires the AMD-specific ACPI patch set into the module 09 QEMU patch pass:
+
+- `v13-amd-srat-ccd` — SRAT affinity entries matched to the SKU's CCD/CCX layout (per-CCD proximity domains).
+- `v14-amd-hmat-ccd` — HMAT latency/bandwidth matrix with intra-CCD vs inter-CCD numbers from real EPYC dumps.
+- `v15-amd-pptt` — PPTT with correct CCD → CCX → core cluster → thread hierarchy.
+- `v16-ivrs-cap-mask` — IVRS IOMMU capability mask matched to the SP5/SP6 IOMMU revision.
+- `v17-amd-mcfg-ivrs` — joint MCFG/IVRS base coherence so the two tables cross-validate.
+
+Each table is toggled via `STEALTHVM_ACPI_DEEP_*` just like the Intel v7–v12 set.
+
+### MSR corpus
+
+`modules/34-amd-msr-shaping.sh` installs four AMD MSR corpora:
+
+- `amd-rapl` — RAPL triplets per SKU (already covered via the D5 extern).
+- `amd-cppc` — CPPC caps/req matching the SKU's P-state envelope.
+- `amd-microcode-version` — PMU-gated microcode version MSR (0x8B) returning the shipped revision.
+- `amd-msr-corpus` — remaining per-SKU non-architectural MSRs (HWCR, TOP_MEM, VM_CR, etc.) pulled from real EPYC rdmsr sweeps.
+
+All four corpora are consumed by the central `stealthvm_params.c` externs rather than kept as per-file constants.
+
+## R12 — Hyper-V TLFS v9 nested enlightenments
+
+R12 is the Hyper-V surface enlargement pass: five new patches extend `patches/kvm/hv-persona-full.patch` with the TLFS v9 nested-virtualization enlightenments a modern Hyper-V root partition exposes.
+
+### D1 — patches
+
+- `D1a hv-nested-fastpath-xmm` — fastpath hypercall ABI through XMM0..XMM5 (as opposed to GPR-only), matching TLFS v9 §15.3.1. Opt-in via `stealthvm_hv_fastpath_xmm`.
+- `D1b hv-evmcs-trace-counter` — enlightened-VMCS access-trace counter exposed through the KVM-stats channel; feeds the UAPI ioctl listed below.
+- `D1c hv-directhypercall-toggle` — toggle for the DirectHypercall facility (TLFS v9 §15.10), letting the guest issue direct hypercalls without the slow trampoline when `stealthvm_hv_directhypercall=1`.
+- `D1d hv-enlighten-vmentry-mode` — three-mode enlightened VM-entry state machine (off / passthrough / shaped) controlled by `stealthvm_hv_enlighten_vmentry_mode`.
+- `D1e hv-amd-nested-enlightened-tlb` — AMD-side nested-enlightened-TLB enlightenment (TLFS v9 §15.5.2) so the AMD persona paths in R11 can carry the matching Hyper-V surface.
+
+### Kconfig gate
+
+A new master gate `CONFIG_KVM_HYPERV_STEALTH=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
+
+### R12.1 — sysfs names
+
+The five new `kvm.ko` module parameters (strict NO-OP default):
+
+- `hv_fastpath_xmm`
+- `hv_evmcs_trace`
+- `hv_directhypercall`
+- `hv_enlighten_vmentry_mode`
+- `hv_amd_nested_tlb`
+
+### UAPI ioctls
+
+Two new ioctls on the `KVMIO` number space, carrying R12.1 counters out to userspace:
+
+- `KVM_GET_HV_EVMCS_STATS` (`_IOR(KVMIO, 0xF9, struct kvm_hv_evmcs_stats)`) — returns the eVMCS access-trace counter plus per-field hit buckets.
+- `KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE` (`_IOR(KVMIO, 0xFA, struct kvm_hv_enlighten_vmentry_state)`) — reports the current mode + the shaped-state diff vs. hardware VMCS.
+
+### Defaults & orchestration
+
+All five sysfs nodes ship default=0 (OFF). Opt in by dropping an override into `conf/stealthvm.conf.d/32-hv-nested.conf`. `modules/32-hv-nested.sh` is the orchestrator: on each install it sources the conf.d override, writes the five sysfs values, and emits an `stealthvm-hv-nested.service` oneshot so the values survive reboot.
+
+## R13 — Build-correctness & cross-stack coherence
+
+R13 is a build-pass and cross-stack coherence sweep across R11 + R12 + the R10 holdovers:
+
+### Kconfig build pass
+
+Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTH={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
+
+### KVM linkage: central `stealthvm_params.c`
+
+All 33 externs touched by R7–R12 now have single-definition storage in `patches/kvm/stealthvm_params.c`, resolving the duplicate-storage tells R10 D2 only partially covered. Each module (24/25/27/28/29/30/32/33/34/35) `extern`s rather than redeclares.
+
+### QEMU linkage
+
+- `v12.5-env-helpers` — new helper pass that threads `STEALTHVM_PROFILE_*` env values into the QEMU ACPI patch order, so v7–v17 pick up the same profile envelope as the KVM side.
+- `v13-amd-srat-ccd` — now links against the central `stealthvm_amd_ccd_layout` extern rather than carrying its own copy of the CCD layout corpus.
+
+### AMD persona unify
+
+The following module files are deduped against the central externs: `amd-cpuid-persona`, `amd-cppc`, `amd-rapl`, `amd-microcode`, `amd-msr-corpus`. R13 collapses the per-file corpora into lookup tables consumed from `stealthvm_params.c`.
+
+### `lib/common.sh` helpers
+
+Two new shared helpers:
+
+- `log_module_start <id> <description>` — standard one-line banner so module ordering is grep-able.
+- `require_cmd <cmd> [<package-hint>]` — single point for the "command missing" error message R7–R12 modules re-implemented several times.
+
+### `modules/00-profile-env.sh` extraction
+
+The `STEALTHVM_PROFILE_*` derivation logic that lived inside `11-cpuid-hardening.sh` is extracted into `modules/00-profile-env.sh`, so R11/R12/R13 modules can source the profile env without pulling in the full CPUID pass.
+
+### `install.sh` conf.d dispatcher + `--help` self-list
+
+`install.sh` now dispatches the `conf/stealthvm.conf.d/*.conf` fragments in lexical order and prints a self-list of the available modules and bundles with `--help`.
+
+### R14 deferred
+
+Three items slip to R14:
+
+- Pre-R12 KVM patch regen against the final `stealthvm_params.c` layout (the R11 patches still reference the old file-scope symbols in a handful of hunks).
+- `docs/DETECTION-VECTORS.md` full matrix refresh so every R10/R11/R12 vector gets a row.
+- README R10 raw diff cleanup — closed by this F10 pass.

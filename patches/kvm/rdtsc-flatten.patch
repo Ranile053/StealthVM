@@ -47,10 +47,10 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index f74a81c..a1c2d3e 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -791,6 +791,30 @@ struct kvm_vcpu_arch {
- 	u64 l1_tsc_offset;
- 	u64 tsc_offset; /* current tsc offset (L1 or L2) */
- 
+@@ -791,6 +791,33 @@
+ 	 * QEMU userspace and the guest each have their own FPU state.
+ 	 * In vcpu_run, we switch between the user and guest FPU contexts.
+ 	 * While running a VCPU, the VCPU thread will have the guest FPU
 +	/* ── StealthVM R7 D1 state (all zero-initialised with kvm_vcpu_arch) ──
 +	 *
 +	 * stealthvm_rdtsc_entry_tsc:
@@ -78,9 +78,9 @@ index f74a81c..a1c2d3e 100644
 +	u64  stealthvm_rdtsc_last_tsc_msr_exit;
 +	bool stealthvm_rdtsc_tsc_msr_pending;
 +
- 	u64 last_guest_tsc;
- 	u64 last_host_tsc;
- 	u64 tsc_offset_adjustment;
+ 	 * context.
+ 	 *
+ 	 * Note that while the PKRU state lives inside the fpu registers,
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 8a7f3ca..b4e9a21 100644
 --- a/arch/x86/kvm/x86.c
@@ -95,14 +95,14 @@ index 8a7f3ca..b4e9a21 100644
  #include <trace/events/ipi.h>
  #include <trace/events/kvm.h>
 @@ -85,6 +87,7 @@
+ #include <asm/emulate_prefix.h>
  #include <asm/sgx.h>
  #include <clocksource/hyperv_timer.h>
- #include <asm/vmx.h>
 +#include <asm/tsc.h>
  
  #define CREATE_TRACE_POINTS
  #include "trace.h"
-@@ -232,6 +235,130 @@ EXPORT_SYMBOL_GPL(enable_apicv);
+@@ -238,6 +241,166 @@
  u64 __read_mostly host_xss;
  EXPORT_SYMBOL_GPL(host_xss);
  
@@ -269,8 +269,8 @@ index 8a7f3ca..b4e9a21 100644
  u64 __read_mostly host_arch_capabilities;
  EXPORT_SYMBOL_GPL(host_arch_capabilities);
  
-@@ -3633,6 +3760,12 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 		data = kvm_read_edx_eax(vcpu);
+@@ -3776,6 +3939,12 @@
+ 		vcpu->arch.msr_ia32_power_ctl = data;
  		break;
  	case MSR_IA32_TSC:
 +		/* StealthVM R7 D1 BLOCKER-1: flag this VMEXIT as a TSC-affecting
@@ -280,22 +280,21 @@ index 8a7f3ca..b4e9a21 100644
 +		 * WRMSR(IA32_TSC, X); RDMSR(IA32_TSC)==X invariant. */
 +		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
  		if (msr_info->host_initiated) {
- 			kvm_synchronize_tsc(vcpu, &data);
+ 			kvm_synchronize_tsc(vcpu, data);
  		} else {
-@@ -4068,6 +4201,8 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	case MSR_IA32_UCODE_REV:
- 		msr_info->data = vcpu->arch.microcode_version;
+@@ -4106,6 +4275,8 @@
+ 		msr_info->data = vcpu->arch.msr_ia32_power_ctl;
  		break;
  	case MSR_IA32_TSC: {
 +		/* BLOCKER-1 gate (b): see kvm_set_msr_common above. */
 +		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
- 		u64 offset, ratio;
+ 		/*
+ 		 * Intel SDM states that MSR_IA32_TSC read adds the TSC offset
+ 		 * even when not intercepted. AMD manual doesn't explicitly
+@@ -10771,7 +10942,9 @@
+ 		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
+ 			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
  
- 		if (msr_info->host_initiated) {
-@@ -10822,7 +10957,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
- 		 * Assert that vCPU vs. VM APICv state is consistent.  An APICv
- 		 * mismatch is both illegal and dangerous, as nested VM-Enter can
- 		 */
 +		stealthvm_rdtsc_pre_enter(vcpu);
  		exit_fastpath = static_call(kvm_x86_vcpu_run)(vcpu);
 +		stealthvm_rdtsc_post_exit(vcpu);

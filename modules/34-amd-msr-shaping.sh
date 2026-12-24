@@ -3,7 +3,15 @@
 # modules/34-amd-msr-shaping.sh — AMD Zen4/Zen5 MSR shaping orchestrator (R11 D3).
 set -Eeuo pipefail
 
-STEALTHVM_ROOT="${STEALTHVM_ROOT:-/opt/stealthvm}"
+if [[ -z "${STEALTHVM_ROOT:-}" ]]; then
+  _self="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  if [[ -r "${_self}/lib/common.sh" ]]; then
+    STEALTHVM_ROOT="${_self}"
+  else
+    STEALTHVM_ROOT="/opt/stealthvm"
+  fi
+  unset _self
+fi
 source "${STEALTHVM_ROOT}/lib/common.sh"
 
 SYSFS=/sys/kernel/stealthvm

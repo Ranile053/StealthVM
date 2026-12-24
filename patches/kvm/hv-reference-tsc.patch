@@ -18,7 +18,7 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1227,6 +1227,13 @@ struct kvm_hv {
+@@ -1227,2 +1227,9 @@ struct kvm_hv {
  	bool stealthvm_hv_in_reset;
 +
 +	/* R10 D3 (a) reference-TSC v9 state */
@@ -31,7 +31,7 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -137,6 +137,12 @@ MODULE_PARM_DESC(stealthvm_hv_tlfs_v8,
+@@ -137,5 +137,11 @@ MODULE_PARM_DESC(stealthvm_hv_tlfs_v8,
  static bool stealthvm_hv_crash_reset __read_mostly = true;
  module_param_named(stealthvm_hv_crash_reset, stealthvm_hv_crash_reset, bool, 0444);
  
@@ -42,7 +42,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +#define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
  #define STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID 0x0074
-#define STEALTHVM_HV_VP_ASSIST_LEN                    PAGE_SIZE
+ #define STEALTHVM_HV_VP_ASSIST_LEN                    PAGE_SIZE
 @@ -1430,10 +1436,16 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
  		hv->hv_tsc_page_status = HV_TSC_PAGE_GUEST_CHANGED;
  		hv->hv_tsc_page = data;
@@ -64,7 +64,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  
  		if (data & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
  			hv->hv_tsc_page_status = HV_TSC_PAGE_UPDATING;
-@@ -2600,3 +2612,99 @@ static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm)
+@@ -2600,2 +2612,103 @@ static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm)
  	WRITE_ONCE(hv->stealthvm_hv_in_reset, false);
  }
 +
@@ -171,7 +171,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -12120,6 +12120,10 @@ void kvm_arch_vcpu_blocking(struct kvm_vcpu *vcpu)
+@@ -12120,5 +12120,9 @@ void kvm_arch_vcpu_blocking(struct kvm_vcpu *vcpu)
  {
  	static_call_cond(kvm_x86_vcpu_blocking)(vcpu);
  
@@ -181,7 +181,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +
  	preempt_disable();
  	/* vcpu->ready is cleared on wake-up. */
-@@ -12134,6 +12138,10 @@ void kvm_arch_vcpu_unblocking(struct kvm_vcpu *vcpu)
+@@ -12134,5 +12138,9 @@ void kvm_arch_vcpu_unblocking(struct kvm_vcpu *vcpu)
  	if (kvm_can_do_async_pf(vcpu))
  		kvm_check_async_pf_completion(vcpu);
  

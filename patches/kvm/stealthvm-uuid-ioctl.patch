@@ -17,7 +17,7 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index f502e3a..aa73c84 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1310,6 +1310,10 @@ struct kvm_arch {
+@@ -1310,5 +1310,10 @@ struct kvm_arch {
  	atomic_t noncoherent_dma_count;
  
 +	struct { unsigned char b[16]; } stealthvm_vm_uuid;
@@ -32,7 +32,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 1a93f08..3cde017 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6032,6 +6032,46 @@ long kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
+@@ -6032,6 +6032,27 @@ long kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
  		return kvm_vm_ioctl_check_extension(kvm, cap);
  	}
 +	case KVM_SET_STEALTHVM_VM_UUID: {
@@ -63,7 +63,7 @@ index 1a93f08..3cde017 100644
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -4800,6 +4800,80 @@
+@@ -4800,2 +4800,81 @@
 +/*
 + * R8.1 D3: /dev/kvm-level pending-UUID queue. The libvirt prepare/begin
 + * hook calls KVM_QUEUE_STEALTHVM_VM_UUID BEFORE QEMU is forked. The
@@ -145,7 +145,7 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +
  static long kvm_dev_ioctl(struct file *filp, unsigned int ioctl,
                           unsigned long arg)
-@@ -4850,6 +4924,10 @@ static long kvm_dev_ioctl(struct file *filp, unsigned int ioctl,
+@@ -4850,7 +4924,10 @@ static long kvm_dev_ioctl(struct file *filp, unsigned int ioctl,
  	case KVM_CHECK_EXTENSION:
  		r = kvm_vm_ioctl_check_extension_generic(NULL, arg);
  		break;
@@ -195,7 +195,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 3cde017..b9a2fe3 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6080,6 +6080,65 @@ static void memzero_explicit_u(void __user *p, size_t n)
+@@ -6080,1 +6080,80 @@ static void memzero_explicit_u(void __user *p, size_t n)
 
 +/*
 + * R8.2 C1: HKDF-Extract-and-Expand-shaped salt derivation with explicit

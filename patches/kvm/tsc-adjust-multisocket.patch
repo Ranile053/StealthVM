@@ -10,20 +10,19 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index c3d9e21..f502e3a 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -802,6 +802,8 @@ struct kvm_vcpu_arch {
- 	u32 stealthvm_tsc_fire_pt_ticks;
- 
-+	bool stealthvm_tsc_adjust_seeded;
-+
+@@ -877,6 +877,7 @@
  	u64 last_guest_tsc;
  	u64 last_host_tsc;
  	u64 tsc_offset_adjustment;
-
++	bool stealthvm_tsc_adjust_seeded;
+ 	u64 this_tsc_nsec;
+ 	u64 this_tsc_write;
+ 	u64 this_tsc_generation;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 62d8c7e..1a93f08 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -58,6 +58,7 @@
+@@ -62,6 +62,7 @@
  #include <linux/entry-kvm.h>
  #include <linux/suspend.h>
  #include <linux/smp.h>
@@ -31,8 +30,8 @@ index 62d8c7e..1a93f08 100644
  
  #include <trace/events/ipi.h>
  #include <trace/events/kvm.h>
-@@ -182,6 +183,18 @@ bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, 0644);
+@@ -151,6 +152,18 @@
+ module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
  EXPORT_SYMBOL_GPL(report_ignored_msrs);
  
 +#define STEALTHVM_TSC_ADJUST_MAX_SOCKETS  8U
@@ -48,12 +47,12 @@ index 62d8c7e..1a93f08 100644
 +	"kvm_arch_vcpu_load(). Mode 0600 -- seeds are sensitive.");
 +
  unsigned int min_timer_period_us = 200;
- module_param(min_timer_period_us, uint, 0644);
+ module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
  
-@@ -5006,6 +5019,22 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
- 	vcpu->arch.at_instruction_boundary = false;
- 	vcpu->stat.generic.blocking = 0;
- 
+@@ -4975,6 +4988,16 @@
+ 		kvm_cpu_accept_dm_intr(vcpu) &&
+ 		!kvm_event_needs_reinjection(vcpu) &&
+ 		!kvm_is_exception_pending(vcpu));
 +	if (!vcpu->arch.stealthvm_tsc_adjust_seeded) {
 +		int pkg = topology_physical_package_id(cpu);
 +		if (pkg >= 0 && pkg < STEALTHVM_TSC_ADJUST_MAX_SOCKETS) {
@@ -64,6 +63,6 @@ index 62d8c7e..1a93f08 100644
 +		vcpu->arch.stealthvm_tsc_adjust_seeded = true;
 +	}
 +
- 	kvm_save_current_fpu(vcpu->arch.user_fpu);
- 
  }
+ 
+ static int kvm_vcpu_ioctl_interrupt(struct kvm_vcpu *vcpu,

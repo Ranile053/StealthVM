@@ -65,10 +65,10 @@ diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 index abcd001..abcd002 100644
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
-@@ -1580,6 +1580,25 @@ struct stealthvm_vm_uuid {
- #define KVM_SET_STEALTHVM_VM_UUID    _IOW(KVMIO, 0xfe, struct stealthvm_vm_uuid)
- #define KVM_QUEUE_STEALTHVM_VM_UUID  _IOW(KVMIO, 0xfd, struct stealthvm_vm_uuid)
- 
+@@ -1580,6 +1580,29 @@
+ #define KVM_GET_SREGS             _IOR(KVMIO,  0x83, struct kvm_sregs)
+ #define KVM_SET_SREGS             _IOW(KVMIO,  0x84, struct kvm_sregs)
+ #define KVM_TRANSLATE             _IOWR(KVMIO, 0x85, struct kvm_translation)
 +/*
 + * StealthVM R9 D3 - anchor migration (BLOCKER-1 fix: elapsed, not absolute).
 + *
@@ -92,24 +92,32 @@ index abcd001..abcd002 100644
 +#define KVM_GET_STEALTHVM_ANCHOR_STATE _IOWR(KVMIO, 0xfc, struct stealthvm_anchor_state)
 +#define KVM_SET_STEALTHVM_ANCHOR_STATE _IOWR(KVMIO, 0xfb, struct stealthvm_anchor_state)
 +
- #define KVM_MEMORY_ENCRYPT_OP      _IOWR(KVMIO, 0xba, unsigned long)
+ #define KVM_INTERRUPT             _IOW(KVMIO,  0x86, struct kvm_interrupt)
+ /* KVM_DEBUG_GUEST is no longer supported, use KVM_SET_GUEST_DEBUG instead */
+ #define KVM_DEBUG_GUEST           __KVM_DEPRECATED_VCPU_W_0x87
 diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
 index abcd003..abcd004 100644
 --- a/arch/x86/kvm/hyperv.h
 +++ b/arch/x86/kvm/hyperv.h
-@@ -165,6 +165,10 @@ void stealthvm_hv_init_partition_anchor(struct kvm *kvm);
+@@ -163,6 +163,10 @@
+ 	return !(to_kvm_hv(vcpu->kvm)->hv_invtsc_control & HV_EXPOSE_INVARIANT_TSC);
+ }
  
 +/* StealthVM R9 D3 - anchor migration ioctl entry points. */
 +int stealthvm_hv_get_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
 +int stealthvm_hv_set_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
 +
- #endif /* __ARCH_X86_KVM_HYPERV_H__ */
+ void kvm_hv_process_stimers(struct kvm_vcpu *vcpu);
+ 
+ void kvm_hv_setup_tsc_page(struct kvm *kvm,
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 index abcd005..abcd006 100644
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -2712,3 +2712,152 @@ EXPORT_SYMBOL_GPL(stealthvm_hv_init_partition_anchor);
- 
+@@ -2710,6 +2710,154 @@
+ {
+ 	uint16_t evmcs_ver = 0;
+ 	struct kvm_cpuid_entry2 cpuid_entries[] = {
 +/* ---- StealthVM R9 D3: anchor-migration ioctl handlers ---- */
 +#include <linux/compiler.h>
 +#include <linux/ktime.h>
@@ -258,12 +266,15 @@ index abcd005..abcd006 100644
 +	return rc;
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_hv_set_anchor_state_ioctl);
+ 		{ .function = HYPERV_CPUID_VENDOR_AND_MAX_FUNCTIONS },
+ 		{ .function = HYPERV_CPUID_INTERFACE },
+ 		{ .function = HYPERV_CPUID_VERSION },
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index abcd007..abcd008 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6072,6 +6072,14 @@ long kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
- 		r = 0;
+@@ -7099,6 +7099,12 @@
+ 		r = kvm_vm_ioctl_set_msr_filter(kvm, &filter);
  		break;
  	}
 +	case KVM_GET_STEALTHVM_ANCHOR_STATE:

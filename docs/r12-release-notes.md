@@ -59,7 +59,7 @@ and the two new UAPI ioctls return `-ENOTTY` from the default case in
 | D1b  | `hv-evmcs-trace-counter.patch`             | `hv_evmcs_trace`                | 0       |
 | D1c  | `hv-directhypercall-toggle.patch`          | `hv_directhypercall`            | 0       |
 | D1d  | `hv-enlighten-vmentry-mode.patch` (R12.1: no mode 2) | `hv_enlighten_vmentry_mode` | 0 |
-| D1e  | `hv-amd-nested-tlb.patch`                  | `hv_amd_nested_tlb`             | 0       |
+| D1e  | `hv-amd-nested-enlightened-tlb.patch`                  | `hv_amd_nested_tlb`             | 0       |
 
 ## Status-code preservation (R11 B4 rule, reaffirmed)
 
@@ -145,7 +145,7 @@ R12.1 change summary vs R12:
     fires the tracepoint.
 ```
 
-### D1e -- hv-amd-nested-tlb.patch  (R12.1: rename sysfs only)
+### D1e -- hv-amd-nested-enlightened-tlb.patch  (R12.1: rename sysfs only)
 
 ```
 KVM: x86: hyperv: advertise ENLIGHTENED_TLB on AMD personas
@@ -204,7 +204,7 @@ R12   D1a (hv-nested-fastpath-xmm.patch)
 R12   D1b (hv-evmcs-trace-counter.patch)
 R12   D1c (hv-directhypercall-toggle.patch)
 R12.1 D1d (hv-enlighten-vmentry-mode.patch, with R12.1 edits)
-R12   D1e (hv-amd-nested-tlb.patch)
+R12   D1e (hv-amd-nested-enlightened-tlb.patch)
 ```
 
 Enable with `CONFIG_KVM_HYPERV_STEALTH=y` (or `=m` if kvm itself is

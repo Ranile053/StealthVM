@@ -17,7 +17,7 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -142,6 +142,20 @@ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
+@@ -142,3 +142,18 @@ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
  	"R10 D3: write TLFS v9 reference-TSC page with proper sequence semantics; bump sequence on VM pause/resume.");
  
 +static unsigned int stealthvm_hv_stimer_persona __read_mostly;
@@ -36,7 +36,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#define STEALTHVM_HV_STIMER_CFG_ENABLE		(1ULL << 0)
 +
  #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
-@@ -820,6 +834,40 @@ static int stimer_set_config(struct kvm_vcpu_hv_stimer *stimer, u64 config,
+@@ -820,5 +834,42 @@ static int stimer_set_config(struct kvm_vcpu_hv_stimer *stimer, u64 config,
  	return 0;
  }
  
@@ -79,7 +79,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
  static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
  			  bool host)
-@@ -2020,6 +2068,9 @@ void kvm_hv_vcpu_init(struct kvm_vcpu *vcpu)
+@@ -2020,4 +2068,7 @@ void kvm_hv_vcpu_init(struct kvm_vcpu *vcpu)
  	stimer_init_all(hv_vcpu);
  
 +	/* R10 D3 (b): override KVM's upstream stimer init defaults. */

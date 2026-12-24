@@ -21,18 +21,20 @@ widen) so a stale min=20/max=50 config cannot collapse the distribution
 back to the flat shape.
 
 enter_smm() runs from kvm_check_and_inject_events() inside
-vcpu_enter_guest(), BEFORE preempt_disable()/local_irq_disable() —
+vcpu_enter_guest(), BEFORE preempt_disable()/local_irq_disable() -
 usleep_range() is legal here.
 
 Target: Linux v6.6..v6.12. Applied by modules/08-kvm-patch.sh via 15.
 ---
- arch/x86/kvm/smm.c | 73 ++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 73 insertions(+)
+ arch/x86/kvm/smm.c | 47 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
 
 diff --git a/arch/x86/kvm/smm.c b/arch/x86/kvm/smm.c
 --- a/arch/x86/kvm/smm.c
 +++ b/arch/x86/kvm/smm.c
-@@
+@@ -2,6 +2,9 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
  #include <linux/kvm_host.h>
 +#include <linux/delay.h>
 +#include <linux/moduleparam.h>
@@ -40,64 +42,70 @@ diff --git a/arch/x86/kvm/smm.c b/arch/x86/kvm/smm.c
  #include "x86.h"
  #include "kvm_cache_regs.h"
  #include "kvm_emulate.h"
- #include "smm.h"
+@@ -9,6 +12,41 @@
  #include "cpuid.h"
  #include "trace.h"
-+
-+/* StealthVM R5.1 D4 — heavy-tailed SMI entry latency.  See header. */
+
++/* StealthVM R5.1 D4 - heavy-tailed SMI entry latency.  See header. */
 +static unsigned int stealthvm_smm_latency_min_us = 5;
 +module_param(stealthvm_smm_latency_min_us, uint, 0644);
 +MODULE_PARM_DESC(stealthvm_smm_latency_min_us,
-+    "Advisory lower bound on simulated SMI entry latency (us).");
++	"Advisory lower bound on simulated SMI entry latency (us).");
 +static unsigned int stealthvm_smm_latency_max_us = 2000;
 +module_param(stealthvm_smm_latency_max_us, uint, 0644);
 +MODULE_PARM_DESC(stealthvm_smm_latency_max_us,
-+    "Advisory upper bound on simulated SMI entry latency (us).");
++	"Advisory upper bound on simulated SMI entry latency (us).");
 +
 +static void stealthvm_smm_jitter(void)
 +{
-+    unsigned int lo, hi;
-+    u32 pick = get_random_u32() % 100;
-+    if (pick < 85) {        lo =   5; hi =   15; }
-+    else if (pick < 95) {    lo =  50; hi =  200; }
-+    else {                   lo = 500; hi = 2000; }
-+    /* clamps narrow only — a stale min=20 cannot widen the fast bucket */
-+    if (stealthvm_smm_latency_min_us > lo) lo = stealthvm_smm_latency_min_us;
-+    if (stealthvm_smm_latency_max_us && stealthvm_smm_latency_max_us < hi)
-+        hi = stealthvm_smm_latency_max_us;
-+    if (hi <= lo) hi = lo + 1;
-+    usleep_range(lo, hi);
++	unsigned int lo, hi;
++	u32 pick = get_random_u32() % 100;
++
++	if (pick < 85) {
++		lo = 5;
++		hi = 15;
++	} else if (pick < 95) {
++		lo = 50;
++		hi = 200;
++	} else {
++		lo = 500;
++		hi = 2000;
++	}
++	/* clamps narrow only - a stale min=20 cannot widen the fast bucket */
++	if (stealthvm_smm_latency_min_us > lo)
++		lo = stealthvm_smm_latency_min_us;
++	if (stealthvm_smm_latency_max_us && stealthvm_smm_latency_max_us < hi)
++		hi = stealthvm_smm_latency_max_us;
++	if (hi <= lo)
++		hi = lo + 1;
++	usleep_range(lo, hi);
 +}
- 
- void enter_smm(struct kvm_vcpu *vcpu)
- {
-     struct kvm_segment cs, ds;
-     struct desc_ptr dt;
-     unsigned long cr0;
-     union kvm_smram smram;
-     check_smram_offsets();
-     memset(smram.bytes, 0, sizeof(smram.bytes));
-+    /* R5.1 D4: inject heavy-tailed entry latency BEFORE state save.
-+     * Runs in process context from kvm_check_and_inject_events(), i.e.
-+     * before vcpu_enter_guest() disables preempt/IRQs — sleep-safe. */
-+    stealthvm_smm_jitter();
++
+ #define CHECK_SMRAM32_OFFSET(field, offset) \
+ 	ASSERT_STRUCT_OFFSET(struct kvm_smram_state_32, field, offset - 0xFE00)
+
+@@ -289,6 +327,13 @@
+
+ 	memset(smram.bytes, 0, sizeof(smram.bytes));
+
++	/*
++	 * R5.1 D4: inject heavy-tailed entry latency BEFORE state save.
++	 * Runs in process context from kvm_check_and_inject_events(), i.e.
++	 * before vcpu_enter_guest() disables preempt/IRQs - sleep-safe.
++	 */
++	stealthvm_smm_jitter();
++
  #ifdef CONFIG_X86_64
-     if (guest_cpuid_has(vcpu, X86_FEATURE_LM))
-         enter_smm_save_state_64(vcpu, &smram.smram64);
-@@
-     if (kvm_vcpu_write_guest(vcpu, vcpu->arch.smbase + 0xfe00, &smram, sizeof(smram)))
-         goto error;
-     if (static_call(kvm_x86_get_nmi_mask)(vcpu))
-         vcpu->arch.hflags |= HF_SMM_INSIDE_NMI_MASK;
-@@
- int emulator_leave_smm(struct x86_emulate_ctxt *ctxt)
- {
-     struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
-     unsigned long cr0, cr4, efer;
-     union kvm_smram smram;
-     int ret;
-+    stealthvm_smm_jitter(); /* R5.1 D4: RSM entry latency */
-     if (kvm_vcpu_read_guest(vcpu, vcpu->arch.smbase + 0xfe00, &smram, sizeof(smram)))
-         return X86EMUL_UNHANDLEABLE;
--- 
+ 	if (guest_cpuid_has(vcpu, X86_FEATURE_LM))
+ 		enter_smm_save_state_64(vcpu, &smram.smram64);
+@@ -577,6 +622,8 @@
+ 	u64 smbase;
+ 	int ret;
+
++	stealthvm_smm_jitter(); /* R5.1 D4: RSM entry latency */
++
+ 	smbase = vcpu->arch.smbase;
+
+ 	ret = kvm_vcpu_read_guest(vcpu, smbase + 0xfe00, smram.bytes, sizeof(smram));
+--
 2.43.0

@@ -24,6 +24,21 @@
 #   lowest=0x18 (24, ~1.0 GHz) lowest_nonlin=0x40 (64) nominal=0x5A (90)
 #   highest=0xA0 (160, 3.7 GHz boost)
 
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -870,4 +870,11 @@ struct kvm_vcpu_arch {
+ 	u64 msr_misc_features_enables;
+
+ 	struct kvm_vcpu_xen xen;
++
++	/*
++	 * R13.1 G10 M23: per-vCPU shadow for AMD CPPC_REQ (0xC00102B3).
++	 * R11 D5 (e) aliased this to msr_misc_features_enables, causing
++	 * crosstalk with MSR 0x140 (platform info). Split into its own field.
++	 */
++	u64 stealthvm_amd_cppc_req_shadow;
+
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
@@ -35,7 +50,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  #include <linux/mman.h>
  #include <linux/highmem.h>
  #include <linux/iommu.h>
-@@ -285,5 +286,16 @@ static u64 stealthvm_amd_rapl_pkg_energy(struct kvm_vcpu *vcpu)
+@@ -285,5 +286,17 @@ static u64 stealthvm_amd_rapl_pkg_energy(struct kvm_vcpu *vcpu)
  	return secs * 23592960ULL;
  }
  
@@ -46,9 +61,10 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +#define MSR_AMD_CPPC_REQ    0xC00102B3U
 +#define MSR_AMD_CPPC_STATUS 0xC00102B4U
 +
-+/* Per-vCPU CPPC_REQ shadow (RW MSR). Stored on vcpu via arch field
-+ * msr_misc_features_enables, which is unused on AMD personas. */
-+#define STEALTHVM_CPPC_REQ_SHADOW(v) ((v)->arch.msr_misc_features_enables)
++/* Per-vCPU CPPC_REQ shadow (RW MSR). R13.1 G10 M23: dedicated field in
++ * struct kvm_vcpu_arch (was alias to msr_misc_features_enables in R11
++ * D5(e), which crosstalked with MSR 0x140 / PLATFORM_INFO). */
++#define STEALTHVM_CPPC_REQ_SHADOW(v) ((v)->arch.stealthvm_amd_cppc_req_shadow)
 +
  static bool __read_mostly report_ignored_msrs = true;
  

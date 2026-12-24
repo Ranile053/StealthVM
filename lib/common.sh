@@ -230,3 +230,27 @@ require_cmd() {
         exit 127
     fi
 }
+
+# =============================================================================
+# R14 M24 — profile-env schema (optional source)
+# =============================================================================
+#
+# lib/profile-env.sh holds the canonical (STEALTHVM_PROFILE_NAME <->
+# STEALTHVM_PROFILE_INT) encoding (R10 schema) and declares — in its header
+# — that it is sourced by lib/common.sh. That claim was false until R14;
+# this block makes it true so any module that already pulls in lib/common.sh
+# automatically gets the stealthvm_profile_* helpers.
+#
+# The sourcing is guarded by a file-exists test so builds that strip
+# profile-env.sh (older bundles, minimal installs) still work, and
+# profile-env.sh itself is idempotent (guarded by _STEALTHVM_PROFILE_ENV_LOADED)
+# so a module that also sources it directly (00-profile-env, 32-hv-nested,
+# 33-amd-smbios) incurs no re-load cost. Placed at the end of this file so
+# every helper above is defined before profile-env.sh gets a chance to call
+# anything.
+_stealthvm_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -r "${_stealthvm_common_dir}/profile-env.sh" ]]; then
+    # shellcheck source=profile-env.sh
+    . "${_stealthvm_common_dir}/profile-env.sh"
+fi
+unset _stealthvm_common_dir

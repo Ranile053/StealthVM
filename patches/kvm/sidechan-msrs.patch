@@ -61,7 +61,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 7b9eff2..3dea9f1 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -210,6 +210,19 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
+@@ -210,4 +210,17 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
  
 +/* ---- StealthVM R9 D4: side-channel MSR shaping ---- */
 +static bool stealthvm_sidechan_msrs_enable __read_mostly;
@@ -79,7 +79,7 @@ index 7b9eff2..3dea9f1 100644
  static bool __read_mostly report_ignored_msrs = true;
  module_param(report_ignored_msrs, bool, 0644);
  
-@@ -1944,6 +1957,221 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
+@@ -1944,6 +1957,195 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
  	return r;
  }
  
@@ -275,7 +275,7 @@ index 7b9eff2..3dea9f1 100644
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
  	switch (msr_info->index) {
-@@ -2130,6 +2342,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2130,7 +2342,17 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case MSR_IA32_ARCH_CAPABILITIES:
  		if (!msr_info->host_initiated &&
  		    !guest_cpuid_has(vcpu, X86_FEATURE_ARCH_CAPABILITIES))

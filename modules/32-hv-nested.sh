@@ -6,7 +6,7 @@
 #   patches/kvm/hv-evmcs-trace-counter.patch   (D1b)
 #   patches/kvm/hv-directhypercall-toggle.patch (D1c)
 #   patches/kvm/hv-enlighten-vmentry-mode.patch (D1d)
-#   patches/kvm/hv-amd-nested-tlb.patch        (D1e)
+#   patches/kvm/hv-amd-nested-enlightened-tlb.patch        (D1e)
 #   patches/kvm/kconfig-hv-stealth.patch       (R12.1 C1: Kconfig gate)
 #
 # Writes /opt/stealthvm/hv-nested-env (0600 root:root) with the five

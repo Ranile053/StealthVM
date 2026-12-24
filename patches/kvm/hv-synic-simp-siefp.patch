@@ -21,7 +21,7 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -155,6 +155,17 @@ MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
+@@ -155,3 +155,15 @@ MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
  	"R10 D3: STIMERx reset defaults. 0=real HV (enable=0, sintx=0), 1=strict (full zero).");
  
 +static bool stealthvm_hv_synic_simp_v9 __read_mostly = true;
@@ -61,7 +61,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		if (data & HV_SYNIC_SIMP_ENABLE)
  			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
  					    PAGE_SIZE)) {
-@@ -2700,3 +2721,43 @@ void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm)
+@@ -2700,3 +2721,40 @@ void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm)
  	(void)stealthvm_hv_write_ref_tsc_v9(kvm, true);
  }
  EXPORT_SYMBOL_GPL(stealthvm_hv_ref_tsc_vm_resume);

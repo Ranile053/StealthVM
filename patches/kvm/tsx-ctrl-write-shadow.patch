@@ -50,7 +50,7 @@ ARCH_CAP bit 9 (RNGDS_MITG_DIS supported), mask = (BIT(0) | BIT(4))
 after this one so both shadows share the same reset hook ordering.
 
 Signed-off-by: StealthVM <stealthvm@invalid>
----
+----
  arch/x86/include/asm/kvm_host.h |  8 +++++++
  arch/x86/kvm/x86.c              | 63 +++++++++++++++++++++++++++++++++++++++--
  2 files changed, 69 insertions(+), 2 deletions(-)
