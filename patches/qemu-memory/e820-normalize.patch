@@ -17,7 +17,7 @@ Applied by modules/14-memory-layout-hardening.sh.
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
-@@
+@@ -85,5 +85,101 @@
  #define AMD_HT_START         0xfd00000000UL
  #define AMD_HT_END           0xffffffffffUL
  #define AMD_ABOVE_1TB_START  (AMD_HT_END + 1)
@@ -119,7 +119,7 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 +    e820_add_entry(me_base, me_sz, E820_RESERVED);
 +}
 +
-@@
+@@ -945,9 +1041,12 @@
      e820_add_entry(0, x86ms->below_4g_mem_size, E820_RAM);
      if (x86ms->above_4g_mem_size > 0) {
          /* ... stock above-4G alias ... */
@@ -132,7 +132,7 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
      if (pcms->sgx_epc.size != 0) {
          e820_add_entry(pcms->sgx_epc.base, pcms->sgx_epc.size, E820_RESERVED);
      }
-@@
+@@ -1250,4 +1349,7 @@
      option_rom_mr = g_malloc(sizeof(*option_rom_mr));
      memory_region_init_ram(option_rom_mr, NULL, "pc.rom", PC_ROM_SIZE, &error_fatal);
      if (pcmc->pci_enabled) memory_region_set_readonly(option_rom_mr, true);
@@ -141,7 +141,7 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 +    if (!stealthvm_memlayout_enabled() || stealthvm_csm_wanted()) {
 +        memory_region_add_subregion_overlap(rom_memory, PC_ROM_MIN_VGA, option_rom_mr, 1);
 +    }
-@@
+@@ -1450,5 +1552,8 @@
 -    if (res_mem_end) {
 -        fw_cfg_add_file(fw_cfg, "etc/reserved-memory-end",
 -                        g_memdup2(&res_mem_end, sizeof(res_mem_end)),

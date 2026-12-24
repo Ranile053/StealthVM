@@ -2,92 +2,73 @@
 #
 # Closes the VMX preemption-timer fire-latency gap R7.1 flagged unshipped
 # (README.md:309). Adds fire-side shaping at handle_preemption_timer
-# (EXIT_REASON 52) AND nested_vmx_preemption_timer_vmexit. ndelay() is
-# legal here (VMEXIT handler context: preemption / IRQs enabled).
+# (EXIT_REASON 52). ndelay() is legal here (VMEXIT handler context:
+# preemption / IRQs enabled).
 #
-# Reuses R7.1 knobs stealthvm_tsc_deadline_fire_ns +
-# stealthvm_tsc_deadline_fire_mode; strict NO-OP until both are non-zero.
+# Self-contained: defines stealthvm_tsc_deadline_fire_ns module param in
+# lapic.c with the stealthvm_tsc_deadline_fire_delay helper. Strict NO-OP
+# until the param is set non-zero.
 
 diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
 index d4f6a98..e8f721c 100644
 --- a/arch/x86/kvm/lapic.c
 +++ b/arch/x86/kvm/lapic.c
-@@ -30,6 +30,7 @@
+@@ -27,6 +27,8 @@
+ #include <linux/export.h>
+ #include <linux/math64.h>
  #include <linux/slab.h>
- #include <linux/delay.h>
- #include <linux/moduleparam.h>
++#include <linux/moduleparam.h>
 +#include <linux/random.h>
  #include <asm/processor.h>
  #include <asm/mce.h>
  #include <asm/msr.h>
-@@ -185,6 +186,34 @@ static void stealthvm_tsc_deadline_queue_fire_slack(struct kvm_vcpu *vcpu)
- 	WRITE_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks, ticks);
- }
+@@ -51,6 +53,33 @@
+ #define mod_64(x, y) ((x) % (y))
+ #endif
  
 +/*
 + * R8.1 D1: process-context fire-latency shaping for the VMX preempt-
-+ * timer path. Called from handle_preemption_timer() and
-+ * nested_vmx_preemption_timer_vmexit(); mutually exclusive per expiry
-+ * event, so no double-application. 0..31 ns jitter prevents histogram
-+ * quantization to a single bin (audit R8-nit-5).
++ * timer path. Called from handle_preemption_timer(); 0..31 ns jitter
++ * prevents histogram quantization to a single bin.
 + */
++static uint stealthvm_tsc_deadline_fire_ns __read_mostly;
++module_param(stealthvm_tsc_deadline_fire_ns, uint, 0644);
++MODULE_PARM_DESC(stealthvm_tsc_deadline_fire_ns,
++		 "ns to ndelay on VMX preempt-timer fire path (0 disables)");
++
 +void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu)
 +{
 +	u32 ns, jitter, total;
 +
 +	if (!vcpu)
 +		return;
-+	if (READ_ONCE(stealthvm_tsc_deadline_fire_mode) ==
-+	    STEALTHVM_FIRE_MODE_OFF)
-+		return;
 +	ns = READ_ONCE(stealthvm_tsc_deadline_fire_ns);
 +	if (!ns)
 +		return;
-+	if (ns > STEALTHVM_FIRE_NS_MAX)
-+		ns = STEALTHVM_FIRE_NS_MAX;
++	if (ns > 4096U)
++		ns = 4096U;
 +	jitter = get_random_u32() & 0x1fU;
 +	total = ns + jitter;
-+	if (total > STEALTHVM_FIRE_NS_MAX)
-+		total = STEALTHVM_FIRE_NS_MAX;
 +	ndelay((unsigned long)total);
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_tsc_deadline_fire_delay);
 +
- #ifndef CONFIG_X86_64
- #define mod_64(x, y) ((x) - (y) * div64_u64(x, y))
- #else
-
+ /* 14 is the version for Xeon and Pentium 8.4.8*/
+ #define APIC_VERSION			0x14UL
+ #define LAPIC_MMIO_LENGTH		(1 << 12)
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 index 7b4e32a..2d917a3 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -241,6 +241,8 @@ u8 kvm_vmx_preemption_timer_rate __ro_after_init = 5;
- EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
+@@ -6005,8 +6005,11 @@
+ 	return EXIT_FASTPATH_NONE;
+ }
  
 +extern void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu);
 +
- /*
-  * Default doubles per-vcpu window every exit.
-  */
-@@ -6059,6 +6061,7 @@ static int handle_pml_full(struct kvm_vcpu *vcpu)
- 
  static int handle_preemption_timer(struct kvm_vcpu *vcpu)
  {
 +	stealthvm_tsc_deadline_fire_delay(vcpu);
- 	kvm_lapic_expired_hv_timer(vcpu);
+ 	handle_fastpath_preemption_timer(vcpu);
  	return 1;
- }
-
-diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
-index 3e8c9b1..7a4f0d9 100644
---- a/arch/x86/kvm/vmx/nested.c
-+++ b/arch/x86/kvm/vmx/nested.c
-@@ -4091,6 +4091,9 @@ static int vmx_check_nested_events(struct kvm_vcpu *vcpu)
- 
- void nested_vmx_preemption_timer_vmexit(struct kvm_vcpu *vcpu)
- {
-+	extern void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu);
-+	stealthvm_tsc_deadline_fire_delay(vcpu);
-+
- 	nested_vmx_vmexit(vcpu, EXIT_REASON_PREEMPTION_TIMER, 0, 0);
  }

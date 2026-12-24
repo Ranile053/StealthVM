@@ -391,6 +391,7 @@ if [[ $# -gt 0 ]]; then
             echo "  --module NAME 개별 모듈 실행"
             echo "  --dump        SMBIOS 정보 덤프"
             echo "  --version     버전 표시"
+            echo "  --help, -h    이 도움말 표시"
             ;;
         *) log_err "알 수 없는 옵션: $1"; exit 1 ;;
     esac
