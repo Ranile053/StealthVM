@@ -669,3 +669,42 @@ STEALTHVM_ACPI_DEEP_MCFG_BASE="1"
 STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY="1"
 STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK="1"
 STEALTHVM_ACPI_DEEP_BERT_PPTT="1"
+
+# ===============================================================
+# R17 - AMD IBS shadow-reset (modules/37-amd-ibs-shaping.sh)
+# ===============================================================
+# AMD Instruction-Based Sampling exposes a 10-MSR window on every Zen
+# core (0xC0011030..0xC0011039; IBS_FETCH_CTL, IBS_FETCH_LINADDR,
+# IBS_FETCH_PHYSADDR, IBS_OP_CTL, IBS_OP_RIP, IBS_OP_DATA, IBS_OP_DATA2,
+# IBS_OP_DATA3, IBS_DC_LINADDR, IBS_DC_PHYSADDR). The host kernel's
+# perf_events subsystem writes those MSRs whenever a sampler (perf-top,
+# amduprof, oprofile) is armed, and the enable/data residue leaks into
+# any guest that reads them via the MSR-passthrough fallback path. On a
+# cold physical host the enable bits (FETCH_CTL[48], OP_CTL[17]) are
+# clear and the data words are zero; module 37 reproduces that resting
+# state once at install time so KVM guests start from a quiescent IBS
+# window regardless of what perf the host was last running.
+#
+# The persona-intercept layer that shapes guest IBS reads from inside
+# kvm.ko ships separately (patches/kvm/amd-ibs-corpus.patch, not R17).
+# Module 37 is the host-side quiesce only; it writes zero to each of
+# the 10 MSRs on every host CPU via wrmsr(1).
+#
+# OPERATOR CONTRACT
+#   0 (default) : no-op. Module 37 logs that shaping is disabled and
+#                 exits 0. Safe on any host, AMD or Intel.
+#   1           : write 0 to all 10 IBS MSRs on every host CPU. Requires
+#                 root + msr-tools (wrmsr(1)) + the msr kernel module
+#                 (module 37 auto-modprobes msr). On an Intel host or on
+#                 an AMD host where the vendor_rewrite gate is closed
+#                 (STEALTHVM_VENDOR_REWRITE!=1 in /opt/stealthvm/profile-env),
+#                 module 37 short-circuits to no-op even with this set
+#                 to 1 so there is no risk of writing IBS MSRs on a CPU
+#                 that does not advertise them.
+#
+# CONF.D OVERRIDE
+#   The AMD bundle at conf/stealthvm.conf.d/30-r11-amd.conf sets this
+#   to 1 (that's the live default for R11+ AMD builds). Leave the value
+#   below at 0 for Intel builds, or set it to 1 here to force the
+#   zero-write pass on every install.
+STEALTHVM_AMD_IBS_SHADOW_RESET="0"

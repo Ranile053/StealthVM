@@ -54,12 +54,14 @@ if [[ "$(cat "${SYSFS}/vendor_rewrite" 2>/dev/null || echo 0)" != "1" ]]; then
   fi
 fi
 
-# R16 F7 C: STEALTHVM_AMD_IBS_SHADOW_RESET reader shim. The IBS
-# shadow-reset shaping module has not landed yet; keep the operator knob
-# wired up so the stable interface documented in conf/stealthvm.conf.d/
-# 30-r11-amd.conf is observable and the TODO note there can be closed.
+# R17: STEALTHVM_AMD_IBS_SHADOW_RESET is now owned by the dedicated AMD
+# IBS shaping module at modules/37-amd-ibs-shaping.sh (R17 landed the
+# shaping proper). This read-only breadcrumb stays here so an operator
+# running m34 in isolation still gets a log line telling them where the
+# shaping lives; the actual MSR writes happen in m37, which install.sh's
+# R11 bundle runs after m36.
 if [[ "${STEALTHVM_AMD_IBS_SHADOW_RESET:-0}" == "1" ]]; then
-  log_info "${MODULE_NAME}: STEALTHVM_AMD_IBS_SHADOW_RESET=1 noted; IBS shadow-reset shaping is deferred (no kernel-side consumer yet; knob reserved for the forthcoming AMD IBS module)"
+  log_info "${MODULE_NAME}: STEALTHVM_AMD_IBS_SHADOW_RESET=1 noted; IBS MSR zero-write pass runs in modules/37-amd-ibs-shaping.sh (R17)"
 fi
 
 AMD_CORPUS="${STEALTHVM_ROOT}/templates/profile-corpus.d/amd-msr/${STEALTHVM_PROFILE_NAME}.env"

@@ -38,11 +38,10 @@ diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 index b2c3d4e..c3d4e5f 100644
 --- a/hw/acpi/aml-build.c
 +++ b/hw/acpi/aml-build.c
-@@ -31,6 +31,8 @@
+@@ -31,6 +31,7 @@
  #include "hw/pci/pci_bridge.h"
  #include "qemu/cutils.h"
- 
-+#include <string.h>
+
 +
  static GArray *build_alloc_array(void)
  {

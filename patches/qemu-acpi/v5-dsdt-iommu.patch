@@ -30,11 +30,10 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 index 1c2d3e4..5f6a7b8 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -126,6 +126,8 @@
+@@ -126,6 +126,7 @@
  #include CONFIG_DEVICES
  #endif
- 
-+#include "qemu/cutils.h"
+
 +
  /* These are used to size the ACPI tables for -machine accel=kvm */
  #define ACPI_BUILD_LEGACY_CPU_AML_SIZE    97

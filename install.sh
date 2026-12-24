@@ -332,13 +332,17 @@ main() {
                 log_ok "R10.1 번들 완료 — anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 일관성 달성"
                 ;;
             l|L)
-                log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보)"
+                log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보, IBS shadow-reset 은 R17 에서 추가)"
                 # env prereq: profile-env (m11) is the cross-stack source of truth for vendor_rewrite gate
                 [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
                 run_module "33-amd-smbios.sh"
                 run_module "34-amd-msr-shaping.sh"
                 run_module "35-amd-acpi-deep.sh"
                 run_module "36-amd-platform.sh"
+                # R17 — AMD IBS shadow-reset (host-side MSR zero-write pass).
+                # No-op unless STEALTHVM_AMD_IBS_SHADOW_RESET=1; see
+                # stealthvm.conf.example and conf/stealthvm.conf.d/30-r11-amd.conf.
+                run_module "37-amd-ibs-shaping.sh"
                 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
                     log_info "KVM 패치 (amd-cpuid-persona / amd-msr-corpus / amd-microcode-version / amd-rapl / amd-cppc) 는 모듈 08 실행 시 적용 (option 9)"
                 fi
@@ -346,7 +350,7 @@ main() {
                     log_info "QEMU 패치 (v13-amd-srat-ccd / v14-amd-hmat-ccd / v15-amd-pptt / v16-ivrs-cap-mask / v17-amd-mcfg-ivrs / qemu-smbios/v1-amd-genoa / qemu-amd-pci/v1-amd-root-complex / v2-amd-psp) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC"
+                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC + IBS shadow-reset (R17)"
                 ;;
             m|M)
                 log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
