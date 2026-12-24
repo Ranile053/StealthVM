@@ -24,7 +24,10 @@ MODULE_TAG="[iommu]"
 
 log()  { printf '%s %s %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn() { printf '%s %s WARN %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
-die()  { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
+# Note: die() is inherited from lib/common.sh (sourced above). The previous
+# local redefinition shadowed common.sh's die() and diverged on error format +
+# exit-code semantics. Callers below no longer pass a trailing integer exit
+# code; common die() always exits 1, which is correct for these fatal paths.
 have() { command -v "$1" >/dev/null 2>&1; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
@@ -63,7 +66,7 @@ detect_vendor() {
     case "${v}" in
         GenuineIntel) echo "intel" ;;
         AuthenticAMD) echo "amd"   ;;
-        *) die "cannot detect IOMMU vendor (vendor_id='${v}')" 2 ;;
+        *) die "cannot detect IOMMU vendor (vendor_id='${v}')" ;;
     esac
 }
 
@@ -119,7 +122,7 @@ mine_host_acpi() {
 validate_bdf() {
     local bdf="$1"
     [[ "${bdf}" =~ ^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] \
-        || die "invalid BDF '${bdf}' (expected BB:DD.F)" 4
+        || die "invalid BDF '${bdf}' (expected BB:DD.F)"
 }
 
 iommu_select_bdf() {
@@ -133,7 +136,7 @@ iommu_select_bdf() {
             if (( idx == 0 )); then echo "00:08.1"; else echo "04:00.3"; fi
             ;;
         amd:igpu) echo "" ;;  # suppressed; operator must override explicitly
-        *) die "iommu_select_bdf: unsupported vendor/role '${vendor}/${role}'" 4 ;;
+        *) die "iommu_select_bdf: unsupported vendor/role '${vendor}/${role}'" ;;
     esac
 }
 
@@ -157,7 +160,7 @@ iommu_rmrr_pick() {
             bases=(0x79000000 0x7B000000 0x7D000000 0x7F000000)
             sizes=( $((60 * 1024 * 1024)) $((70 * 1024 * 1024)) $((80 * 1024 * 1024)) )
             ;;
-        *) die "iommu_rmrr_pick: unknown tag '${tag}'" 4 ;;
+        *) die "iommu_rmrr_pick: unknown tag '${tag}'" ;;
     esac
 
     printf '%s %d\n' \
@@ -264,7 +267,7 @@ validate_qemu_support() {
     fi
     if [[ "${vendor}" == "intel" ]]; then wanted="intel-iommu"; else wanted="amd-iommu"; fi
     "${STEALTHVM_QEMU_BIN}" -device help 2>&1 | grep -Eq "(^|\")${wanted}(\"|$| )" \
-        || die "QEMU at ${STEALTHVM_QEMU_BIN} does not advertise ${wanted}" 3
+        || die "QEMU at ${STEALTHVM_QEMU_BIN} does not advertise ${wanted}"
     log "QEMU supports ${wanted}"
 }
 

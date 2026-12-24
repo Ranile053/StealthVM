@@ -46,7 +46,7 @@ unconditionally, so cross-TU readers link cleanly even in a
 gated by CONFIG_KVM_HYPERV_STEALTH so the sysfs surface is still
 byte-for-byte upstream when the option is off (per B5).
 
----
+----
  arch/x86/kvm/Kconfig  | 22 ++++++++++++++++++++++
  arch/x86/kvm/Makefile |  1 +
  2 files changed, 23 insertions(+)

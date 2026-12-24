@@ -25,7 +25,7 @@ vcpu_enter_guest(), BEFORE preempt_disable()/local_irq_disable() -
 usleep_range() is legal here.
 
 Target: Linux v6.6..v6.12. Applied by modules/08-kvm-patch.sh via 15.
----
+----
  arch/x86/kvm/smm.c | 47 +++++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 47 insertions(+)
 

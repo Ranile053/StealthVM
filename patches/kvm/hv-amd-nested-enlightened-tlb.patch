@@ -46,7 +46,7 @@ at link time with
   ld: undefined reference to `stealthvm_amd_persona_enabled'
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
----
+----
  arch/x86/kvm/hyperv.c | 103 ++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 103 insertions(+)
 

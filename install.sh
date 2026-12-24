@@ -152,7 +152,21 @@ full_install() {
                 [Yy]*)
                     run_module "02-iommu-vfio.sh"
                     echo ""
-                    log_warn "재부팅 후 다시 install.sh 실행 → 메뉴 4번부터 진행"
+                    log_warn "권장: 지금 재부팅 후 install.sh 재실행 → 메뉴 4번부터 진행 (3-7 단계)"
+                    read -rp "  재부팅 없이 지금 바로 3-7 (OVMF/TPM/성능/XML/배포) 단계를 이어서 진행할까요? [y/N] " yn3
+                    case "${yn3:-N}" in
+                        [Yy]*)
+                            run_module "03-ovmf-build.sh"
+                            run_module "04-tpm-setup.sh"
+                            run_module "05-performance.sh"
+                            run_module "06-xml-generate.sh"
+                            run_module "07-deploy.sh"
+                            log_ok "전체 자동 설치 완료 — 1~7 순차 실행 성공"
+                            ;;
+                        *)
+                            log_info "재부팅 후 install.sh 재실행 → 메뉴 4번부터 3-7 단계를 진행하세요"
+                            ;;
+                    esac
                     ;;
             esac
             ;;

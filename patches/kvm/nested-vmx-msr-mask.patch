@@ -41,16 +41,20 @@
 #   notes for ICX, SPR, ADL, GNR. Operator-side bit-corpus lives at
 #   templates/sidechan/procbased-ctls2-corpus.sh (added in this round).
 #
+# R15 F6 regen: hunks re-anchored against v6.6 pristine nested.c
+#   (vmx_get_vmx_msr at line 1433, nested_vmx_setup_ctls_msrs at
+#   line 7003) and reordered to ascending-source-line layout so
+#   patch(1) no longer complains about non-monotonic hunk order.
+#
 # Mask MUST match the CPUID persona from modules/11-cpuid-hardening.sh.
 # Target: Linux v6.6..v6.12. Applied by modules/24-fastpath-nested.sh.
 
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
-index 3e8c9b1..9a4c2d7 100644
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -36,3 +37,158 @@
- MODULE_LICENSE("GPL");
- #endif
+@@ -38,6 +38,161 @@
+ 
+ #define VMX_MISC_EMULATED_PREEMPTION_TIMER_RATE 5
  
 +/* ---- StealthVM R9 D1: nested-VMX capability-MSR masking ---- */
 +
@@ -207,22 +211,13 @@ index 3e8c9b1..9a4c2d7 100644
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
 +
-@@ -1842,5 +1943,11 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)
- 	msrs->vmcs_enum = nested_vmx_calc_vmcs_enum_msr();
- 
- 	msrs->vmfunc_controls = VMFUNC_EPTP_SWITCHING;
-+
-+	/*
-+	 * R9 D1: deterministic per-profile mask on top of the host-derived
-+	 * caps. Must be the LAST thing this function does.
-+	 */
-+	stealthvm_nested_vmx_mask_apply(msrs);
- }
- 
-@@ -1309,6 +1417,13 @@ static int vmx_get_vmx_msr(struct nested_vmx_msrs *msrs, u32 msr_index, u64 *pda
- 	if (!nested)
- 		return 1;
- 
+ enum {
+ 	VMX_VMREAD_BITMAP,
+ 	VMX_VMWRITE_BITMAP,
+@@ -1432,6 +1587,13 @@
+ /* Returns 0 on success, non-0 otherwise. */
+ int vmx_get_vmx_msr(struct nested_vmx_msrs *msrs, u32 msr_index, u64 *pdata)
+ {
 +	/*
 +	 * R9 D1: re-apply mask before serving the target MSRs. Covers
 +	 * KVM_SET_NESTED_STATE restore that reinstalls msrs after
@@ -232,4 +227,17 @@ index 3e8c9b1..9a4c2d7 100644
 +
  	switch (msr_index) {
  	case MSR_IA32_VMX_BASIC:
- 		*pdata = vmx_control_msr(msrs->basic_low, msrs->basic_high);
+ 		*pdata = msrs->basic;
+@@ -7035,6 +7197,12 @@
+ 	nested_vmx_setup_cr_fixed(msrs);
+ 
+ 	msrs->vmcs_enum = nested_vmx_calc_vmcs_enum_msr();
++
++	/*
++	 * R9 D1: deterministic per-profile mask on top of the host-derived
++	 * caps. Must be the LAST thing this function does.
++	 */
++	stealthvm_nested_vmx_mask_apply(msrs);
+ }
+ 
+ void nested_vmx_hardware_unsetup(void)

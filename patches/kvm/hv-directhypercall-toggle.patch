@@ -67,7 +67,7 @@ hv_nested_enlightenments_control fires a build error rather than
 silently reading the wrong bit.
 
 Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
----
+----
  arch/x86/kvm/hyperv.c | 132 ++++++++++++++++++++++++++++++++++++++++-
  arch/x86/kvm/trace.h  |  31 ++++++++++
  2 files changed, 162 insertions(+), 1 deletion(-)

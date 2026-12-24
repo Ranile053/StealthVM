@@ -64,7 +64,7 @@ sc_load_profile_env() {
     : "${STEALTHVM_PROFILE_ARCH_CAP:?missing STEALTHVM_PROFILE_ARCH_CAP}"
     : "${STEALTHVM_PROFILE_TSX_CTRL:?missing STEALTHVM_PROFILE_TSX_CTRL}"
     case "${STEALTHVM_PROFILE_NAME}:${STEALTHVM_PROFILE_INT}" in
-        adl:1|adl-p:1|rpl-s:1|skx:2|skx-sp:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
+        adl:1|adl-p:1|rpl:1|rpl-s:1|skx:2|skx-sp:2|clx:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
         off:0) log "profile=off; sidechan msr shaping is a no-op"; exit 0 ;;
         *) die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT}" ;;
     esac
