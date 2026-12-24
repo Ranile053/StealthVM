@@ -22,7 +22,7 @@ index 3c2a1b5..9d4e8f1 100644
 
  #include "hw/acpi/aml-build.h"
  #include "hw/acpi/utils.h"
-@@ -62,6 +64,69 @@
+@@ -62,6 +64,70 @@
  /* Default IOAPIC ID */
  #define ACPI_BUILD_IOAPIC_ID 0x0
  
@@ -110,7 +110,7 @@ index 3c2a1b5..9d4e8f1 100644
  
      AcpiTable table = { .sig = "DMAR", .rev = 1, .oem_id = oem_id,
                          .oem_table_id = oem_table_id };
-@@ -2176,12 +2246,32 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+@@ -2176,6 +2246,36 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
      build_append_int_noprefix(table_data, VTD_HOST_ADDRESS_WIDTH, 1);
      build_append_int_noprefix(table_data, dmar_flags, 1);
  
@@ -147,7 +147,7 @@ index 3c2a1b5..9d4e8f1 100644
      /* DMAR Remapping Hardware Unit Definition */
      drhd = acpi_data_push(table_data, sizeof(*drhd));
      drhd->type = cpu_to_le16(ACPI_DMAR_TYPE_HARDWARE_UNIT);
-@@ -2192,8 +2282,6 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+@@ -2192,7 +2282,5 @@ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
      drhd->address = cpu_to_le64(Q35_HOST_BRIDGE_IOMMU_ADDR);
      drhd->pci_segment = cpu_to_le16(0);
  
@@ -159,7 +159,7 @@ diff --git a/hw/i386/amd_iommu.c b/hw/i386/amd_iommu.c
 index 7e2a4d8..01b3cf6 100644
 --- a/hw/i386/amd_iommu.c
 +++ b/hw/i386/amd_iommu.c
-@@ -1510,6 +1510,20 @@ static void build_amd_iommu_ivrs_header(GArray *table_data, AMDVIState *s)
+@@ -1510,3 +1510,17 @@ static void build_amd_iommu_ivrs_header(GArray *table_data, AMDVIState *s)
      build_append_int_noprefix(table_data, s->pci.capab_offset, 1);
      build_append_int_noprefix(table_data, s->pci.pci_id, 2);
 +

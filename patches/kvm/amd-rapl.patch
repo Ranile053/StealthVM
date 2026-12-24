@@ -45,15 +45,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 7b9eff2..9ad31c4 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -87,6 +87,7 @@
- #include <clocksource/hyperv_timer.h>
- 
- #define CREATE_TRACE_POINTS
- #include "trace.h"
-+#include <linux/stealthvm-params.h>	/* R13.1 G4: unified stealthvm_amd_rapl extern */
- 
- #define MAX_IO_MSRS 256
-@@ -218,4 +219,32 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
+@@ -218,4 +218,32 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
  	"R8.1 D4: Intel RAPL mJ/s drift rate for 0x611/0x619.");
  
 +/*
@@ -86,7 +78,7 @@ index 7b9eff2..9ad31c4 100644
 +
  unsigned int min_timer_period_us = 200;
  
-@@ -1835,3 +1864,142 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
+@@ -1835,3 +1863,142 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
  
 +/*
 + * ---------------------------------------------------------------------
@@ -229,7 +221,7 @@ index 7b9eff2..9ad31c4 100644
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
-@@ -2338,6 +2506,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2338,6 +2505,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
  			return kvm_pmu_get_msr(vcpu, msr_info);
@@ -239,7 +231,7 @@ index 7b9eff2..9ad31c4 100644
  		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
  						      &msr_info->data) == 0)
  			return 0;
-@@ -2581,6 +2752,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2581,6 +2751,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
  			return kvm_pmu_set_msr(vcpu, msr_info);

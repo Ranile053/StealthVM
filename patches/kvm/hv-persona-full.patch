@@ -44,7 +44,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <crypto/hash.h>
  
  #include <asm/apicdef.h>
-@@ -108,6 +112,67 @@
+@@ -108,6 +112,83 @@
  static bool stealthvm_hv_tlfs5 __read_mostly = true;
  module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
 
@@ -55,24 +55,38 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +/* ---- R7.1 D3 persona knobs ---- */
 +static bool stealthvm_hv_get_vp_idx __read_mostly = true;
 +module_param_named(stealthvm_hv_get_vp_idx, stealthvm_hv_get_vp_idx, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_get_vp_idx,
++	"R7.1 D3: handle HvCallGetVpIndexFromApicId (0x0074) hypercall.");
 +
 +static bool stealthvm_hv_ipi_latency __read_mostly = true;
 +module_param_named(stealthvm_hv_ipi_latency, stealthvm_hv_ipi_latency, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_latency,
++	"R7.1 D3: add Windows-shaped ndelay to HvCallSendSyntheticClusterIpi(Ex).");
 +
 +static unsigned int stealthvm_hv_ipi_lat_ns_min __read_mostly = 500;
 +module_param_named(stealthvm_hv_ipi_lat_ns_min, stealthvm_hv_ipi_lat_ns_min, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_lat_ns_min,
++	"R7.1 D3: minimum IPI latency in ns (default 500; floor clamped to 100).");
 +
 +static unsigned int stealthvm_hv_ipi_lat_ns_max __read_mostly = 2000;
 +module_param_named(stealthvm_hv_ipi_lat_ns_max, stealthvm_hv_ipi_lat_ns_max, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_lat_ns_max,
++	"R7.1 D3: maximum IPI latency in ns (default 2000; ceiling clamped to 10000).");
 +
 +static bool stealthvm_hv_vp_assist_full __read_mostly = true;
 +module_param_named(stealthvm_hv_vp_assist_full, stealthvm_hv_vp_assist_full, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_vp_assist_full,
++	"R7.1 D3: fill HV_X64_MSR_VP_ASSIST_PAGE full Hyper-V layout (SNCX marker + shaped VpIndex at 0x08).");
 +
 +static bool stealthvm_hv_time_ref_partition __read_mostly = true;
 +module_param_named(stealthvm_hv_time_ref_partition, stealthvm_hv_time_ref_partition, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_time_ref_partition,
++	"R7.1 D3: rebase HV_X64_MSR_TIME_REF_COUNT on sha256(seed|uuid|boot_id) partition anchor.");
 +
 +static bool stealthvm_hv_guest_os_id_vendor_check __read_mostly = true;
 +module_param_named(stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_guest_os_id_vendor_check, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_guest_os_id_vendor_check,
++	"R7.1 D3: cross-check HV_X64_MSR_GUEST_OS_ID writes against CPUID 0x40000000 Hyper-V signature.");
 +
 +/* CROSS-GROUP FIX: default FALSE so R6.1 TLFS v5 wins unless module 17
 + * explicitly flips this to 1. When set, fill_tlfs_v8 REPLACES v5 entries. */
@@ -83,6 +97,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +static bool stealthvm_hv_crash_reset __read_mostly = true;
 +module_param_named(stealthvm_hv_crash_reset, stealthvm_hv_crash_reset, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_crash_reset,
++	"R7.1 D3: HV_X64_MSR_CRASH_CTL notify triggers simulated partition reset (clears P0..P4, re-seeds anchor).");
 +
 +#define STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID 0x0074
 +#define STEALTHVM_HV_VP_ASSIST_LEN                    PAGE_SIZE
@@ -112,7 +128,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
  #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
  #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
-@@ -1478,7 +1537,17 @@
+@@ -1478,7 +1553,17 @@
  	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
 +			hv->stealthvm_hv_crash_p[msr - HV_X64_MSR_CRASH_P0] = data;
@@ -130,7 +146,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		}
  		if (host)
  			return kvm_hv_msr_set_crash_ctl(kvm, data);
-@@ -1698,6 +1767,16 @@
+@@ -1698,6 +1783,16 @@
  		break;
  	case HV_X64_MSR_TIME_REF_COUNT:
  		data = get_time_ref_counter(kvm);
@@ -147,7 +163,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		break;
  	case HV_X64_MSR_REFERENCE_TSC:
  		data = hv->hv_tsc_page;
-@@ -2694,8 +2773,27 @@
+@@ -2694,8 +2789,27 @@
  			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
  			break;
  		}
@@ -175,7 +191,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	case HVCALL_POST_DEBUG_DATA:
  	case HVCALL_RETRIEVE_DEBUG_DATA:
  		if (unlikely(hc.fast)) {
-@@ -2963,6 +3061,10 @@
+@@ -2963,6 +3077,10 @@
  		}
  	}
  
@@ -186,7 +202,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	if (copy_to_user(entries, cpuid_entries,
  			 nent * sizeof(struct kvm_cpuid_entry2)))
  		return -EFAULT;
-@@ -2970,6 +3072,260 @@
+@@ -2970,6 +3088,260 @@
  	return 0;
  }
  

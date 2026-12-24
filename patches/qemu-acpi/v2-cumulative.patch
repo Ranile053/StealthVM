@@ -26,7 +26,7 @@ diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 --- a/hw/nvram/fw_cfg.c
 +++ b/hw/nvram/fw_cfg.c
-@@ -56,6 +56,36 @@
+@@ -56,6 +56,35 @@
  #define FW_CFG_CTL_SIZE 0x2
  #define FW_CFG_DATA_SIZE 0x1
  
@@ -82,7 +82,7 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 diff --git a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
 --- a/include/hw/acpi/aml-build.h
 +++ b/include/hw/acpi/aml-build.h
-@@ -4,8 +4,53 @@
+@@ -4,8 +4,43 @@
  #include "hw/acpi/acpi-defs.h"
  #include "hw/acpi/bios-linker-loader.h"
  
@@ -126,7 +126,7 @@ diff --git a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
 +
  #define ACPI_BUILD_TABLE_FILE "etc/acpi/tables"
  #define ACPI_BUILD_RSDP_FILE "etc/acpi/rsdp"
-@@ -41,6 +86,23 @@ typedef struct AcpiTable {
+@@ -41,7 +86,22 @@ typedef struct AcpiTable {
      const uint8_t rev;
      const char *oem_id;
      const char *oem_table_id;
@@ -152,7 +152,7 @@ diff --git a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
 diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 --- a/hw/acpi/aml-build.c
 +++ b/hw/acpi/aml-build.c
-@@ -1,6 +1,120 @@
+@@ -1,2 +1,108 @@
  #include "qemu/osdep.h"
  #include "hw/acpi/aml-build.h"
 +#include <string.h>
@@ -261,7 +261,7 @@ diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 +    return base ^ (acpi_table_sig_u32(desc) ^ 0xA5A5A5A5u);
 +}
 +
-@@ -1722,15 +1836,29 @@ void acpi_table_begin(AcpiTable *desc, GArray *array)
+@@ -1722,14 +1836,26 @@ void acpi_table_begin(AcpiTable *desc, GArray *array)
       * reserve space for Length field, which will be patched by
       * acpi_table_end() when the table creation is finished.
       */
@@ -316,7 +316,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
          .smi_cmd = smm_enabled ? ACPI_PORT_SMI_CMD : 0,
          .sci_int = object_property_get_uint(o, ACPI_PM_PROP_SCI_INT, NULL),
          .acpi_enable_cmd =
-@@ -795,8 +806,15 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
+@@ -795,8 +806,16 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
      Aml *dev;
      Aml *resource_template;
  
@@ -335,7 +335,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      aml_append(dev, aml_name_decl("_HID", aml_string("PNP0C01")));
  
      resource_template = aml_resource_template();
-@@ -870,6 +888,153 @@ build_acpi_laptop_device(Aml *sb_scope)
+@@ -870,6 +888,123 @@ build_acpi_laptop_device(Aml *sb_scope)
  }
  #endif
  
@@ -489,7 +489,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
          sb_scope = aml_scope("_SB");
          dev = aml_device("PCI0");
          aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A03")));
-@@ -895,36 +1081,9 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -895,35 +1081,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
          build_piix4_pci0_int(dsdt);
      } else if (q35) {
          sb_scope = aml_scope("_SB");
@@ -529,7 +529,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
 --- a/hw/acpi/pcihp.c
 +++ b/hw/acpi/pcihp.c
-@@ -699,83 +699,181 @@ void build_append_pcihp_resources(Aml *scope /* \_SB.PCI0 */,
+@@ -699,57 +699,128 @@ void build_append_pcihp_resources(Aml *scope /* \_SB.PCI0 */,
      aml_append(scope, dev);
  }
  

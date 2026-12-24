@@ -468,6 +468,28 @@ STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
 STEALTHVM_HV_TLFS_V8=1
 STEALTHVM_HV_CRASH_RESET=1
 
+# ── R19 F2: fine-grained module-17 knobs backing kvm module_param_named
+#    entries from patches/kvm/hv-{crash-ctl,reference-tsc,stimer-defaults,
+#    synic-simp-siefp}.patch.  These sit in the R6/R6.1 HV persona section
+#    because they are resolved and emitted by hv_write_modprobe_conf()
+#    alongside the other STEALTHVM_HV_* knobs above.  Defaults match the
+#    module_param defaults in the corresponding patch so unsetting the var
+#    leaves kvm.ko-default behaviour spelled out in modprobe.
+# TLFS v9 CRASH_CTL NOTIFY: 1 = log P0..P4 (ratelimited) and KEEP the
+# partition anchor; 0 = restore R7.1 reset-anchor behaviour.
+STEALTHVM_HV_CRASH_V9_PASSTHROUGH=1
+# Seconds between CRASH_CTL NOTIFY kmsg entries, per-VM. Must be > 0.
+STEALTHVM_HV_CRASH_LOG_RATELIMIT_SEC=60
+# Write TLFS v9 reference-TSC page with INVALID/even sequence semantics;
+# bump sequence on VM pause/resume. 0 falls back to R6.1 one-shot writer.
+STEALTHVM_HV_REF_TSC_V9=1
+# STIMERx reset defaults: 0 = real HV (enable=0, sintx=0; default),
+# 1 = strict (full zero including periodic/lazy bits).
+STEALTHVM_HV_STIMER_PERSONA=0
+# Zero-fill SIMP/SIEFP backing page on ENABLE and lay out 16x256B slots
+# per TLFS v9 section 11.4.
+STEALTHVM_HV_SYNIC_SIMP_V9=1
+
 # ═══════════════════════════════════════════════════════════════
 # R8.1 — preempt-timer + pcihp + VM_UUID + MSR #GP shaping
 # ═══════════════════════════════════════════════════════════════

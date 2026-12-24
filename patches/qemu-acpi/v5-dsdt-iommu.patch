@@ -38,7 +38,7 @@ index 1c2d3e4..5f6a7b8 100644
  /* These are used to size the ACPI tables for -machine accel=kvm */
  #define ACPI_BUILD_LEGACY_CPU_AML_SIZE    97
  #define ACPI_BUILD_ALLOC_BLOCK            8
-@@ -1500,6 +1502,100 @@ static int build_append_notify_method(Aml *device, const char *name,
+@@ -1500,6 +1502,102 @@ static int build_append_notify_method(Aml *device, const char *name,
      return 0;
  }
  
@@ -141,7 +141,7 @@ index 1c2d3e4..5f6a7b8 100644
  static void
  build_dsdt(GArray *table_data, BIOSLinker *linker,
             AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -1620,6 +1716,12 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -1620,6 +1716,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
      }
  
      build_pci_bus_ending(sb_scope, pcmc->pci_root_uid == 0);

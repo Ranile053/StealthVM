@@ -142,14 +142,21 @@ ap_write_modprobe() {
             printf ' amd_rapl=Y'
             [[ "${STEALTHVM_AMD_RAPL_TASKSPEC}" == "1" ]] && printf ' amd_rapl_taskspec=Y'
             [[ "${STEALTHVM_AMD_RAPL_CANONICAL}" == "1" ]] && printf ' amd_rapl_canonical=Y'
-            # TODO(R19): amd-rapl.patch also exposes
-            #   module_param_named(stealthvm_amd_rapl_tdp_uw, ..., uint, 0644)
-            # with a 360 W Genoa default. Operators who need a non-Genoa TDP
-            # (Bergamo 360 W, Milan 280 W, Rome 225 W, TR 350 W, ...) must
-            # currently pass it via /etc/modprobe.d by hand because no module
-            # resolves STEALTHVM_AMD_RAPL_TDP_UW (nor a derived microwatt
-            # value) into this line. Fold that in once the corpus grows a
-            # per-profile TDP_UW field.
+            # R19 F6: resolve per-profile TDP in microwatts from the corpus.
+            # templates/profile-corpus.sh emits STEALTHVM_PROFILE_TDP_UW for
+            # each AMD row into /opt/stealthvm/profile-env (Genoa 9654/9354
+            # = 360 W, Bergamo 9754 = 360 W, Siena 8534PN = 200 W, Turin
+            # 9755 = 500 W); ap_load_profile() sources that file above. The
+            # :- fallback mirrors STEALTHVM_PROFILE_TDP_UW_DEFAULT in
+            # patches/kvm/amd-rapl.patch (Genoa 360 W = 360_000_000 uW) so
+            # a corpus that forgets the field degrades to the kvm.ko
+            # built-in default instead of a zero that would freeze the
+            # emulated RAPL energy counter. The userspace param name below
+            # (stealthvm_amd_rapl_tdp_uw) MUST equal the first arg of the
+            # module_param_named() in that patch -- see the R18 F4 note
+            # above for why abbreviating it breaks silently.
+            printf ' stealthvm_amd_rapl_tdp_uw=%u' \
+                "$(( ${STEALTHVM_PROFILE_TDP_UW:-360000000} ))"
         }
         [[ "${STEALTHVM_AMD_CPPC}" == "1" ]] && \
             printf ' amd_cppc=Y amd_cppc_lowest=%d amd_cppc_nominal=%d amd_cppc_highest=%d' \

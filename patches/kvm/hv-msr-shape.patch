@@ -33,7 +33,7 @@ index 238afd7..d2e4b9a 100644
  #include <asm/mshyperv.h>
  #include <trace/events/kvm.h>
  
-@@ -62,6 +65,73 @@
+@@ -62,6 +65,93 @@
   */
  #define HV_EXT_CALL_MAX (HV_EXT_CALL_QUERY_CAPABILITIES + 64)
  
@@ -43,12 +43,18 @@ index 238afd7..d2e4b9a 100644
 + */
 +static bool stealthvm_hv_enable __read_mostly;
 +module_param_named(stealthvm_hv_enable, stealthvm_hv_enable, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_enable,
++	"R6.1 D2: master switch for StealthVM Hyper-V MSR/hypercall shaping (0=passthrough).");
 +
 +static u64 stealthvm_hv_tsc_freq_hz __read_mostly;
 +module_param_named(stealthvm_hv_tsc_freq_hz, stealthvm_hv_tsc_freq_hz, ullong, 0444);
++MODULE_PARM_DESC(stealthvm_hv_tsc_freq_hz,
++	"R6.1 D2: MSR 0x40000022 HV_TSC_FREQUENCY value in Hz (0=derive from virtual_tsc_khz).");
 +
 +static u64 stealthvm_hv_apic_freq_hz __read_mostly = 1000000000ULL;
 +module_param_named(stealthvm_hv_apic_freq_hz, stealthvm_hv_apic_freq_hz, ullong, 0444);
++MODULE_PARM_DESC(stealthvm_hv_apic_freq_hz,
++	"R6.1 D2: MSR 0x40000023 HV_APIC_FREQUENCY value in Hz (default 1 GHz).");
 +
 +/*
 + * R6.1 modprobe-salt-leak fix: partition salt is a secret and must never
@@ -57,6 +63,8 @@ index 238afd7..d2e4b9a 100644
 + */
 +static u64 stealthvm_hv_partition_salt __read_mostly;
 +module_param_named(stealthvm_hv_partition_salt, stealthvm_hv_partition_salt, ullong, 0600);
++MODULE_PARM_DESC(stealthvm_hv_partition_salt,
++	"R6.1 D2: VP_INDEX crc32c salt (secret; 0600; loaded from /etc/stealthvm/hv-salt).");
 +
 +/*
 + * R6.1 hypercall-page-fixed-hash fix: seed for per-deployment hypercall
@@ -64,21 +72,33 @@ index 238afd7..d2e4b9a 100644
 + */
 +static char stealthvm_hv_seed[128] __read_mostly;
 +module_param_string(stealthvm_hv_seed, stealthvm_hv_seed, sizeof(stealthvm_hv_seed), 0400);
++MODULE_PARM_DESC(stealthvm_hv_seed,
++	"R6.1 D2: STEALTHVM_SEED for per-deployment hypercall page jitter (secret; 0400).");
 +
 +static bool stealthvm_hv_guest_os_id_strict __read_mostly = true;
 +module_param_named(stealthvm_hv_guest_os_id_strict, stealthvm_hv_guest_os_id_strict, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_guest_os_id_strict,
++	"R6.1 D2: inject #GP on non-Windows signatures in HV_X64_MSR_GUEST_OS_ID writes.");
 +
 +static bool stealthvm_hv_hypercall_microsoft __read_mostly = true;
 +module_param_named(stealthvm_hv_hypercall_microsoft, stealthvm_hv_hypercall_microsoft, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_hypercall_microsoft,
++	"R6.1 D2: overwrite hypercall page with per-deployment NOP-padded Microsoft stub.");
 +
 +static bool stealthvm_hv_vp_index_crc __read_mostly = true;
 +module_param_named(stealthvm_hv_vp_index_crc, stealthvm_hv_vp_index_crc, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_vp_index_crc,
++	"R6.1 D2: route VP_INDEX through crc32c(partition_salt|vcpu_idx) to hide raw indices.");
 +
 +static bool stealthvm_hv_ref_tsc_recompute __read_mostly = true;
 +module_param_named(stealthvm_hv_ref_tsc_recompute, stealthvm_hv_ref_tsc_recompute, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ref_tsc_recompute,
++	"R6.1 D2: recompute HV_X64_MSR_REFERENCE_TSC scale/offset from host tsc_khz on enable.");
 +
 +static bool stealthvm_hv_tlfs5 __read_mostly = true;
 +module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_tlfs5,
++	"R6.1 D2: synthesize Hyper-V TLFS v5 nested CPUID leaves 0x40000080..0x4000008A.");
 +
 +#define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
 +#define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
@@ -107,7 +127,7 @@ index 238afd7..d2e4b9a 100644
  static void stimer_mark_pending(struct kvm_vcpu_hv_stimer *stimer,
  				bool vcpu_kick);
  
-@@ -1305,6 +1375,13 @@
+@@ -1305,6 +1395,13 @@
  	case HV_X64_MSR_TSC_INVARIANT_CONTROL:
  		return hv_vcpu->cpuid_cache.features_eax &
  			HV_ACCESS_TSC_INVARIANT;
@@ -121,7 +141,7 @@ index 238afd7..d2e4b9a 100644
  	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
  	case HV_X64_MSR_CRASH_CTL:
  		return hv_vcpu->cpuid_cache.features_edx &
-@@ -1338,6 +1415,10 @@
+@@ -1338,6 +1435,10 @@
  		break;
  	case HV_X64_MSR_HYPERCALL: {
  		u8 instructions[9];
@@ -132,7 +152,7 @@ index 238afd7..d2e4b9a 100644
  		int i = 0;
  		u64 addr;
  
-@@ -1378,6 +1459,11 @@
+@@ -1378,6 +1479,11 @@
  		break;
  	}
  	case HV_X64_MSR_REFERENCE_TSC:
@@ -144,7 +164,7 @@ index 238afd7..d2e4b9a 100644
  		hv->hv_tsc_page = data;
  		if (hv->hv_tsc_page & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
  			if (!host)
-@@ -1557,6 +1643,10 @@
+@@ -1557,6 +1663,10 @@
  	case HV_X64_MSR_STIMER2_COUNT:
  	case HV_X64_MSR_STIMER3_COUNT: {
  		int timer_index = (msr - HV_X64_MSR_STIMER0_COUNT)/2;
@@ -155,7 +175,7 @@ index 238afd7..d2e4b9a 100644
  
  		return stimer_set_count(to_hv_stimer(vcpu, timer_index),
  					data, host);
-@@ -1584,6 +1674,20 @@
+@@ -1584,6 +1694,20 @@
  
  	if (unlikely(!host && !hv_check_msr_access(to_hv_vcpu(vcpu), msr)))
  		return 1;
@@ -176,7 +196,7 @@ index 238afd7..d2e4b9a 100644
  
  	switch (msr) {
  	case HV_X64_MSR_GUEST_OS_ID:
-@@ -2374,6 +2478,9 @@
+@@ -2374,6 +2498,9 @@
  	 * report lookup failure if it isn't.
  	 */
  	if (hc->ingpa & 0xffff00000000ULL)
@@ -186,7 +206,7 @@ index 238afd7..d2e4b9a 100644
  		return HV_STATUS_INVALID_PORT_ID;
  	/* remaining bits are reserved-zero */
  	if (hc->ingpa & ~KVM_HYPERV_CONN_ID_MASK)
-@@ -2862,3 +2969,212 @@
+@@ -2862,3 +2989,212 @@
  
  	return 0;
  }
