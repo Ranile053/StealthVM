@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 # StealthVM R6.1 D3-iommu-acpi
 #
 # QEMU ACPI DMAR/IVRS builder shaping (R6 reshape merged in):
@@ -19,7 +30,7 @@ index 3c2a1b5..9d4e8f1 100644
  #include "hw/acpi/vmgenid.h"
  #include "hw/acpi/viot.h"
 +#include "qemu/cutils.h"
-
+ 
  #include "hw/acpi/aml-build.h"
  #include "hw/acpi/utils.h"
 @@ -62,6 +64,70 @@
@@ -159,7 +170,7 @@ diff --git a/hw/i386/amd_iommu.c b/hw/i386/amd_iommu.c
 index 7e2a4d8..01b3cf6 100644
 --- a/hw/i386/amd_iommu.c
 +++ b/hw/i386/amd_iommu.c
-@@ -1510,3 +1510,17 @@ static void build_amd_iommu_ivrs_header(GArray *table_data, AMDVIState *s)
+@@ -1510,4 +1510,18 @@ static void build_amd_iommu_ivrs_header(GArray *table_data, AMDVIState *s)
      build_append_int_noprefix(table_data, s->pci.capab_offset, 1);
      build_append_int_noprefix(table_data, s->pci.pci_id, 2);
 +
@@ -177,3 +188,4 @@ index 7e2a4d8..01b3cf6 100644
 +    build_append_int_noprefix(table_data, 0xFFFF, 2);
 +    build_append_int_noprefix(table_data, 0x00, 1);
  }
+ 

@@ -173,6 +173,45 @@ full_install() {
     esac
 }
 
+self_check() {
+    # R20 F6: static pre-build invariant gates. Fails the install when
+    # either the KVM symbol-collision checker (R19 F7 + R20 F6 S6) or
+    # the QEMU hunk-count checker (R20 F6) reports an issue.
+    log_step "self-check: static patch invariants"
+
+    local kvm_checker="$SCRIPT_DIR/tests/check-kvm-symbol-collisions.sh"
+    local qemu_checker="$SCRIPT_DIR/tests/check-qemu-patch-counts.sh"
+    local kvm_rc=0
+    local qemu_rc=0
+
+    if [[ -f "$kvm_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-kvm-symbol-collisions.sh"
+        bash "$kvm_checker" || kvm_rc=$?
+    else
+        log_warn "missing: $kvm_checker (skipping S1..S6)"
+    fi
+
+    if [[ -f "$qemu_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-qemu-patch-counts.sh"
+        bash "$qemu_checker" || qemu_rc=$?
+    else
+        log_warn "missing: $qemu_checker (skipping hunk-count gate)"
+    fi
+
+    echo ""
+    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 ]]; then
+        log_ok "self-check PASS — every static patch invariant holds"
+        return 0
+    fi
+
+    [[ $kvm_rc  -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
+    [[ $qemu_rc -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
+    log_err "self-check FAIL — fix the patch invariants above before re-running install"
+    return 1
+}
+
 dump_smbios() {
     log_step "현재 시스템 SMBIOS/DMI 정보"
     echo ""
@@ -343,6 +382,13 @@ main() {
                 # No-op unless STEALTHVM_AMD_IBS_SHADOW_RESET=1; see
                 # stealthvm.conf.example and conf/stealthvm.conf.d/30-r11-amd.conf.
                 run_module "37-amd-ibs-shaping.sh"
+                # R20 F4 — AMD RAPL operator-time overrides. Dedicated module for
+                # pushing STEALTHVM_AMD_RAPL_{TDP_UW,TASKSPEC,CANONICAL} to
+                # /sys/module/kvm/parameters/* live, on top of the m36 modprobe.d
+                # bootstrap. Short-circuits on non-AMD profile or closed
+                # vendor_rewrite gate; the modprobe.d write (which seeds the
+                # kvm.ko defaults at insmod) stays in m36.
+                run_module "38-amd-rapl.sh"
                 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
                     log_info "KVM 패치 (amd-cpuid-persona / amd-msr-corpus / amd-microcode-version / amd-rapl / amd-cppc) 는 모듈 08 실행 시 적용 (option 9)"
                 fi
@@ -350,7 +396,7 @@ main() {
                     log_info "QEMU 패치 (v13-amd-srat-ccd / v14-amd-hmat-ccd / v15-amd-pptt / v16-ivrs-cap-mask / v17-amd-mcfg-ivrs / qemu-smbios/v1-amd-genoa / qemu-amd-pci/v1-amd-root-complex / v2-amd-psp) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC + IBS shadow-reset (R17)"
+                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC + IBS shadow-reset (R17) + RAPL operator overrides (R20 F4)"
                 ;;
             m|M)
                 log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
@@ -384,18 +430,35 @@ main() {
 # 직접 실행 모드 (인자가 있으면 메뉴 없이 실행)
 if [[ $# -gt 0 ]]; then
     case "$1" in
-        --full)     check_config; full_install ;;
+        --full)
+            # R20 F6: gate the full install on the static patch
+            # invariants. If any invariant check fails, do not even
+            # start the install -- the broken patches would land
+            # inside the kernel/QEMU trees and produce confusing build
+            # errors a long way downstream.
+            if ! self_check; then
+                die "self-check failed — aborting --full install"
+            fi
+            check_config; full_install
+            ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
         --dump)     dump_smbios ;;
+        --self-check)
+            # Run both static patch-invariant checkers and exit with
+            # the combined result (0 = all clean, 1 = any mismatch).
+            self_check
+            exit $?
+            ;;
         --version)  echo "StealthVM v${VERSION}" ;;
         --help|-h)
             echo "사용법: $0 [옵션]"
-            echo "  (인자 없음)   대화형 메뉴"
-            echo "  --full        전체 자동 설치"
-            echo "  --module NAME 개별 모듈 실행"
-            echo "  --dump        SMBIOS 정보 덤프"
-            echo "  --version     버전 표시"
-            echo "  --help, -h    이 도움말 표시"
+            echo "  (인자 없음)      대화형 메뉴"
+            echo "  --full           전체 자동 설치 (self-check 실패 시 중단)"
+            echo "  --module NAME    개별 모듈 실행"
+            echo "  --dump           SMBIOS 정보 덤프"
+            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사만 수행"
+            echo "  --version        버전 표시"
+            echo "  --help, -h       이 도움말 표시"
             ;;
         *) log_err "알 수 없는 옵션: $1"; exit 1 ;;
     esac

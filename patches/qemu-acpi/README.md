@@ -140,3 +140,57 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
   This is kept verbatim as part of the committed patch bytes (for audit
   reproducibility) and is **not** a live file reference. The real apply
   chain starts at `v2-cumulative.patch`.
+
+---
+
+## R20 F1 - QEMU 11.0.3 apply status (without AutoVirt base)
+
+Verified with `patch -p1 -F3 --forward` applied sequentially in
+module 09's alphanumeric order against a pristine QEMU 11.0.3 source
+tree (no AutoVirt base applied):
+
+| Patch | Sequential | Independent dry-run | Notes |
+|-------|------------|---------------------|-------|
+| `v2-cumulative.patch`           | fail     | fail   | (a) AutoVirt-dependent - fw_cfg_set_pio_signature + PCI0 renames live in AutoVirt base |
+| `v3-delta.patch`                | fail     | fail   | (a) AutoVirt-dependent - depends on v2 (fw_cfg_pio_signature) + PCI0 PDRC rename |
+| `v4-iommu.patch`                | fail     | fail   | (a) AutoVirt-dependent - build_dmar_q35() header shape differs from pristine |
+| `v5-dsdt-iommu.patch`           | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
+| `v6-pcihp-cleanup.patch`        | **PASS** | **PASS** | R20 F1 hunk-count fix |
+| `v7-madt-x2apic.patch`          | fail     | fail   | (a) AutoVirt-dependent - pristine has acpi_build_madt in external TU, not build_madt |
+| `v8-srat-x2apic-affinity.patch` | fail     | fail   | (a) AutoVirt-dependent - build_srat loop shape differs (pristine uses node_id, patch uses prox_dom) |
+| `v9-mcfg-base.patch`            | **PASS** | depends on v12.5 | R20 F1 rewrite to target hw/acpi/stealthvm.c (needs v12.5 pre-applied) |
+| `v10-oem-uniformity.patch`      | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
+| `v11-dmar-cap-mask.patch`       | **PASS** | **PASS** | R20 F1 pristine-rewrite - SID masking at both call sites + cap/ecap masks before vtd_define_quad |
+| `v12-bert-pptt.patch`           | fail     | fail   | (a) AutoVirt-dependent - needs v3 scaffolding (TPM2/BGRT/FPDT) |
+| `v12.5-env-helpers.patch`       | **PASS** | **PASS** | new files only (no AutoVirt dep) |
+| `v13-amd-srat-ccd.patch`        | **PASS** | **PASS** | R20 F1 scaffold-only rewrite (hunks 4-6 moved behind AutoVirt base) |
+| `v14-amd-hmat-ccd.patch`        | **PASS** | **PASS** | R20 F1 hunk-count fix |
+| `v15-amd-pptt.patch`            | fail     | fail   | (a) AutoVirt-dependent - needs v12 PPTT scaffold for hunk 2 |
+| `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | R20 F1 pristine body rewrite - gated on STEALTHVM_IVHD_FLAGS_SPOOF |
+| `v17-amd-mcfg-ivrs.patch`       | **PASS** | depends on v12.5 | R20 F1 rewrite to target hw/acpi/stealthvm.c (needs v12.5 pre-applied) |
+
+**Summary**: 10 / 17 patches apply cleanly in module 09's sequential flow
+(up from R19's 2 / 16).  The remaining 7 patches are `(a)` AutoVirt-base-
+dependent and carry the R20 F1 preamble note
+`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first`.  See
+`patches/qemu-acpi/autovirt-requirements.md` for the per-symbol list of
+expected AutoVirt-base additions.
+
+### How to verify locally
+
+```sh
+# Extract pristine QEMU 11.0.3 (wherever)
+mkdir -p /tmp/r20-qemu-acpi-verify
+tar -C /tmp/r20-qemu-acpi-verify --strip-components=1 -xf qemu-11.0.3.tar.xz
+
+# Sequential apply (same order module 09 uses)
+for p in patches/qemu-acpi/v*.patch; do
+    echo "=== $(basename $p) ==="
+    patch -p1 -d /tmp/r20-qemu-acpi-verify -F3 --forward < "$p"
+done
+```
+
+Patches with the R20 F1 preamble note are expected to fail against
+pristine 11.0.3; they need the operator-supplied AutoVirt base.
+Patches WITHOUT the preamble note are expected to RC=0 in the
+sequential-apply flow.

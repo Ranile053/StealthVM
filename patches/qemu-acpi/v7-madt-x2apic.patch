@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 # StealthVM R10 D4 - v7-madt-x2apic
 #
 # build_madt() in hw/i386/acpi-build.c normally emits an ACPI MADT type 0
@@ -84,7 +95,7 @@ index 7a8c9d0..8b9d1e2 100644
  static void
  build_madt(GArray *table_data, BIOSLinker *linker, X86MachineState *x86ms)
  {
-@@ -2020,20 +2054,57 @@ build_madt(GArray *table_data, BIOSLinker *linker, X86MachineState *x86ms)
+@@ -2020,22 +2054,36 @@ build_madt(GArray *table_data, BIOSLinker *linker, X86MachineState *x86ms)
  
      for (i = 0; i < apic_ids->len; i++) {
          uint32_t apic_id = apic_ids->cpus[i].arch_id;
@@ -124,3 +135,4 @@ index 7a8c9d0..8b9d1e2 100644
 +            build_append_int_noprefix(table_data, acpi_uid, 4);
          }
      }
+ 

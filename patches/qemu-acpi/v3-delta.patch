@@ -1,7 +1,18 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 --- a/include/hw/nvram/fw_cfg.h
 +++ b/include/hw/nvram/fw_cfg.h
-@@ -40,6 +40,27 @@ struct FWCfgDataGeneratorClass {
+@@ -40,11 +40,33 @@ struct FWCfgDataGeneratorClass {
       * stays "QEMU" (BIOS contract preserved, AutoVirt blends with the
       * tens of millions of stock-QEMU guests) and spoof_acpi can call this
       * hook with the first 4 bytes of the host firmware OEMID BEFORE the
@@ -38,7 +49,7 @@ diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 --- a/hw/nvram/fw_cfg.c
 +++ b/hw/nvram/fw_cfg.c
-@@ -82,6 +82,56 @@ void fw_cfg_set_pio_signature(const uint8_t sig[4])
+@@ -82,6 +82,54 @@ void fw_cfg_set_pio_signature(const uint8_t sig[4])
      memcpy(fw_cfg_pio_signature, sig, sizeof(fw_cfg_pio_signature));
  }
  
@@ -93,7 +104,7 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
  #define TYPE_FW_CFG     "fw_cfg"
  #define TYPE_FW_CFG_IO  "fw_cfg_io"
  #define TYPE_FW_CFG_MEM "fw_cfg_mem"
-@@ -414,20 +464,32 @@ static void fw_cfg_dma_mem_write(void *opaque, hwaddr addr,
+@@ -414,16 +464,29 @@ static void fw_cfg_dma_mem_write(void *opaque, hwaddr addr,
  static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
                                      unsigned size)
  {
@@ -138,7 +149,7 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -795,20 +795,50 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
+@@ -795,16 +795,48 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
      Aml *dev;
      Aml *resource_template;
  
@@ -245,7 +256,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  /*
   * Emit a 1-entry _CST package ({C1, Halt}).
   *
-@@ -920,6 +990,37 @@ static Aml *build_cpu_cst_c1_pkg(void)
+@@ -920,6 +990,40 @@ static Aml *build_cpu_cst_c1_pkg(void)
      return outer;
  }
  
@@ -286,7 +297,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  /*
   * Emit \_PR.CPUn objects with a _CST each.
   *
-@@ -967,6 +1068,61 @@ static void build_cpu_scopes_with_cst(Aml *dsdt, unsigned ncpus)
+@@ -967,6 +1068,66 @@ static void build_cpu_scopes_with_cst(Aml *dsdt, unsigned ncpus)
      aml_append(dsdt, pr);
  }
  
@@ -353,7 +364,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  /*
   * Emit the Windows-version _OSI if-chain.
   *
-@@ -1040,6 +1196,27 @@ static void build_osi_osys(Aml *dsdt)
+@@ -1040,6 +1196,85 @@ static void build_osi_osys(Aml *dsdt)
      }
  }
  
@@ -439,7 +450,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  static void
  build_dsdt(GArray *table_data, BIOSLinker *linker,
             AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -2650,6 +2850,55 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -2650,8 +2850,59 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
      if (acpi_get_mcfg(&mcfg)) {
          acpi_add_table(table_offsets, tables_blob);
          build_mcfg(tables_blob, tables->linker, &mcfg, x86ms->oem_id,

@@ -40,6 +40,17 @@
 #       Produces link-time
 #         "undefined reference to 'NAME'".
 #
+#   S6. MODULE_PARM_DESC(name, ...) added by a patch without a matching
+#       module_param*(name, ...) in the SAME patch. The description
+#       expands to a __MODULE_INFO(parm, ...) entry; when no patch in
+#       the same translation unit also registers the parameter with
+#       the same sysfs name, modinfo prints a phantom description and
+#       modprobe silently ignores the write-time plumbing. R20 F6
+#       scope: the task uses this invariant to catch cross-patch DESC-
+#       without-param drift (hv-persona-full moved its params into
+#       00-stealthvm-params-def.patch but a DESC stub left behind
+#       would otherwise go unnoticed).
+#
 # Scope: +target files matching arch/x86/kvm/*.c (including the vmx/
 # and svm/ subdirs). Headers (.h) and files outside arch/x86/kvm/ are
 # intentionally out of scope -- their collision class is different
@@ -54,6 +65,7 @@
 # tests/conf-example-lint.sh.
 #
 # R19 F7: initial drop.
+# R20 F6: added S6 (orphan MODULE_PARM_DESC).
 
 set -Eeuo pipefail
 
@@ -92,6 +104,7 @@ RECORDS="$WORK/records.tsv"
 #   FUNC_DEF        function definition (has body)
 #   EXTERN_FUNC     "extern TYPE NAME(args);" declaration
 #   MODULE_PARAM    module_param*( first-arg )
+#   MODULE_PARM_DESC MODULE_PARM_DESC( first-arg, ... )
 #   EXPORT_SYMBOL   EXPORT_SYMBOL[_GPL]( name )
 #
 # File scope is identified heuristically: a declaration starts at
@@ -250,6 +263,21 @@ parse_patch() {
             sub(/[ \t]+$/, "", nm)
             if (nm == "") return
             emit("MODULE_PARAM", cur_file, nm, plinenos[i])
+            return
+        }
+
+        # MODULE_PARM_DESC(name, "description" ...); R20 F6 S6 input.
+        # First argument is the SYSFS NAME (same as module_param_named
+        # first argument), not a C storage symbol.
+        if (match(text, /^MODULE_PARM_DESC[ \t]*\(/)) {
+            p = substr(text, RLENGTH + 1)
+            sub(/^[ \t]+/, "", p)
+            idx = index(p, ",")
+            if (idx == 0) return
+            nm = substr(p, 1, idx - 1)
+            sub(/[ \t]+$/, "", nm)
+            if (nm == "") return
+            emit("MODULE_PARM_DESC", cur_file, nm, plinenos[i])
             return
         }
 
@@ -506,14 +534,65 @@ while IFS=$'\t' read -r name occurrences; do
 done < "$undef_report"
 
 # ---------------------------------------------------------------------
+# Step 7: S6 - MODULE_PARM_DESC without matching module_param in same patch.
+#
+# For every patch that adds a `+MODULE_PARM_DESC(name, "...")` line,
+# the same patch MUST also add at least one `+module_param*(name, ...)`
+# (same sysfs name). A DESC entry without a sibling module_param in the
+# same patch typically means a refactor moved the param registration
+# into a different patch (commonly 00-stealthvm-params-def.patch) but
+# left the stale DESC behind: modinfo then prints a phantom parm entry
+# that modprobe silently ignores. The modpost build is not broken but
+# `modinfo -p kvm` grows an orphan line that sticks out in diffs.
+#
+# Key is (patch SUBSEP sysfs_name) -- we deliberately do NOT widen the
+# key to the TU (cur_file), because the regression this guards is
+# "the matching module_param is in a different patch", and that's
+# patch-level, not file-level. Two patches can both DESC the same
+# sysfs name only if their respective module_param registrations
+# co-exist (which S3 already catches as duplicate).
+# ---------------------------------------------------------------------
+orphan_desc_report="$WORK/orphan_desc.tsv"
+: >"$orphan_desc_report"
+
+awk -F'\t' '
+$1 == "MODULE_PARAM" {
+    key = $4 SUBSEP $3
+    param_in_patch[key] = 1
+}
+$1 == "MODULE_PARM_DESC" {
+    # Keep every DESC record (same patch + name may appear once;
+    # dedup via sort -u already ran on input).
+    n_desc++
+    desc_file[n_desc]  = $2
+    desc_name[n_desc]  = $3
+    desc_patch[n_desc] = $4
+    desc_line[n_desc]  = $5
+}
+END {
+    for (r = 1; r <= n_desc; r++) {
+        k = desc_patch[r] SUBSEP desc_name[r]
+        if (!(k in param_in_patch)) {
+            printf "%s\t%s\t%s\t%s\n", desc_file[r], desc_name[r], desc_patch[r], desc_line[r]
+        }
+    }
+}
+' "$WORK/records_sorted.tsv" > "$orphan_desc_report"
+
+while IFS=$'\t' read -r file name patch lineno; do
+    [[ -z "$name" ]] && continue
+    err "S6 orphan MODULE_PARM_DESC: '$name' DESC'd in $patch ($file:L$lineno) with no module_param* in the same patch"
+done < "$orphan_desc_report"
+
+# ---------------------------------------------------------------------
 # Summary.
 # ---------------------------------------------------------------------
 printf '\n'
 if [[ $fail_count -eq 0 ]]; then
-    info "no symbol collisions or undefined externs found in $PATCH_DIR"
+    info "no symbol collisions, undefined externs, or orphan MODULE_PARM_DESCs found in $PATCH_DIR"
     exit 0
 else
     printf 'FAIL: %d issue(s) detected (%d patches, %d invariants checked)\n' \
-        "$fail_count" "$patch_count" 5 >&2
+        "$fail_count" "$patch_count" 6 >&2
     exit 1
 fi

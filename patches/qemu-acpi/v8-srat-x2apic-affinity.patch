@@ -1,3 +1,14 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
 # StealthVM R10 D4 - v8-srat-x2apic-affinity
 #
 # build_srat() in hw/i386/acpi-build.c today only emits SRAT type 0
@@ -92,7 +103,7 @@ index 8b9d1e2..9c0e2f3 100644
  static void
  build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
  {
-@@ -2290,6 +2339,41 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
+@@ -2290,8 +2339,63 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
      build_srat_memory(table_data, next_base, 0, 0, MEM_AFFINITY_NOFLAGS);
  
 +    /*
@@ -156,7 +167,7 @@ index 8b9d1e2..9c0e2f3 100644
  /*
   * Insert DMAR scope for PCI bridges and endpoint devices
   */
-@@ -2810,6 +2894,13 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -2810,7 +2894,14 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
          acpi_add_table(table_offsets, tables_blob);
          build_srat(tables_blob, tables->linker, machine);
      }
@@ -170,3 +181,4 @@ index 8b9d1e2..9c0e2f3 100644
      if (x86ms->numa_nodes) {
          acpi_add_table(table_offsets, tables_blob);
          build_slit(tables_blob, tables->linker, machine, x86ms->oem_id,
+ 

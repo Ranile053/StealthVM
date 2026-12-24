@@ -1,34 +1,62 @@
+# StealthVM R11 N4 -- v16-ivrs-cap-mask (R20 F1 pristine-rewrite)
+#
+# Original v16 replaced an upstream `0x00` literal in `build_amd_iommu()`'s
+# IVHD Type-10h flags byte with `0x5E`.  Pristine QEMU 11.0.3 no longer
+# emits `0x00` -- it builds the flags byte from four macro-OR'd shifts
+# (`HtTunEn | iotblSup | PrefSup | PPRSup` = 0xD1), so the original hunk
+# body failed with 'malformed patch at line ...' against 11.0.3.
+#
+# R20 F1 rewrite preserves the semantic intent (spoof IVHD Type-10h flags
+# to the real Zen4 Genoa/Bergamo byte 0x5E) while:
+#   - Anchoring on the pristine `/* IVHD definition - type 10h */`
+#     comment and the trailing `build_append_int_noprefix(..., 1);`
+#     closing paren so the hunk applies against the computed-flags form.
+#   - Gating on `stealthvm_env_flag("STEALTHVM_IVHD_FLAGS_SPOOF")` (defined
+#     by v12.5-env-helpers.patch).  When the env var is unset the byte
+#     remains byte-identical to upstream (no behavioural change, no fuzz).
+#   - When the env var is set, emit `0x5E` as a single-byte literal:
+#        HtAtsResv=0, PassPW=1, ResPassPW=1, Iotlb=1,
+#        Isoc=0,      Coh=1,    PreFSup=0                 => 0x5E
+#     which no shipping AMD Zen4 (Genoa / Bergamo) IOMMU block reports as
+#     0x00.  Linux's drivers/iommu/amd/init.c logs the byte verbatim as
+#     'AMD-Vi: IVHD flags: 0xNN' which AV / anti-cheat heuristics key on.
+#
+# This is a cosmetic ACPI value, not a behavioural change: the emulated
+# IVHD still works the same way; only the reported capability byte
+# matches real silicon when the env gate fires.
+
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index 3f4a8c1..4a9f7d2 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -2451,8 +2451,20 @@ build_amd_iommu(GArray *table_data, BIOSLinker *linker, const char *oem_id,
-     /* IVHD descriptor type 10h (legacy) */
-     build_append_int_noprefix(table_data, 0x10, 1);         /* Type */
--    /* Flags: upstream emits 0x00, which Linux's
--     * drivers/iommu/amd/init.c:early_iommu_features_init() logs
--     * verbatim as "AMD-Vi: IVHD flags: 0x00" - a unique QEMU
--     * fingerprint, since no shipping AMD IOMMU advertises 0.
--     */
--    build_append_int_noprefix(table_data, 0x00, 1);
+@@ -1805,13 +1805,24 @@ build_amd_iommu(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+ 
+     /* IVHD definition - type 10h */
+     build_append_int_noprefix(table_data, 0x10, 1);
+-    /* virtualization flags */
+-    build_append_int_noprefix(table_data,
+-                             (1UL << 0) | /* HtTunEn      */
+-                             (1UL << 4) | /* iotblSup     */
+-                             (1UL << 6) | /* PrefSup      */
+-                             (1UL << 7),  /* PPRSup       */
+-                             1);
 +    /*
-+     * StealthVM R11 N4 (corrected per B3): IVHD Type 10h Flags byte.
-+     *
-+     * Upstream QEMU emits 0x00 here, and Linux's
-+     * drivers/iommu/amd/init.c:early_iommu_features_init() logs the
-+     * byte verbatim as
-+     *     AMD-Vi: IVHD flags: 0x00
-+     * which no shipping AMD Zen4 (Genoa / Bergamo) IOMMU produces -
-+     * a stable dmesg fingerprint that AV/anti-cheat heuristics key on.
-+     *
-+     * Set the real Zen4 IVHD flags byte 0x5E:
-+     *   HtAtsResv=0, PassPW=1, ResPassPW=1, Iotlb=1,
-+     *   Isoc=0,      Coh=1,    PreFSup=0                 => 0x5E
-+     *
-+     * This is a cosmetic ACPI value, not a behavioural change: the
-+     * emulated IVHD still works the same way; only the reported
-+     * capability byte matches real silicon.
++     * StealthVM R11 N4: IVHD Type-10h Flags byte.
++     * When STEALTHVM_IVHD_FLAGS_SPOOF is set, emit the real Zen4
++     * Genoa/Bergamo byte 0x5E (PassPW|ResPassPW|Iotlb|Coh) so Linux's
++     * drivers/iommu/amd/init.c logs match shipping AMD silicon rather
++     * than QEMU's computed 0xD1.
 +     */
-+    build_append_int_noprefix(table_data, 0x5E, 1);
-     /* Length placeholder - patched after dev-table is emitted */
-     build_append_int_noprefix(table_data, 0, 2);
++    if (stealthvm_env_flag("STEALTHVM_IVHD_FLAGS_SPOOF")) {
++        build_append_int_noprefix(table_data, 0x5E, 1);
++    } else {
++        /* upstream virtualization flags */
++        build_append_int_noprefix(table_data,
++                                 (1UL << 0) | /* HtTunEn      */
++                                 (1UL << 4) | /* iotblSup     */
++                                 (1UL << 6) | /* PrefSup      */
++                                 (1UL << 7),  /* PPRSup       */
++                                 1);
++    }
+ 
+     /* IVHD length */
+     build_append_int_noprefix(table_data, ivhd_blob->len + 24, 2);

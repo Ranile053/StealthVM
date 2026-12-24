@@ -183,8 +183,13 @@ hv_write_modprobe_conf() {
     get_vp_idx="${STEALTHVM_HV_GET_VP_IDX:-1}"
     guest_os_id_vendor_check="${STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK:-1}"
     ipi_latency="${STEALTHVM_HV_IPI_LATENCY:-1}"
-    ipi_lat_ns_min="${STEALTHVM_HV_IPI_LATENCY_NS_MIN:-500}"
-    ipi_lat_ns_max="${STEALTHVM_HV_IPI_LATENCY_NS_MAX:-2000}"
+    # R20 F3: STEALTHVM_HV_IPI_LAT_NS_{MIN,MAX} match the kernel param names
+    # stealthvm_hv_ipi_lat_ns_{min,max} in patches/kvm/hv-persona-full.patch.
+    # The legacy STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX} spelling from R7.1 is
+    # still honoured as a fallback so operators who upgraded stealthvm.conf in
+    # place keep working behaviour until they refresh from conf.example.
+    ipi_lat_ns_min="${STEALTHVM_HV_IPI_LAT_NS_MIN:-${STEALTHVM_HV_IPI_LATENCY_NS_MIN:-500}}"
+    ipi_lat_ns_max="${STEALTHVM_HV_IPI_LAT_NS_MAX:-${STEALTHVM_HV_IPI_LATENCY_NS_MAX:-2000}}"
     ref_tsc_v9="${STEALTHVM_HV_REF_TSC_V9:-1}"
     stimer_persona="${STEALTHVM_HV_STIMER_PERSONA:-0}"
     synic_simp_v9="${STEALTHVM_HV_SYNIC_SIMP_V9:-1}"

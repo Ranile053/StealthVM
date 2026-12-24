@@ -140,6 +140,14 @@ ap_write_modprobe() {
                 "$(( STEALTHVM_AMD_MICROCODE_REVISION ))"
         [[ "${STEALTHVM_AMD_RAPL}" == "1" ]] && {
             printf ' amd_rapl=Y'
+            # R20 F4: these two bool knobs (and the TDP_UW line below)
+            # are also reachable at operator-time via modules/38-amd-rapl.sh,
+            # which pushes STEALTHVM_AMD_RAPL_{TDP_UW,TASKSPEC,CANONICAL}
+            # straight to /sys/module/kvm/parameters/* so values can be
+            # re-pinned without a kvm.ko reload. m36 keeps writing the
+            # modprobe.d entries below because they're the bootstrap values
+            # kvm.ko reads at insmod -- m38 layers on top, it does not
+            # replace this file.
             [[ "${STEALTHVM_AMD_RAPL_TASKSPEC}" == "1" ]] && printf ' amd_rapl_taskspec=Y'
             [[ "${STEALTHVM_AMD_RAPL_CANONICAL}" == "1" ]] && printf ' amd_rapl_canonical=Y'
             # R19 F6: resolve per-profile TDP in microwatts from the corpus.
