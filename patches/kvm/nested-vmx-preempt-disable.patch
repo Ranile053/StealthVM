@@ -29,7 +29,7 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 index b3f1e02..c4a5d13 100644
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -68,10 +68,15 @@ MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
+@@ -68,5 +68,11 @@ MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
  	"R9 D1 / R10 D2: nested-VMX capability-MSR mask. 0=off 1=adl 2=skx 3=icx 4=spr.");
  
 -/* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
@@ -44,7 +44,7 @@ index b3f1e02..c4a5d13 100644
 +		   stealthvm_nested_vmx_misc_rate, uint, 0644);
 +MODULE_PARM_DESC(stealthvm_nested_vmx_misc_rate,
 +	"R10 D2: override IA32_VMX_MISC[4:0] preempt-timer rate (0=pass-through, 1..7=override, >7 clamped). Default 5 (Haswell+).");
-@@ -171,7 +176,10 @@ static inline u64 stealthvm_nested_ept_cap_clear_mask(void)
+@@ -171,14 +176,20 @@ static inline u64 stealthvm_nested_ept_cap_clear_mask(void)
  static void stealthvm_nested_vmx_mask_apply(struct nested_vmx_msrs *msrs)
  {
  	unsigned int profile = READ_ONCE(stealthvm_nested_vmx_mask_profile);
@@ -69,7 +69,7 @@ index b3f1e02..c4a5d13 100644
 +		lo |= (u32)r;
 +		msrs->misc_low = lo;
 +	}
-@@ -208,6 +216,41 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
+@@ -208,4 +216,40 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
  }
  EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
  

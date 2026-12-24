@@ -20,22 +20,22 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 index 238afd7..d2e4b9a 100644
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -28,10 +28,13 @@
- #include <linux/kvm_host.h>
+@@ -32,9 +32,12 @@
  #include <linux/highmem.h>
  #include <linux/sched/cputime.h>
+ #include <linux/spinlock.h>
 +#include <linux/crc32c.h>
  #include <linux/eventfd.h>
 +#include <crypto/hash.h>
  
  #include <asm/apicdef.h>
 +#include <asm/tsc.h>
+ #include <asm/mshyperv.h>
  #include <trace/events/kvm.h>
  
- #include "trace.h"
-@@ -43,6 +46,80 @@
- /* "Hv#1" signature */
- #define HYPERV_CPUID_SIGNATURE_EAX 0x31237648
+@@ -62,6 +65,73 @@
+  */
+ #define HV_EXT_CALL_MAX (HV_EXT_CALL_QUERY_CAPABILITIES + 64)
  
 +/*
 + * StealthVM R6.1 D2-hv-msr-shape.  All features gated on
@@ -105,12 +105,12 @@ index 238afd7..d2e4b9a 100644
 +                                          int *nent, int maxnent);
 +
  static void stimer_mark_pending(struct kvm_vcpu_hv_stimer *stimer,
-                                 bool vcpu_kick);
+ 				bool vcpu_kick);
  
-@@ -1286,6 +1363,14 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
- 
-     switch (msr) {
-     case HV_X64_MSR_GUEST_OS_ID:
+@@ -1305,6 +1375,13 @@
+ 	case HV_X64_MSR_TSC_INVARIANT_CONTROL:
+ 		return hv_vcpu->cpuid_cache.features_eax &
+ 			HV_ACCESS_TSC_INVARIANT;
 +        if (!host && stealthvm_hv_is_active() &&
 +            stealthvm_hv_guest_os_id_strict &&
 +            !stealthvm_hv_guest_os_id_valid(data)) {
@@ -118,47 +118,47 @@ index 238afd7..d2e4b9a 100644
 +            kvm_inject_gp(vcpu, 0);
 +            return 1;
 +        }
-         hv->hv_guest_os_id = data;
-         if (!hv->hv_guest_os_id)
-             hv->hv_hypercall &= ~HV_X64_MSR_HYPERCALL_ENABLE;
-@@ -1319,6 +1404,10 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
-         if (kvm_vcpu_write_guest(vcpu, gfn_to_gpa(gfn),
-                                  instructions, i))
-             return 1;
+ 	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
+ 	case HV_X64_MSR_CRASH_CTL:
+ 		return hv_vcpu->cpuid_cache.features_edx &
+@@ -1338,6 +1415,10 @@
+ 		break;
+ 	case HV_X64_MSR_HYPERCALL: {
+ 		u8 instructions[9];
 +
 +        if (stealthvm_hv_is_active() && stealthvm_hv_hypercall_microsoft)
 +            (void)stealthvm_hv_write_hypercall_page(vcpu, gfn_to_gpa(gfn));
 +
-         hv->hv_hypercall = data;
-         break;
-     }
-@@ -1340,6 +1432,11 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
-         hv->hv_tsc_page_status = HV_TSC_PAGE_GUEST_CHANGED;
-         hv->hv_tsc_page = data;
+ 		int i = 0;
+ 		u64 addr;
  
+@@ -1359,6 +1440,11 @@
+ 			/* orl $0x80000000, %eax */
+ 			instructions[i++] = 0x0d;
+ 			instructions[i++] = 0x00;
 +        if (stealthvm_hv_is_active() && stealthvm_hv_ref_tsc_recompute &&
 +            (data & HV_X64_MSR_TSC_REFERENCE_ENABLE))
 +            (void)stealthvm_hv_setup_tsc_page(kvm,
 +                                              data & PAGE_MASK);
 +
-         if (data & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
-             hv->hv_tsc_page_status = HV_TSC_PAGE_UPDATING;
-             kvm_hv_setup_tsc_page(kvm, &hv->tsc_ref);
-@@ -1538,6 +1638,10 @@ static int kvm_hv_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
- 
-     switch (msr) {
-     case HV_X64_MSR_VP_INDEX:
+ 			instructions[i++] = 0x00;
+ 			instructions[i++] = 0x00;
+ 			instructions[i++] = 0x80;
+@@ -1557,6 +1643,10 @@
+ 	case HV_X64_MSR_STIMER2_COUNT:
+ 	case HV_X64_MSR_STIMER3_COUNT: {
+ 		int timer_index = (msr - HV_X64_MSR_STIMER0_COUNT)/2;
 +        if (stealthvm_hv_is_active() && stealthvm_hv_vp_index_crc) {
 +            data = stealthvm_hv_vpindex(vcpu->vcpu_idx);
 +            break;
 +        }
-         data = vcpu->vcpu_idx;
-         break;
-     case HV_X64_MSR_EOI:
-@@ -1565,6 +1677,20 @@ static int kvm_hv_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
-     case HV_X64_MSR_TSC_EMULATION_STATUS:
-         data = hv_vcpu->tsc_emulation_status;
-         break;
+ 
+ 		return stimer_set_count(to_hv_stimer(vcpu, timer_index),
+ 					data, host);
+@@ -1584,6 +1674,20 @@
+ 
+ 	if (unlikely(!host && !hv_check_msr_access(to_hv_vcpu(vcpu), msr)))
+ 		return 1;
 +    case HV_X64_MSR_TSC_FREQUENCY:
 +        if (stealthvm_hv_is_active() && stealthvm_hv_tsc_freq_hz) {
 +            data = stealthvm_hv_tsc_freq_hz;
@@ -173,22 +173,22 @@ index 238afd7..d2e4b9a 100644
 +        }
 +        data = APIC_BUS_FREQUENCY;
 +        break;
-     default:
-         kvm_pr_unimpl_rdmsr(vcpu, msr);
-         return 1;
-@@ -2355,6 +2481,9 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
-     }
-     cpuid->nent = nent;
  
+ 	switch (msr) {
+ 	case HV_X64_MSR_GUEST_OS_ID:
+@@ -2374,6 +2478,9 @@
+ 	 * report lookup failure if it isn't.
+ 	 */
+ 	if (hc->ingpa & 0xffff00000000ULL)
 +    if (stealthvm_hv_is_active() && stealthvm_hv_tlfs5)
 +        stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
 +
-     if (copy_to_user(user_entries, entries,
-                      nent * sizeof(struct kvm_cpuid_entry2)))
-         r = -EFAULT;
-@@ -2378,3 +2510,282 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
-     kfree(entries);
-     return r;
+ 		return HV_STATUS_INVALID_PORT_ID;
+ 	/* remaining bits are reserved-zero */
+ 	if (hc->ingpa & ~KVM_HYPERV_CONN_ID_MASK)
+@@ -2862,3 +2969,212 @@
+ 
+ 	return 0;
  }
 +
 +/* ===== StealthVM R6.1 D2 helpers ========================================== */
@@ -403,8 +403,8 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 index 1d7b7ba..9c3e4d1 100644
 --- a/arch/x86/kvm/trace.h
 +++ b/arch/x86/kvm/trace.h
-@@ -1888,6 +1888,21 @@ TRACE_EVENT(kvm_hv_stimer_cleanup,
-           __entry->vcpu_id, __entry->timer_index)
+@@ -1393,6 +1393,21 @@
+ 		  __entry->reason, __entry->inhibits)
  );
  
 +TRACE_EVENT(kvm_hv_guest_os_id_reject,
@@ -423,15 +423,18 @@ index 1d7b7ba..9c3e4d1 100644
 +);
 +
  TRACE_EVENT(kvm_apicv_accept_irq,
+ 	    TP_PROTO(__u32 apicid, __u16 dm, __u16 tm, __u8 vec),
+ 	    TP_ARGS(apicid, dm, tm, vec),
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 index f09f13c..8e2d4a7 100644
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
-@@ -64,6 +64,8 @@ config KVM
-     select KVM_VFIO
-     select HAVE_KVM_PM_NOTIFIER if PM
-     select KVM_GENERIC_HARDWARE_ENABLING
-+    select CRC32
-+    select CRYPTO_SHA256
-     help
-       Support hosting fully virtualized guest machines using hardware
+@@ -49,6 +49,8 @@
+ 	select INTERVAL_TREE
+ 	select HAVE_KVM_PM_NOTIFIER if PM
+ 	select KVM_GENERIC_HARDWARE_ENABLING
++	select CRC32
++	select CRYPTO_SHA256
+ 	help
+ 	  Support hosting fully virtualized guest machines using hardware
+ 	  virtualization extensions.  You will need a fairly recent

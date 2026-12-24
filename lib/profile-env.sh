@@ -32,18 +32,32 @@
 #   icx-sp         3     icx           + ACPI DMAR cap-mask, HV v9 GPAs
 #   spr            4     spr           requires R10 D2 nested-VMX patch
 #   spr-sp         4     spr           + BERT/PPTT, DMAR cap-mask, HV v9
+#   genoa          5     genoa         AMD Zen4 EPYC 9004 (SP5) family
+#   genoa-9654     5     genoa         + 96c flagship SKU (Dell R7625)
+#   genoa-9354     5     genoa         + 32c mid-tier SKU (HPE DL385 Gen11)
+#   bergamo        6     bergamo       AMD Zen4c EPYC 9754 (SP5) family
+#   bergamo-9754   6     bergamo       + 128c cloud-density flagship
+#   siena          7     siena         AMD Zen4c EPYC 8004 (SP6) family
+#   siena-8534pn   7     siena         + 64c network-edge SKU
+#   turin          8     turin         AMD Zen5 EPYC 9005 (SP5) family
+#   turin-9755     8     turin         + 128c flagship (Dell R7725)
 #
-#   Only four base families (adl/skx/icx/spr) have kernel.ko uint module
-#   params; the sub-model suffix lives in STEALTHVM_PROFILE_NAME for the
+#   Only the base families have kernel.ko uint module params; the
+#   sub-model suffix lives in STEALTHVM_PROFILE_NAME for the
 #   ACPI/SMBIOS/HV shaping to read, but collapses to the base int for the
-#   nested-VMX / sidechan sysfs sinks.
+#   nested-VMX / sidechan sysfs sinks. AMD rows (ints 5..8) are consumed
+#   by modules 33..36 (SMBIOS, MSR shaping, ACPI, platform); they MUST
+#   also set STEALTHVM_VENDOR_REWRITE=1 (gated by
+#   stealthvm_require_vendor_rewrite_active below) so no AMD stack runs
+#   while SMBIOS/CPUID still advertise an Intel persona.
 #
 # INVARIANTS
 #   1. stealthvm_profile_encode_int "$name" and stealthvm_profile_decode_name
 #      "$int" round-trip through the base family: decode(encode(name))
 #      yields the base family name for every valid name.
-#   2. The only valid ints are 0..4. Any writer that emits another int
+#   2. The only valid ints are 0..8. Any writer that emits another int
 #      violates the schema; any reader that accepts another int is a bug.
+#      (Intel: 0..4 as of R10 D2; AMD: 5..8 added in R11 D2 / R14.)
 #   3. Adding a new submodel requires ONE edit to this file (both the
 #      encoder and the base-family decoder stay honest) and nowhere else.
 #
@@ -62,22 +76,38 @@ _STEALTHVM_PROFILE_ENV_LOADED=1
 
 # stealthvm_profile_encode_int <name>
 #
-#   Print the canonical integer (0..4) for the given profile name on stdout.
+#   Print the canonical integer (0..8) for the given profile name on stdout.
 #   Return 0 on success, 1 if the name is not in the canonical table.
 #
+#   Intel base families collapse to ints 1..4 (unchanged R10 schema). AMD
+#   Zen4/Zen5 base families extend the table with ints 5..8:
+#       5 = genoa    (Zen4 EPYC 9004 Genoa, incl. 9654 / 9354 submodels)
+#       6 = bergamo  (Zen4c EPYC 9754 Bergamo)
+#       7 = siena    (Zen4c EPYC 8004 Siena 8534PN)
+#       8 = turin    (Zen5  EPYC 9755 Turin)
+#   The submodel suffix lives in STEALTHVM_PROFILE_NAME (so SMBIOS/libvirt
+#   shaping can distinguish genoa-9654 vs genoa-9354); the int collapses to
+#   the base family the way the Intel rows do.
+#
 #   Example:
-#       $ stealthvm_profile_encode_int adl-p   # -> 1
-#       $ stealthvm_profile_encode_int spr-sp  # -> 4
-#       $ stealthvm_profile_encode_int off     # -> 0
-#       $ stealthvm_profile_encode_int bogus   # -> (nothing, returns 1)
+#       $ stealthvm_profile_encode_int adl-p         # -> 1
+#       $ stealthvm_profile_encode_int spr-sp        # -> 4
+#       $ stealthvm_profile_encode_int genoa-9654    # -> 5
+#       $ stealthvm_profile_encode_int turin-9755    # -> 8
+#       $ stealthvm_profile_encode_int off           # -> 0
+#       $ stealthvm_profile_encode_int bogus         # -> (nothing, returns 1)
 stealthvm_profile_encode_int() {
     local name="${1:-}"
     case "${name}" in
-        off)                        echo 0 ;;
-        adl|adl-p|rpl|rpl-s)        echo 1 ;;
-        skx|skx-sp|clx|clx-sp)      echo 2 ;;
-        icx|icx-sp)                 echo 3 ;;
-        spr|spr-sp)                 echo 4 ;;
+        off)                            echo 0 ;;
+        adl|adl-p|rpl|rpl-s)            echo 1 ;;
+        skx|skx-sp|clx|clx-sp)          echo 2 ;;
+        icx|icx-sp)                     echo 3 ;;
+        spr|spr-sp)                     echo 4 ;;
+        genoa|genoa-9654|genoa-9354)    echo 5 ;;
+        bergamo|bergamo-9754)           echo 6 ;;
+        siena|siena-8534pn)             echo 7 ;;
+        turin|turin-9755)               echo 8 ;;
         *) return 1 ;;
     esac
     return 0
@@ -86,16 +116,18 @@ stealthvm_profile_encode_int() {
 # stealthvm_profile_decode_name <int>
 #
 #   Print the canonical BASE FAMILY name for the given integer on stdout.
-#   The decode is intentionally lossy: the (-p, -s, -sp) submodel suffix
-#   lives in STEALTHVM_PROFILE_NAME, not in the int. Callers that need
-#   the full submodel must read STEALTHVM_PROFILE_NAME from profile-env
-#   directly; callers that only need the kernel-side family int use this.
-#   Return 0 on success, 1 if the int is not in 0..4.
+#   The decode is intentionally lossy: the (-p, -s, -sp, -<sku>) submodel
+#   suffix lives in STEALTHVM_PROFILE_NAME, not in the int. Callers that
+#   need the full submodel must read STEALTHVM_PROFILE_NAME from
+#   profile-env directly; callers that only need the kernel-side family
+#   int use this. Return 0 on success, 1 if the int is not in 0..8.
 #
 #   Example:
 #       $ stealthvm_profile_decode_name 1  # -> adl
 #       $ stealthvm_profile_decode_name 4  # -> spr
-#       $ stealthvm_profile_decode_name 7  # -> (nothing, returns 1)
+#       $ stealthvm_profile_decode_name 5  # -> genoa
+#       $ stealthvm_profile_decode_name 8  # -> turin
+#       $ stealthvm_profile_decode_name 9  # -> (nothing, returns 1)
 stealthvm_profile_decode_name() {
     local i="${1:-}"
     case "${i}" in
@@ -104,6 +136,10 @@ stealthvm_profile_decode_name() {
         2) echo skx ;;
         3) echo icx ;;
         4) echo spr ;;
+        5) echo genoa ;;
+        6) echo bergamo ;;
+        7) echo siena ;;
+        8) echo turin ;;
         *) return 1 ;;
     esac
     return 0
@@ -143,22 +179,29 @@ stealthvm_profile_validate() {
 #
 #   Print every canonical profile name (one per line) on stdout, including
 #   both base families and submodel aliases. Order is stable so tests can
-#   diff against a golden list.
+#   diff against a golden list. Intel rows come first (ints 0..4), then
+#   the AMD rows (ints 5..8).
 stealthvm_profile_names() {
     printf '%s\n' \
         off \
         adl adl-p rpl rpl-s \
         skx skx-sp clx clx-sp \
         icx icx-sp \
-        spr spr-sp
+        spr spr-sp \
+        genoa genoa-9654 genoa-9354 \
+        bergamo bergamo-9754 \
+        siena siena-8534pn \
+        turin turin-9755
 }
 
 # stealthvm_profile_ints
 #
 #   Print every canonical integer (one per line) on stdout, in ascending
-#   order. The set is exactly {0, 1, 2, 3, 4}.
+#   order. The set is exactly {0, 1, 2, 3, 4, 5, 6, 7, 8} once AMD
+#   Zen4/Zen5 base families (genoa=5, bergamo=6, siena=7, turin=8) join
+#   the Intel rows.
 stealthvm_profile_ints() {
-    printf '%s\n' 0 1 2 3 4
+    printf '%s\n' 0 1 2 3 4 5 6 7 8
 }
 
 # stealthvm_profile_emit_env <name>

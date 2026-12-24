@@ -1,6 +1,5 @@
-===== FILE: templates/profile-corpus.sh =====
 #!/usr/bin/env bash
-# templates/profile-corpus.sh -- StealthVM R9 D5
+# templates/profile-corpus.sh -- StealthVM R9 D5 (+ R11 AMD + R14 CLI-reachable)
 #
 # AUTHORITATIVE per-profile corpus. Every downstream module that needs
 # a persona-stable integer, mask, or MSR value MUST derive it from this
@@ -17,14 +16,18 @@
 # already accept in patches/kvm/nested-vmx-msr-mask.patch and
 # patches/kvm/sidechan-msrs.patch):
 #
-#   0 = off  (strict upstream, NO-OP)
-#   1 = adl  (Alder Lake / Raptor Lake client; default template persona)
-#   2 = skx  (Skylake-SP / Cascade Lake-SP)
-#   3 = icx  (Ice Lake-SP)
-#   4 = spr  (Sapphire Rapids-SP)
+#   0 = off      (strict upstream, NO-OP)
+#   1 = adl      (Alder Lake / Raptor Lake client; default template persona)
+#   2 = skx      (Skylake-SP / Cascade Lake-SP)
+#   3 = icx      (Ice Lake-SP)
+#   4 = spr      (Sapphire Rapids-SP)
+#   5 = genoa    (AMD Zen4 EPYC 9004, Dell R7625 / HPE DL385 Gen11)   -- R11/R14
+#   6 = bergamo  (AMD Zen4c EPYC 9754 cloud-density, Supermicro H13)   -- R11/R14
+#   7 = siena    (AMD Zen4c EPYC 8004 network-edge, Dell R6615)        -- R11/R14
+#   8 = turin    (AMD Zen5 EPYC 9005, Dell R7725)                      -- R11/R14
 #
-# Fields exported per row (all required so no downstream has to invent
-# a fallback that would itself fingerprint):
+# Fields exported per Intel row (all required so no downstream has to
+# invent a fallback that would itself fingerprint):
 #
 #   STEALTHVM_PROFILE_NAME
 #       Short human-readable tag. Used in log lines and the profile-env
@@ -63,15 +66,26 @@
 #       0/1: whether module 28 should enable side-channel MSR shaping
 #       for this row. Off=0 rows disable the shim entirely.
 #
+# AMD rows (ints 5..8) use a DIFFERENT field set, published by the
+# profile_amd_<sku>() helpers below (STEALTHVM_PROFILE_{VENDOR,SOCKET,
+# FAMILY,MODEL,STEPPING,CORES,THREADS,CCDS,...} plus the SMBIOS envelope
+# that modules 33..36 consume). AMD rows DO NOT use the Intel VMX / MSR
+# fields (they are x86-vendor-specific) -- the AMD vendor_rewrite gate
+# in lib/profile-env.sh refuses to apply an AMD stack while SMBIOS/CPUID
+# still advertise an Intel persona, so there is no mixed state to
+# represent.
+#
 # Values come from real-HW dumps cross-validated against Intel SDM Vol 4
 # tables (IA32_ARCH_CAPABILITIES bit layout) and Vol 3C Appendix A
-# (IA32_VMX_MISC / IA32_VMX_PROCBASED_CTLS2 encoding). They are NOT
-# seed-derived -- persona identity is stable across boots / migrations.
+# (IA32_VMX_MISC / IA32_VMX_PROCBASED_CTLS2 encoding) for Intel; AMD
+# values from AMD PPR (Family 19h / Family 1Ah) and the respective
+# Dell/HPE/Supermicro OEM SMBIOS dumps. None of this is seed-derived --
+# persona identity is stable across boots / migrations.
 
 set -u
 
 # -------------------------------------------------------------------
-# Corpus. Each row is a |-separated record:
+# Intel corpus. Each row is a |-separated record:
 #   NAME|INT|CPUID_SIG|ARCH_CAP|MISC_RATE|CTLS2_CLEAR|SIDECHAN
 # Associative arrays keep lookup O(1) and let the writer grep for
 # "which profile owns value X" when running the validator.
@@ -89,230 +103,12 @@ declare -gA STEALTHVM_PROFILE_ROWS=(
 )
 
 # -------------------------------------------------------------------
-# Resolver: accept name, alias, or integer and return the canonical
-# row key (one of the keys of STEALTHVM_PROFILE_ROWS). Stable so every
-# consumer canonicalises the same way.
+# AMD EPYC personas -- R11 / D2-amd-persona-smbios-cpuid, hoisted here
+# in R14 so that the CLI dispatcher below can reach them. Each helper
+# sets STEALTHVM_PROFILE_* (vendor/socket/family/model/...) and the
+# full STEALTHVM_SMBIOS_* envelope that modules 33..36 consume.
+# Zen4 (Genoa/Bergamo/Siena) + Zen5 (Turin).
 # -------------------------------------------------------------------
-profile_resolve() {
-    local in="${1:-}"
-    in="${in,,}"
-    case "${in}" in
-        ''|off|none|disable|disabled|0)      printf 'off\n'    ; return 0 ;;
-        1|adl|alderlake|adl-s|adl-p)         printf 'adl-p\n'  ; return 0 ;;
-        rpl|rpl-s|raptorlake)                printf 'rpl-s\n'  ; return 0 ;;
-        2|skx|skylake-sp|skx-sp)             printf 'skx-sp\n' ; return 0 ;;
-        clx|clx-sp|cascadelake)              printf 'clx-sp\n' ; return 0 ;;
-        3|icx|icelake-sp|icx-sp)             printf 'icx-sp\n' ; return 0 ;;
-        4|spr|sapphirerapids|spr-sp|spr-hbm) printf 'spr-sp\n' ; return 0 ;;
-    esac
-    # Allow raw canonical names too.
-    if [[ -n "${STEALTHVM_PROFILE_ROWS[${in}]:-}" ]]; then
-        printf '%s\n' "${in}"
-        return 0
-    fi
-    printf 'unknown profile: %s\n' "${1:-<empty>}" >&2
-    return 1
-}
-
-# profile_field <canonical-name> <field-index 1..7>
-# Returns one field from the row; field names are documented at the top.
-profile_field() {
-    local name="${1:?profile name}" idx="${2:?field index}"
-    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
-    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
-    IFS='|' read -r -a parts <<<"${row}"
-    (( idx >= 1 && idx <= ${#parts[@]} )) || { printf 'bad idx\n' >&2; return 1; }
-    printf '%s\n' "${parts[$((idx - 1))]}"
-}
-
-profile_name()      { profile_field "$1" 1; }
-profile_int()       { profile_field "$1" 2; }
-profile_cpuid()     { profile_field "$1" 3; }
-profile_arch_cap()  { profile_field "$1" 4; }
-profile_misc_rate() { profile_field "$1" 5; }
-profile_ctls2()     { profile_field "$1" 6; }
-profile_sidechan()  { profile_field "$1" 7; }
-
-# -------------------------------------------------------------------
-# profile_export_env <canonical-name>
-# Emits the exact body that modules/00-profile-env.sh will install at
-# /opt/stealthvm/profile-env. Keeping the formatter here (rather than
-# in the writer module) means the writer is a single-purpose script and
-# this file stays the single source of truth for the variable names.
-# -------------------------------------------------------------------
-profile_export_env() {
-    local name="${1:?profile name}"
-    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
-    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
-    IFS='|' read -r -a p <<<"${row}"
-    cat <<EOF
-# /opt/stealthvm/profile-env  --  StealthVM R9 D5 corpus-derived
-# AUTOGENERATED by modules/00-profile-env.sh from templates/profile-corpus.sh.
-# DO NOT EDIT. Mode must stay 0600 root:root (file is sourced by modules
-# running as root; a writable world-readable copy would itself be a tell).
-#
-# Downstream modules (11, 24, 25, 28, ...) MUST source this file first
-# and use these values as the authoritative persona. A value hardcoded
-# in a module that drifts from this corpus is caught by
-# \`templates/profile-corpus.sh validate\` at install time.
-STEALTHVM_PROFILE_NAME=${p[0]}
-STEALTHVM_PROFILE_INT=${p[1]}
-STEALTHVM_PROFILE_CPUID_SIGNATURE=${p[2]}
-STEALTHVM_PROFILE_ARCH_CAP=${p[3]}
-STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
-STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
-STEALTHVM_PROFILE_SIDECHAN=${p[6]}
-EOF
-}
-
-# -------------------------------------------------------------------
-# Validator. Given a repo root, grep every modules/*.sh for the values
-# that identify *another* profile row. If any such foreign value shows
-# up outside a comment, the module is drifting from the active corpus
-# row and the install is refused.
-#
-# The validator is deliberately conservative: it only flags values that
-# are themselves profile-stable constants (ARCH_CAP full u64 constants,
-# CPUID signatures, SECONDARY_CTLS2 masks). The bare integer "5" used
-# as the MISC rate is *not* flagged, because that integer legitimately
-# appears all over the codebase (loop counts, etc.) and flagging it
-# would be pure noise.
-#
-# Returns 0 if clean, 1 if drift found. Prints one line per offender.
-# -------------------------------------------------------------------
-profile_validate_modules() {
-    local repo="${1:-${STEALTHVM_ROOT:-.}}"
-    local active="${2:-${STEALTHVM_PROFILE_NAME:-}}"
-    local active_canon
-    active_canon=$(profile_resolve "${active}") || return 1
-
-    local mod_dir="${repo%/}/modules"
-    [[ -d "${mod_dir}" ]] || {
-        printf 'profile-corpus: modules dir not found at %s\n' "${mod_dir}" >&2
-        return 1
-    }
-
-    local -A OWNERS=()
-    local key row field val
-    for key in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
-        row="${STEALTHVM_PROFILE_ROWS[${key}]}"
-        IFS='|' read -r -a field <<<"${row}"
-        # Only index the fields whose literal would be unambiguous
-        # evidence of a cross-row drift: CPUID sig (3), ARCH_CAP (4),
-        # CTLS2 mask (6). Skip MISC rate (5) and SIDECHAN flag (7).
-        for val in "${field[2]}" "${field[3]}" "${field[5]}"; do
-            [[ "${val}" == 0x00000000* ]] && continue   # off-row zeroes
-            OWNERS["${val}"]+="${key} "
-        done
-    done
-
-    local status=0 f line_no line hit owner
-    while IFS= read -r -d '' f; do
-        while IFS= read -r line; do
-            line_no=$(( line_no + 1 ))
-            # skip pure-comment lines
-            [[ "${line}" =~ ^[[:space:]]*# ]] && continue
-            for hit in "${!OWNERS[@]}"; do
-                [[ "${line}" == *"${hit}"* ]] || continue
-                owner="${OWNERS[${hit}]}"
-                # If the value is owned ONLY by the active row, no drift.
-                if [[ " ${owner} " != *" ${active_canon} "* ]] \
-                   || [[ $(printf '%s\n' ${owner} | wc -l) -gt 1 \
-                        && " ${owner} " == *" ${active_canon} "* \
-                        && "$(printf '%s\n' ${owner})" != "${active_canon}" ]]; then
-                    # Flag: either value belongs to a different row, or
-                    # it belongs to the active row + at least one other.
-                    printf '%s:%d: value %s owned by rows {%s}, active=%s\n' \
-                        "${f}" "${line_no}" "${hit}" "${owner% }" "${active_canon}"
-                    status=1
-                fi
-            done
-        done < "${f}"
-        line_no=0
-    done < <(find "${mod_dir}" -maxdepth 1 -type f -name '*.sh' -print0 | sort -z)
-
-    return "${status}"
-}
-
-# -------------------------------------------------------------------
-# CLI wrapper. Used both by operators for inspection and by
-# modules/00-profile-env.sh (which invokes the `env` subcommand).
-# -------------------------------------------------------------------
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    cmd="${1:-list}"; shift || true
-    case "${cmd}" in
-        list|--list)
-            printf '%-8s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                NAME INT CPUID ARCH_CAP RATE CTLS2 SC
-            for k in off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp; do
-                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
-                printf '%-8s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                    "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" \
-                    "${r[4]}" "${r[5]}" "${r[6]}"
-            done
-            ;;
-        show)
-            name=$(profile_resolve "${1:-}") || exit 1
-            printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
-            ;;
-        env)
-            name=$(profile_resolve "${1:-}") || exit 1
-            profile_export_env "${name}"
-            ;;
-        int-to-name)
-            # Given a profile INT, return the FIRST canonical name whose
-            # int field matches. Useful when kvm.ko module params carry
-            # the integer and operator wants the human form.
-            want="${1:?int}"
-            for k in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
-                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
-                if [[ "${r[1]}" == "${want}" ]]; then
-                    printf '%s\n' "${r[0]}"; exit 0
-                fi
-            done
-            printf 'no row with int=%s\n' "${want}" >&2; exit 1
-            ;;
-        name-to-int)
-            name=$(profile_resolve "${1:-}") || exit 1
-            profile_int "${name}"
-            ;;
-        validate)
-            # Usage: profile-corpus.sh validate [REPO_ROOT] [ACTIVE_PROFILE]
-            profile_validate_modules "${1:-}" "${2:-}"
-            ;;
-        resolve)
-            profile_resolve "${1:-}"
-            ;;
-        help|--help|-h)
-            cat <<EOF
-usage: $0 <subcommand> [args]
-
-subcommands:
-  list                     Print the full corpus as a table.
-  show <profile>           Print one row's fields, one per line.
-  env  <profile>           Print the /opt/stealthvm/profile-env body.
-  resolve <in>             Canonicalise a user-supplied name/int/alias.
-  int-to-name <int>        First canonical name matching an int.
-  name-to-int <name>       Canonical int for a name.
-  validate [repo] [active] Grep modules/*.sh for cross-row drift.
-
-Known profiles: off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp
-EOF
-            ;;
-        *)
-            # Treat as a profile name, same as `show`.
-            name=$(profile_resolve "${cmd}") || exit 1
-            printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
-            ;;
-    esac
-fi
-===== END FILE: templates/profile-corpus.sh =====
-
-# R13: body moved to modules/00-profile-env.sh
-# ============================================================
-# AMD EPYC personas — R11 / D2-amd-persona-smbios-cpuid
-# Zen4 (Genoa/Bergamo/Siena) + Zen5 (Turin)
-# ============================================================
 
 profile_amd_genoa_9654() {
     STEALTHVM_PROFILE_VENDOR="AuthenticAMD"
@@ -457,10 +253,14 @@ profile_amd_turin_9755() {
     STEALTHVM_SMBIOS_CPU_CUR_SPEED=2700
     STEALTHVM_SMBIOS_MEM_TYPE=0x22
     STEALTHVM_SMBIOS_MEM_SPEED=6400
-    STEALTHVm_SMBIOS_OEM_STRINGS="Dell System;9X5L4M3;ModelName=PowerEdge R7725"
     STEALTHVM_SMBIOS_OEM_STRINGS="Dell System;9X5L4M3;ModelName=PowerEdge R7725"
 }
 
+# profile_lookup_amd <name>
+#   Route an AMD canonical submodel name to the correct profile_amd_*()
+#   helper. Returns 0 on hit, 1 on miss (so callers can fall through to
+#   the Intel resolver). The ints below the case match the AMD row table
+#   in lib/profile-env.sh (genoa=5, bergamo=6, siena=7, turin=8).
 profile_lookup_amd() {
     case "$1" in
         genoa-9654)    profile_amd_genoa_9654 ;;
@@ -472,3 +272,372 @@ profile_lookup_amd() {
     esac
 }
 
+# profile_amd_int <amd-canonical-name>
+#   Print the canonical AMD INT (5..8) for the given SKU name. Mirrors
+#   lib/profile-env.sh's stealthvm_profile_encode_int so this script can
+#   publish a stable NAME/INT/BASE triplet without having to source the
+#   lib (it is a leaf corpus used by install.sh's very first module
+#   before common.sh wiring is guaranteed).
+profile_amd_int() {
+    case "$1" in
+        genoa|genoa-9654|genoa-9354) echo 5 ;;
+        bergamo|bergamo-9754)        echo 6 ;;
+        siena|siena-8534pn)          echo 7 ;;
+        turin|turin-9755)            echo 8 ;;
+        *) return 1 ;;
+    esac
+}
+
+# profile_amd_base <amd-canonical-name>
+#   Print the AMD base family (genoa/bergamo/siena/turin) for a submodel.
+profile_amd_base() {
+    case "$1" in
+        genoa|genoa-9654|genoa-9354) echo genoa ;;
+        bergamo|bergamo-9754)        echo bergamo ;;
+        siena|siena-8534pn)          echo siena ;;
+        turin|turin-9755)            echo turin ;;
+        *) return 1 ;;
+    esac
+}
+
+# -------------------------------------------------------------------
+# Resolver: accept name, alias, or integer and return the canonical
+# row key (one of the keys of STEALTHVM_PROFILE_ROWS, or a canonical
+# AMD submodel name). Stable so every consumer canonicalises the same
+# way. R14: AMD submodel names flow through verbatim; the AMD base
+# families (genoa/bergamo/siena/turin) and the ints 5..8 resolve to
+# the family's flagship SKU so downstream shaping has a concrete row.
+# -------------------------------------------------------------------
+profile_resolve() {
+    local in="${1:-}"
+    in="${in,,}"
+    case "${in}" in
+        ''|off|none|disable|disabled|0)      printf 'off\n'    ; return 0 ;;
+        1|adl|alderlake|adl-s|adl-p)         printf 'adl-p\n'  ; return 0 ;;
+        rpl|rpl-s|raptorlake)                printf 'rpl-s\n'  ; return 0 ;;
+        2|skx|skylake-sp|skx-sp)             printf 'skx-sp\n' ; return 0 ;;
+        clx|clx-sp|cascadelake)              printf 'clx-sp\n' ; return 0 ;;
+        3|icx|icelake-sp|icx-sp)             printf 'icx-sp\n' ; return 0 ;;
+        4|spr|sapphirerapids|spr-sp|spr-hbm) printf 'spr-sp\n' ; return 0 ;;
+        # R14: AMD rows. Family name / int resolves to the flagship SKU
+        # so the CLI's `env` subcommand always has a concrete submodel
+        # to dispatch to profile_amd_*().
+        5|genoa|genoa-9654)                  printf 'genoa-9654\n'   ; return 0 ;;
+        genoa-9354)                          printf 'genoa-9354\n'   ; return 0 ;;
+        6|bergamo|bergamo-9754)              printf 'bergamo-9754\n' ; return 0 ;;
+        7|siena|siena-8534pn)                printf 'siena-8534pn\n' ; return 0 ;;
+        8|turin|turin-9755)                  printf 'turin-9755\n'   ; return 0 ;;
+    esac
+    # Allow raw canonical Intel names too.
+    if [[ -n "${STEALTHVM_PROFILE_ROWS[${in}]:-}" ]]; then
+        printf '%s\n' "${in}"
+        return 0
+    fi
+    printf 'unknown profile: %s\n' "${1:-<empty>}" >&2
+    return 1
+}
+
+# profile_field <canonical-name> <field-index 1..7>
+# Returns one field from the row; field names are documented at the top.
+profile_field() {
+    local name="${1:?profile name}" idx="${2:?field index}"
+    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
+    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
+    IFS='|' read -r -a parts <<<"${row}"
+    (( idx >= 1 && idx <= ${#parts[@]} )) || { printf 'bad idx\n' >&2; return 1; }
+    printf '%s\n' "${parts[$((idx - 1))]}"
+}
+
+profile_name()      { profile_field "$1" 1; }
+profile_int()       { profile_field "$1" 2; }
+profile_cpuid()     { profile_field "$1" 3; }
+profile_arch_cap()  { profile_field "$1" 4; }
+profile_misc_rate() { profile_field "$1" 5; }
+profile_ctls2()     { profile_field "$1" 6; }
+profile_sidechan()  { profile_field "$1" 7; }
+
+# -------------------------------------------------------------------
+# profile_export_env <canonical-name>
+# Emits the exact body that modules/00-profile-env.sh will install at
+# /opt/stealthvm/profile-env for an Intel row. Keeping the formatter
+# here (rather than in the writer module) means the writer is a
+# single-purpose script and this file stays the single source of truth
+# for the variable names.
+# -------------------------------------------------------------------
+profile_export_env() {
+    local name="${1:?profile name}"
+    local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
+    [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
+    IFS='|' read -r -a p <<<"${row}"
+    cat <<EOF
+# /opt/stealthvm/profile-env  --  StealthVM R9 D5 corpus-derived
+# AUTOGENERATED by modules/00-profile-env.sh from templates/profile-corpus.sh.
+# DO NOT EDIT. Mode must stay 0600 root:root (file is sourced by modules
+# running as root; a writable world-readable copy would itself be a tell).
+#
+# Downstream modules (11, 24, 25, 28, ...) MUST source this file first
+# and use these values as the authoritative persona. A value hardcoded
+# in a module that drifts from this corpus is caught by
+# \`templates/profile-corpus.sh validate\` at install time.
+STEALTHVM_PROFILE_NAME=${p[0]}
+STEALTHVM_PROFILE_INT=${p[1]}
+STEALTHVM_PROFILE_CPUID_SIGNATURE=${p[2]}
+STEALTHVM_PROFILE_ARCH_CAP=${p[3]}
+STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
+STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
+STEALTHVM_PROFILE_SIDECHAN=${p[6]}
+EOF
+}
+
+# -------------------------------------------------------------------
+# profile_export_env_amd <amd-canonical-name>
+# AMD counterpart of profile_export_env. Runs the matching profile_amd_*()
+# helper to seed STEALTHVM_PROFILE_* + STEALTHVM_SMBIOS_* in this shell,
+# then emits a /opt/stealthvm/profile-env fragment with NAME/INT/BASE
+# (so it round-trips through modules/29-profile-coherence's name:int
+# whitelist) followed by every STEALTHVM_* variable the AMD helper
+# published. The emitted order is: NAME/INT/BASE first (load-bearing
+# for the coherence gate), then every other STEALTHVM_* var sorted so
+# tests can diff against a golden fixture.
+# -------------------------------------------------------------------
+profile_export_env_amd() {
+    local name="${1:?profile name}"
+    local base int
+    base=$(profile_amd_base "${name}") \
+        || { printf 'unknown AMD profile: %s\n' "${name}" >&2; return 1; }
+    int=$(profile_amd_int "${name}") \
+        || { printf 'unknown AMD profile: %s\n' "${name}" >&2; return 1; }
+    # Seed the full persona envelope into this shell's environment.
+    profile_lookup_amd "${name}" \
+        || { printf 'profile_lookup_amd failed for %s\n' "${name}" >&2; return 1; }
+    cat <<EOF
+# /opt/stealthvm/profile-env  --  StealthVM R11/R14 AMD corpus-derived
+# AUTOGENERATED by modules/00-profile-env.sh from templates/profile-corpus.sh.
+# DO NOT EDIT. Mode must stay 0600 root:root (file is sourced by modules
+# running as root; a writable world-readable copy would itself be a tell).
+#
+# AMD row: NAME/INT/BASE match lib/profile-env.sh's encoder
+# (genoa=5, bergamo=6, siena=7, turin=8); the remaining STEALTHVM_*
+# variables are the full SMBIOS + topology envelope that modules
+# 33..36 consume. AMD rows do NOT emit the Intel-only VMX/ARCH_CAP
+# fields -- the AMD stack is gated by stealthvm_require_vendor_rewrite_
+# active() in lib/profile-env.sh, not by VMX MSR shaping.
+STEALTHVM_PROFILE_NAME=${name}
+STEALTHVM_PROFILE_INT=${int}
+STEALTHVM_PROFILE_BASE=${base}
+EOF
+    # Dump every STEALTHVM_* SCALAR variable set by the amd helper, in
+    # stable alphabetical order, skipping the three we already emitted
+    # above and the STEALTHVM_PROFILE_ROWS associative array (whose
+    # value is a map, not a scalar, and which belongs to the Intel path
+    # in this script, not to the emitted profile-env fragment -- bash
+    # `${!var}` indirect expansion on an array variable is undefined
+    # and fires `unbound variable` under `set -u`).
+    local var
+    while IFS= read -r var; do
+        case "${var}" in
+            STEALTHVM_PROFILE_NAME|STEALTHVM_PROFILE_INT|STEALTHVM_PROFILE_BASE)
+                continue ;;
+            STEALTHVM_PROFILE_ROWS)
+                continue ;;
+        esac
+        # Use ${!var@Q} to quote the value so one with spaces or
+        # special characters round-trips through `source`.
+        printf '%s=%s\n' "${var}" "${!var@Q}"
+    done < <(compgen -v | grep '^STEALTHVM_' | LC_ALL=C sort)
+}
+
+# -------------------------------------------------------------------
+# Validator. Given a repo root, grep every modules/*.sh for the values
+# that identify *another* profile row. If any such foreign value shows
+# up outside a comment, the module is drifting from the active corpus
+# row and the install is refused.
+#
+# The validator is deliberately conservative: it only flags values that
+# are themselves profile-stable constants (ARCH_CAP full u64 constants,
+# CPUID signatures, SECONDARY_CTLS2 masks). The bare integer "5" used
+# as the MISC rate is *not* flagged, because that integer legitimately
+# appears all over the codebase (loop counts, etc.) and flagging it
+# would be pure noise.
+#
+# Returns 0 if clean, 1 if drift found. Prints one line per offender.
+# -------------------------------------------------------------------
+profile_validate_modules() {
+    local repo="${1:-${STEALTHVM_ROOT:-.}}"
+    local active="${2:-${STEALTHVM_PROFILE_NAME:-}}"
+    local active_canon
+    active_canon=$(profile_resolve "${active}") || return 1
+
+    local mod_dir="${repo%/}/modules"
+    [[ -d "${mod_dir}" ]] || {
+        printf 'profile-corpus: modules dir not found at %s\n' "${mod_dir}" >&2
+        return 1
+    }
+
+    local -A OWNERS=()
+    local key row field val
+    for key in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
+        row="${STEALTHVM_PROFILE_ROWS[${key}]}"
+        IFS='|' read -r -a field <<<"${row}"
+        # Only index the fields whose literal would be unambiguous
+        # evidence of a cross-row drift: CPUID sig (3), ARCH_CAP (4),
+        # CTLS2 mask (6). Skip MISC rate (5) and SIDECHAN flag (7).
+        for val in "${field[2]}" "${field[3]}" "${field[5]}"; do
+            [[ "${val}" == 0x00000000* ]] && continue   # off-row zeroes
+            OWNERS["${val}"]+="${key} "
+        done
+    done
+
+    local status=0 f line_no line hit owner
+    while IFS= read -r -d '' f; do
+        while IFS= read -r line; do
+            line_no=$(( line_no + 1 ))
+            # skip pure-comment lines
+            [[ "${line}" =~ ^[[:space:]]*# ]] && continue
+            for hit in "${!OWNERS[@]}"; do
+                [[ "${line}" == *"${hit}"* ]] || continue
+                owner="${OWNERS[${hit}]}"
+                # If the value is owned ONLY by the active row, no drift.
+                if [[ " ${owner} " != *" ${active_canon} "* ]] \
+                   || [[ $(printf '%s\n' ${owner} | wc -l) -gt 1 \
+                        && " ${owner} " == *" ${active_canon} "* \
+                        && "$(printf '%s\n' ${owner})" != "${active_canon}" ]]; then
+                    # Flag: either value belongs to a different row, or
+                    # it belongs to the active row + at least one other.
+                    printf '%s:%d: value %s owned by rows {%s}, active=%s\n' \
+                        "${f}" "${line_no}" "${hit}" "${owner% }" "${active_canon}"
+                    status=1
+                fi
+            done
+        done < "${f}"
+        line_no=0
+    done < <(find "${mod_dir}" -maxdepth 1 -type f -name '*.sh' -print0 | sort -z)
+
+    return "${status}"
+}
+
+# -------------------------------------------------------------------
+# CLI wrapper. Used both by operators for inspection and by
+# modules/00-profile-env.sh (which invokes the `env` subcommand).
+# R14: the `env` and `show` subcommands route AMD submodel names
+# (genoa-9654, genoa-9354, bergamo-9754, siena-8534pn, turin-9755)
+# to profile_lookup_amd and profile_export_env_amd. profile_resolve
+# accepts their ints (5..8) and family aliases (genoa/bergamo/siena/
+# turin) so operators can set STEALTHVM_PROFILE=5 or =genoa too.
+# -------------------------------------------------------------------
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cmd="${1:-list}"; shift || true
+    case "${cmd}" in
+        list|--list)
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                NAME INT CPUID ARCH_CAP RATE CTLS2 SC
+            for k in off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp; do
+                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
+                printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                    "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" \
+                    "${r[4]}" "${r[5]}" "${r[6]}"
+            done
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                genoa-9654   5 '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                genoa-9354   5 '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                bergamo-9754 6 '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                siena-8534pn 7 '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                turin-9755   8 '-' '-' '-' '-' '-'
+            ;;
+        show)
+            name=$(profile_resolve "${1:-}") || exit 1
+            case "${name}" in
+                genoa-9654|genoa-9354|bergamo-9754|siena-8534pn|turin-9755)
+                    profile_export_env_amd "${name}"
+                    ;;
+                *)
+                    printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
+                    ;;
+            esac
+            ;;
+        env)
+            name=$(profile_resolve "${1:-}") || exit 1
+            case "${name}" in
+                genoa-9654|genoa-9354|bergamo-9754|siena-8534pn|turin-9755)
+                    profile_export_env_amd "${name}"
+                    ;;
+                *)
+                    profile_export_env "${name}"
+                    ;;
+            esac
+            ;;
+        int-to-name)
+            # Given a profile INT, return the FIRST canonical name whose
+            # int field matches. Useful when kvm.ko module params carry
+            # the integer and operator wants the human form. R14: also
+            # handles AMD ints 5..8 via the family flagship.
+            want="${1:?int}"
+            case "${want}" in
+                5) printf 'genoa-9654\n'   ; exit 0 ;;
+                6) printf 'bergamo-9754\n' ; exit 0 ;;
+                7) printf 'siena-8534pn\n' ; exit 0 ;;
+                8) printf 'turin-9755\n'   ; exit 0 ;;
+            esac
+            for k in "${!STEALTHVM_PROFILE_ROWS[@]}"; do
+                IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
+                if [[ "${r[1]}" == "${want}" ]]; then
+                    printf '%s\n' "${r[0]}"; exit 0
+                fi
+            done
+            printf 'no row with int=%s\n' "${want}" >&2; exit 1
+            ;;
+        name-to-int)
+            name=$(profile_resolve "${1:-}") || exit 1
+            case "${name}" in
+                genoa-9654|genoa-9354|bergamo-9754|siena-8534pn|turin-9755)
+                    profile_amd_int "${name}"
+                    ;;
+                *)
+                    profile_int "${name}"
+                    ;;
+            esac
+            ;;
+        validate)
+            # Usage: profile-corpus.sh validate [REPO_ROOT] [ACTIVE_PROFILE]
+            profile_validate_modules "${1:-}" "${2:-}"
+            ;;
+        resolve)
+            profile_resolve "${1:-}"
+            ;;
+        help|--help|-h)
+            cat <<EOF
+usage: $0 <subcommand> [args]
+
+subcommands:
+  list                     Print the full corpus as a table.
+  show <profile>           Print one row's fields, one per line.
+  env  <profile>           Print the /opt/stealthvm/profile-env body.
+  resolve <in>             Canonicalise a user-supplied name/int/alias.
+  int-to-name <int>        First canonical name matching an int.
+  name-to-int <name>       Canonical int for a name.
+  validate [repo] [active] Grep modules/*.sh for cross-row drift.
+
+Known profiles (Intel): off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp
+Known profiles (AMD):   genoa-9654 genoa-9354 bergamo-9754 siena-8534pn turin-9755
+EOF
+            ;;
+        *)
+            # Treat as a profile name, same as `show`.
+            name=$(profile_resolve "${cmd}") || exit 1
+            case "${name}" in
+                genoa-9654|genoa-9354|bergamo-9754|siena-8534pn|turin-9755)
+                    profile_export_env_amd "${name}"
+                    ;;
+                *)
+                    printf '%s\n' "${STEALTHVM_PROFILE_ROWS[${name}]}" | tr '|' '\n'
+                    ;;
+            esac
+            ;;
+    esac
+fi
+
+# R13: profile-env writer body moved to modules/00-profile-env.sh

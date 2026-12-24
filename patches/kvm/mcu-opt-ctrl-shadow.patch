@@ -38,7 +38,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 4fa0a21..5ab1b32 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -92,6 +92,22 @@ MODULE_PARM_DESC(stealthvm_tsx_ctrl_reset_value,
+@@ -92,2 +92,73 @@ MODULE_PARM_DESC(stealthvm_tsx_ctrl_reset_value,
  	"R10 D2: cold-reset value for the IA32_TSX_CTRL write-shadow (default 0x0 for ADL/SPR; 0x3 for pre-SKL legacy).");
  
 +/* ---- StealthVM R10 D2: IA32_MCU_OPT_CTRL write-shadow ---- */
@@ -112,7 +112,7 @@ index 4fa0a21..5ab1b32 100644
 +	return true;
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_sidechan_mcu_opt_ctrl_set);
-@@ -2360,6 +2456,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2360,2 +2456,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		break;
 +	case MSR_IA32_MCU_OPT_CTRL:
 +		if (!msr_info->host_initiated &&
@@ -123,7 +123,7 @@ index 4fa0a21..5ab1b32 100644
 +		msr_info->data = vcpu->arch.stealthvm_mcu_opt_ctrl_last_written;
 +		break;
  	case MSR_IA32_PERF_CAPABILITIES:
-@@ -4060,6 +4163,17 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4060,2 +4163,13 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		vcpu->arch.ia32_tsx_ctrl = data;
  		break;
 +	case MSR_IA32_MCU_OPT_CTRL:
@@ -137,7 +137,7 @@ index 4fa0a21..5ab1b32 100644
 +		vcpu->arch.stealthvm_mcu_opt_ctrl_last_written = data;
 +		vcpu->arch.stealthvm_mcu_opt_ctrl_shadow_valid = true;
 +		break;
-@@ -11860,6 +11974,10 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+@@ -11860,4 +11974,8 @@ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
  	vcpu->arch.stealthvm_tsx_ctrl_last_written =
  		(u32)(READ_ONCE(stealthvm_tsx_ctrl_reset_value) & STEALTHVM_TSX_CTRL_HW_MASK);
  	vcpu->arch.stealthvm_tsx_ctrl_shadow_valid = true;

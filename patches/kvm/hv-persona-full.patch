@@ -15,9 +15,10 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1217,6 +1217,16 @@ struct kvm_hv {
+@@ -1116,6 +1116,13 @@
+ 
+ 	struct hv_partition_assist_pg *hv_pa_pg;
  	struct kvm_hv_syndbg hv_syndbg;
- 	bool xsaves_xsavec_checked;
 +
 +	/* R7.1 D3 persona state */
 +	u64  stealthvm_hv_partition_start_ns;
@@ -27,11 +28,13 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 +	bool stealthvm_hv_in_reset;
  };
  
+ struct msr_bitmap_range {
+
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -30,6 +30,10 @@
- #include <linux/sched/cputime.h>
+@@ -34,6 +34,10 @@
+ #include <linux/spinlock.h>
  #include <linux/crc32c.h>
  #include <linux/eventfd.h>
 +#include <linux/delay.h>
@@ -41,7 +44,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <crypto/hash.h>
  
  #include <asm/apicdef.h>
-@@ -120,6 +124,36 @@ static bool stealthvm_hv_tlfs5 __read_mostly = true;
+@@ -108,6 +112,57 @@
+ static bool stealthvm_hv_tlfs5 __read_mostly = true;
  module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
  
 +/* ---- R7.1 D3 persona knobs ---- */
@@ -95,26 +99,32 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
 +void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
 +
-@@ -1430,6 +1480,30 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
- 		hv->hv_tsc_emulation_status = data;
- 		break;
- 
-+	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
+ #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
+@@ -1478,7 +1533,17 @@
+ 	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
 +			hv->stealthvm_hv_crash_p[msr - HV_X64_MSR_CRASH_P0] = data;
-+			break;
++			return 0;
 +		}
-+		kvm_pr_unimpl_wrmsr(vcpu, msr, data);
-+		break;
-+	case HV_X64_MSR_CRASH_CTL:
+ 		return kvm_hv_msr_set_crash_data(kvm,
+ 						 msr - HV_X64_MSR_CRASH_P0,
+ 						 data);
+ 	case HV_X64_MSR_CRASH_CTL:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
 +			hv->stealthvm_hv_crash_ctl = data;
 +			if (data & STEALTHVM_HV_CRASH_CTL_NOTIFY)
 +				stealthvm_hv_crash_simulate_reset(vcpu->kvm);
 +			break;
 +		}
-+		kvm_pr_unimpl_wrmsr(vcpu, msr, data);
-+		break;
+ 		if (host)
+ 			return kvm_hv_msr_set_crash_ctl(kvm, data);
+@@ -1532,6 +1597,15 @@
+ 	case HV_X64_MSR_SYNDBG_OPTIONS:
+ 	case HV_X64_MSR_SYNDBG_CONTROL ... HV_X64_MSR_SYNDBG_PENDING_BUFFER:
+ 		return syndbg_set_msr(vcpu, msr, data, host);
++
 +	case HV_X64_MSR_VP_ASSIST_PAGE:
 +		if (!host && stealthvm_hv_is_active() &&
 +		    stealthvm_hv_vp_assist_full &&
@@ -126,7 +136,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	default:
  		kvm_pr_unimpl_wrmsr(vcpu, msr, data);
  		return 1;
-@@ -1668,6 +1742,16 @@ static int kvm_hv_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
+@@ -1698,6 +1772,16 @@
+ 		break;
  	case HV_X64_MSR_TIME_REF_COUNT:
  		data = get_time_ref_counter(kvm);
 +		/* BLOCKER-7: use SHA-256(seed|uuid|boot_id) anchor. */
@@ -140,9 +151,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			data = (now > start) ? (now - start) / 100ULL : 0ULL;
 +		}
  		break;
-@@ -2175,6 +2259,24 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
- 	case HVCALL_SEND_IPI:
- 	case HVCALL_SEND_IPI_EX:
+ 	case HV_X64_MSR_REFERENCE_TSC:
+ 		data = hv->hv_tsc_page;
+@@ -2694,8 +2778,27 @@
+ 			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			break;
+ 		}
 +		/* CROSS-GROUP FIX: un-shape recipient VpIndex array (shaped
 +		 * -> raw) before stock kvm_hv_send_ipi() matches it against
 +		 * target->vcpu_idx.  Also add Windows-shaped ndelay. */
@@ -164,22 +178,24 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		}
 +		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
 +		break;
- 
-@@ -2355,6 +2457,9 @@ int kvm_vcpu_ioctl_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
- 	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs5)
- 		stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
+ 	case HVCALL_POST_DEBUG_DATA:
+ 	case HVCALL_RETRIEVE_DEBUG_DATA:
+ 		if (unlikely(hc.fast)) {
+@@ -2963,6 +3066,10 @@
+ 		}
+ 	}
  
 +	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
 +	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
 +		stealthvm_hv_fill_tlfs_v8(entries, &cpuid->nent, cpuid->nent + 6);
 +
- 	if (copy_to_user(user_entries, entries,
+ 	if (copy_to_user(entries, cpuid_entries,
  			 nent * sizeof(struct kvm_cpuid_entry2)))
- 		r = -EFAULT;
-@@ -2404,3 +2509,310 @@ static void stealthvm_hv_fill_nested_tlfs5(...)
- 	*nent = n;
+ 		return -EFAULT;
+@@ -2970,6 +3077,260 @@
+ 	return 0;
  }
-+
+ 
 +/* ==== R7.1 D3 helpers ==== */
 +
 +/* BLOCKER-8 + CROSS-GROUP: route VpIndex output through R6.1 shape helper. */
@@ -433,3 +449,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +	WRITE_ONCE(hv->stealthvm_hv_in_reset, false);
 +}
++
+ /* ===== StealthVM R6.1 D2 helpers ========================================== */
+ 
+ static bool stealthvm_hv_guest_os_id_valid(u64 data)

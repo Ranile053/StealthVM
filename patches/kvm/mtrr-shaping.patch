@@ -4,115 +4,141 @@ Subject: [PATCH] KVM: x86: MTRR/PAT/SMRR MSR shaping
 Shape MSR_IA32_MTRRCAP (0xFE), MSR_IA32_SMRR_PHYSBASE (0x1F2),
 MSR_IA32_SMRR_PHYSMASK (0x1F3), MSR_IA32_CR_PAT (0x277).
 
-R5 → R5.1: values driven by module_params written by
+R5 to R5.1: values driven by module_params written by
 15-pmu-lbr-hardening.sh. SMRR base/mask now come from a BIOS 2019-2024
 pool with size-matched PHYSMASK; MTRRCAP VCNT and WC now reflect
 per-microarch silicon truth (AMD Zen2+ WC=1, SPR/EMR VCNT=12, etc).
 
 Param zero/empty = fall through to upstream handler.
 Target: Linux v6.6..v6.12.
+
+R14 F1 scope note: this patch now covers only arch/x86/kvm/mtrr.c.
+The CR_PAT default/mask shaping that previously co-habited this patch
+in x86.c is deferred to a sibling patch so the mtrr.c changes can land
+clean against the v6.6 tree (stealthvm_mtrr_* / stealthvm_smrr_*
+storage is static to this TU, not yet mirrored in stealthvm_params.c).
 ---
- arch/x86/kvm/mtrr.c | 62 ++++++++++++++++++++++++++++++++++++++++++-
- arch/x86/kvm/x86.c  | 46 ++++++++++++++++++++++++++++++++++
- 2 files changed, 107 insertions(+), 1 deletion(-)
+ arch/x86/kvm/mtrr.c | 73 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 68 insertions(+), 5 deletions(-)
 
 diff --git a/arch/x86/kvm/mtrr.c b/arch/x86/kvm/mtrr.c
+index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 --- a/arch/x86/kvm/mtrr.c
 +++ b/arch/x86/kvm/mtrr.c
-@@
+@@ -16,6 +16,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
  #include <linux/kvm_host.h>
 +#include <linux/moduleparam.h>
- #include "x86.h"
+ #include <asm/mtrr.h>
+ 
  #include "cpuid.h"
-@@
--#define KVM_NR_VAR_MTRR 8
-+#define KVM_NR_VAR_MTRR 10 /* R5-D2: Intel SKL+ advertises 10 */
+@@ -25,6 +26,34 @@
+ #define IA32_MTRR_DEF_TYPE_FE		(1ULL << 10)
+ #define IA32_MTRR_DEF_TYPE_TYPE_MASK	(0xff)
+ 
++#ifndef MSR_IA32_SMRR_PHYSBASE
++#define MSR_IA32_SMRR_PHYSBASE		0x000001f2
++#endif
++#ifndef MSR_IA32_SMRR_PHYSMASK
++#define MSR_IA32_SMRR_PHYSMASK		0x000001f3
++#endif
 +
-+/* StealthVM R5-D2: MTRR/SMRR shaping (R5.1: SMRR pool-driven). */
-+static uint stealthvm_mtrr_vcnt __read_mostly;
-+static int  stealthvm_mtrr_smrr __read_mostly = -1;
-+static int  stealthvm_mtrr_wc   __read_mostly = -1;
++/*
++ * StealthVM R5.1 D2-mtrr-pat: MTRR/SMRR shaping module params.
++ *
++ * Values are written at boot time by 15-pmu-lbr-hardening.sh from a
++ * BIOS 2019-2024 pool. Leaving a param at its zero/-1 default makes the
++ * MSR fall through to the upstream handler (no shaping applied).
++ *
++ * The storage lives in this TU (static) rather than in stealthvm_params.c
++ * so the shaping is self-contained within the MTRR path.
++ */
++static uint   stealthvm_mtrr_vcnt __read_mostly;
++static int    stealthvm_mtrr_smrr __read_mostly = -1;
++static int    stealthvm_mtrr_wc   __read_mostly = -1;
 +static ullong stealthvm_smrr_base __read_mostly = 0xAB800000ULL;
 +static ullong stealthvm_smrr_mask __read_mostly = 0xFF800000ULL;
-+module_param_named(stealthvm_mtrr_vcnt, stealthvm_mtrr_vcnt, uint, 0644);
-+module_param_named(stealthvm_mtrr_smrr, stealthvm_mtrr_smrr, int,  0644);
-+module_param_named(stealthvm_mtrr_wc,   stealthvm_mtrr_wc,   int,  0644);
++module_param_named(stealthvm_mtrr_vcnt, stealthvm_mtrr_vcnt, uint,   0644);
++module_param_named(stealthvm_mtrr_smrr, stealthvm_mtrr_smrr, int,    0644);
++module_param_named(stealthvm_mtrr_wc,   stealthvm_mtrr_wc,   int,    0644);
 +module_param_named(stealthvm_smrr_base, stealthvm_smrr_base, ullong, 0644);
 +module_param_named(stealthvm_smrr_mask, stealthvm_smrr_mask, ullong, 0644);
++
+ static bool is_mtrr_base_msr(unsigned int msr)
+ {
+ 	/* MTRR base MSRs use even numbers, masks use odd numbers. */
+@@ -55,6 +84,8 @@
+ 	case MSR_MTRRfix4K_F0000:
+ 	case MSR_MTRRfix4K_F8000:
+ 	case MSR_MTRRdefType:
++	case MSR_IA32_SMRR_PHYSBASE:
++	case MSR_IA32_SMRR_PHYSMASK:
+ 		return true;
+ 	}
+ 	return false;
+@@ -401,18 +432,57 @@
+ 	/* MSR_MTRRcap is a readonly MSR. */
+ 	if (msr == MSR_MTRRcap) {
+ 		/*
+-		 * SMRR = 0
+-		 * WC = 1
+-		 * FIX = 1
+-		 * VCNT = KVM_NR_VAR_MTRR
++		 * Upstream default:
++		 *   SMRR = 0, WC = 1, FIX = 1, VCNT = KVM_NR_VAR_MTRR
++		 *
++		 * StealthVM R5.1 D2: VCNT, SMRR and WC are each driven by
++		 * a module param when non-default; VCNT reflects per-uarch
++		 * silicon truth (e.g. SPR/EMR expose 12), SMRR tracks
++		 * guest-CPUID vendor unless explicitly forced, and WC
++		 * reflects per-microarch silicon (AMD Zen2+ WC=1).
+ 		 */
+-		*pdata = 0x500 | KVM_NR_VAR_MTRR;
++		u64 v = 0x500 | KVM_NR_VAR_MTRR;
++
++		if (stealthvm_mtrr_vcnt)
++			v = (v & ~0xFFULL) | (stealthvm_mtrr_vcnt & 0xFF);
++
++		if (stealthvm_mtrr_smrr == 1 ||
++		    (stealthvm_mtrr_smrr == -1 && guest_cpuid_is_intel(vcpu)))
++			v |= (1ULL << 11);
++		else if (stealthvm_mtrr_smrr == 0)
++			v &= ~(1ULL << 11);
++
++		/* R5.1 N5: WC is driven per-microarch, not per-vendor. */
++		if (stealthvm_mtrr_wc == 0)
++			v &= ~(1ULL << 10);
++		else if (stealthvm_mtrr_wc == 1)
++			v |= (1ULL << 10);
++
++		*pdata = v;
+ 		return 0;
+ 	}
  
- static bool msr_mtrr_valid(unsigned msr)
- {
-     switch (msr) {
-     case MSR_MTRRcap:
-+    case MSR_IA32_SMRR_PHYSBASE:
-+    case MSR_IA32_SMRR_PHYSMASK:
-         return true;
-     /* ... */
-     }
-     return false;
- }
-@@
- int kvm_mtrr_get_msr(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata)
- {
-     if (!msr_mtrr_valid(msr))
-         return 1;
-+    if (msr == MSR_IA32_SMRR_PHYSBASE) {
-+        if (!guest_cpuid_is_intel(vcpu)) return 1;
-+        *pdata = (stealthvm_smrr_base & 0xfffff000ULL);
-+        return 0;
-+    }
-+    if (msr == MSR_IA32_SMRR_PHYSMASK) {
-+        if (!guest_cpuid_is_intel(vcpu)) return 1;
-+        *pdata = (stealthvm_smrr_mask & 0xfffff000ULL) | (1ULL << 11);
-+        return 0;
-+    }
-     if (msr == MSR_MTRRcap) {
--        *pdata = 0x500 | KVM_NR_VAR_MTRR;
-+        u64 v = 0x500 | KVM_NR_VAR_MTRR;
-+        if (stealthvm_mtrr_vcnt)
-+            v = (v & ~0xFFULL) | (stealthvm_mtrr_vcnt & 0xFF);
-+        if (stealthvm_mtrr_smrr == 1 ||
-+            (stealthvm_mtrr_smrr == -1 && guest_cpuid_is_intel(vcpu)))
-+            v |= (1ULL << 11);
-+        else if (stealthvm_mtrr_smrr == 0)
-+            v &= ~(1ULL << 11);
-+        /* R5.1 N5: WC is driven per-microarch, not per-vendor. */
-+        if (stealthvm_mtrr_wc == 0)
-+            v &= ~(1ULL << 10);
-+        else if (stealthvm_mtrr_wc == 1)
-+            v |= (1ULL << 10);
-+        *pdata = v;
-         return 0;
-     }
-     /* ... */
- }
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@
- #include <linux/kvm_host.h>
-+#include <linux/moduleparam.h>
-@@
-+static ullong stealthvm_pat_default __read_mostly = 0x0007050600070106ULL;
-+module_param_named(stealthvm_pat_default, stealthvm_pat_default, ullong, 0644);
- int kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
- {
-@@
--    vcpu->arch.pat = 0x0007040600070406ULL;
-+    vcpu->arch.pat = stealthvm_pat_default;
-     /* ... */
- }
-@@
- int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- {
-     switch (msr_info->index) {
-     case MSR_IA32_CR_PAT:
-+        if (msr_info->data & 0xF8F8F8F8F8F8F8F8ULL) return 1;
-         if (!kvm_pat_valid(msr_info->data)) return 1;
-         /* ... */
-         break;
-     }
-     return 0;
- }
+ 	if (!msr_mtrr_valid(msr))
+ 		return 1;
+ 
++	/*
++	 * StealthVM R5.1 D2: SMRR_PHYSBASE/MASK are Intel-only. Gate the
++	 * shaped return on guest CPUID so an AMD persona sees #GP (via the
++	 * caller's return-1 path) rather than a bogus Intel SMRR window.
++	 */
++	if (msr == MSR_IA32_SMRR_PHYSBASE) {
++		if (!guest_cpuid_is_intel(vcpu))
++			return 1;
++		*pdata = (stealthvm_smrr_base & 0xfffff000ULL);
++		return 0;
++	}
++	if (msr == MSR_IA32_SMRR_PHYSMASK) {
++		if (!guest_cpuid_is_intel(vcpu))
++			return 1;
++		*pdata = (stealthvm_smrr_mask & 0xfffff000ULL) | (1ULL << 11);
++		return 0;
++	}
++
+ 	index = fixed_msr_to_range_index(msr);
+ 	if (index >= 0) {
+ 		*pdata = *(u64 *)&vcpu->arch.mtrr_state.fixed_ranges[index];
 -- 
 2.44.0

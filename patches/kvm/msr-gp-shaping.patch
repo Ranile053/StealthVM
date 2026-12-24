@@ -12,7 +12,10 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 3cde017..7b9eff2 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -210,6 +210,14 @@ MODULE_PARM_DESC(stealthvm_tsc_adjust_socket,
+@@ -151,6 +151,20 @@
+ module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
+ EXPORT_SYMBOL_GPL(report_ignored_msrs);
+ 
 +static bool stealthvm_msr_gp_shaping __read_mostly;
 +module_param_named(stealthvm_msr_gp_shaping, stealthvm_msr_gp_shaping, bool, 0644);
 +MODULE_PARM_DESC(stealthvm_msr_gp_shaping,
@@ -28,7 +31,12 @@ index 3cde017..7b9eff2 100644
 +		   stealthvm_msr_energy_rate_mj_s, uint, 0644);
 +
  unsigned int min_timer_period_us = 200;
-@@ -1810,6 +1830,181 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
+ module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
+ 
+@@ -4046,6 +4060,155 @@
+ 	return 0;
+ }
+ 
 +/* Base 12-MSR floor (model-independent). */
 +static const u32 stealthvm_msr_floor[] = {
 +	0x17, 0x34, 0x1A0, 0x1A2, 0x1AD, 0x345,
@@ -180,21 +188,24 @@ index 3cde017..7b9eff2 100644
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
-@@ -2143,6 +2338,10 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	default:
- 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
- 			return kvm_pmu_get_msr(vcpu, msr_info);
+ 	switch (msr_info->index) {
+@@ -4382,6 +4545,9 @@
+ 		  int (*do_msr)(struct kvm_vcpu *vcpu,
+ 				unsigned index, u64 *data),
+ 		  int writeback)
 +		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
 +						      &msr_info->data) == 0)
 +			return 0;
- 		return KVM_MSR_RET_INVALID;
- 	}
-@@ -2382,6 +2581,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	default:
- 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
- 			return kvm_pmu_set_msr(vcpu, msr_info);
+ {
+ 	struct kvm_msrs msrs;
+ 	struct kvm_msr_entry *entries;
+@@ -4621,6 +4787,9 @@
+ 		if (r < sizeof(struct kvm_xsave))
+ 			r = sizeof(struct kvm_xsave);
+ 		break;
 +		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
 +						       msr_info->data) == 0)
 +			return 0;
- 		return KVM_MSR_RET_INVALID;
  	}
+ 	case KVM_CAP_PMU_CAPABILITY:
+ 		r = enable_pmu ? KVM_CAP_PMU_VALID_MASK : 0;

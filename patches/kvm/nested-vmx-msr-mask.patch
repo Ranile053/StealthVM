@@ -48,7 +48,7 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 index 3e8c9b1..9a4c2d7 100644
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -36,6 +37,164 @@
+@@ -36,3 +37,158 @@
  MODULE_LICENSE("GPL");
  #endif
  
@@ -207,7 +207,7 @@ index 3e8c9b1..9a4c2d7 100644
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
 +
-@@ -1842,6 +1943,13 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)
+@@ -1842,5 +1943,11 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)
  	msrs->vmcs_enum = nested_vmx_calc_vmcs_enum_msr();
  
  	msrs->vmfunc_controls = VMFUNC_EPTP_SWITCHING;

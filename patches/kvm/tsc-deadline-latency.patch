@@ -49,10 +49,10 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index f74a81c..c3d9e21 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -795,6 +795,13 @@ struct kvm_vcpu_arch {
- 	u64 l1_tsc_offset;
- 	u64 tsc_offset; /* current tsc offset (L1 or L2) */
+@@ -874,6 +874,15 @@
  
+ 	u64 l1_tsc_offset;
+ 	u64 tsc_offset; /* current tsc offset */
 +	/*
 +	 * StealthVM R7 D1: pending LAPIC-timer fire slack, in VMX
 +	 * preemption-timer ticks.  Queued by apic_timer_fn (hardirq,
@@ -62,11 +62,9 @@ index f74a81c..c3d9e21 100644
 +	 * dropped slack is a benign latency miss, not a correctness bug.
 +	 */
 +	u32 stealthvm_tsc_fire_pt_ticks;
-+
  	u64 last_guest_tsc;
  	u64 last_host_tsc;
  	u64 tsc_offset_adjustment;
-
 diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
 index a2d3c1b..d4f6a98 100644
 --- a/arch/x86/kvm/lapic.c
@@ -80,7 +78,7 @@ index a2d3c1b..d4f6a98 100644
  #include <asm/processor.h>
  #include <asm/mce.h>
  #include <asm/msr.h>
-@@ -50,6 +52,105 @@
+@@ -50,6 +52,108 @@
  #include "hyperv.h"
  #include "smm.h"
  
@@ -201,7 +199,7 @@ index a2d3c1b..d4f6a98 100644
  	hrtimer_cancel(&apic->lapic_timer.timer);
  	apic->lapic_timer.tscdeadline = data;
  	start_apic_timer(apic);
-@@ -2660,8 +2766,20 @@ static enum hrtimer_restart apic_timer_fn(struct hrtimer *data)
+@@ -2660,7 +2766,21 @@ static enum hrtimer_restart apic_timer_fn(struct hrtimer *data)
  	struct kvm_timer *ktimer = container_of(data, struct kvm_timer, timer);
  	struct kvm_lapic *apic = container_of(ktimer, struct kvm_lapic, lapic_timer);
  
@@ -290,7 +288,7 @@ index 9cd1a2f..7b4e32a 100644
  	if (vmx->nested.hv_evmcs_vmptr != EVMPTR_INVALID)
  		nested_sync_evmcs_to_shadow(vcpu, vmx->nested.hv_evmcs_vmptr);
  
-@@ -8402,6 +8451,18 @@ static __init int hardware_setup(void)
+@@ -8402,4 +8451,16 @@ static __init int hardware_setup(void)
  	u64 host_pat;
  	int r;
  

@@ -23,7 +23,7 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -180,6 +180,19 @@ MODULE_PARM_DESC(stealthvm_hv_cpuid_40000006,
+@@ -180,3 +180,17 @@ MODULE_PARM_DESC(stealthvm_hv_cpuid_40000006,
  	"R10 D3: CPUID 0x40000006.EAX = reference HV implementation-features mask (0x533).");
  
 +static bool stealthvm_hv_crash_v9_passthrough __read_mostly = true;
@@ -41,7 +41,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#define STEALTHVM_HV_EVENTLOG_FACILITY	"kvm-hv"
 +#define STEALTHVM_HV_EVENTLOG_EVTID	0x1001
  static bool stealthvm_hv_cpuid_40000005 __read_mostly = true;
-@@ -1478,6 +1491,9 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+@@ -1478,7 +1491,11 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
  	case HV_X64_MSR_CRASH_CTL:
  		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
  			hv->stealthvm_hv_crash_ctl = data;
@@ -58,7 +58,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1240,6 +1240,8 @@ struct kvm_hv {
+@@ -1240,2 +1240,4 @@ struct kvm_hv {
  	bool stealthvm_hv_ref_tsc_live;
 +
 +	unsigned long stealthvm_hv_crash_last_log_jiffies;
@@ -66,7 +66,7 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -2900,3 +2913,43 @@ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entri
+@@ -2900,2 +2913,44 @@ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entri
  	e->edx = 0;
  }
 +

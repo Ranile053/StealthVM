@@ -21,7 +21,7 @@ patches/kvm/00-stealthvm-params-def.patch. svm.c, stealthvm_msr_gp.c
 and stealthvm_sysfs.c read these via <linux/stealthvm-params.h>
 (the svm.c #include was added by R12.1 G6 and already covers the reads
 in all three TUs modified by this corpus).
----
+----
  arch/x86/kvm/svm/svm.h        |  28 +++++
  arch/x86/kvm/svm/svm.c        | 189 ++++++++++++++++++++++++++++++++++
  arch/x86/kvm/x86.c            |  27 +++++
@@ -67,7 +67,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  #ifdef MODULE
  static const struct x86_cpu_id svm_cpu_id[] = {
  	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
-@@ -200,1 +202,133 @@ static void svm_set_dr6(struct kvm_vcpu *vcpu, unsigned long value)
+@@ -200,1 +202,120 @@ static void svm_set_dr6(struct kvm_vcpu *vcpu, unsigned long value)
 
 +#define STLV_HWCR_RESERVED        (GENMASK_ULL(63, 32) | BIT_ULL(31) | BIT_ULL(11))
 +#define STLV_LS_CFG_RESERVED      (GENMASK_ULL(63, 32))
@@ -174,19 +174,6 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +		*data = s->ibs[i];
 +		return 1;
 +	}
-+	case 0xC0010299:
-+		if (write) return -1;
-+		*data = s->rapl_pwr_unit;
-+		return 1;
-+	case 0xC001029A:
-+		if (write) return -1;
-+		*data = s->rapl_core;
-+		return 1;
-+	case 0xC001029B:
-+		if (write) return -1;
-+		s->rapl_pkg += div_u64((u64)stealthvm_amd_rapl_tdp_w * 1024, 1000);
-+		*data = s->rapl_pkg;
-+		return 1;
 +	case 0xC001029C:
 +	case 0xC001029D:
 +	case 0xC001029E: {
