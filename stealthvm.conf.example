@@ -464,8 +464,10 @@ STEALTHVM_HV_GET_VP_IDX=1
 STEALTHVM_HV_IPI_LATENCY=1
 # R20 F3: renamed from STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX} to match the
 # kernel param stealthvm_hv_ipi_lat_ns_{min,max} in
-# patches/kvm/hv-persona-full.patch.  Module 17 still honours the legacy
-# names as a fallback so an in-place conf upgrade keeps working behaviour.
+# patches/kvm/hv-persona-full.patch.  R22 F5 dropped the legacy-name
+# fallback in modules/17; operators who still carry the R7.1 spelling in
+# a hand-edited stealthvm.conf must rename them to the current keys below
+# (release note: docs/r22-release-notes.md).
 STEALTHVM_HV_IPI_LAT_NS_MIN=500
 STEALTHVM_HV_IPI_LAT_NS_MAX=2000
 STEALTHVM_HV_VP_ASSIST_FULL=1

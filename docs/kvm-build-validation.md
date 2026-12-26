@@ -400,11 +400,16 @@ static checkers without forcing a multi-hundred-MB QEMU checkout into CI.
 The script globs `patches/qemu-acpi/v*.patch`, which expands in
 alphanumeric filename order — **exactly** what
 `modules/09-qemu-acpi-hardening.sh` iterates and what the manual repro
-block in `patches/qemu-acpi/README.md` uses:
+block in `patches/qemu-acpi/README.md` uses.  After R22 F1 deleted
+`v2-cumulative.patch`:
 
 ```
-v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v2 v3 v4 v5 v6 v7 v8 v9
+v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
 ```
+
+(Pre-R22 the glob included `v2` after `v17`; its payload now lives in
+`patches/qemu-acpi/autovirt-base.patch`, applied before this chain by
+`apply_autovirt_base()` and not scored by this smoke test.)
 
 This order is deliberate, not a bug to be "fixed" into numeric order.
 `v12.5-env-helpers.patch` **creates** `hw/acpi/stealthvm.c`, and both
@@ -412,17 +417,20 @@ This order is deliberate, not a bug to be "fixed" into numeric order.
 `v12.5` sorts *before* `v9`/`v17` only in alphanumeric order — numeric
 re-sorting would run `v9` before `v12.5` and break it. The smoke test
 keeps glob order so it reproduces module 09's real behaviour, including
-this dependency.
+this dependency.  See R22 F2/F3 in `tests/check-qemu-acpi-chain.sh` for
+the recorded decision.
 
-## Scored set (the "/16") vs. helpers
+## Scored set (the "/15" after R22 F1) vs. helpers
 
-The scored denominator is the **16 integer-numbered table-shaping
-patches** `v2..v17`, matching module 09's `gate_for` map (which lists
-exactly 16 qemu-acpi entries) and the R20 "/16" accounting.
+The scored denominator is the **integer-numbered table-shaping patches**
+`v3..v17`, matching module 09's `gate_for` map.  R22 F1 deleted
+`v2-cumulative.patch` (its payload moved into
+`patches/qemu-acpi/autovirt-base.patch`), dropping the denominator from
+"/16" (R20 / R21) to "/15" (R22+).
 
 Interstitial *helper* patches — a fractional version like `v12.5`, or any
 `*env-helpers*` patch — are applied in-sequence but tallied on a separate
-`helper` line, **not** in the `/16`. They add new translation units, not
+`helper` line, **not** in the `/15`. They add new translation units, not
 spoofed ACPI tables, so counting them would inflate coverage. The script
 classifies a patch as a helper via `is_helper()`
 (`^v[0-9]+\.[0-9]+-` or `*env-helpers*`).
@@ -432,14 +440,17 @@ classifies a patch as a helper via `is_helper()`
 | Input | Source (first non-empty wins) | Default |
 | --- | --- | --- |
 | QEMU tree | `$1`, then `$QEMU_ACPI_TREE` | none → skip, exit 0 |
-| AutoVirt base | `$ACPI_AUTOVIRT_BASE_PATCH`, then `patches/qemu-acpi/autovirt-base.patch` | none → skipped, 7 dependent patches fail |
-| pass threshold | `$QEMU_ACPI_MIN_PASS` | 13 |
+| AutoVirt base | `$ACPI_AUTOVIRT_BASE_PATCH`, then `patches/qemu-acpi/autovirt-base.patch` | none → skipped, 6 dependent patches fail (R22 F1; was 7 pre-R22 when v2 was still in-tree) |
+| pass threshold | `$QEMU_ACPI_MIN_PASS` | 12 (R22 F1; was 13 pre-R22) |
 | patch dir | `$QEMU_ACPI_PATCH_DIR` | `patches/qemu-acpi` |
 
-The default threshold of 13 intentionally assumes an AutoVirt base is
-supplied: without one, the 7 AutoVirt-dependent patches fail and the run
-lands at 9/16 (below 13). Operators running a pristine-only smoke should
-set `QEMU_ACPI_MIN_PASS=9` (or lower) to assert the no-base floor.
+The default threshold is **12** (R22 F1 lowered it from 13 to track the
+"/15" scored denominator).  It intentionally assumes an AutoVirt base is
+supplied: without one, the remaining AutoVirt-dependent patches fail and
+the run lands at 9/15 after R22 F1 (was 9/16 pre-R22, before
+`v2-cumulative.patch` was deleted).  Operators running a pristine-only
+smoke should set `QEMU_ACPI_MIN_PASS=9` (or lower) to assert the no-base
+floor.
 
 ## Exit codes
 
@@ -455,10 +466,10 @@ set `QEMU_ACPI_MIN_PASS=9` (or lower) to assert the no-base floor.
 # CI default: no tree -> skip, exit 0
 bash tests/check-qemu-acpi-chain.sh
 
-# Against a pristine (no-base) tree, assert the 9/16 floor:
+# Against a pristine (no-base) tree, assert the R22 9/15 floor:
 QEMU_ACPI_MIN_PASS=9 bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
 
-# With an AutoVirt base, default 13/16 bar:
+# With an AutoVirt base, default 12/15 bar (R22 F1; was 13/16 pre-R22):
 ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt.patch \
     bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
 ```
@@ -488,24 +499,28 @@ QEMU_ACPI_VERIFY_TREE=/path/to/qemu-11.0.3 \
 ## Observed coverage (pristine 11.0.3, no AutoVirt base)
 
 Against a pristine, pruned QEMU 11.0.3 tree (the `hw/` + `include/`
-subset the qemu-acpi patches touch), with no AutoVirt base applied:
+subset the qemu-acpi patches touch), with no AutoVirt base applied.
+R22 F1 deleted `v2-cumulative.patch`, dropping the scored denominator
+from 16 to 15.  The R20 F1 verification of the sibling 15 patches
+(every `v*.patch` except the deleted v2) remains in force:
 
 ```
-scored : 9/16 passed    helper : 1/1    threshold : 13
+scored : 9/15 passed    helper : 1/1    threshold : 12
 ```
 
 | Result | Patches |
 | --- | --- |
 | PASS (scored, 9) | v5, v6, v9, v10, v11, v13, v14, v16, v17 |
-| FAIL (scored, 7) | v2, v3, v4, v7, v8, v12, v15 — the AutoVirt-dependent set |
+| FAIL (scored, 6) | v3, v4, v7, v8, v12, v15 — the AutoVirt-dependent remnant after v2's deletion |
 | PASS (helper, 1) | v12.5 |
 
-The 9 passing and 7 failing patches match `patches/qemu-acpi/README.md`'s
-R20 F1 status table and `autovirt-requirements.md` exactly: the 7 FAILs
-are precisely the patches carrying the
-`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first` preamble. Supplying
-the AutoVirt base is expected to bring those 7 into PASS, clearing the
-default 13/16 bar.
+The pass/fail split matches `patches/qemu-acpi/README.md`'s R22 F1
+status table and `autovirt-requirements.md` exactly: the FAIL rows are
+precisely the patches carrying the
+`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first` preamble.  Supplying
+the AutoVirt base (default: the shipped repo-local
+`patches/qemu-acpi/autovirt-base.patch` from R21 F1) is expected to
+bring them into PASS, clearing the default 12/15 bar.
 
 ## Known limitations
 
@@ -532,3 +547,19 @@ default 13/16 bar.
   configured. Verified 9/16 against a pristine 11.0.3 subset (the 7
   FAILs are the AutoVirt-dependent set). Wired into `install.sh
   --self-check` as an opt-in tier gated on `QEMU_ACPI_VERIFY_TREE`.
+- R22 F1 / F2 / F3 / F4 / F5 / F6: `v2-cumulative.patch` deleted from
+  `patches/qemu-acpi/` (payload wholly subsumed by `autovirt-base.patch`);
+  scored denominator drops from 16 to 15 across every tally and
+  apply-order block in this document, default threshold drops from 13
+  to 12.  No chain-script body edits for F2 / F3 -- the existing
+  glob-order sort already satisfies the scope-review Option (A) for
+  v9 / v17 chain ordering; a block comment in
+  `tests/check-qemu-acpi-chain.sh` records the decision and defers
+  Option (B) (v12.5 rename to sort earlier in every collation) to R23.
+  R22 F4 rescues for `v3-delta.patch` and `v15-amd-pptt.patch` are
+  design-documented in `patches/qemu-acpi/autovirt-requirements.md` and
+  deferred to R23.  R22 F5 removed the legacy
+  `STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX}` env-name fallback from
+  `modules/17-hv-msr-hardening.sh` (breaking change for operators who
+  hand-edited stealthvm.conf before R20; see
+  `docs/r22-release-notes.md`).

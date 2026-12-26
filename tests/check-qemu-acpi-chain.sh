@@ -28,30 +28,50 @@
 # and autovirt-requirements.md). Discovery mirrors module 09:
 #   1. $ACPI_AUTOVIRT_BASE_PATCH          environment (path to a patch)
 #   2. patches/qemu-acpi/autovirt-base.patch   repo-local drop-in
-#   (neither present -> skipped with a note; the 6 AutoVirt-dependent
-#    patches v2/v3/v7/v8/v12/v15 are then expected to FAIL -- v4-iommu was
-#    rewritten against pristine 11.0.3 in R21 F2 and now applies base-less)
+#   (neither present -> skipped with a note; after R22 F1 the AutoVirt-
+#    dependent remnant is v3/v4/v7/v8/v12/v15 and is then expected to FAIL
+#    -- v2 was deleted in R22 F1 and is no longer part of this set.  See
+#    patches/qemu-acpi/autovirt-requirements.md's Fail-Mode table for the
+#    per-patch rationale.)
 #
 # ---------------------------------------------------------------------
 # Apply order
 #   == module 09's order == bash glob of v*.patch (alphanumeric filename
-#   order): v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v2 v3 v4 v5 v6 v7 v8 v9.
-#   This mirrors modules/09-qemu-acpi-hardening.sh (which iterates
+#   order).  After R22 F1 removed v2-cumulative.patch the glob expands to:
+#     v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
+#   (15 scored patches + 1 helper, down from 16 + 1 pre-R22).  This
+#   mirrors modules/09-qemu-acpi-hardening.sh (which iterates
 #   "$pdir"/*.patch) and patches/qemu-acpi/README.md's manual repro block.
 #
 #   The order is load-bearing: v12.5-env-helpers.patch CREATES
 #   hw/acpi/stealthvm.c, and it sorts BEFORE v9/v17 (which patch that new
-#   file) only in alphanumeric order. Re-sorting into numeric order would
+#   file) only in alphanumeric order.  Re-sorting into numeric order would
 #   put v9 before v12.5 and break it -- so this script intentionally keeps
 #   glob order rather than "fixing" it.
 #
-# Scored set (the "/16")
-#   The 16 integer-numbered table-shaping patches v2..v17. Interstitial
-#   helper patches -- a fractional version like v12.5, or any *env-helpers*
-#   patch -- are applied in-sequence but are NOT part of the /16: they add
-#   new translation units, not spoofed ACPI tables, and are tallied on a
-#   separate "helper" line. This matches module 09's gate_for map, which
-#   lists exactly 16 qemu-acpi entries (v12.5 is not among them).
+# R22 F2/F3 note (v9-mcfg-base + v17-amd-mcfg-ivrs chain-order fix):
+#   The R22 scope review considered three remediation options:
+#     (A) keep the harness in glob order so v12.5 sorts before v9/v17
+#         (zero patch-body edits).
+#     (B) rename v12.5 to a name that sorts earlier in every collation
+#         (e.g. autovirt-env-helpers.patch) -- deferred to R23.
+#     (C) inline v12.5's stealthvm.c creation into v9's body -- rejected.
+#   R22 F2/F3 settled on option (A).  The glob order below yields v12.5 at
+#   position 4 and v9/v17 later, so the hw/acpi/stealthvm.c-touching hunks
+#   of v9/v17 never anchor against a non-existent file.  No body edits to
+#   v9 or v17 were made in R22; any future chain harness that sorts
+#   numerically must apply v12.5 as a prerequisite before iterating
+#   v3..v17 or it will reproduce the R22 scope report's "chain-test v9/v17
+#   FAIL" symptom.
+#
+# Scored set (the "/15" after R22 F1)
+#   The integer-numbered table-shaping patches v3..v17 (15 of them after
+#   v2's deletion).  Interstitial helper patches -- a fractional version
+#   like v12.5, or any *env-helpers* patch -- are applied in-sequence but
+#   are NOT part of the /15: they add new translation units, not spoofed
+#   ACPI tables, and are tallied on a separate "helper" line.  This
+#   matches module 09's gate_for map, which lists exactly 15 qemu-acpi
+#   entries post-R22 (v12.5 is not among them).
 #
 # ---------------------------------------------------------------------
 # Exit
@@ -255,7 +275,7 @@ if (( scored_pass >= MIN_PASS )); then
 else
     err "chain smoke: only $scored_pass/$scored_total scored patches applied (threshold $MIN_PASS)"
     if [[ "$BASE_STATUS" == "absent" ]]; then
-        warn "no AutoVirt base applied -- v2/v3/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail."
+        warn "no AutoVirt base applied -- v3/v4/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail (R22 F1: v2 was deleted from the tree)."
         warn "set ACPI_AUTOVIRT_BASE_PATCH=<path> (or drop patches/qemu-acpi/autovirt-base.patch) to raise coverage,"
         warn "or lower the bar with QEMU_ACPI_MIN_PASS=<n> for a pristine-only (no-base) smoke."
     fi

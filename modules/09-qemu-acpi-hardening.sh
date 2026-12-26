@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
 #  모듈 09: QEMU 소스 ACPI 하드닝 (고급)
-#  AutoVirt ACPI 분석 기반 v1+v2+v3 번들
+#  AutoVirt ACPI 분석 기반 autovirt-base + v3-delta 번들 (R22 F1)
 #   - fw_cfg PIO/DMA 서명 호스트 OEMID 런타임 주입
 #   - FADT HV Vendor Identity 제거, Preferred_PM_Profile 호스트 매칭
 #   - OEM ID/Table ID/Revision/Creator ID 호스트 FACP 이식
@@ -77,7 +77,8 @@ apply_autovirt_base() {
     # AutoVirt의 Intel-v11.0.3.patch는 third-party 라이선스가 걸려 StealthVM에
     # 직접 포함하지 않는다. 사용자가 ACPI_AUTOVIRT_BASE_PATCH 를 통해 경로를
     # 지정했거나, 저장소에 patches/qemu-acpi/autovirt-base.patch 가 있을 때만
-    # 적용한다. v2-cumulative.patch는 이 베이스 위에 쌓인다는 걸 전제.
+    # 적용한다. R22 F1 이후: v3-delta 이하 모든 v*-patch 는 이 베이스 위에 쌓인다
+    # (v2-cumulative.patch 는 R22 F1 에서 autovirt-base 와 완전 중복되어 제거됨).
     #
     # R18 F3: wire ACPI_AUTOVIRT_BASE_PATCH env-var into module 09
     # (see patches/qemu-acpi/README.md, "AutoVirt base"). The env-var path uses
@@ -144,6 +145,13 @@ apply_stealthvm_acpi() {
     # The sentinels emitted by m18/m22/m31/m33/m35/m36 now gate per-patch
     # application so unrelated patches are skipped (not failed) when their
     # orchestrator module hasn't been run yet.
+    #
+    # R22 F1: v2-cumulative.patch was removed from patches/qemu-acpi/.  Its
+    # payload (fw_cfg_set_pio_signature hook, FADT/DSDT/SMBIOS OEMID plumbing,
+    # PDRC rename, _OSI/OSYS block, get_mimic_pci_name helper) is now carried
+    # wholesale by patches/qemu-acpi/autovirt-base.patch (shipped R21 F1 and
+    # applied by apply_autovirt_base() before this loop).  v3-delta is the
+    # first qemu-acpi patch to land on top of the base.
     log_step "StealthVM QEMU 패치 적용 (sentinel-driven loop: qemu-acpi / smbios / amd-pci / memory)"
 
     local qemu_src="${STEALTHVM_QEMU_SRC:-$QEMU_DIR}"
@@ -162,8 +170,14 @@ apply_stealthvm_acpi() {
     #   .amd-acpi-apply         : modules/35-amd-acpi-deep.sh:232 (ad_sentinel)
     #   .amd-platform-apply     : modules/36-amd-platform.sh:193 (ap_sentinel)
     declare -A gate_for=(
-        # qemu-acpi: v2 cumulative + v3 delta are the base AutoVirt stack
-        ["v2-cumulative.patch"]="-"
+        # qemu-acpi: v3-delta sits on top of the shipped autovirt-base.patch
+        # (R22 F1: v2-cumulative.patch was removed from the tree -- every
+        # hunk it carried is now a strict subset of autovirt-base.patch
+        # (shipped R21 F1), and keeping it caused duplicate
+        # fw_cfg_set_pio_signature declarations plus a PDRC/DRAC ACPI
+        # device-name collision on top of the base).  See
+        # patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+        # list of what the shipped base now provides.
         ["v3-delta.patch"]="-"
         # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
         ["v4-iommu.patch"]="$prefix/iommu-env"

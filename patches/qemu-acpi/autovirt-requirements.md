@@ -1,10 +1,15 @@
-# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1)
+# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1 / R22 F1)
 
-> **Status (R21 F3):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
-> to the symbol contract below, and module 09 now ships it repo-local. This
-> file is therefore the **design record** of what the shipped base provides and
-> why -- no longer an open TODO for a future base-patch author. An operator can
-> still substitute the genuine third-party AutoVirt diff via
+> **Status (R22 F1):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
+> to the symbol contract below, and module 09 ships it repo-local.  R22 F1
+> deleted `v2-cumulative.patch`: every hunk it carried is a strict subset of
+> the shipped base, and keeping it caused duplicate C declarations
+> (`fw_cfg_set_pio_signature` defined in both at different line numbers) and
+> ACPI device-name collisions (`DRAC` / `PDRC` fighting for the MCFG
+> reservation device role).  This file therefore remains the **design record**
+> of what the shipped base provides and why -- no longer an open TODO for a
+> future base-patch author, and no longer paired with a v2 wrapper.  An
+> operator can still substitute the genuine third-party AutoVirt diff via
 > `ACPI_AUTOVIRT_BASE_PATCH`; see `README.md` ("AutoVirt base") for precedence.
 
 ## Overview
@@ -130,12 +135,15 @@ inline in `acpi_build()`.
 AutoVirt v2 adds this helper plus its `MCHC`/`LPCB`/`PIRQ` dispatch.
 Consumed by `v2-cumulative`, `v3-delta`, `v6-pcihp-cleanup`.
 
-## Fail-Mode Summary Per Patch (after R20 F1)
+## Fail-Mode Summary Per Patch (after R22 F1)
+
+R22 F1 note: `v2-cumulative.patch` was deleted from the tree because its entire
+payload became a strict subset of the shipped `autovirt-base.patch`.  The
+"/15" scored denominator below replaces R20/R21's "/16".
 
 | Patch                           | Sequential status (`patch -F3 --forward`) | AutoVirt dep | Notes |
 |---------------------------------|-------------------------------------------|--------------|-------|
-| `v2-cumulative.patch`           | fail                                      | yes          | AutoVirt v2 payload lives upstream of this cumulative wrapper |
-| `v3-delta.patch`                | fail                                      | yes          | Needs `fw_cfg_set_pio_signature` + `build_q35_dram_controller` rename |
+| `v3-delta.patch`                | fail                                      | yes          | Needs `fw_cfg_set_pio_signature` + `build_q35_dram_controller` rename (both in `autovirt-base.patch`).  R22 F4: deferred to R23 -- v3's hunk contexts still anchor at the old `v2-cumulative` offsets (line 40 vs base's line 97); the rebase touches every hunk header and is larger than R22's surgical bar. |
 | `v4-iommu.patch`                | fail                                      | yes          | Needs AutoVirt-base header shape for `build_dmar_q35()` |
 | `v5-dsdt-iommu.patch`           | **PASS** (3 fuzzy hunks)                  | no           | Preserved - applies against pristine |
 | `v6-pcihp-cleanup.patch`        | **PASS** (R20 F1 hunk-count fix)          | no           | |
@@ -148,12 +156,47 @@ Consumed by `v2-cumulative`, `v3-delta`, `v6-pcihp-cleanup`.
 | `v12.5-env-helpers.patch`       | **PASS** (new files only)                 | no           | Preserved |
 | `v13-amd-srat-ccd.patch`        | **PASS** (R20 F1 scaffold-only)           | no*          | Scaffold applies; wire-up hunks moved behind AutoVirt |
 | `v14-amd-hmat-ccd.patch`        | **PASS** (R20 F1 hunk-count fix)          | no           | |
-| `v15-amd-pptt.patch`            | fail                                      | yes          | Needs v12 PPTT scaffold (STEALTHVM_PPTT_NODE_PROCESSOR, stealthvm_pptt_emit_cache) |
+| `v15-amd-pptt.patch`            | fail                                      | yes          | Needs v12 PPTT scaffold (`STEALTHVM_PPTT_NODE_PROCESSOR`, `stealthvm_pptt_emit_cache`).  R22 F4: deferred to R23 -- the clean rescue is to land the v12 PPTT scaffold inside `autovirt-base.patch` so v15's hunk-2 context resolves against the base; that is a v12-sized scaffold change rather than a surgical one-liner. |
 | `v16-ivrs-cap-mask.patch`       | **PASS** (R20 F1 pristine body rewrite)   | no           | Gated on STEALTHVM_IVHD_FLAGS_SPOOF |
 | `v17-amd-mcfg-ivrs.patch`       | **PASS** (R20 F1 retarget to stealthvm.c) | no           | Applies after v12.5 adds hw/acpi/stealthvm.c |
 
 *v13 scaffold-only: helpers defined but not wired into build_srat; the
 AutoVirt base contributes the call sites that reference them.
+
+## Deferred-to-R23 rescue work (R22 F4)
+
+The R22 scope review classified two AutoVirt-dependent patches as "small
+rescue" candidates -- they could in principle be rebased against the shipped
+`autovirt-base.patch` instead of relying on still-missing upstream AutoVirt
+hunks.  Neither rescue fits inside R22 F4's "surgical one-liner" bar, so both
+are explicitly deferred to R23.  The rescue strategy for each, recorded here
+as the R22 F4 design note:
+
+1. **`v3-delta.patch` rescue (R23).**  The patch's first two hunks still
+   anchor at the `v2-cumulative.patch` offsets (`fw_cfg.h` line 40,
+   `fw_cfg.c` line 82) -- that is where v2-cumulative added
+   `fw_cfg_set_pio_signature`.  R21's `autovirt-base.patch` moved the hook
+   to `fw_cfg.h` line 97 and `fw_cfg.c` line 82 (post `FW_CFG_DMA_CTL_*`
+   macros), so after R22 F1 v3-delta's unified-diff headers no longer match
+   the shipped base.  The R23 rescue is a mechanical rebase: re-cut
+   v3-delta's hunk headers against the post-base file layout so its DMA-
+   signature hook (`fw_cfg_set_dma_signature`) lands next to the PIO one.
+   No semantic change; it is an offset refresh.
+2. **`v15-amd-pptt.patch` rescue (R23).**  v15's hunk 2 at `acpi_build()`
+   references `STEALTHVM_PPTT_NODE_PROCESSOR` and
+   `stealthvm_pptt_emit_cache` -- helpers whose Intel scaffold lives in
+   `v12-bert-pptt.patch`, which is itself AutoVirt-base-dependent.  The
+   clean rescue is to hoist the v12 PPTT scaffold (the
+   `STEALTHVM_PPTT_NODE_*` enum, `stealthvm_pptt_emit_cache()` definition,
+   and the BERT / PPTT `acpi_add_table` wiring) into `autovirt-base.patch`,
+   which already carries the OEM-id and `aml-build.c` groundwork.  Once the
+   base provides those symbols, v15's hunk-2 context resolves without
+   touching v15 itself.  This is a v12-sized scaffold edit, not a surgical
+   one, so it is explicitly a v12-and-v15 bundle for R23.
+
+R22 F4 made no patch-body changes for either rescue; the scope-review
+`YES_SMALL` label was relative to a *post-R22* workload estimate, not the
+within-R22 surgical bar.
 
 ## Operator Checklist
 

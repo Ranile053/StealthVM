@@ -10,32 +10,40 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
 
 ---
 
-## Base layer: v1 is absent on purpose
+## Base layer: v1 and v2 are absent on purpose (R22 F1)
 
-이 디렉토리에는 `v1-*.patch` 파일이 없습니다. 이건 누락이 아니라 설계 결정입니다.
+이 디렉토리에는 `v1-*.patch` 와 `v2-*.patch` 파일이 없습니다. 이건 누락이
+아니라 설계 결정입니다.
 
 - **v1 (R1)** -- an earlier abandoned approach that tried to rewrite the
   `fw_cfg` vendor literal in place (`"QEMU"` -> `"QCOM"`). That was
   itself a detection vector (real Qualcomm firmware is ARM-only) and
   broke the SeaBIOS/OVMF probe contract that still looks for `"QEMU"`.
-  See the preamble of `v2-cumulative.patch` for the full postmortem.
   **v1 was never shipped** -- it existed only in R1 drafts and is
-  superseded by v2's runtime-override design (`fw_cfg_set_pio_signature`
-  called by `spoof_acpi` **before** the first guest read).
+  superseded by the runtime-override design in `autovirt-base.patch`
+  (`fw_cfg_set_pio_signature` called by `spoof_acpi` **before** the
+  first guest read).
 
-- **v2-cumulative.patch (R5 D5)** is the **cumulative base** for this
-  directory. It applies against vanilla QEMU 11.0.3 (optionally on top
-  of the AutoVirt `Intel-v11.0.3.patch` third-party base; see below).
-  It bundles what earlier drafts split as "v1 FADT/DSDT OEMID" +
-  "v2 PM_TMR/MCFG coherence" + "v3 SMBIOS vendor passthrough" into one
-  reviewable hunk, and adds the PIO-signature runtime hook.
+- **v2-cumulative.patch (removed in R22 F1)** -- Previously carried a
+  cumulative "v1 FADT/DSDT OEMID + v2 PM_TMR/MCFG coherence + v3 SMBIOS
+  vendor passthrough" bundle plus the PIO-signature runtime hook.  Every
+  hunk it provided is now a proper subset of the shipped
+  `autovirt-base.patch`: the `fw_cfg_set_pio_signature` hook, the `PDRC`
+  / `MCHC` ECAM device rename, the `_OSI` / `OSYS` Windows persona block,
+  the FADT `plvl2_lat` / `plvl3_lat` adjustments, and the
+  `get_mimic_pci_name()` helper all live there now.  Keeping v2-cumulative
+  in-tree on top of the base caused duplicate-C-declaration conflicts
+  (two `fw_cfg_set_pio_signature` definitions, one at header line 40,
+  one at line 97) and ACPI device-name collisions (`DRAC` vs `PDRC`).
+  R22 F1 removed the file; the `autovirt-base` payload is authoritative.
 
-- **AutoVirt base (now shipped repo-local, R21 F1)** -- The AutoVirt base
-  layer is no longer a bring-your-own-only hook. R21 F1 ships a
-  StealthVM-authored `patches/qemu-acpi/autovirt-base.patch` that provides the
-  base symbols the v2..v17 chain expects (the per-symbol contract is catalogued
-  in `autovirt-requirements.md`). Module 09's `apply_autovirt_base()` resolves
-  the base in this precedence order:
+- **AutoVirt base (shipped repo-local since R21 F1; sole base since R22 F1)** --
+  R21 F1 shipped a StealthVM-authored
+  `patches/qemu-acpi/autovirt-base.patch` that provides the base symbols
+  the v3..v17 chain expects (the per-symbol contract is catalogued in
+  `autovirt-requirements.md`).  After R22 F1 the base is the **only**
+  cumulative layer; there is no v2 wrapper.  Module 09's
+  `apply_autovirt_base()` resolves the base in this precedence order:
   1. `ACPI_AUTOVIRT_BASE_PATCH=/path/to/patch` env var -- an operator's own
      AutoVirt diff (e.g. the genuine third-party `Intel-v11.0.3.patch`, which a
      third-party license still prevents us from vendoring). Applied with
@@ -47,21 +55,22 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
   repo-local patch is the default; a re-run is blocked from double-applying by
   the `$QEMU_DIR/.autovirt-base-applied` sentinel.
 
-운영자가 꼭 기억할 것: **v1은 존재하지 않습니다**. v2-cumulative가 R5 D5 시점의
-전체 ACPI 베이스이고, v3-delta 이후 모든 패치는 그 위에 쌓입니다.
+운영자가 꼭 기억할 것: **v1 과 v2 는 존재하지 않습니다** (R22 F1 에서 v2 가
+삭제됨). `autovirt-base.patch` 가 유일한 ACPI 베이스이고, `v3-delta` 이후 모든
+패치는 그 위에 쌓입니다.
 
 ---
 
-## Apply order (v2 -> v17)
+## Apply order (v3 -> v17; v2 retired in R22 F1)
 
 Module 09 iterates `patches/qemu-acpi/*.patch` in alphanumeric filename order
 and gates each patch on an orchestrator-written sentinel
-(see `modules/09-qemu-acpi-hardening.sh` `gate_for` map).
+(see `modules/09-qemu-acpi-hardening.sh` `gate_for` map).  `autovirt-base.patch`
+is applied first by `apply_autovirt_base()` and is **not** part of this loop.
 
 | Patch                              | Round     | Gate sentinel            | 1-line summary |
 |------------------------------------|-----------|--------------------------|----------------|
-| `v2-cumulative.patch`              | R5 D5     | -- (always)              | fw_cfg PIO signature hook + FADT/DSDT/SMBIOS R1+R2 cumulative base. |
-| `v3-delta.patch`                   | R5 D5     | -- (always)              | fw_cfg DMA 8-byte signature hook (symmetric with v2's PIO override). |
+| `v3-delta.patch`                   | R5 D5     | -- (always)              | fw_cfg DMA 8-byte signature hook (symmetric with the PIO override now carried by `autovirt-base.patch`). |
 | `v4-iommu.patch`                   | R6.1 D3   | `iommu-env` (m18)        | DMAR Flags + RMRR + ATSR + AMD IVRS Type-1/4 range coverage from env. |
 | `v5-dsdt-iommu.patch`              | R7 D2     | `iommu-env` (m18)        | DSDT `Device(IOMU/IOMX/PEHP)` nodes with vendor-correct `_CRS` MMIO. |
 | `v6-pcihp-cleanup.patch`           | R8.1 D2b  | `.pcihp-cleanup-apply` (m22) | Strip QEMU's PCNT/_E01/S00..S1F pcihp AML; emit Intel RPxx statics. |
@@ -78,9 +87,11 @@ and gates each patch on an orchestrator-written sentinel
 | `v16-ivrs-cap-mask.patch`          | R11 N4    | `.amd-acpi-apply` (m35)  | IVHD Type-10h Flags: `0x00` (QEMU tell) -> `0x5E` (real Zen4 silhouette). |
 | `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base + `amd_iommu` BDF pinned to canonical `00:00.2`. |
 
-게이트가 없는 두 패치(v2, v3)는 언제나 적용됩니다 -- 베이스 오버라이드라서
-오케스트레이터 모듈을 안 돌려도 반드시 깔립니다. 게이트가 있는 패치는 해당
-센티넬 파일(`/opt/stealthvm/iommu-env` 등)이 디스크에 있을 때만 적용됩니다.
+게이트가 없는 `v3-delta.patch` 는 언제나 적용됩니다 -- `autovirt-base` 위에
+쌓이는 DMA-서명 베이스 오버라이드라서 오케스트레이터 모듈을 안 돌려도 반드시
+깔립니다 (R22 F1 이전에는 `v2-cumulative.patch` 도 같은 역할이었으나 제거됨,
+위의 "Base layer" 섹션 참조). 게이트가 있는 패치는 해당 센티넬 파일
+(`/opt/stealthvm/iommu-env` 등) 이 디스크에 있을 때만 적용됩니다.
 센티넬이 없으면 "gated" 로 로그되고 스킵 -- 실패(skip)와는 구분됩니다.
 
 ---
@@ -151,16 +162,19 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
 
 ---
 
-## R20 F1 - QEMU 11.0.3 apply status (without AutoVirt base)
+## R22 F1 / R20 F1 - QEMU 11.0.3 apply status (without AutoVirt base)
 
 Verified with `patch -p1 -F3 --forward` applied sequentially in
 module 09's alphanumeric order against a pristine QEMU 11.0.3 source
-tree (no AutoVirt base applied):
+tree (no AutoVirt base applied).  R22 F1 removed `v2-cumulative.patch`
+because `autovirt-base.patch` now carries its entire payload (fw_cfg
+PIO hook, `PDRC` / `MCHC` rename, `OSYS` / `_OSI` block, FADT
+`plvl2/3_lat`, `get_mimic_pci_name` helper); the scored denominator
+drops from 16 to 15:
 
 | Patch | Sequential | Independent dry-run | Notes |
 |-------|------------|---------------------|-------|
-| `v2-cumulative.patch`           | fail     | fail   | (a) AutoVirt-dependent - fw_cfg_set_pio_signature + PCI0 renames live in AutoVirt base |
-| `v3-delta.patch`                | fail     | fail   | (a) AutoVirt-dependent - depends on v2 (fw_cfg_pio_signature) + PCI0 PDRC rename |
+| `v3-delta.patch`                | fail     | fail   | (a) AutoVirt-dependent - depends on `fw_cfg_set_pio_signature` + PCI0 `PDRC` rename (both now in `autovirt-base.patch`) |
 | `v4-iommu.patch`                | fail     | fail   | (a) AutoVirt-dependent - build_dmar_q35() header shape differs from pristine |
 | `v5-dsdt-iommu.patch`           | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
 | `v6-pcihp-cleanup.patch`        | **PASS** | **PASS** | R20 F1 hunk-count fix |
@@ -177,20 +191,23 @@ tree (no AutoVirt base applied):
 | `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | R20 F1 pristine body rewrite - gated on STEALTHVM_IVHD_FLAGS_SPOOF |
 | `v17-amd-mcfg-ivrs.patch`       | **PASS** | depends on v12.5 | R20 F1 rewrite to target hw/acpi/stealthvm.c (needs v12.5 pre-applied) |
 
-**Summary**: 10 / 17 patches apply cleanly in module 09's sequential flow
-(up from R19's 2 / 16).  The remaining 7 patches are `(a)` AutoVirt-base-
-dependent and carry the R20 F1 preamble note
+**Summary (R22 F1)**: 9 / 15 scored patches apply cleanly in module 09's
+sequential flow against a pristine (no-base) tree, up from R20's 7 / 16 (the
+denominator dropped because R22 F1 deleted `v2-cumulative.patch` -- its
+payload moved into `autovirt-base.patch`).  The remaining 6 failing patches
+are `(a)` AutoVirt-base-dependent and carry the R20 F1 preamble note
 `# Requires ACPI_AUTOVIRT_BASE_PATCH applied first`.  See
 `patches/qemu-acpi/autovirt-requirements.md` for the per-symbol list of
 expected AutoVirt-base additions.
 
-> **R21 F3 update -- full chain with the shipped base.** The table above is the
-> "pristine, no base" floor (what applies on a bare 11.0.3 tree). With
-> `patches/qemu-acpi/autovirt-base.patch` now shipped repo-local (R21 F1) and
-> applied first by `apply_autovirt_base()`, the 7 AutoVirt-dependent patches
-> (v2, v3, v4, v7, v8, v12, v15) resolve their base symbols, so the full
-> **v2 -> v17 chain applies against pristine 11.0.3**. To re-verify, run the
-> loop in "How to verify locally" below but apply the base first:
+> **R22 F1 status -- full chain with the shipped base.** The table above is
+> the "pristine, no base" floor (what applies on a bare 11.0.3 tree).  With
+> `patches/qemu-acpi/autovirt-base.patch` shipped repo-local (R21 F1) and
+> applied first by `apply_autovirt_base()`, the 6 AutoVirt-dependent patches
+> (v3, v4, v7, v8, v12, v15 -- minus v2 which R22 F1 deleted) resolve their
+> base symbols, so the full **v3 -> v17 chain applies against pristine
+> 11.0.3**.  To re-verify, run the loop in "How to verify locally" below
+> but apply the base first:
 > `patch -p1 -d <tree> --forward < patches/qemu-acpi/autovirt-base.patch`.
 > The per-symbol contract the base satisfies is in `autovirt-requirements.md`.
 
