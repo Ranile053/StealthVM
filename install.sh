@@ -184,14 +184,26 @@ self_check() {
     # src> to enable it (tune the pass bar with QEMU_ACPI_MIN_PASS, default
     # 13). When unset, the chain smoke is skipped and only the two static
     # gates run -- so --self-check stays tree-free on CI by default.
+    #
+    # R23 F6: pristine-symbol static gate
+    # (tests/check-qemu-patch-pristine-symbols.sh). Catches the apply-
+    # clean / compile-broken regression class R21 verification turned up
+    # (v12 referenced x86ms->numa_nodes and acpi_has_iommu()); patches
+    # whose +lines name identifiers that do not exist in the pristine
+    # QEMU 11.0.3 snapshot are refused. Snapshot path: $STEALTHVM_PRISTINE_QEMU
+    # (or the bundled fallback). If the snapshot is not on disk the gate
+    # self-skips so --self-check stays viable in environments that do
+    # not carry it.
     log_step "self-check: patch invariants"
 
     local kvm_checker="$SCRIPT_DIR/tests/check-kvm-symbol-collisions.sh"
     local qemu_checker="$SCRIPT_DIR/tests/check-qemu-patch-counts.sh"
     local chain_checker="$SCRIPT_DIR/tests/check-qemu-acpi-chain.sh"
+    local pristine_checker="$SCRIPT_DIR/tests/check-qemu-patch-pristine-symbols.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
+    local pristine_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -207,6 +219,16 @@ self_check() {
         bash "$qemu_checker" || qemu_rc=$?
     else
         log_warn "missing: $qemu_checker (skipping hunk-count gate)"
+    fi
+
+    # R23 F6: pristine-symbol gate. Self-skips if the pristine QEMU
+    # snapshot is not reachable, so this is safe to call unconditionally.
+    if [[ -f "$pristine_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-qemu-patch-pristine-symbols.sh"
+        bash "$pristine_checker" || pristine_rc=$?
+    else
+        log_warn "missing: $pristine_checker (skipping R23 F6 pristine-symbol gate)"
     fi
 
     # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
@@ -228,14 +250,15 @@ self_check() {
     fi
 
     echo ""
-    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $chain_rc -eq 0 ]]; then
+    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $pristine_rc -eq 0 && $chain_rc -eq 0 ]]; then
         log_ok "self-check PASS — every patch invariant holds"
         return 0
     fi
 
-    [[ $kvm_rc   -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
-    [[ $qemu_rc  -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
-    [[ $chain_rc -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
+    [[ $kvm_rc      -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
+    [[ $qemu_rc     -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
+    [[ $pristine_rc -ne 0 ]] && log_err "check-qemu-patch-pristine-symbols.sh exited $pristine_rc"
+    [[ $chain_rc    -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
     log_err "self-check FAIL — fix the patch invariants above before re-running install"
     return 1
 }
@@ -485,7 +508,7 @@ if [[ $# -gt 0 ]]; then
             echo "  --full           전체 자동 설치 (self-check 실패 시 중단)"
             echo "  --module NAME    개별 모듈 실행"
             echo "  --dump           SMBIOS 정보 덤프"
-            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
+            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (R23 F6 pristine-symbol 게이트 포함; QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
             echo "  --version        버전 표시"
             echo "  --help, -h       이 도움말 표시"
             ;;

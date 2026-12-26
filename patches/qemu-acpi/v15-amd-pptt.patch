@@ -1,34 +1,99 @@
-# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+# StealthVM R11 D4 / R23 F1 -- v15-amd-pptt (pristine-direct rewrite)
 #
-# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
-# functions, or extended-signature builders that the AutoVirt base patch
-# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
-# will report hunk-context mismatches against pristine.  Module 09
-# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
-# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
-# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
-# list of expected AutoVirt-base additions.
+# Emits an AMD-shaped PPTT (Processor Properties Topology Table) with
+# four levels of hierarchy -- Package (socket), CCD (die), CCX (core
+# complex), Core -- plus private L1D/L1I/L2 cache nodes per Core and a
+# shared L3 node per CCX.  Enabled only when BOTH of these env vars are
+# set at QEMU launch:
 #
-# StealthVM R11 D4 -- v15-amd-pptt
+#   STEALTHVM_AMD_PPTT_ENABLE=1
+#   STEALTHVM_AMD_PROFILE=<any non-empty value, e.g. "genoa">
 #
-# Four-level AMD PPTT replaces v12's three-level Intel when
-# STEALTHVM_AMD_PROFILE is set:
-#   Package (socket) -> CCD (die) -> CCX (core-complex) -> Core -> Thread
-# Each CCX holds a private L3 cache node:
-#   Genoa  (1 CCX/CCD x 8 cores): L3 = 32 MiB per CCX, 12 CCDs
-#   Bergamo (2 CCX/CCD x 8 cores Zen4c): L3 = 16 MiB per CCX, 8 CCDs x 2
-#   Siena  (1 CCX/CCD x 16 cores): L3 = 32 MiB per CCX, 4 CCDs
-#   Turin  (1 CCX/CCD x 8 cores Zen5): L3 = 32 MiB per CCX, 16 CCDs
-# L1D=32 KiB, L1I=32 KiB, L2=1 MiB per core; attach to Core.
-# Gated on STEALTHVM_AMD_PPTT_ENABLE=1 AND STEALTHVM_AMD_PROFILE set.
+# Additional topology dials (all read inline, UINT32 default-fallback):
+#
+#   STEALTHVM_AMD_CCD_COUNT           per-socket die count   (default 1)
+#   STEALTHVM_AMD_CCX_PER_CCD         CCX per die            (default 1)
+#   STEALTHVM_AMD_CORES_PER_CCX       cores per CCX          (default smp.cores)
+#   STEALTHVM_AMD_PPTT_L1D_BYTES      per-core L1D bytes     (default 32 KiB)
+#   STEALTHVM_AMD_PPTT_L1I_BYTES      per-core L1I bytes     (default 32 KiB)
+#   STEALTHVM_AMD_PPTT_L2_BYTES       per-core L2 bytes      (default 1 MiB)
+#   STEALTHVM_AMD_L3_PER_CCX          per-CCX L3 bytes       (default 32 MiB)
+#
+# Reference profiles the dials can reproduce:
+#   Genoa   (1 CCX/CCD, 8 cores/CCX, 12 CCDs, L3 = 32 MiB/CCX)
+#   Bergamo (2 CCX/CCD, 8 cores/CCX Zen4c,  8 CCDs, L3 = 16 MiB/CCX)
+#   Siena   (1 CCX/CCD, 16 cores/CCX,  4 CCDs,  L3 = 32 MiB/CCX)
+#   Turin   (1 CCX/CCD, 8 cores/CCX Zen5,   16 CCDs, L3 = 32 MiB/CCX)
+#
+# R23 rewrite note: this patch originally depended on v12/v12.5/v13
+# scaffold symbols (STEALTHVM_PPTT_NODE_PROCESSOR, stealthvm_env_u32,
+# stealthvm_pptt_emit_cache with an 8-arg signature, stealthvm_env_flag,
+# stealthvm_amd_profile_set, stealthvm_amd_ccd_count,
+# stealthvm_amd_cores_per_ccd, stealthvm_build_pptt, stealthvm_build_bert)
+# whose scaffold was AutoVirt-dependent and never landed in the shipped
+# autovirt-base.patch, so applying v15 standalone against
+# pristine 11.0.3 + autovirt-base produced "patch fuzz / symbol missing"
+# compile breakage.  The rewrite bundles private, uniquely-named helpers
+# (stealthvm_v15_env_u32, stealthvm_v15_pptt_cache) into hunk 1 so the
+# patch is self-contained -- hunk 2 then emits only a late-chain
+# acpi_add_table + stealthvm_build_amd_pptt() call, with the gating env
+# check inlined via getenv() rather than a helper wrapper.
+#
+# Anchors are pristine 11.0.3 line numbers:
+#   hunk 1: just before `static void acpi_build(...)` at line 1921.
+#   hunk 2: late-chain acpi_add_table + build_waet at lines 2078-2079
+#            (right before the WAET emission).  All stealthvm_v15_* and
+#            stealthvm_build_amd_pptt symbols introduced here are TU-
+#            local (static) so they cannot collide with anything landed
+#            by other patches ordered later in the install.sh chain.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -3060,4 +3060,91 @@ static void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
-     acpi_table_end(linker, &table);
+@@ -1918,6 +1918,148 @@
+     return true;
  }
- 
+
++static uint32_t stealthvm_v15_env_u32(const char *name, uint32_t def)
++{
++    const char *val = getenv(name);
++    char *end = NULL;
++    unsigned long v;
++
++    if (val == NULL || val[0] == '\0') {
++        return def;
++    }
++    v = strtoul(val, &end, 0);
++    if (end == val) {
++        return def;
++    }
++    return (uint32_t)v;
++}
++
++static uint32_t stealthvm_v15_pptt_cache(GArray *table_data, uint32_t size,
++                                          uint8_t level, uint32_t next_offset)
++{
++    uint32_t off = table_data->len;
++    uint8_t  associativity = (level >= 3) ? 16 : 8;
++    uint16_t line_size = 64;
++    uint32_t sets = size / ((uint32_t)associativity * line_size);
++
++    if (sets == 0) {
++        sets = 1;
++    }
++    build_append_int_noprefix(table_data, 1, 1);
++    build_append_int_noprefix(table_data, 28, 1);
++    build_append_int_noprefix(table_data, 0, 2);
++    build_append_int_noprefix(table_data, 0x7F, 4);
++    build_append_int_noprefix(table_data, next_offset, 4);
++    build_append_int_noprefix(table_data, size, 4);
++    build_append_int_noprefix(table_data, sets, 4);
++    build_append_int_noprefix(table_data, associativity, 1);
++    build_append_int_noprefix(table_data, 0x0A, 1);
++    build_append_int_noprefix(table_data, line_size, 2);
++    return off;
++}
++
 +static void stealthvm_build_amd_pptt(GArray *table_data, BIOSLinker *linker,
 +                                      MachineState *machine,
 +                                      const char *oem_id,
@@ -36,53 +101,65 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +{
 +    AcpiTable table = { .sig = "PPTT", .rev = 3, .oem_id = oem_id,
 +                        .oem_table_id = oem_table_id };
-+    uint32_t sockets, ccds, ccx_per_ccd, cores_per_ccx, threads_per_core;
-+    uint32_t l1d, l1i, l2, l3_per_ccx;
++    uint32_t sockets = machine->smp.sockets ? machine->smp.sockets : 1u;
++    uint32_t ccds = stealthvm_v15_env_u32("STEALTHVM_AMD_CCD_COUNT", 1);
++    uint32_t ccx_per_ccd =
++        stealthvm_v15_env_u32("STEALTHVM_AMD_CCX_PER_CCD", 1);
++    uint32_t cores_per_ccx =
++        stealthvm_v15_env_u32("STEALTHVM_AMD_CORES_PER_CCX",
++                              machine->smp.cores ? machine->smp.cores : 1u);
++    uint32_t threads_per_core =
++        machine->smp.threads ? machine->smp.threads : 1u;
++    uint32_t l1d = stealthvm_v15_env_u32("STEALTHVM_AMD_PPTT_L1D_BYTES",
++                                          32u * 1024);
++    uint32_t l1i = stealthvm_v15_env_u32("STEALTHVM_AMD_PPTT_L1I_BYTES",
++                                          32u * 1024);
++    uint32_t l2  = stealthvm_v15_env_u32("STEALTHVM_AMD_PPTT_L2_BYTES",
++                                          1024u * 1024);
++    uint32_t l3_per_ccx =
++        stealthvm_v15_env_u32("STEALTHVM_AMD_L3_PER_CCX",
++                              32u * 1024 * 1024);
 +    uint32_t s, d, x, c;
 +    uint32_t pkg_off, ccd_off, ccx_off;
 +    uint32_t l1d_off, l1i_off, l2_off, l3_off;
 +
-+    sockets          = MAX(1u, machine->smp.sockets);
-+    ccds             = MAX(1u, stealthvm_amd_ccd_count());
-+    ccx_per_ccd      = stealthvm_env_u32("STEALTHVM_AMD_CCX_PER_CCD", 1);
-+    cores_per_ccx    = stealthvm_amd_cores_per_ccd() / MAX(1u, ccx_per_ccd);
-+    threads_per_core = MAX(1u, machine->smp.threads);
-+    l1d = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L1D_BYTES", 32 * 1024);
-+    l1i = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L1I_BYTES", 32 * 1024);
-+    l2  = stealthvm_env_u32("STEALTHVM_AMD_PPTT_L2_BYTES",  1024 * 1024);
-+    l3_per_ccx = stealthvm_env_u32("STEALTHVM_AMD_L3_PER_CCX",
-+                                    32u * 1024 * 1024);
++    if (ccds == 0) {
++        ccds = 1;
++    }
++    if (ccx_per_ccd == 0) {
++        ccx_per_ccd = 1;
++    }
++    if (cores_per_ccx == 0) {
++        cores_per_ccx = 1;
++    }
 +
 +    acpi_table_begin(&table, table_data);
 +
 +    for (s = 0; s < sockets; s++) {
 +        pkg_off = table_data->len;
-+        build_append_int_noprefix(table_data,
-+                                  STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++        build_append_int_noprefix(table_data, 0, 1);
 +        build_append_int_noprefix(table_data, 20, 1);
 +        build_append_int_noprefix(table_data, 0, 2);
-+        build_append_int_noprefix(table_data, 0x01, 4);  /* PhysicalPackage */
++        build_append_int_noprefix(table_data, 0x01, 4);
 +        build_append_int_noprefix(table_data, 0, 4);
 +        build_append_int_noprefix(table_data, s, 4);
 +        build_append_int_noprefix(table_data, 0, 4);
 +
 +        for (d = 0; d < ccds; d++) {
 +            ccd_off = table_data->len;
-+            build_append_int_noprefix(table_data,
-+                                      STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++            build_append_int_noprefix(table_data, 0, 1);
 +            build_append_int_noprefix(table_data, 20, 1);
 +            build_append_int_noprefix(table_data, 0, 2);
 +            build_append_int_noprefix(table_data, 0x00, 4);
 +            build_append_int_noprefix(table_data, pkg_off, 4);
-+            build_append_int_noprefix(table_data,
-+                                      (s << 16) | d, 4);
++            build_append_int_noprefix(table_data, (s << 16) | d, 4);
 +            build_append_int_noprefix(table_data, 0, 4);
 +
 +            for (x = 0; x < ccx_per_ccd; x++) {
-+                l3_off = stealthvm_pptt_emit_cache(table_data, l3_per_ccx, 3, 0);
++                l3_off = stealthvm_v15_pptt_cache(table_data, l3_per_ccx,
++                                                   3, 0);
 +                ccx_off = table_data->len;
-+                build_append_int_noprefix(table_data,
-+                                          STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++                build_append_int_noprefix(table_data, 0, 1);
 +                build_append_int_noprefix(table_data, 24, 1);
 +                build_append_int_noprefix(table_data, 0, 2);
 +                build_append_int_noprefix(table_data, 0x00, 4);
@@ -93,17 +170,20 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +                build_append_int_noprefix(table_data, l3_off, 4);
 +
 +                for (c = 0; c < cores_per_ccx; c++) {
-+                    l2_off  = stealthvm_pptt_emit_cache(table_data, l2,  2, 0);
-+                    l1d_off = stealthvm_pptt_emit_cache(table_data, l1d, 1, l2_off);
-+                    l1i_off = stealthvm_pptt_emit_cache(table_data, l1i, 1, l2_off);
-+                    build_append_int_noprefix(table_data,
-+                                              STEALTHVM_PPTT_NODE_PROCESSOR, 1);
++                    l2_off  = stealthvm_v15_pptt_cache(table_data, l2,
++                                                        2, 0);
++                    l1d_off = stealthvm_v15_pptt_cache(table_data, l1d,
++                                                        1, l2_off);
++                    l1i_off = stealthvm_v15_pptt_cache(table_data, l1i,
++                                                        1, l2_off);
++                    build_append_int_noprefix(table_data, 0, 1);
 +                    build_append_int_noprefix(table_data, 28, 1);
 +                    build_append_int_noprefix(table_data, 0, 2);
-+                    build_append_int_noprefix(table_data, 0x02, 4);  /* Core */
++                    build_append_int_noprefix(table_data, 0x02, 4);
 +                    build_append_int_noprefix(table_data, ccx_off, 4);
 +                    build_append_int_noprefix(table_data,
-+                                              (s << 24) | (d << 16) | (x << 8) | c, 4);
++                                              (s << 24) | (d << 16) |
++                                              (x << 8) | c, 4);
 +                    build_append_int_noprefix(table_data, 2, 4);
 +                    build_append_int_noprefix(table_data, l1d_off, 4);
 +                    build_append_int_noprefix(table_data, l1i_off, 4);
@@ -116,24 +196,20 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
- static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-@@ -3195,7 +3322,17 @@ static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-     acpi_add_table(table_offsets, tables_blob);
-     stealthvm_build_bert(tables_blob, tables->linker,
-                          x86ms->oem_id, x86ms->oem_table_id);
-     acpi_add_table(table_offsets, tables_blob);
--    stealthvm_build_pptt(tables_blob, tables->linker, machine,
--                         x86ms->oem_id, x86ms->oem_table_id);
-+    if (stealthvm_env_flag("STEALTHVM_AMD_PPTT_ENABLE") &&
-+        stealthvm_amd_profile_set()) {
+ static
+ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+ {
+@@ -2074,6 +2216,13 @@
+         cxl_build_cedt(table_offsets, tables_blob, tables->linker,
+                        x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
+     }
++
++    if (getenv("STEALTHVM_AMD_PPTT_ENABLE") != NULL &&
++        getenv("STEALTHVM_AMD_PROFILE") != NULL) {
++        acpi_add_table(table_offsets, tables_blob);
 +        stealthvm_build_amd_pptt(tables_blob, tables->linker, machine,
 +                                  x86ms->oem_id, x86ms->oem_table_id);
-+    } else {
-+        /*
-+         * v12.5: public 3-arg stealthvm_build_pptt() takes MachineState *.
-+         * v15 no longer passes OEM ids here; the stub + Intel branch
-+         * derive them from the machine itself.
-+         */
-+        stealthvm_build_pptt(tables_blob, tables->linker, machine);
 +    }
- 
+
+     acpi_add_table(table_offsets, tables_blob);
+     build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);

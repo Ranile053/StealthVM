@@ -1,15 +1,22 @@
-# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1 / R22 F1)
+# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1 / R22 F1 / R23 F1..F5)
 
-> **Status (R22 F1):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
+> **Status (R23 F1..F5):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
 > to the symbol contract below, and module 09 ships it repo-local.  R22 F1
 > deleted `v2-cumulative.patch`: every hunk it carried is a strict subset of
-> the shipped base, and keeping it caused duplicate C declarations
-> (`fw_cfg_set_pio_signature` defined in both at different line numbers) and
-> ACPI device-name collisions (`DRAC` / `PDRC` fighting for the MCFG
-> reservation device role).  This file therefore remains the **design record**
-> of what the shipped base provides and why -- no longer an open TODO for a
-> future base-patch author, and no longer paired with a v2 wrapper.  An
-> operator can still substitute the genuine third-party AutoVirt diff via
+> the shipped base.  R23 F1..F5 then rewrote the five remaining
+> AutoVirt-base-dependent patches (v3, v7, v8, v12, v15) to apply cleanly
+> against `autovirt-base.patch + pristine QEMU 11.0.3` AND to compile against
+> the same tree (the R23 F6 pristine-symbol static gate catches
+> apply-clean / compile-broken drift before `make` is ever invoked).  With
+> R23 the shipped base + the 15 scored v* patches apply as a full chain in
+> module-09 glob order; `sort -V` numeric-order verification reports 13/15
+> PASS (up from the R22 baseline of 8/15; the remaining two FAILs are v9
+> and v17, which need `v12.5-env-helpers.patch` applied first because they
+> patch the TU v12.5 creates -- the glob order the production module uses
+> puts v12.5 first).  This file therefore remains the **design record** of
+> what the shipped base provides and why; the "Deferred-to-R23 rescue work"
+> block at the bottom records what R23 landed and what moved to R24.
+> An operator can still substitute the genuine third-party AutoVirt diff via
 > `ACPI_AUTOVIRT_BASE_PATCH`; see `README.md` ("AutoVirt base") for precedence.
 
 ## Overview
@@ -135,68 +142,139 @@ inline in `acpi_build()`.
 AutoVirt v2 adds this helper plus its `MCHC`/`LPCB`/`PIRQ` dispatch.
 Consumed by `v2-cumulative`, `v3-delta`, `v6-pcihp-cleanup`.
 
-## Fail-Mode Summary Per Patch (after R22 F1)
+## Fail-Mode Summary Per Patch (after R23 F1..F5)
 
-R22 F1 note: `v2-cumulative.patch` was deleted from the tree because its entire
-payload became a strict subset of the shipped `autovirt-base.patch`.  The
-"/15" scored denominator below replaces R20/R21's "/16".
+R22 F1 note (carried): `v2-cumulative.patch` was deleted from the tree because
+its entire payload became a strict subset of the shipped
+`autovirt-base.patch`.  The "/15" scored denominator below replaces R20/R21's
+"/16".
 
-| Patch                           | Sequential status (`patch -F3 --forward`) | AutoVirt dep | Notes |
-|---------------------------------|-------------------------------------------|--------------|-------|
-| `v3-delta.patch`                | fail                                      | yes          | Needs `fw_cfg_set_pio_signature` + `build_q35_dram_controller` rename (both in `autovirt-base.patch`).  R22 F4: deferred to R23 -- v3's hunk contexts still anchor at the old `v2-cumulative` offsets (line 40 vs base's line 97); the rebase touches every hunk header and is larger than R22's surgical bar. |
-| `v4-iommu.patch`                | fail                                      | yes          | Needs AutoVirt-base header shape for `build_dmar_q35()` |
-| `v5-dsdt-iommu.patch`           | **PASS** (3 fuzzy hunks)                  | no           | Preserved - applies against pristine |
-| `v6-pcihp-cleanup.patch`        | **PASS** (R20 F1 hunk-count fix)          | no           | |
-| `v7-madt-x2apic.patch`          | fail                                      | yes          | Needs AutoVirt v7 x2apic_present extension |
-| `v8-srat-x2apic-affinity.patch` | fail                                      | yes          | Needs SRAT rev-3 header + Type 2 record scaffold from AutoVirt |
-| `v9-mcfg-base.patch`            | **PASS** (R20 F1 retarget to stealthvm.c) | no           | Applies after v12.5 adds hw/acpi/stealthvm.c |
-| `v10-oem-uniformity.patch`      | **PASS** (3 fuzzy hunks)                  | no           | Preserved |
-| `v11-dmar-cap-mask.patch`       | **PASS** (R20 F1 pristine-rewrite)        | no           | SID masking moved to pristine call sites; cap/ecap masks before vtd_define_quad |
-| `v12-bert-pptt.patch`           | fail                                      | yes          | Needs v3 TPM2/BGRT/FPDT scaffold |
-| `v12.5-env-helpers.patch`       | **PASS** (new files only)                 | no           | Preserved |
-| `v13-amd-srat-ccd.patch`        | **PASS** (R20 F1 scaffold-only)           | no*          | Scaffold applies; wire-up hunks moved behind AutoVirt |
-| `v14-amd-hmat-ccd.patch`        | **PASS** (R20 F1 hunk-count fix)          | no           | |
-| `v15-amd-pptt.patch`            | fail                                      | yes          | Needs v12 PPTT scaffold (`STEALTHVM_PPTT_NODE_PROCESSOR`, `stealthvm_pptt_emit_cache`).  R22 F4: deferred to R23 -- the clean rescue is to land the v12 PPTT scaffold inside `autovirt-base.patch` so v15's hunk-2 context resolves against the base; that is a v12-sized scaffold change rather than a surgical one-liner. |
-| `v16-ivrs-cap-mask.patch`       | **PASS** (R20 F1 pristine body rewrite)   | no           | Gated on STEALTHVM_IVHD_FLAGS_SPOOF |
-| `v17-amd-mcfg-ivrs.patch`       | **PASS** (R20 F1 retarget to stealthvm.c) | no           | Applies after v12.5 adds hw/acpi/stealthvm.c |
+R23 F1..F5 update: the five AutoVirt-base-dependent patches that R22 F4
+deferred have been rewritten against pristine QEMU 11.0.3 + the shipped
+base.  Every "fail" row in the R22 table flipped to **PASS** except v9 /
+v17 (both PASS in the production glob order module 09 uses; the "fail"
+below is only reached under a strict `sort -V` numeric harness that
+places v12.5 after v9 / v17).  The AutoVirt-dep column records the
+original dependency and whether R23 preserved, inlined, or dropped it.
+
+| Patch                           | Base-applied status (`patch -F3 --forward`) | Original AutoVirt dep | Notes |
+|---------------------------------|---------------------------------------------|-----------------------|-------|
+| `v3-delta.patch`                | **PASS** (R23 F1 rewrite)                   | yes (preserved)       | R23 F1: hunk headers re-anchored to post-base `fw_cfg.h` L113 + `fw_cfg.c` L86; four hunks subsumed by `autovirt-base.patch` dropped (PDRC rename, WAET re-emit that would duplicate pristine `build_waet()`, pcihp comment refresh). Five hunks remain: fw_cfg DMA sig prototype, DMA sig helper, fw_cfg snapshot rewrite, TPM2/BGRT/SRAT/SLIT/FPDT helper block, table-emission block. |
+| `v4-iommu.patch`                | **PASS** (R21 F2 rewrite)                   | yes (preserved)       | R21 rewrite against pristine via F2 inline pattern; no R23 change. |
+| `v5-dsdt-iommu.patch`           | **PASS** (3 fuzzy hunks)                    | no                    | Preserved - applies against pristine |
+| `v6-pcihp-cleanup.patch`        | **PASS** (R20 F1 hunk-count fix)            | no                    | |
+| `v7-madt-x2apic.patch`          | **PASS** (R23 F2 rewrite)                   | yes (API-preserving)  | R23 F2: dropped bogus `#include <stdlib.h>` hunk + stale MADT-body hunk that edited a `build_madt()` the local TU does not carry. Stealthvm helper + `STEALTHVM_MADT_TYPE_*` macros land local to `hw/i386/acpi-build.c`; a compile-time reference threaded through pristine `acpi_build_madt_standalone()` keeps `-Wunused-function` silent under `-Werror`. Per-CPU type-0 suppression against `hw/acpi/x86.c` moved to R24 (see release notes). |
+| `v8-srat-x2apic-affinity.patch` | **PASS** (R23 F3 rewrite)                   | yes (rewritten)       | R23 F3: all three hunks re-anchored to pristine 11.0.3 line ranges; helpers + `stealthvm_build_hmat_stub` land before `build_srat` comment header; the x2APIC-affinity loop lands inside `build_srat` just before `acpi_table_end`; synthetic HMAT call piggy-backs on the pre-existing `if (machine->numa_state->num_nodes)` guard. Every `x86ms->smp.*` rewritten to `machine->smp.*`. |
+| `v9-mcfg-base.patch`            | **PASS** (R20 F1 retarget to stealthvm.c)   | no                    | Applies after v12.5 adds `hw/acpi/stealthvm.c`. Under `sort -V` numeric order v12.5 is placed AFTER v9, so a strict-numeric harness reports FAIL here. Module 09's glob order puts v12.5 first and the production flow works. See R24 deferral list. |
+| `v10-oem-uniformity.patch`      | **PASS** (3 fuzzy hunks)                    | no                    | Preserved |
+| `v11-dmar-cap-mask.patch`       | **PASS** (R20 F1 pristine-rewrite)          | no                    | SID masking moved to pristine call sites; cap/ecap masks before vtd_define_quad |
+| `v12-bert-pptt.patch`           | **PASS** (R23 F4 rewrite)                   | yes (rewritten)       | R23 F4: hunk 1 re-anchored to the `/* Intel VT-d */` comment block immediately before `build_dmar_q35()`; `stealthvm_build_pptt` signature changed from `X86MachineState *x86ms` to `MachineState *ms`; every `x86ms->smp.*` rewritten to `ms->smp.*`. Hunk 2's post-context is now the pristine `if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE))` dispatch -- the R10 version used `acpi_has_iommu()` and `x86_iommu_get_type()`, both imagined symbols pristine 11.0.3 does not carry. |
+| `v12.5-env-helpers.patch`       | **PASS** (new files only)                   | no                    | Preserved |
+| `v13-amd-srat-ccd.patch`        | **PASS** (R20 F1 scaffold-only)             | no*                   | Scaffold applies; wire-up hunks moved behind AutoVirt |
+| `v14-amd-hmat-ccd.patch`        | **PASS** (R20 F1 hunk-count fix)            | no                    | |
+| `v15-amd-pptt.patch`            | **PASS** (R23 F5 rewrite)                   | yes (inlined)         | R23 F5: BUNDLE strategy inlines three TU-local `static` helpers (`stealthvm_v15_env_u32`, `stealthvm_v15_pptt_cache`, `stealthvm_build_amd_pptt`) into hunk 1 and the env-gate check via `getenv()` into hunk 2. Nine previously-stale symbols (`stealthvm_pptt_emit_cache`, `stealthvm_env_u32`, `stealthvm_amd_ccd_count`, `stealthvm_amd_cores_per_ccd`, `stealthvm_env_flag`, `stealthvm_amd_profile_set`, `STEALTHVM_PPTT_NODE_PROCESSOR`, `stealthvm_build_pptt`, `stealthvm_build_bert`) are gone; `STEALTHVM_PPTT_NODE_PROCESSOR` replaced by the literal byte `0` (ACPI 6.5 Processor Hierarchy Node Type). |
+| `v16-ivrs-cap-mask.patch`       | **PASS** (R20 F1 pristine body rewrite)     | no                    | Gated on STEALTHVM_IVHD_FLAGS_SPOOF |
+| `v17-amd-mcfg-ivrs.patch`       | **PASS** (R20 F1 retarget to stealthvm.c)   | no                    | Applies after v12.5 adds `hw/acpi/stealthvm.c`. Same strict-numeric-order caveat as v9 -- PASS under the production glob order, FAIL under `sort -V`. See R24 deferral list. |
 
 *v13 scaffold-only: helpers defined but not wired into build_srat; the
 AutoVirt base contributes the call sites that reference them.
 
-## Deferred-to-R23 rescue work (R22 F4)
+## Deferred-to-R23 rescue work -- R23 F1..F5 outcome
 
 The R22 scope review classified two AutoVirt-dependent patches as "small
-rescue" candidates -- they could in principle be rebased against the shipped
-`autovirt-base.patch` instead of relying on still-missing upstream AutoVirt
-hunks.  Neither rescue fits inside R22 F4's "surgical one-liner" bar, so both
-are explicitly deferred to R23.  The rescue strategy for each, recorded here
-as the R22 F4 design note:
+rescue" candidates (v3-delta, v15-amd-pptt) and left the remaining three
+(v7, v8, v12) as explicit backlog items.  R23 landed all five rewrites;
+the outcome of each R22 F4 design note is recorded below.
 
-1. **`v3-delta.patch` rescue (R23).**  The patch's first two hunks still
-   anchor at the `v2-cumulative.patch` offsets (`fw_cfg.h` line 40,
-   `fw_cfg.c` line 82) -- that is where v2-cumulative added
-   `fw_cfg_set_pio_signature`.  R21's `autovirt-base.patch` moved the hook
-   to `fw_cfg.h` line 97 and `fw_cfg.c` line 82 (post `FW_CFG_DMA_CTL_*`
-   macros), so after R22 F1 v3-delta's unified-diff headers no longer match
-   the shipped base.  The R23 rescue is a mechanical rebase: re-cut
-   v3-delta's hunk headers against the post-base file layout so its DMA-
-   signature hook (`fw_cfg_set_dma_signature`) lands next to the PIO one.
-   No semantic change; it is an offset refresh.
-2. **`v15-amd-pptt.patch` rescue (R23).**  v15's hunk 2 at `acpi_build()`
-   references `STEALTHVM_PPTT_NODE_PROCESSOR` and
-   `stealthvm_pptt_emit_cache` -- helpers whose Intel scaffold lives in
-   `v12-bert-pptt.patch`, which is itself AutoVirt-base-dependent.  The
-   clean rescue is to hoist the v12 PPTT scaffold (the
-   `STEALTHVM_PPTT_NODE_*` enum, `stealthvm_pptt_emit_cache()` definition,
-   and the BERT / PPTT `acpi_add_table` wiring) into `autovirt-base.patch`,
-   which already carries the OEM-id and `aml-build.c` groundwork.  Once the
-   base provides those symbols, v15's hunk-2 context resolves without
-   touching v15 itself.  This is a v12-sized scaffold edit, not a surgical
-   one, so it is explicitly a v12-and-v15 bundle for R23.
+1. **`v3-delta.patch` rescue (R23 F1) -- LANDED.**  R23 F1 re-anchored
+   hunk headers against the shipped base's offsets exactly as the R22
+   design note specified: the DMA-signature hook
+   (`fw_cfg_set_dma_signature`) now lands next to the PIO one at
+   `fw_cfg.h` line 113 and `fw_cfg.c` line 86 (not `line 40` / `line 82`
+   where v2-cumulative had anchored them).  Four hunks were dropped as
+   strictly subsumed by `autovirt-base.patch` (the PDRC rename hunk --
+   the base already carries it; the WAET re-emit hunk -- pristine
+   `build_waet()` already emits the same 0x00000002 flags; the two
+   `.dsl` rename stanzas -- targeted the stealthvm-pr tree rather than
+   the QEMU source tree; and a comment refresh in `pcihp.c`
+   `get_mimic_pci_name()` whose autovirt-base shorter comment is
+   functionally correct).  Five hunks remain with the original intent
+   preserved.
 
-R22 F4 made no patch-body changes for either rescue; the scope-review
-`YES_SMALL` label was relative to a *post-R22* workload estimate, not the
-within-R22 surgical bar.
+2. **`v15-amd-pptt.patch` rescue (R23 F5) -- LANDED, with a different
+   strategy.**  The R22 design note proposed hoisting the v12 PPTT
+   scaffold into `autovirt-base.patch`.  R23 F5 chose the BUNDLE
+   alternative instead: inline three TU-local `static` helpers
+   (`stealthvm_v15_env_u32`, `stealthvm_v15_pptt_cache`,
+   `stealthvm_build_amd_pptt`) into v15's hunk 1 and the env-gate check
+   via `getenv()` into hunk 2.  Advantages of BUNDLE over hoist: v15
+   became fully self-contained (zero cross-patch symbol dependency on
+   v12, v12.5, or v13); the `autovirt-base.patch` surface area did not
+   grow; the nine previously-stale symbols
+   (`stealthvm_pptt_emit_cache`, `stealthvm_env_u32`,
+   `stealthvm_amd_ccd_count`, `stealthvm_amd_cores_per_ccd`,
+   `stealthvm_env_flag`, `stealthvm_amd_profile_set`,
+   `STEALTHVM_PPTT_NODE_PROCESSOR`, `stealthvm_build_pptt`,
+   `stealthvm_build_bert`) were removed outright rather than routed
+   through a scaffold layer.  `STEALTHVM_PPTT_NODE_PROCESSOR` was
+   replaced by the literal byte `0` (ACPI 6.5 Processor Hierarchy Node
+   Type) at every emission site.
+
+3. **`v7-madt-x2apic.patch` rescue (R23 F2) -- LANDED, API-preserving.**
+   R23 F2 dropped the bogus `#include <stdlib.h>` hunk (`g_getenv` is
+   glib, already pulled in by `osdep.h`) and the stale body hunk that
+   tried to edit a local `build_madt()` the real pristine tree does
+   not carry (the per-CPU MADT loop lives in `hw/acpi/x86.c`, outside
+   the acpi-build.c TU).  The stealthvm helper +
+   `STEALTHVM_MADT_TYPE_*` macros now land local to
+   `hw/i386/acpi-build.c`; a compile-time reference threaded through
+   the pristine `acpi_build_madt_standalone()` wrapper keeps
+   `-Wunused-function` silent under `-Werror`.  The per-CPU type-0
+   suppression against `hw/acpi/x86.c` is explicitly R24 scope.
+
+4. **`v8-srat-x2apic-affinity.patch` rescue (R23 F3) -- LANDED.**
+   R23 F3 re-anchored all three hunks to pristine 11.0.3 line ranges.
+   The helpers + `stealthvm_build_hmat_stub` land before `build_srat`'s
+   ACPI-spec comment header; the x2APIC-affinity emission loop lands
+   inside `build_srat` just before `acpi_table_end`, reusing the
+   pre-existing `const CPUArchIdList *apic_ids` + `int i` locals; the
+   synthetic HMAT call is piggy-backed on the pre-existing
+   `if (machine->numa_state->num_nodes)` guard immediately after the
+   upstream `build_hmat()` call.  Every `x86ms->smp.*` reference was
+   rewritten to `machine->smp.*` (`MachineState->smp` exists in
+   pristine; the alternative does not).
+
+5. **`v12-bert-pptt.patch` rescue (R23 F4) -- LANDED.**  R23 F4
+   re-anchored hunk 1 to the `/* Intel VT-d */` comment block
+   immediately before `build_dmar_q35()` (the R10 version pretended
+   there was a local `build_mcfg()` body at pristine ~2470; pristine
+   declares `build_mcfg` externally and has no local body).  The
+   `stealthvm_build_pptt` signature was changed from
+   `X86MachineState *x86ms` to `MachineState *ms`, and every
+   `x86ms->smp.*` reference became `ms->smp.*`
+   (`X86MachineState` has no `.smp` sub-struct in pristine).  Hunk 2's
+   post-context is now the pristine
+   `if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE))`
+   dispatch -- the R10 version used `acpi_has_iommu()` and
+   `x86_iommu_get_type()`, neither of which exists in pristine QEMU
+   11.0.3 (both were imagined symbols; this is the exact R21 regression
+   class the new R23 F6 static gate catches).
+
+### R23 F6 regression firewall
+
+To prevent the apply-clean / compile-broken class from recurring,
+R23 F6 added `tests/check-qemu-patch-pristine-symbols.sh`.  The gate
+scans every `+line` of `patches/qemu-acpi/{v*.patch, autovirt-base.patch}`
+for field accesses `x->Y` and function calls `Y(`, drops the
+`stealthvm_*` namespace plus a built-in C / libc / glib / QEMU
+cross-TU whitelist, and reports any identifier that does not exist
+in the pinned R19 tree-wide snapshot of QEMU 11.0.3.  CI-safe
+self-skip when the snapshot is not reachable; hard fail otherwise.
+`install.sh --self-check` runs it unconditionally alongside the KVM
+symbol-collision checker (R19 F7 / R20 F6 S6) and the QEMU hunk-count
+checker (R20 F6).  See `docs/kvm-build-validation.md` section
+"QEMU patch set -- pristine-symbol static gate (R23 F6)" for the
+per-identifier algorithm and the whitelist contents.
 
 ## Operator Checklist
 

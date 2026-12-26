@@ -1,15 +1,12 @@
 # Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
 #
-# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
-# functions, or extended-signature builders that the AutoVirt base patch
-# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
-# will report hunk-context mismatches against pristine.  Module 09
-# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
-# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
-# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
-# list of expected AutoVirt-base additions.
+# This patch is (a) AUTOVIRT-DEPENDENT: it is layered after the AutoVirt
+# base patch so the DSDT/FADT/sb_scope line shifts the base introduces
+# are already present.  See patches/qemu-acpi/autovirt-requirements.md.
 #
-# StealthVM R10 D4 - v12-bert-pptt
+# StealthVM R10 D4 / R23 - v12-bert-pptt (rewritten against pristine
+# QEMU 11.0.3 + autovirt-base inline patterns, no upstream-missing
+# symbols).
 #
 # Real Intel platforms since ~2019 ship two ACPI tables that QEMU's
 # upstream synth never emits:
@@ -37,9 +34,9 @@
 #   stealthvm_build_bert()  emits:
 #     - 36-byte STD header (sig "BERT", rev 1)
 #     - 4-byte Boot Error Region Length  = 0x1000
-#     - 8-byte Boot Error Region Address = carved out of pcms->below_4g
-#       via acpi_data_push() (static region, zero-initialised, so the
-#       GESB.block_status reads 0 = "no error" at boot).
+#     - 8-byte Boot Error Region Address (offset into the ACPI cmd_blob
+#       reserved by acpi_data_push(); zero-initialised, so the GESB
+#       block_status reads 0 = "no error" at boot).
 #
 #   stealthvm_build_pptt() emits:
 #     - 36-byte STD header (sig "PPTT", rev 2)
@@ -48,27 +45,42 @@
 #     - One Processor Hierarchy Node per core (parent = die, flags =
 #       IDENTICAL_IMPLEMENTATION | NODE_IS_LEAF for single-thread cores)
 #     - One Cache Type Structure (type 1) for each shared L2/L3 level,
-#       sized by x86ms->smp fields so the numbers match the vendor
+#       sized by ms->smp fields so the numbers match the vendor
 #       feature fragment that modules/11-cpuid-hardening already emits.
 #
 # Both tables are added via acpi_add_table() AFTER MCFG and BEFORE the
-# optional WAET/DMAR so the XSDT slot order matches the OEM output
-# captured from reference Intel BIOSes (ALASKA / A M I ADL-P).
+# IOMMU dispatch so the XSDT slot order matches the OEM output captured
+# from reference Intel BIOSes (ALASKA / A M I ADL-P).
 #
 # Gated: STEALTHVM_ACPI_DEEP_BERT_PPTT unset or "0" -> neither table is
 # emitted.  Default in stealthvm.conf.example is 1.
 #
-# Integrator note: aligned to QEMU v11.0.3 (acpi_build around L2810).
-# Dry-run before enabling QEMU_PATCH=true.
+# R23 rewrite notes vs the R10 original:
+#   * Anchored on pristine `static void build_dmar_q35(...)` instead
+#     of the never-defined `build_mcfg(...)` prototype the R10 patch
+#     tried to splice after.  `build_mcfg` is declared externally
+#     (hw/pci-host/*) and has no local definition in pristine
+#     hw/i386/acpi-build.c, so the R10 anchor was unresolvable.
+#   * Replaced the R10 `acpi_has_iommu()` guard (symbol does not exist
+#     in pristine) with the inline `object_dynamic_cast(OBJECT(iommu),
+#     TYPE_AMD_IOMMU_DEVICE)` pattern pristine already uses right
+#     after the MCFG call.
+#   * Replaced every `x86ms->smp.*` (not a field on X86MachineState in
+#     pristine 11.0.3) with `ms->smp.*` on the MachineState the
+#     function now receives.  acpi_build() passes its own `machine`
+#     pointer in, so no extra casting is needed at the call site.
+#   * BERT helper now declares `uint64_t region_off;` instead of
+#     `hwaddr` (not currently included in acpi-build.c) and drops the
+#     no-op `region = acpi_data_push(); (void)region;` idiom in favour
+#     of a plain `(void)acpi_data_push(...);` call.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index a1d3f04..b2e4f05 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -2470,6 +2470,156 @@ build_mcfg(GArray *table_data, BIOSLinker *linker, AcpiMcfgInfo *info,
-     acpi_table_end(linker, &table);
- }
- 
+@@ -1615,6 +1615,154 @@
+  * Architecture Specification. Revision 3.3
+  * 8.1 DMA Remapping Reporting Structure
+  */
 +/*
 + * StealthVM R10 D4 v12: BERT + PPTT emitters.
 + *
@@ -90,8 +102,7 @@ index a1d3f04..b2e4f05 100644
 +{
 +    AcpiTable table = { .sig = "BERT", .rev = 1,
 +                        .oem_id = oem_id, .oem_table_id = oem_tbl };
-+    void *region;
-+    hwaddr region_off;
++    uint64_t region_off;
 +
 +    acpi_table_begin(&table, table_data);
 +
@@ -102,8 +113,7 @@ index a1d3f04..b2e4f05 100644
 +     * zero at boot, meaning "no error" - exactly what a cleanly booted
 +     * real system shows.
 +     */
-+    region = acpi_data_push(tables->linker->cmd_blob, STEALTHVM_BERT_REGION_LEN);
-+    (void)region; /* zero-filled by acpi_data_push() */
++    (void)acpi_data_push(tables->linker->cmd_blob, STEALTHVM_BERT_REGION_LEN);
 +    region_off = tables->linker->cmd_blob->len - STEALTHVM_BERT_REGION_LEN;
 +
 +    build_append_int_noprefix(table_data, STEALTHVM_BERT_REGION_LEN, 4);
@@ -159,15 +169,15 @@ index a1d3f04..b2e4f05 100644
 +}
 +
 +static void stealthvm_build_pptt(GArray *table_data, BIOSLinker *linker,
-+                                 X86MachineState *x86ms,
++                                 MachineState *ms,
 +                                 const char *oem_id, const char *oem_tbl)
 +{
 +    AcpiTable table = { .sig = "PPTT", .rev = 2,
 +                        .oem_id = oem_id, .oem_table_id = oem_tbl };
-+    uint32_t sockets = x86ms->smp.sockets;
-+    uint32_t dies    = x86ms->smp.dies ? x86ms->smp.dies : 1;
-+    uint32_t cores   = x86ms->smp.cores ? x86ms->smp.cores : 1;
-+    uint32_t threads = x86ms->smp.threads ? x86ms->smp.threads : 1;
++    uint32_t sockets = ms->smp.sockets;
++    uint32_t dies    = ms->smp.dies ? ms->smp.dies : 1;
++    uint32_t cores   = ms->smp.cores ? ms->smp.cores : 1;
++    uint32_t threads = ms->smp.threads ? ms->smp.threads : 1;
 +    uint32_t s, d, c, t, sock_off, die_off, core_off, l3_off, l2_off;
 +
 +    acpi_table_begin(&table, table_data);
@@ -222,26 +232,25 @@ index a1d3f04..b2e4f05 100644
  static void
  build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
                 const char *oem_table_id)
-@@ -2884,7 +3044,22 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-         build_mcfg(tables_blob, tables->linker, &mcfg,
-                    x86ms->oem_id, x86ms->oem_table_id);
+@@ -2120,6 +2120,21 @@
+         build_mcfg(tables_blob, tables->linker, &mcfg, x86ms->oem_id,
+                    x86ms->oem_table_id);
      }
 +
 +    /*
 +     * StealthVM R10 D4 v12: emit BERT + PPTT when the deep-tables flag
-+     * is on.  Added after MCFG and before DMAR/SRAT so the XSDT slot
-+     * order matches reference Intel BIOS output.
++     * is on.  Added after MCFG and before the IOMMU dispatch so the
++     * XSDT slot order matches reference Intel BIOS output.
 +     */
 +    if (stealthvm_bert_pptt_enabled()) {
 +        acpi_add_table(table_offsets, tables_blob);
 +        stealthvm_build_bert(tables_blob, tables->linker, tables,
 +                             x86ms->oem_id, x86ms->oem_table_id);
 +        acpi_add_table(table_offsets, tables_blob);
-+        stealthvm_build_pptt(tables_blob, tables->linker, x86ms,
++        stealthvm_build_pptt(tables_blob, tables->linker, machine,
 +                             x86ms->oem_id, x86ms->oem_table_id);
 +    }
 +
-     if (acpi_has_iommu()) {
-         IommuType IOMMUType = x86_iommu_get_type();
-         if (IOMMUType == TYPE_AMD) {
- 
+     if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
+         acpi_add_table(table_offsets, tables_blob);
+         build_amd_iommu(tables_blob, tables->linker, x86ms->oem_id,

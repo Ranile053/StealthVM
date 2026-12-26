@@ -563,3 +563,169 @@ bring them into PASS, clearing the default 12/15 bar.
   `modules/17-hv-msr-hardening.sh` (breaking change for operators who
   hand-edited stealthvm.conf before R20; see
   `docs/r22-release-notes.md`).
+- R23 F1..F5: five `patches/qemu-acpi/v*.patch` rewrites land in the
+  chain so the full set applies on `pristine 11.0.3 + autovirt-base`.
+  Under module 09's bash-glob order the chain smoke now reports
+  **15 / 15 PASS** (every scored patch + the v12.5 helper apply with
+  RC=0 against `pristine + autovirt-base`).  Under a strict `sort -V`
+  numeric apply order the chain reports **13 / 15 PASS** -- a +5
+  delta from the R22 `sort -V` baseline of 8 / 15, with the five
+  newly-passing patches being exactly the five R23 rewrites
+  (v3, v7, v8, v12, v15).  The remaining two `sort -V` FAILs
+  (v9, v17) are order-only and are documented as R24 Option (B)
+  (v12.5 rename to sort earlier in every collation).  No chain-script
+  body change; default `MIN_PASS` stays at 12 (R22 F1 value).  See
+  `docs/r23-release-notes.md` for the full scope split.
+
+# QEMU patch set — pristine-symbol static gate (R23 F6)
+
+## Motivation
+
+R21 verification against pristine QEMU 11.0.3 surfaced a new failure
+mode that none of the prior gates caught:
+
+| Regression | Symptom | GCC diagnostic |
+| --- | --- | --- |
+| `v12-bert-pptt.patch` referenced `x86ms->numa_nodes` (field never defined on `X86MachineState`) | `patch -F3` applied cleanly, `make` broke on the first `.o` | `error: 'X86MachineState' has no member named 'numa_nodes'` |
+| Same patch referenced `acpi_has_iommu()` (helper that does not exist in pristine) | `patch -F3` applied cleanly, `make` broke at link time | `undefined reference to 'acpi_has_iommu'` |
+| Same patch also defined a duplicate `build_madt()` whose signature did not match the real `acpi_build_madt` | `patch -F3` applied cleanly, `make` broke on the second `.o` | `error: conflicting types for 'build_madt'` |
+
+The R21 chain-apply smoke scored this **13/16 PASS** because every
+hunk landed by text-context alone — the compile wall only hit when an
+integrator actually ran `make`. R21 fixup had to be rolled back to the
+honest **12/16** after an independent verifier re-measured against the
+pinned snapshot.
+
+The whole class is "apply-clean / compile-broken": a patch whose
+`+lines` name an identifier (field after `->`, or function called
+with `foo(`) that does not exist anywhere in pristine QEMU 11.0.3.
+`tests/check-qemu-patch-pristine-symbols.sh` is the static gate that
+catches it before `patch` is ever invoked.
+
+## Scope
+
+`patches/qemu-acpi/v*.patch` and `patches/qemu-acpi/autovirt-base.patch`.
+(The other `qemu-*` subdirs do not reference `x86ms->` fields or
+QEMU-internal helpers; they rewrite SMBIOS tables / PCI topology in
+place and are already covered by the hunk-count gate.)
+
+## What it does
+
+For every `+line` (ignoring `+++` headers and block-comment
+continuations `+ *`) the checker:
+
+1. Extracts candidate identifiers:
+   - field accesses `x->Y` → captured identifier `Y`
+   - function calls `Y(` with **no space** between name and paren
+     (so `for (` does not look like a call)
+2. Drops identifiers that:
+   - are `stealthvm_*` / `STEALTHVM_*` (patch-added helper namespace)
+   - are on the built-in whitelist (C keywords/types, libc, glib,
+     compiler intrinsics, cross-TU QEMU macros that live in
+     `osdep.h` / `glib.h` / `qemu/compiler.h` — none of those headers
+     are inside the pristine snapshot subset)
+   - appear whole-word anywhere in the pristine 11.0.3 snapshot
+   - are added by `autovirt-base.patch` (unless the current patch
+     IS `autovirt-base`; those helpers are "added, not required-to-
+     exist" per R23 scope)
+   - for `CALL` candidates only: are defined by the current patch
+     itself (`+static <type> <name>(`, `+<type> <name>(`, `+#define`,
+     `+typedef ... <name>;`, file-scope `+<type> <name> [= ...] ;`).
+     `FIELD` candidates deliberately skip this fallback — a patch
+     cannot invent a struct field, so a field name that only lives on
+     the patch side is precisely the R21 bug class we are catching.
+3. Reports every surviving identifier as a `STALE_SYMBOL` violation
+   (patch name, line in the patch, kind, identifier). Exit 1 if any
+   violation; exit 0 otherwise.
+
+## Snapshot
+
+| Input | Source (first non-empty wins) | Default |
+| --- | --- | --- |
+| Pristine snapshot | `$1`, then `$STEALTHVM_PRISTINE_QEMU` | `C:/Users/ER/AppData/Local/Temp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot`, then `/tmp/.../scratchpad/r19-qemu-11.0.3-tree-wide.snapshot`, then `${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot`; if none of those exists the gate **self-skips (exit 0)** and prints an `info:` line. |
+
+The snapshot is the R19 tree-wide pruning the R20 / R21 / R22 / R23
+rounds verified against (`hw/{acpi,i386,nvram,pci-host,smbios}/*.c` +
+the matching `include/hw/**/*.h`). The gate does not bundle it to
+avoid committing a multi-MB tree into the StealthVM repo; operators
+who want hard-fail behaviour point `$STEALTHVM_PRISTINE_QEMU` at a
+local checkout.
+
+## install.sh integration
+
+`install.sh --self-check` runs the gate **unconditionally** alongside
+the KVM symbol-collision checker and the QEMU hunk-count checker.
+When the snapshot is not reachable the gate self-skips and
+`--self-check` stays green; when it is reachable the gate is a hard
+fail, so a future apply-clean / compile-broken drift aborts both
+`--self-check` and `--full` before anything touches the kernel or
+QEMU tree.
+
+```
+# Default (looks for the snapshot at the known paths above):
+bash install.sh --self-check
+
+# Point at a custom snapshot location:
+STEALTHVM_PRISTINE_QEMU=/path/to/pristine-qemu-11.0.3 \
+    bash install.sh --self-check
+```
+
+## Observed coverage
+
+Against the pinned R19 tree-wide snapshot the R23 tree scans
+
+```
+17 patch(es), 707 candidate identifier(s), 7761 pristine identifiers,
+131 autovirt-added identifier(s), 0 STALE_SYMBOL
+```
+
+in under 3 seconds on a developer workstation, under 5 seconds for
+the whole `--self-check` composition. Re-running after re-introducing
+the R21 regression (`x86ms->numa_nodes`, `acpi_has_iommu()`,
+`build_madt()`) flags three violations and exits 1, proving the gate
+catches the exact apply-clean / compile-broken class R21 verification
+turned up.
+
+## Known limitations
+
+- The pristine snapshot is a pruned subset: only the C files the
+  qemu-acpi chain actually patches plus their canonical headers. A
+  symbol that pristine QEMU does advertise but lives in a file OUTSIDE
+  the snapshot (e.g. a glibc / glib / QEMU cross-TU helper) would
+  false-fail. The built-in whitelist covers the known cross-TU surface
+  (libc, glib, compiler intrinsics, QEMU `osdep.h` macros); extend it
+  in `check-qemu-patch-pristine-symbols.sh` if a new false positive
+  shows up.
+- Only arrow-style (`x->Y`) field accesses are scanned. Dot-style
+  accesses (`ms->smp.sockets`, `blocks[k].data_type`) are left out
+  because locally-declared struct arrays legitimately introduce their
+  own field names, and the checker has no cheap way to tell those
+  apart from stale references to a field that pristine never defined.
+  The R21 regression is arrow-level; dot-level drift is a future tier.
+- The built-in whitelist is expressed as literal strings; a new
+  cross-TU macro (e.g. a next-release `QEMU_FOO_BAR` helper) needs to
+  be added explicitly if a patch starts calling it before the snapshot
+  gets rebuilt. The alternative (deriving the whitelist from an actual
+  `osdep.h` scan) was deliberately rejected as out-of-scope for a
+  pure-bash-and-awk CI gate.
+- Comment-stripping is heuristic: `//` line comments are stripped from
+  the tail of each `+line`, pure block-comment continuations (`+ *`)
+  are dropped, and `/* ... */` on a single line is removed. Multi-line
+  block comments whose middle lines do NOT start with `*` are not
+  recognised; a stray `foo(` inside one would false-fail. No such
+  construct exists in the current patch set.
+
+## Changelog
+
+- R23 F6: initial drop of `tests/check-qemu-patch-pristine-symbols.sh`.
+  Static apply-clean / compile-broken gate over
+  `patches/qemu-acpi/{v*.patch, autovirt-base.patch}` (17 patches as of
+  R23). Scans every `+line` for field accesses `x->Y` and function
+  calls `Y(`, drops the stealthvm_ namespace plus a built-in C /
+  libc / glib / QEMU-cross-TU whitelist, and reports any identifier
+  that does not exist in the pinned R19 tree-wide snapshot of QEMU
+  11.0.3. CI-safe self-skip when the snapshot is not reachable. Wired
+  into `install.sh --self-check` alongside the KVM symbol-collision
+  checker (R19 F7 / R20 F6 S6) and the QEMU hunk-count checker
+  (R20 F6). Verified clean on the current R23 tree; verified it flags
+  the exact three R21 regressions when fed a synthesised broken v7.

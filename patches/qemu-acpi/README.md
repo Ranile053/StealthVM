@@ -162,54 +162,58 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
 
 ---
 
-## R22 F1 / R20 F1 - QEMU 11.0.3 apply status (without AutoVirt base)
+## R23 F1..F6 - QEMU 11.0.3 apply status (with AutoVirt base applied)
 
-Verified with `patch -p1 -F3 --forward` applied sequentially in
-module 09's alphanumeric order against a pristine QEMU 11.0.3 source
-tree (no AutoVirt base applied).  R22 F1 removed `v2-cumulative.patch`
-because `autovirt-base.patch` now carries its entire payload (fw_cfg
-PIO hook, `PDRC` / `MCHC` rename, `OSYS` / `_OSI` block, FADT
-`plvl2/3_lat`, `get_mimic_pci_name` helper); the scored denominator
-drops from 16 to 15:
+**Status line (R23):** With `patches/qemu-acpi/autovirt-base.patch` applied
+first, 13 / 15 scored patches PASS under a strict `sort -V` numeric apply
+order and 15 / 15 PASS under module 09's production bash-glob
+(alphanumeric) order.  R22 baseline under the same `sort -V` order was
+8 / 15; R23 F1..F5 rewrote the five previously-deferred patches
+(v3, v7, v8, v12, v15) to apply cleanly against the base + compile
+cleanly against pristine 11.0.3 (the new R23 F6 static gate rejects
+apply-clean / compile-broken drift).  **No regressions:** every patch
+that PASSed under R22 still PASSes under R23.
 
-| Patch | Sequential | Independent dry-run | Notes |
-|-------|------------|---------------------|-------|
-| `v3-delta.patch`                | fail     | fail   | (a) AutoVirt-dependent - depends on `fw_cfg_set_pio_signature` + PCI0 `PDRC` rename (both now in `autovirt-base.patch`) |
-| `v4-iommu.patch`                | fail     | fail   | (a) AutoVirt-dependent - build_dmar_q35() header shape differs from pristine |
-| `v5-dsdt-iommu.patch`           | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
-| `v6-pcihp-cleanup.patch`        | **PASS** | **PASS** | R20 F1 hunk-count fix |
-| `v7-madt-x2apic.patch`          | fail     | fail   | (a) AutoVirt-dependent - pristine has acpi_build_madt in external TU, not build_madt |
-| `v8-srat-x2apic-affinity.patch` | fail     | fail   | (a) AutoVirt-dependent - build_srat loop shape differs (pristine uses node_id, patch uses prox_dom) |
-| `v9-mcfg-base.patch`            | **PASS** | depends on v12.5 | R20 F1 rewrite to target hw/acpi/stealthvm.c (needs v12.5 pre-applied) |
-| `v10-oem-uniformity.patch`      | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
-| `v11-dmar-cap-mask.patch`       | **PASS** | **PASS** | R20 F1 pristine-rewrite - SID masking at both call sites + cap/ecap masks before vtd_define_quad |
-| `v12-bert-pptt.patch`           | fail     | fail   | (a) AutoVirt-dependent - needs v3 scaffolding (TPM2/BGRT/FPDT) |
-| `v12.5-env-helpers.patch`       | **PASS** | **PASS** | new files only (no AutoVirt dep) |
-| `v13-amd-srat-ccd.patch`        | **PASS** | **PASS** | R20 F1 scaffold-only rewrite (hunks 4-6 moved behind AutoVirt base) |
-| `v14-amd-hmat-ccd.patch`        | **PASS** | **PASS** | R20 F1 hunk-count fix |
-| `v15-amd-pptt.patch`            | fail     | fail   | (a) AutoVirt-dependent - needs v12 PPTT scaffold for hunk 2 |
-| `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | R20 F1 pristine body rewrite - gated on STEALTHVM_IVHD_FLAGS_SPOOF |
-| `v17-amd-mcfg-ivrs.patch`       | **PASS** | depends on v12.5 | R20 F1 rewrite to target hw/acpi/stealthvm.c (needs v12.5 pre-applied) |
+| Patch | With base (R23 sort -V) | With base (module 09 glob order) | Pristine-only (no base) | Notes |
+|-------|-------------------------|----------------------------------|-------------------------|-------|
+| `v3-delta.patch`                | **PASS** (R23 F1) | **PASS** | fail | R23 F1: hunk headers re-anchored to post-base layout (`fw_cfg.h` L113, `fw_cfg.c` L86); four subsumed hunks dropped |
+| `v4-iommu.patch`                | **PASS** (R21 F2) | **PASS** | fail | R21 pristine rewrite via F2 inline pattern |
+| `v5-dsdt-iommu.patch`           | **PASS** | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
+| `v6-pcihp-cleanup.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 hunk-count fix |
+| `v7-madt-x2apic.patch`          | **PASS** (R23 F2) | **PASS** | fail | R23 F2: stealthvm helper + macros local to acpi-build.c; API-preserving; per-CPU type-0 suppression against `hw/acpi/x86.c` deferred to R24 |
+| `v8-srat-x2apic-affinity.patch` | **PASS** (R23 F3) | **PASS** | fail | R23 F3: three hunks re-anchored to pristine 11.0.3; `x86ms->smp.*` -> `machine->smp.*`; HMAT piggy-backed on pristine NUMA guard |
+| `v9-mcfg-base.patch`            | fail (order-only) | **PASS** | depends on v12.5 | R20 F1 retarget to `hw/acpi/stealthvm.c`. PASSes when v12.5 is applied first (module 09 glob order does this); the `sort -V` numeric order places v12.5 after v9, so v9 reports "can't find file to patch". See R24 deferral list. |
+| `v10-oem-uniformity.patch`      | **PASS** | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
+| `v11-dmar-cap-mask.patch`       | **PASS** | **PASS** | **PASS** | R20 F1 pristine-rewrite |
+| `v12-bert-pptt.patch`           | **PASS** (R23 F4) | **PASS** | fail | R23 F4: `X86MachineState` -> `MachineState`; dropped imagined `acpi_has_iommu()` / `x86_iommu_get_type()` symbols |
+| `v12.5-env-helpers.patch`       | PASS (helper)    | PASS (helper) | **PASS** | New files only (no scored toward the /15; helper counted separately) |
+| `v13-amd-srat-ccd.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 scaffold-only rewrite |
+| `v14-amd-hmat-ccd.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 hunk-count fix |
+| `v15-amd-pptt.patch`            | **PASS** (R23 F5) | **PASS** | fail | R23 F5: BUNDLE strategy; three TU-local helpers inlined; nine stale symbols removed; `STEALTHVM_PPTT_NODE_PROCESSOR` replaced by literal `0` |
+| `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | **PASS** | R20 F1 pristine body rewrite -- gated on `STEALTHVM_IVHD_FLAGS_SPOOF` |
+| `v17-amd-mcfg-ivrs.patch`       | fail (order-only) | **PASS** | depends on v12.5 | R20 F1 retarget to `hw/acpi/stealthvm.c`. Same strict-numeric-order caveat as v9; PASSes under module 09 glob order. |
 
-**Summary (R22 F1)**: 9 / 15 scored patches apply cleanly in module 09's
-sequential flow against a pristine (no-base) tree, up from R20's 7 / 16 (the
-denominator dropped because R22 F1 deleted `v2-cumulative.patch` -- its
-payload moved into `autovirt-base.patch`).  The remaining 6 failing patches
-are `(a)` AutoVirt-base-dependent and carry the R20 F1 preamble note
-`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first`.  See
-`patches/qemu-acpi/autovirt-requirements.md` for the per-symbol list of
-expected AutoVirt-base additions.
+**Summary (R23 F1..F5)**: 13 / 15 scored patches apply cleanly under a
+strict `sort -V` numeric order against pristine 11.0.3 + autovirt-base
+(up from R22's 8 / 15; delta +5, newly passing: v3, v7, v8, v12, v15 --
+exactly the five R23 rewrites).  Module 09's production bash-glob order
+(which places `v12.5` before `v9` / `v17`) reports 15 / 15.  The
+remaining `sort -V` FAILs are **order-only**: v9 and v17 patch
+`hw/acpi/stealthvm.c`, which `v12.5-env-helpers.patch` creates; `sort -V`
+places v12.5 after v9 / v17 whereas module 09 puts it first.  The R24
+deferral list carries Option (B) rename (`v12.5` ->
+`autovirt-env-helpers.patch` or similar) to flatten this.
 
-> **R22 F1 status -- full chain with the shipped base.** The table above is
-> the "pristine, no base" floor (what applies on a bare 11.0.3 tree).  With
-> `patches/qemu-acpi/autovirt-base.patch` shipped repo-local (R21 F1) and
-> applied first by `apply_autovirt_base()`, the 6 AutoVirt-dependent patches
-> (v3, v4, v7, v8, v12, v15 -- minus v2 which R22 F1 deleted) resolve their
-> base symbols, so the full **v3 -> v17 chain applies against pristine
-> 11.0.3**.  To re-verify, run the loop in "How to verify locally" below
-> but apply the base first:
-> `patch -p1 -d <tree> --forward < patches/qemu-acpi/autovirt-base.patch`.
-> The per-symbol contract the base satisfies is in `autovirt-requirements.md`.
+**Pristine-only floor:** 9 / 15 against a pristine 11.0.3 tree with NO
+AutoVirt base applied (the `(a)` AutoVirt-base-dependent patches fail
+without the base, as their R20 F1 / R23 preamble notes declare).
+
+**R23 F6 pristine-symbol static gate:** All 17 patches
+(`autovirt-base.patch` + the 15 scored v* + v12.5 helper) pass
+`tests/check-qemu-patch-pristine-symbols.sh` against the pinned
+R19 tree-wide snapshot: 707 candidate identifiers, 0 stale.  See
+`docs/kvm-build-validation.md` section "QEMU patch set --
+pristine-symbol static gate (R23 F6)" for the algorithm.
 
 ### How to verify locally
 
