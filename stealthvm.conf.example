@@ -162,8 +162,12 @@ QEMU_ACPI_BUILD="false"
 QEMU_ACPI_VERSION="11.0.3"
 QEMU_BUILD_TYPE="release"
 # ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt-base.patch
-# (optional) AutoVirt third-party base patch applied before v2-cumulative.patch.
-# See patches/qemu-acpi/README.md for context.
+# AutoVirt base patch applied before v2-cumulative.patch. As of R21 F1 a
+# verified repo-local default ships at patches/qemu-acpi/autovirt-base.patch and
+# module 09 applies it automatically when this is left empty -- so "" is fine.
+# Set a path only to override with your own AutoVirt diff (it takes precedence,
+# and is applied soft-warn vs. the repo-local default's strict die-on-fail).
+# See patches/qemu-acpi/README.md ("AutoVirt base") for the full precedence.
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 

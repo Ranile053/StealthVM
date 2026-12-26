@@ -354,3 +354,181 @@ when either static invariant is violated, matching the R20 F6
   qemu-amd-pci. Reports any remaining qemu-acpi v6..v17 mismatches
   that R20 F1 left unfixed. Wired into `install.sh --self-check`
   alongside the updated `tests/check-kvm-symbol-collisions.sh` (S6).
+
+# QEMU patch set — full-chain apply smoke (R21)
+
+## Motivation
+
+The R20 F6 static gate (`tests/check-qemu-patch-counts.sh`) proves each
+hunk's `@@ -A,B +C,D @@` arithmetic is internally consistent, but it
+never applies a patch to a tree. A hunk can be arithmetically perfect
+and still fail to land — its context lines no longer match 11.0.3, an
+earlier patch in the chain changed the surrounding code, or a patch
+depends on a file a *later*-sorted patch was supposed to create. That
+class of drift only surfaces when `patch` actually runs.
+
+`tests/check-qemu-acpi-chain.sh` is the dynamic complement: it copies a
+real QEMU source tree and runs the whole `patches/qemu-acpi/` chain with
+`patch -p1 -F3 --forward`, then reports how many of the 16 scored ACPI
+patches apply cleanly. It is the smoke test module 09 would be if module
+09 could run in CI — but unlike module 09 it needs no root, no build
+dependencies, and no network, and it never touches the caller's tree
+(everything happens in an `mktemp -d` copy that a cleanup trap removes).
+
+It is CI-safe by construction: with **no** QEMU tree configured it prints
+a skip line and exits 0, so it can share the pre-build tier with the two
+static checkers without forcing a multi-hundred-MB QEMU checkout into CI.
+
+## What it does
+
+1. Resolve the tree: `$1`, else `$QEMU_ACPI_TREE`. If neither is set →
+   print a skip message and `exit 0` (not a failure).
+2. Copy the tree to a scratch dir (`cp -a`, falling back to `cp -R`).
+3. Apply the AutoVirt base first *if present* — `$ACPI_AUTOVIRT_BASE_PATCH`
+   then repo-local `patches/qemu-acpi/autovirt-base.patch`, discovery
+   identical to `modules/09-qemu-acpi-hardening.sh`. The base is
+   **uncounted**; it only raises how many downstream patches can land.
+4. Apply `v*.patch` in **module-09 order** (see below) with
+   `patch -p1 -F3 --forward --no-backup-if-mismatch --reject-file=/dev/null`.
+   `stdin` is `/dev/null` so a stray "File to patch:" prompt can never
+   hang CI; the first diagnostic line of any failure is shown in-table.
+5. Tally PASS/FAIL and print a summary table (rows in apply order).
+6. Exit 0 if `scored_pass >= QEMU_ACPI_MIN_PASS` (default 13), else 1.
+
+## Apply order (load-bearing)
+
+The script globs `patches/qemu-acpi/v*.patch`, which expands in
+alphanumeric filename order — **exactly** what
+`modules/09-qemu-acpi-hardening.sh` iterates and what the manual repro
+block in `patches/qemu-acpi/README.md` uses:
+
+```
+v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v2 v3 v4 v5 v6 v7 v8 v9
+```
+
+This order is deliberate, not a bug to be "fixed" into numeric order.
+`v12.5-env-helpers.patch` **creates** `hw/acpi/stealthvm.c`, and both
+`v9-mcfg-base.patch` and `v17-amd-mcfg-ivrs.patch` patch that new file.
+`v12.5` sorts *before* `v9`/`v17` only in alphanumeric order — numeric
+re-sorting would run `v9` before `v12.5` and break it. The smoke test
+keeps glob order so it reproduces module 09's real behaviour, including
+this dependency.
+
+## Scored set (the "/16") vs. helpers
+
+The scored denominator is the **16 integer-numbered table-shaping
+patches** `v2..v17`, matching module 09's `gate_for` map (which lists
+exactly 16 qemu-acpi entries) and the R20 "/16" accounting.
+
+Interstitial *helper* patches — a fractional version like `v12.5`, or any
+`*env-helpers*` patch — are applied in-sequence but tallied on a separate
+`helper` line, **not** in the `/16`. They add new translation units, not
+spoofed ACPI tables, so counting them would inflate coverage. The script
+classifies a patch as a helper via `is_helper()`
+(`^v[0-9]+\.[0-9]+-` or `*env-helpers*`).
+
+## Tree selection, AutoVirt base, threshold
+
+| Input | Source (first non-empty wins) | Default |
+| --- | --- | --- |
+| QEMU tree | `$1`, then `$QEMU_ACPI_TREE` | none → skip, exit 0 |
+| AutoVirt base | `$ACPI_AUTOVIRT_BASE_PATCH`, then `patches/qemu-acpi/autovirt-base.patch` | none → skipped, 7 dependent patches fail |
+| pass threshold | `$QEMU_ACPI_MIN_PASS` | 13 |
+| patch dir | `$QEMU_ACPI_PATCH_DIR` | `patches/qemu-acpi` |
+
+The default threshold of 13 intentionally assumes an AutoVirt base is
+supplied: without one, the 7 AutoVirt-dependent patches fail and the run
+lands at 9/16 (below 13). Operators running a pristine-only smoke should
+set `QEMU_ACPI_MIN_PASS=9` (or lower) to assert the no-base floor.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | no tree configured (skip), OR `scored_pass >= threshold` |
+| 1 | `scored_pass < threshold` |
+| 2 | setup error (tree arg not a dir, `patch(1)` missing, `patches/qemu-acpi/` missing, no `v*.patch`) |
+
+## Running
+
+```
+# CI default: no tree -> skip, exit 0
+bash tests/check-qemu-acpi-chain.sh
+
+# Against a pristine (no-base) tree, assert the 9/16 floor:
+QEMU_ACPI_MIN_PASS=9 bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
+
+# With an AutoVirt base, default 13/16 bar:
+ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt.patch \
+    bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
+```
+
+Pair with `bash -n tests/check-qemu-acpi-chain.sh` (no changes expected).
+
+## install.sh integration
+
+`install.sh --self-check` runs the two static checkers unconditionally;
+the chain smoke is an **opt-in dynamic tier** that runs only when
+`QEMU_ACPI_VERIFY_TREE` points at a QEMU source tree. When unset (the CI
+default) it is skipped and `--self-check` stays tree-free. When set, its
+exit status gates `--self-check` exactly like the static checkers:
+
+```
+# Static only (default):
+bash install.sh --self-check
+
+# Add the chain-apply smoke against a configured tree:
+QEMU_ACPI_VERIFY_TREE=/path/to/qemu-11.0.3 bash install.sh --self-check
+
+# Pristine floor (no AutoVirt base) without failing the gate:
+QEMU_ACPI_VERIFY_TREE=/path/to/qemu-11.0.3 \
+    QEMU_ACPI_MIN_PASS=9 bash install.sh --self-check
+```
+
+## Observed coverage (pristine 11.0.3, no AutoVirt base)
+
+Against a pristine, pruned QEMU 11.0.3 tree (the `hw/` + `include/`
+subset the qemu-acpi patches touch), with no AutoVirt base applied:
+
+```
+scored : 9/16 passed    helper : 1/1    threshold : 13
+```
+
+| Result | Patches |
+| --- | --- |
+| PASS (scored, 9) | v5, v6, v9, v10, v11, v13, v14, v16, v17 |
+| FAIL (scored, 7) | v2, v3, v4, v7, v8, v12, v15 — the AutoVirt-dependent set |
+| PASS (helper, 1) | v12.5 |
+
+The 9 passing and 7 failing patches match `patches/qemu-acpi/README.md`'s
+R20 F1 status table and `autovirt-requirements.md` exactly: the 7 FAILs
+are precisely the patches carrying the
+`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first` preamble. Supplying
+the AutoVirt base is expected to bring those 7 into PASS, clearing the
+default 13/16 bar.
+
+## Known limitations
+
+- Needs a **pristine** tree. Re-running against an already-patched tree
+  makes `--forward` skip "previously applied" hunks, which read back as
+  FAIL — the script always works on a fresh `mktemp` copy, so this only
+  bites if the *source* tree was pre-patched.
+- Fuzzy (`-F3`) applies can land a hunk at an offset. A PASS therefore
+  means "all hunks applied, possibly with fuzz", not "applied at the
+  exact declared line". The static hunk-count gate remains the arbiter
+  of header/body arithmetic; this smoke is the arbiter of *appliability*.
+- Coverage depends on the exact upstream revision. A tree that is not
+  11.0.3 may report a different count without any patch being wrong;
+  cross-check `patches/qemu-acpi/README.md`'s version pin first.
+- Reject output is discarded (`--reject-file=/dev/null`); the table shows
+  only the first failure line per patch. For a full reject dump, apply
+  the patch manually against the tree.
+
+## Changelog
+
+- R21: initial drop of `tests/check-qemu-acpi-chain.sh`. Full-chain
+  apply smoke over `patches/qemu-acpi/` (16 scored + v12.5 helper) in
+  module-09 glob order with `patch -F3`. CI-safe skip when no tree is
+  configured. Verified 9/16 against a pristine 11.0.3 subset (the 7
+  FAILs are the AutoVirt-dependent set). Wired into `install.sh
+  --self-check` as an opt-in tier gated on `QEMU_ACPI_VERIFY_TREE`.

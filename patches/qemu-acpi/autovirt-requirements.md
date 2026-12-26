@@ -1,5 +1,12 @@
 # StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1)
 
+> **Status (R21 F3):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
+> to the symbol contract below, and module 09 now ships it repo-local. This
+> file is therefore the **design record** of what the shipped base provides and
+> why -- no longer an open TODO for a future base-patch author. An operator can
+> still substitute the genuine third-party AutoVirt diff via
+> `ACPI_AUTOVIRT_BASE_PATCH`; see `README.md` ("AutoVirt base") for precedence.
+
 ## Overview
 
 Several patches in `patches/qemu-acpi/` cannot be applied cleanly against
@@ -9,14 +16,16 @@ Module `09-qemu-acpi-hardening.sh` wires this in via the
 `ACPI_AUTOVIRT_BASE_PATCH` env variable (R18 F3), or picks up
 `patches/qemu-acpi/autovirt-base.patch` when present.
 
-If `ACPI_AUTOVIRT_BASE_PATCH` is unset and no `autovirt-base.patch` is on
-disk, module 09 logs a warning and still proceeds; the patches below will
-then fail with "malformed patch" or hunk-mismatch rejects, which is the
-intended fail-open behaviour (the operator must explicitly bring their own
-AutoVirt base).
+With the repo-local `autovirt-base.patch` now shipped (R21 F1), the default
+install applies the base automatically. Only if an operator deletes that file
+*and* leaves `ACPI_AUTOVIRT_BASE_PATCH` unset does module 09 log a warning and
+proceed base-less; the AutoVirt-dependent patches below then fail with
+"malformed patch" or hunk-mismatch rejects -- the intended fail-open behaviour
+for a base-less tree.
 
-This document lists which patches depend on which AutoVirt base symbols
-so the base-patch author can produce the right diff.
+This document lists which patches depend on which AutoVirt base symbols. It was
+originally the spec the base-patch author built to; it is now the design record
+of what the shipped `autovirt-base.patch` provides.
 
 ## Expected AutoVirt Base Symbols
 
@@ -150,11 +159,13 @@ AutoVirt base contributes the call sites that reference them.
 
 Before running `install.sh` with `QEMU_PATCH=true`:
 
-1. Either place your AutoVirt base patch at
-   `patches/qemu-acpi/autovirt-base.patch`, OR export
-   `ACPI_AUTOVIRT_BASE_PATCH=<path>` before invoking.
-2. If you do not have an AutoVirt base, set `QEMU_PATCH=false` and the
-   dependent patches are skipped entirely (module 09 applies only the
-   RC=0 patches: v5, v10, v12.5, and v16 after R20 F1).
+1. Default: nothing to do -- the shipped `patches/qemu-acpi/autovirt-base.patch`
+   (R21 F1) is applied automatically. To substitute your own AutoVirt diff,
+   export `ACPI_AUTOVIRT_BASE_PATCH=<path>` (it takes precedence) before invoking.
+2. The base now ships by default; you only opt out deliberately. To build with
+   no AutoVirt base, remove the repo-local `autovirt-base.patch` and leave
+   `ACPI_AUTOVIRT_BASE_PATCH` unset -- module 09 then applies only the base-less
+   RC=0 patches (the `no` rows in the table above) and the AutoVirt-dependent
+   ones fail-open. To skip C-side QEMU patching entirely, set `QEMU_PATCH=false`.
 3. Report any new upstream QEMU version that breaks the RC=0 set so
    the pristine-applicable rewrite set can be extended.

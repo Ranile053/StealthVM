@@ -1,0 +1,309 @@
+diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
+--- a/include/hw/nvram/fw_cfg.h
++++ b/include/hw/nvram/fw_cfg.h
+@@ -97,6 +97,21 @@
+     MemoryRegionOps wide_data_ops;
+ };
+ 
++/*
++ * Install the 4-byte vendor magic returned by the legacy PIO selector
++ * path (port 0x510 selector 0, read from 0x511).  Round-1 of these
++ * ACPI fixes tried to rewrite the literal in place ("QEMU" -> "QCOM"),
++ * but "QCOM" on an x86 platform is itself a Qualcomm-on-x86 tell (real
++ * Qualcomm firmware is ARM-only), and both SeaBIOS and OVMF still need
++ * the "QEMU" literal to recognise the device.  Instead the literal
++ * stays "QEMU" (BIOS contract preserved, AutoVirt blends with the
++ * tens of millions of stock-QEMU guests) and spoof_acpi can call this
++ * hook with the first 4 bytes of the host firmware OEMID BEFORE the
++ * first guest read.  Passing NULL zeroes the buffer, leaving the port
++ * responsive but with no vendor magic to fingerprint on.
++ */
++void fw_cfg_set_pio_signature(const uint8_t sig[4]);
++
+ /**
+  * fw_cfg_add_bytes:
+  * @s: fw_cfg device being modified
+diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
+--- a/hw/nvram/fw_cfg.c
++++ b/hw/nvram/fw_cfg.c
+@@ -56,6 +56,35 @@
+ #define FW_CFG_DMA_CTL_SELECT  0x08
+ #define FW_CFG_DMA_CTL_WRITE   0x10
+ 
++/*
++ * PIO-path vendor signature.  Compile-time default is "QEMU" so a
++ * guest whose host FACP was unreadable (SecureBoot, permissions)
++ * blends into the pool of ordinary QEMU guests rather than being
++ * uniquely tagged with an AutoVirt-specific magic like R1's "QCOM".
++ *
++ * spoof_acpi sed-patches this initializer in place when FACP read
++ * succeeded, swapping in four bytes derived from the host OEMID so
++ * the port surfaces matching vendor magic.  The DMA path's own
++ * signature (FW_CFG_DMA_SIGNATURE) stays at its upstream value and
++ * is patched independently; neither path can silently diverge.
++ *
++ * Idempotent sed pattern matches both the initial char-literal form
++ * and any prior hex-patched form, so re-running spoof_acpi after a
++ * host FACP change picks up fresh bytes without starting from a
++ * pristine tree.
++ */
++static uint8_t fw_cfg_pio_signature[4] = { 'Q', 'E', 'M', 'U' };
++
++void fw_cfg_set_pio_signature(const uint8_t sig[4])
++{
++    if (sig == NULL) {
++        /* Caller wants a "blank" port: still responds, no vendor magic. */
++        memset(fw_cfg_pio_signature, 0, sizeof(fw_cfg_pio_signature));
++        return;
++    }
++    memcpy(fw_cfg_pio_signature, sig, sizeof(fw_cfg_pio_signature));
++}
++
+ #define FW_CFG_DMA_SIGNATURE 0x51454d5520434647ULL /* "QEMU CFG" */
+ 
+ struct FWCfgEntry {
+@@ -441,8 +470,18 @@
+ static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
+                                     unsigned size)
+ {
+-    /* Return a signature value (and handle various read sizes) */
+-    return extract64(FW_CFG_DMA_SIGNATURE, (8 - addr - size) * 8, size * 8);
++    /* FW_CFG_DMA_SIGNATURE */
++    if (size == 4) {
++        if (addr == 0) {
++            return FW_CFG_DMA_SIGNATURE >> 32;
++        } else if (addr == 4) {
++            return FW_CFG_DMA_SIGNATURE;
++        }
++    } else if (size == 8 && !addr) {
++        return FW_CFG_DMA_SIGNATURE;
++    }
++
++    return 0;
+ }
+ 
+ static void fw_cfg_dma_mem_write(void *opaque, hwaddr addr,
+@@ -1002,7 +1041,7 @@
+         return;
+     }
+ 
+-    fw_cfg_add_bytes(s, FW_CFG_SIGNATURE, (char *)"QEMU", 4);
++    fw_cfg_add_bytes(s, FW_CFG_SIGNATURE, (char *)"QEMU", 4); // "QEMU"
+     fw_cfg_add_bytes(s, FW_CFG_UUID, &qemu_uuid, 16);
+     fw_cfg_add_i16(s, FW_CFG_NOGRAPHIC, (uint16_t)!machine->enable_graphics);
+     fw_cfg_add_i16(s, FW_CFG_BOOT_MENU, (uint16_t)(machine->boot_config.has_menu && machine->boot_config.menu));
+diff --git a/include/hw/acpi/aml-build.h b/include/hw/acpi/aml-build.h
+--- a/include/hw/acpi/aml-build.h
++++ b/include/hw/acpi/aml-build.h
+@@ -4,8 +4,8 @@
+ #include "hw/acpi/acpi-defs.h"
+ #include "hw/acpi/bios-linker-loader.h"
+ 
+-#define ACPI_BUILD_APPNAME6 "BOCHS "
+-#define ACPI_BUILD_APPNAME8 "BXPC    "
++#define ACPI_BUILD_APPNAME6 "INTEL "
++#define ACPI_BUILD_APPNAME8 "U Rvp   "
+ 
+ #define ACPI_BUILD_TABLE_FILE "etc/acpi/tables"
+ #define ACPI_BUILD_RSDP_FILE "etc/acpi/rsdp"
+@@ -421,7 +421,7 @@
+     const uint8_t rev;
+     const char *oem_id;
+     const char *oem_table_id;
+-    /* private vars tracking table state */
++    /* private */
+     GArray *array;
+     unsigned table_offset;
+ } AcpiTable;
+diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -1722,15 +1722,14 @@
+      * reserve space for Length field, which will be patched by
+      * acpi_table_end() when the table creation is finished.
+      */
+-    build_append_int_noprefix(array, 0, 4); /* Length */
+-    build_append_int_noprefix(array, desc->rev, 1); /* Revision */
+-    build_append_int_noprefix(array, 0, 1); /* Checksum */
+-    build_append_padded_str(array, desc->oem_id, 6, '\0'); /* OEMID */
+-    /* OEM Table ID */
+-    build_append_padded_str(array, desc->oem_table_id, 8, '\0');
+-    build_append_int_noprefix(array, 1, 4); /* OEM Revision */
+-    g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4); /* Creator ID */
+-    build_append_int_noprefix(array, 1, 4); /* Creator Revision */
++    build_append_int_noprefix(array, 0, 4);                       /* Length */
++    build_append_int_noprefix(array, desc->rev, 1);               /* Revision */
++    build_append_int_noprefix(array, 0, 1);                       /* Checksum */
++    build_append_padded_str(array, ACPI_BUILD_APPNAME6, 6, '\0'); /* OEMID */
++    build_append_padded_str(array, ACPI_BUILD_APPNAME8, 8, '\0'); /* OEM Table ID */
++    build_append_int_noprefix(array, 1, 4);                       /* OEM Revision */
++    g_array_append_vals(array, "ACPI", 4);                        /* Creator ID */
++    build_append_int_noprefix(array, 1, 4);                       /* Creator Revision */
+ }
+ 
+ void acpi_table_end(BIOSLinker *linker, AcpiTable *desc)
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -162,8 +162,8 @@
+                         (1 << ACPI_FADT_F_FORCE_APIC_CLUSTER_MODEL) : 0),
+         .int_model = 1 /* Multiple APIC */,
+         .rtc_century = RTC_CENTURY,
+-        .plvl2_lat = 0xfff /* C2 state not supported */,
+-        .plvl3_lat = 0xfff /* C3 state not supported */,
++        .plvl2_lat = 0x0065 /* C2 state not supported */,
++        .plvl3_lat = 0x03e9 /* C3 state not supported */,
+         .smi_cmd = smm_enabled ? ACPI_PORT_SMI_CMD : 0,
+         .sci_int = object_property_get_uint(o, ACPI_PM_PROP_SCI_INT, NULL),
+         .acpi_enable_cmd =
+@@ -794,9 +794,49 @@
+     Aml *dev;
+     Aml *resource_template;
+ 
+-    /* DRAM controller */
+-    dev = aml_device("DRAC");
+-    aml_append(dev, aml_name_decl("_HID", aml_string("PNP0C01")));
++    /*
++     * R3-D5: this function emits the ECAM MMIO *reservation*, not the
++     * DRAM-controller PCI device.  The PCI function shell at bus 0
++     * device 0 function 0 is named "MCHC" by
++     * hw/acpi/pcihp.c::get_mimic_pci_name() during the normal
++     * \_SB.PCI0 bus walk -- that walk gives MCHC an _ADR of
++     * 0x00000000 with no _HID, exactly matching Intel Z370/Z390/Z490
++     * reference DSDTs where MCHC is just the PCI device stub.
++     *
++     * To avoid the R1/R2 name-collision history (R1 called this
++     * device "MCFG", which shadowed the PCI Express ACPI *table*
++     * signature; R2 renamed it to "PCIE", which still overlapped
++     * semantically with the PCI0 bridge itself and left two devices
++     * fighting for the role of "the MCH"), the resource reservation
++     * now lives on a dedicated "PDRC" node -- short for "PCI Device
++     * Resource Consumption", the standard name Intel reference
++     * DSDTs use for exactly this role:
++     *
++     *   - "PDRC" is not any ACPI-table signature (RSDP/RSDT/XSDT/
++     *     FACP/DSDT/SSDT/APIC/MCFG/HPET/SRAT/PCCT/PPTT/TPM2/IORT/
++     *     IVRS/NFIT/... -- PDRC is absent from ACPI 6.5 table 5-29),
++     *     so no RSDT/XSDT lookup can mis-resolve to a DSDT name.
++     *   - PNP0C02 (motherboard resources) is the spec-correct _HID
++     *     for a device that only reserves fixed MMIO/IO ranges; the
++     *     v2 PNP0C01 (system board) is a generic bucket that trips
++     *     OSPM-specific heuristics on some Windows SKUs.
++     *   - _UID 1 matches typical Intel reference DSDTs, which keep
++     *     _UID 0 reserved for a legacy ISA-shell PNP0C02 instance
++     *     when present.
++     *   - aml_eisaid() emits the compressed 32-bit EISA-ID encoding
++     *     real firmware uses; v2's aml_string("PNP0C01") worked but
++     *     emitted an ASCII string literal, a minor serialization
++     *     tell in a decompiled DSDT.
++     *
++     * Two devices, two jobs, one source of truth per job: MCHC
++     * (pcihp.c) is the PCI function shell; PDRC (this function)
++     * owns ECAM/PCH/SPI/PM window reservations so OSPM cannot hand
++     * those regions out to a hot-plugged PCI device.  See the
++     * matching comment update in hw/acpi/pcihp.c.
++     */
++    dev = aml_device("PDRC");
++    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C02")));
++    aml_append(dev, aml_name_decl("_UID", aml_int(0x01)));
+ 
+     resource_template = aml_resource_template();
+     if (mcfg->base + mcfg->size - 1 >= (1ULL << 32)) {
+@@ -895,6 +935,36 @@
+         build_piix4_pci0_int(dsdt);
+     } else if (q35) {
+         sb_scope = aml_scope("_SB");
++
++        /*
++         * Emulate Windows ACPI OSYS/_OSI logic in DSDT.
++         * Adds Windows 2001/2006/2009/2012/2013/2015.
++         */
++        static const struct {
++            const char *osi;
++            uint32_t    osys;
++        } win_osi[] = {
++            { "Windows 2001",     0x07D1 },
++            { "Windows 2001 SP1", 0x07D1 },
++            { "Windows 2001 SP2", 0x07D2 },
++            { "Windows 2001.1",   0x07D3 },
++            { "Windows 2006",     0x07D6 },
++            { "Windows 2009",     0x07D9 },
++            { "Windows 2012",     0x07DC },
++            { "Windows 2013",     0x07DD },
++            { "Windows 2015",     0x07DF },
++        };
++
++        aml_append(sb_scope, aml_name_decl("OSYS", aml_int(0x03E8)));
++
++        for (unsigned n = 0; n < ARRAY_SIZE(win_osi); n++) {
++            Aml *osi = aml_if(aml_equal(
++                aml_call1("_OSI", aml_string("%s", win_osi[n].osi)), aml_int(1)));
++            aml_append(osi, aml_store(aml_int(win_osi[n].osys),
++                                      aml_name("OSYS")));
++            aml_append(sb_scope, osi);
++        }
++
+         dev = aml_device("PCI0");
+         aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A08")));
+         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
+diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
+--- a/hw/acpi/pcihp.c
++++ b/hw/acpi/pcihp.c
+@@ -699,6 +699,57 @@
+     aml_append(scope, dev);
+ }
+ 
++/*
++ * Helper to generate "Real Hardware" looking ACPI names.
++ * This removes the "S<hex>" signature and ensures unique naming
++ * for multifunction devices.
++ */
++static void get_mimic_pci_name(char *name, int devfn) {
++    int slot = PCI_SLOT(devfn);
++    int func = PCI_FUNC(devfn);
++
++    switch (slot) {
++        case 0:
++            if (func == 0) sprintf(name, "MCHC");
++            else sprintf(name, "H%X", func);
++            break;
++        case 2:
++            if (func == 0) sprintf(name, "GFX0");
++            else if (func == 1) sprintf(name, "HDAU");
++            else sprintf(name, "GFX%X", func);
++            break;
++        case 3:
++            if (func == 0) sprintf(name, "GLAN");
++            else sprintf(name, "NET%X", func);
++            break;
++        case 4:
++            if (func == 0) sprintf(name, "HDEF");
++            else sprintf(name, "MM%02X", func);
++            break;
++        case 5:
++            if (func == 0) sprintf(name, "XHC1");
++            else sprintf(name, "XHC%X", func);
++            break;
++        case 6:
++            if (func == 0) sprintf(name, "SAT0");
++            else sprintf(name, "SAT%X", func);
++            break;
++        case 29:
++            if (func == 0) sprintf(name, "EHC1");
++            else sprintf(name, "EHC%X", func);
++            break;
++        case 31:
++            if (func == 0) sprintf(name, "LPCB");
++            else if (func == 2) sprintf(name, "SAT1");
++            else if (func == 3) sprintf(name, "SBUS");
++            else sprintf(name, "S31%X", func);
++            break;
++        default:
++            sprintf(name, "RP%02X", devfn);
++            break;
++    }
++}
++
+ bool build_append_notification_callback(Aml *parent_scope, const PCIBus *bus)
+ {
+     Aml *method;

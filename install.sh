@@ -177,12 +177,21 @@ self_check() {
     # R20 F6: static pre-build invariant gates. Fails the install when
     # either the KVM symbol-collision checker (R19 F7 + R20 F6 S6) or
     # the QEMU hunk-count checker (R20 F6) reports an issue.
-    log_step "self-check: static patch invariants"
+    #
+    # R21: optional dynamic tier -- a full-chain qemu-acpi *apply* smoke
+    # (tests/check-qemu-acpi-chain.sh). It is OFF by default because it
+    # needs a QEMU source tree to patch; export QEMU_ACPI_VERIFY_TREE=<qemu
+    # src> to enable it (tune the pass bar with QEMU_ACPI_MIN_PASS, default
+    # 13). When unset, the chain smoke is skipped and only the two static
+    # gates run -- so --self-check stays tree-free on CI by default.
+    log_step "self-check: patch invariants"
 
     local kvm_checker="$SCRIPT_DIR/tests/check-kvm-symbol-collisions.sh"
     local qemu_checker="$SCRIPT_DIR/tests/check-qemu-patch-counts.sh"
+    local chain_checker="$SCRIPT_DIR/tests/check-qemu-acpi-chain.sh"
     local kvm_rc=0
     local qemu_rc=0
+    local chain_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -200,14 +209,33 @@ self_check() {
         log_warn "missing: $qemu_checker (skipping hunk-count gate)"
     fi
 
+    # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
+    # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
+    # (the static gates above need no tree, so default --self-check stays
+    # tree-free). When it does run, its exit status gates self-check just
+    # like the static checkers.
+    if [[ -n "${QEMU_ACPI_VERIFY_TREE:-}" ]]; then
+        if [[ -f "$chain_checker" ]]; then
+            echo ""
+            log_info "running: tests/check-qemu-acpi-chain.sh (tree: $QEMU_ACPI_VERIFY_TREE)"
+            bash "$chain_checker" "$QEMU_ACPI_VERIFY_TREE" || chain_rc=$?
+        else
+            log_warn "missing: $chain_checker (skipping chain-apply smoke)"
+        fi
+    else
+        echo ""
+        log_info "skip: QEMU chain-apply smoke — set QEMU_ACPI_VERIFY_TREE=<qemu src> to enable"
+    fi
+
     echo ""
-    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 ]]; then
-        log_ok "self-check PASS — every static patch invariant holds"
+    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $chain_rc -eq 0 ]]; then
+        log_ok "self-check PASS — every patch invariant holds"
         return 0
     fi
 
-    [[ $kvm_rc  -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
-    [[ $qemu_rc -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
+    [[ $kvm_rc   -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
+    [[ $qemu_rc  -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
+    [[ $chain_rc -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
     log_err "self-check FAIL — fix the patch invariants above before re-running install"
     return 1
 }
@@ -444,8 +472,9 @@ if [[ $# -gt 0 ]]; then
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
         --dump)     dump_smbios ;;
         --self-check)
-            # Run both static patch-invariant checkers and exit with
-            # the combined result (0 = all clean, 1 = any mismatch).
+            # Run the static patch-invariant checkers (and, when
+            # QEMU_ACPI_VERIFY_TREE is set, the R21 chain-apply smoke) and
+            # exit with the combined result (0 = all clean, 1 = any issue).
             self_check
             exit $?
             ;;
@@ -456,7 +485,7 @@ if [[ $# -gt 0 ]]; then
             echo "  --full           전체 자동 설치 (self-check 실패 시 중단)"
             echo "  --module NAME    개별 모듈 실행"
             echo "  --dump           SMBIOS 정보 덤프"
-            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사만 수행"
+            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
             echo "  --version        버전 표시"
             echo "  --help, -h       이 도움말 표시"
             ;;

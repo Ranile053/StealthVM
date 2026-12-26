@@ -80,14 +80,29 @@ apply_autovirt_base() {
     # 적용한다. v2-cumulative.patch는 이 베이스 위에 쌓인다는 걸 전제.
     #
     # R18 F3: wire ACPI_AUTOVIRT_BASE_PATCH env-var into module 09
-    # (see patches/qemu-acpi/README.md, "Optional AutoVirt base"). The env-var
-    # path uses `patch -F3` + soft-warn (so a fuzzy re-anchor does NOT abort the
-    # whole install); the repo-local fallback keeps the strict `die` contract.
+    # (see patches/qemu-acpi/README.md, "AutoVirt base"). The env-var path uses
+    # `patch -F3` + soft-warn (so a fuzzy re-anchor does NOT abort the whole
+    # install); the repo-local fallback keeps the strict `die` contract.
+    #
+    # R21 F3 (finalized now that R21 F1 ships patches/qemu-acpi/autovirt-base.patch):
+    # the two resolution paths differ ON PURPOSE —
+    #   - env-var  (operator BYO AutoVirt diff): soft-warn `patch -F3`. The
+    #     operator owns an arbitrary patch that may not line up with pinned
+    #     11.0.3, so a fuzzy re-anchor must NOT abort the whole install.
+    #   - repo-local (our SHIPPED, verified artifact): `die` on hard failure.
+    #     It is pinned to 11.0.3 and verified to apply — `git apply` first
+    #     (exact), else a fuzzy `patch --forward` re-anchor, since the shipped
+    #     diff carries small context offsets vs pristine that git apply rejects.
+    #     A genuine reject (even fuzzy) is a real error — failing fast here beats
+    #     a downstream pile of confusing v2..v17 rejects in
+    #     apply_stealthvm_acpi() (which hard-dies anyway).
     log_step "AutoVirt 베이스 패치 (선택)"
     cd "$QEMU_DIR"
 
     # Idempotency grep-guard: on install.sh re-run the sentinel skips re-patch
     # (patch(1) without --forward would otherwise prompt "Assume -R?" and fail).
+    # Both resolution paths below (env-var and repo-local) touch this sentinel
+    # on success, so a second module-09 run short-circuits here for either one.
     local sentinel="$QEMU_DIR/.autovirt-base-applied"
     if [[ -f "$sentinel" ]]; then
         log_info "AutoVirt base patch 이미 적용됨 (sentinel: $sentinel) — skip"
@@ -102,7 +117,12 @@ apply_autovirt_base() {
     elif [[ -n "${ACPI_AUTOVIRT_BASE_PATCH:-}" ]]; then
         log_warn "ACPI_AUTOVIRT_BASE_PATCH set but unreadable: ${ACPI_AUTOVIRT_BASE_PATCH}"
     elif [[ -f "$PATCH_DIR/autovirt-base.patch" ]]; then
-        # Repo-local fallback (strict: die on failure, preserves pre-R18 contract).
+        # Repo-local fallback — SHIPPED, verified artifact (R21 F1), pinned to
+        # QEMU 11.0.3. Tries `git apply` first (exact); the shipped base normally
+        # lands via the `patch --forward` fallback (small context offsets vs
+        # pristine), and dies only if even the fuzzy apply rejects (R21 F3
+        # decision; rationale in the header comment above). Preserves the pre-R18
+        # `die`-on-hard-failure contract.
         log_info "베이스 패치 적용: $PATCH_DIR/autovirt-base.patch"
         git apply --check "$PATCH_DIR/autovirt-base.patch" 2>/dev/null && git apply "$PATCH_DIR/autovirt-base.patch" || \
             patch -p1 --forward < "$PATCH_DIR/autovirt-base.patch" || \
