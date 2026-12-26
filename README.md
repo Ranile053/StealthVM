@@ -459,7 +459,7 @@ R10 closes the four classes of fingerprint the R9.1 audit surfaced:
 
 3. **D3 — Hyper-V TLFS v9 persona.** Five patches (`hv-reference-tsc`, `hv-stimer-defaults`, `hv-synic-simp-siefp`, `hv-cpuid-40000005-6`, `hv-crash-ctl`) extend `patches/kvm/hv-persona-full.patch`. `modules/30-hv-v9-persona.sh` pushes per-profile GPA placements (SIMP/SIEFP) and STIMER defaults from `templates/hv-v9/{reference-tsc-corpus.sh,stimer-corpus.sh}`.
 
-4. **D4 — ACPI deep tables v7–v12.** Six QEMU ACPI patches (`v7-madt-x2apic`, `v8-srat-x2apic-affinity`, `v9-mcfg-base`, `v10-oem-uniformity`, `v11-dmar-cap-mask`, `v12-bert-pptt`). `modules/31-acpi-deep-tables.sh` toggles each via `STEALTHVM_ACPI_DEEP_*` and ties them into the module 09 QEMU patch pass.
+4. **D4 — ACPI deep tables v7–v12.** Six QEMU ACPI patches (`v7-madt-x2apic`, `v8-srat-x2apic-affinity`, `v12b-mcfg-base` (renamed from `v9-mcfg-base` in R24 F6 to land after its `v12a-env-helpers` dependency), `v10-oem-uniformity`, `v11-dmar-cap-mask`, `v12-bert-pptt`). `modules/31-acpi-deep-tables.sh` toggles each via `STEALTHVM_ACPI_DEEP_*` and ties them into the module 09 QEMU patch pass.
 
 ### Install
 
@@ -476,7 +476,7 @@ Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFI
 ### Apply order
 
 - **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
-- **QEMU ACPI patches:** v2-cumulative → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v9-mcfg-base → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt.
+- **QEMU ACPI patches:** autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt → v12a-env-helpers → v12b-mcfg-base → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs.
 
 ## R11 — AMD Zen4/Zen5 persona corpus
 
@@ -594,7 +594,7 @@ All 33 externs touched by R7–R12 now have single-definition storage in `patche
 
 ### QEMU linkage
 
-- `v12.5-env-helpers` — new helper pass that threads `STEALTHVM_PROFILE_*` env values into the QEMU ACPI patch order, so v7–v17 pick up the same profile envelope as the KVM side.
+- `v12a-env-helpers` — new helper pass that threads `STEALTHVM_PROFILE_*` env values into the QEMU ACPI patch order, so v7–v17 pick up the same profile envelope as the KVM side. (R24 F1 renamed it from `v12.5-env-helpers` so the filename sorts before `v9`/`v17` under both glob and `sort -V`.)
 - `v13-amd-srat-ccd` — now links against the central `stealthvm_amd_ccd_layout` extern rather than carrying its own copy of the CCD layout corpus.
 
 ### AMD persona unify

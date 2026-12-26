@@ -800,3 +800,36 @@ STEALTHVM_AMD_IBS_SHADOW_RESET="0"
 STEALTHVM_AMD_RAPL_TDP_UW=""
 STEALTHVM_AMD_RAPL_TASKSPEC="0"
 STEALTHVM_AMD_RAPL_CANONICAL="1"
+
+# STEALTHVM_HMAT master switch -- v12a-env-helpers.patch
+# "1" / "yes" / "on" enables HMAT emission; empty / "0" / "no" leaves it off.
+# When off, v14-amd-hmat-ccd.patch's helpers are compiled but inert.
+STEALTHVM_HMAT=""
+
+# AMD HMAT latency and bandwidth dials (patches/qemu-acpi/v14-amd-hmat-ccd.patch)
+# R24 F3 (env-collisions gate): documented here for the static gate.
+# Each value is a plain integer. Unset = patch's built-in default is used.
+#
+# Latency is nanoseconds, bandwidth is MB/s. "LOCAL" = same CCD, "CROSS_CCD"
+# = sibling CCD on the same socket, "CROSS_SOCKET" = across sockets with the
+# same CCD type, "CROSS_BOTH" = across sockets AND different CCD type.
+# Reasonable Zen 4 reference values:
+#   LOCAL_RD_NS=12       LOCAL_WR_NS=14
+#   CROSS_CCD_RD_NS=85   CROSS_CCD_WR_NS=90
+#   CROSS_SOCKET_RD_NS=145 CROSS_SOCKET_WR_NS=155
+#   CROSS_BOTH_RD_NS=160 CROSS_BOTH_WR_NS=170
+#   LOCAL_BW_MBS=460800  CROSS_SOCKET_BW_MBS=76800
+#
+# Unset values fall back to the hard-coded defaults in v14-amd-hmat-ccd.patch
+# (see patch header for the full explanation).  Set these only if you want to
+# model a non-default Zen generation or socket topology.
+STEALTHVM_AMD_HMAT_LOCAL_RD_NS=""
+STEALTHVM_AMD_HMAT_LOCAL_WR_NS=""
+STEALTHVM_AMD_HMAT_CROSS_CCD_RD_NS=""
+STEALTHVM_AMD_HMAT_CROSS_CCD_WR_NS=""
+STEALTHVM_AMD_HMAT_CROSS_SOCKET_RD_NS=""
+STEALTHVM_AMD_HMAT_CROSS_SOCKET_WR_NS=""
+STEALTHVM_AMD_HMAT_CROSS_BOTH_RD_NS=""
+STEALTHVM_AMD_HMAT_CROSS_BOTH_WR_NS=""
+STEALTHVM_AMD_HMAT_LOCAL_BW_MBS=""
+STEALTHVM_AMD_HMAT_CROSS_SOCKET_BW_MBS=""

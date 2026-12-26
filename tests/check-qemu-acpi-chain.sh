@@ -37,51 +37,59 @@
 # ---------------------------------------------------------------------
 # Apply order
 #   == module 09's order == bash glob of v*.patch (alphanumeric filename
-#   order).  After R22 F1 removed v2-cumulative.patch the glob expands to:
-#     v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
+#   order).  After R22 F1 removed v2-cumulative.patch and R24 F1 renamed
+#   v12.5-env-helpers.patch to v12a-env-helpers.patch the glob expands to:
+#     v10 v11 v12 v12a v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
 #   (15 scored patches + 1 helper, down from 16 + 1 pre-R22).  This
 #   mirrors modules/09-qemu-acpi-hardening.sh (which iterates
 #   "$pdir"/*.patch) and patches/qemu-acpi/README.md's manual repro block.
 #
-#   The order is load-bearing: v12.5-env-helpers.patch CREATES
+#   The order is load-bearing: v12a-env-helpers.patch CREATES
 #   hw/acpi/stealthvm.c, and it sorts BEFORE v9/v17 (which patch that new
-#   file) only in alphanumeric order.  Re-sorting into numeric order would
-#   put v9 before v12.5 and break it -- so this script intentionally keeps
-#   glob order rather than "fixing" it.
+#   file) in both alphanumeric and `sort -V` order after the R24 F1 rename
+#   (pre-R24 the v12.5 spelling sorted correctly only under glob and would
+#   place v9 before the helper under `sort -V`).  The rename neutralized
+#   the collation hazard; the glob order below is still what the script
+#   uses so that it mirrors module 09 exactly.
 #
 # R22 F2/F3 note (v9-mcfg-base + v17-amd-mcfg-ivrs chain-order fix):
 #   The R22 scope review considered three remediation options:
-#     (A) keep the harness in glob order so v12.5 sorts before v9/v17
+#     (A) keep the harness in glob order so the helper sorts before v9/v17
 #         (zero patch-body edits).
-#     (B) rename v12.5 to a name that sorts earlier in every collation
-#         (e.g. autovirt-env-helpers.patch) -- deferred to R23.
-#     (C) inline v12.5's stealthvm.c creation into v9's body -- rejected.
-#   R22 F2/F3 settled on option (A).  The glob order below yields v12.5 at
-#   position 4 and v9/v17 later, so the hw/acpi/stealthvm.c-touching hunks
-#   of v9/v17 never anchor against a non-existent file.  No body edits to
-#   v9 or v17 were made in R22; any future chain harness that sorts
-#   numerically must apply v12.5 as a prerequisite before iterating
-#   v3..v17 or it will reproduce the R22 scope report's "chain-test v9/v17
-#   FAIL" symptom.
+#     (B) rename the helper to a name that sorts earlier in every collation
+#         (e.g. v12a-env-helpers.patch) -- chosen in R24 F1.
+#     (C) inline the helper's stealthvm.c creation into v9's body -- rejected.
+#   R22 F2/F3 initially settled on option (A).  R24 F1 additionally applied
+#   option (B) by renaming v12.5-env-helpers.patch to v12a-env-helpers.patch,
+#   so both the glob order and `sort -V` now place the helper before v9/v17
+#   and the hw/acpi/stealthvm.c-touching hunks of v9/v17 always anchor
+#   against the file the helper has already created.
 #
 # Scored set (the "/15" after R22 F1)
 #   The integer-numbered table-shaping patches v3..v17 (15 of them after
-#   v2's deletion).  Interstitial helper patches -- a fractional version
-#   like v12.5, or any *env-helpers* patch -- are applied in-sequence but
-#   are NOT part of the /15: they add new translation units, not spoofed
-#   ACPI tables, and are tallied on a separate "helper" line.  This
-#   matches module 09's gate_for map, which lists exactly 15 qemu-acpi
-#   entries post-R22 (v12.5 is not among them).
+#   v2's deletion).  Interstitial helper patches -- the v12a-env-helpers
+#   patch (pre-R24 F1 it was v12.5-env-helpers), or any *env-helpers*
+#   patch -- are applied in-sequence but are NOT part of the /15: they
+#   add new translation units, not spoofed ACPI tables, and are tallied
+#   on a separate "helper" line.  This matches module 09's gate_for map,
+#   which lists exactly 15 qemu-acpi entries post-R22 (v12a is not among
+#   them).
 #
 # ---------------------------------------------------------------------
 # Exit
 #   0 - no tree configured (CI-safe skip), OR scored_pass >= threshold
-#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 12)
+#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 15)
 #   2 - setup error (tree arg is not a dir, patch(1) missing,
 #       patches/qemu-acpi/ missing, or no v*.patch files found)
 #
 # Overrides
-#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 12)
+#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 15 --
+#                                     R24 F2 raised the floor from 12 to 15
+#                                     after R23 brought all 15 scored patches
+#                                     to PASS against pristine 11.0.3 +
+#                                     autovirt-base; any new breakage now
+#                                     trips the script instead of silently
+#                                     slipping past CI.)
 #   ACPI_AUTOVIRT_BASE_PATCH=/path    AutoVirt base (see above)
 #   QEMU_ACPI_PATCH_DIR=/path         override patches/qemu-acpi location
 #
@@ -93,7 +101,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PATCH_DIR="${QEMU_ACPI_PATCH_DIR:-${REPO_ROOT}/patches/qemu-acpi}"
-MIN_PASS="${QEMU_ACPI_MIN_PASS:-12}"
+MIN_PASS="${QEMU_ACPI_MIN_PASS:-15}"
 
 info() { printf 'ok  : %s\n' "$*"; }
 note() { printf 'note: %s\n' "$*"; }
@@ -212,8 +220,13 @@ chain=( "$PATCH_DIR"/v*.patch )
 shopt -u nullglob
 (( ${#chain[@]} > 0 )) || { err "no v*.patch files under $PATCH_DIR"; exit 2; }
 
-# A patch is an (uncounted) helper if it is a fractional version (v12.5-*)
-# or carries the *env-helpers* name -- infrastructure, not a scored table.
+# A patch is an (uncounted) helper if its basename carries the
+# *env-helpers* name (e.g. v12a-env-helpers.patch after R24 F1; was
+# v12.5-env-helpers.patch pre-R24) or is a fractional version
+# (v<N>.<M>-*) -- infrastructure, not a scored ACPI table.  The
+# fractional-version branch is retained as a safety net for any future
+# interstitial helper spelled with a dotted version; after R24 F1 no
+# shipping patch matches it.
 is_helper() {
     local b; b="$(basename "$1")"
     [[ "$b" == *env-helpers* ]] && return 0

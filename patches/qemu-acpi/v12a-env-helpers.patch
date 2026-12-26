@@ -1,6 +1,11 @@
-# StealthVM R13 D1 -- v12.5-env-helpers
+# StealthVM R13 D1 -- v12a-env-helpers
+# (R24 F1 rename of v12.5-env-helpers; filename now sorts before v9/v17
+#  under both bash glob and `sort -V`.  Patch body unchanged, so the
+#  comments the patch adds inside hw/acpi/stealthvm.c and
+#  include/hw/acpi/stealthvm.h still carry the R13 "v12.5" origin tag
+#  as a historical attribution.)
 #
-# Subject: [PATCH v12.5] qemu-acpi: add shared env + ACPI helper definitions
+# Subject: [PATCH v12a] qemu-acpi: add shared env + ACPI helper definitions
 #
 # Prerequisite for the v13/v14/v15/v17 AMD patches, which reference a
 # handful of helper symbols that no earlier patch defined:
@@ -38,7 +43,7 @@
 #   mkdir -p qemu/hw/acpi qemu/include/hw/acpi
 #   : > qemu/hw/acpi/meson.build
 #   (cd qemu && git init -q && git add -A && git commit -qm base)
-#   (cd qemu && git apply --check ../patches/qemu-acpi/v12.5-env-helpers.patch)
+#   (cd qemu && git apply --check ../patches/qemu-acpi/v12a-env-helpers.patch)
 
 diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
 --- a/hw/acpi/meson.build

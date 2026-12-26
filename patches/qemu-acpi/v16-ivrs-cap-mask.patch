@@ -12,7 +12,8 @@
 #     comment and the trailing `build_append_int_noprefix(..., 1);`
 #     closing paren so the hunk applies against the computed-flags form.
 #   - Gating on `stealthvm_env_flag("STEALTHVM_IVHD_FLAGS_SPOOF")` (defined
-#     by v12.5-env-helpers.patch).  When the env var is unset the byte
+#     by v12a-env-helpers.patch, renamed from v12.5-env-helpers.patch in
+#     R24 F1).  When the env var is unset the byte
 #     remains byte-identical to upstream (no behavioural change, no fuzz).
 #   - When the env var is set, emit `0x5E` as a single-byte literal:
 #        HtAtsResv=0, PassPW=1, ResPassPW=1, Iotlb=1,
