@@ -182,7 +182,10 @@ self_check() {
     # (tests/check-qemu-acpi-chain.sh). It is OFF by default because it
     # needs a QEMU source tree to patch; export QEMU_ACPI_VERIFY_TREE=<qemu
     # src> to enable it (tune the pass bar with QEMU_ACPI_MIN_PASS, default
-    # 13). When unset, the chain smoke is skipped and only the two static
+    # 15 after R24 F2 -- was 12 in R22/R23 while 3 of the 15 were still
+    # fragile; R23 brought all 15 scored patches to PASS, so R24 F2 raised
+    # the floor to the actual pass count). When unset, the chain smoke is
+    # skipped and only the two static
     # gates run -- so --self-check stays tree-free on CI by default.
     #
     # R23 F6: pristine-symbol static gate
@@ -200,10 +203,15 @@ self_check() {
     local qemu_checker="$SCRIPT_DIR/tests/check-qemu-patch-counts.sh"
     local chain_checker="$SCRIPT_DIR/tests/check-qemu-acpi-chain.sh"
     local pristine_checker="$SCRIPT_DIR/tests/check-qemu-patch-pristine-symbols.sh"
+    # R24 F3 + F4 static gates (both self-skip when preconditions absent).
+    local env_coll_checker="$SCRIPT_DIR/tests/check-stealthvm-env-collisions.sh"
+    local apply_order_checker="$SCRIPT_DIR/tests/check-qemu-apply-order.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
     local pristine_rc=0
+    local env_coll_rc=0
+    local apply_order_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -231,6 +239,27 @@ self_check() {
         log_warn "missing: $pristine_checker (skipping R23 F6 pristine-symbol gate)"
     fi
 
+    # R24 F3: STEALTHVM_* env-var collision + undoc gate.
+    # Pure-static; self-skips only when patches/qemu-acpi/ is absent.
+    if [[ -f "$env_coll_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-stealthvm-env-collisions.sh"
+        bash "$env_coll_checker" || env_coll_rc=$?
+    else
+        log_warn "missing: $env_coll_checker (skipping R24 F3 env-collisions gate)"
+    fi
+
+    # R24 F4: qemu-acpi apply-order (sort vs sort -V) gate.
+    # Self-skips when no pristine QEMU tree is reachable, so this is safe
+    # to call unconditionally; when it does run, it needs patch(1).
+    if [[ -f "$apply_order_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-qemu-apply-order.sh"
+        bash "$apply_order_checker" || apply_order_rc=$?
+    else
+        log_warn "missing: $apply_order_checker (skipping R24 F4 apply-order gate)"
+    fi
+
     # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
     # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
     # (the static gates above need no tree, so default --self-check stays
@@ -250,15 +279,18 @@ self_check() {
     fi
 
     echo ""
-    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $pristine_rc -eq 0 && $chain_rc -eq 0 ]]; then
+    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $pristine_rc -eq 0 \
+          && $env_coll_rc -eq 0 && $apply_order_rc -eq 0 && $chain_rc -eq 0 ]]; then
         log_ok "self-check PASS — every patch invariant holds"
         return 0
     fi
 
-    [[ $kvm_rc      -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
-    [[ $qemu_rc     -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
-    [[ $pristine_rc -ne 0 ]] && log_err "check-qemu-patch-pristine-symbols.sh exited $pristine_rc"
-    [[ $chain_rc    -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
+    [[ $kvm_rc         -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
+    [[ $qemu_rc        -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
+    [[ $pristine_rc    -ne 0 ]] && log_err "check-qemu-patch-pristine-symbols.sh exited $pristine_rc"
+    [[ $env_coll_rc    -ne 0 ]] && log_err "check-stealthvm-env-collisions.sh exited $env_coll_rc"
+    [[ $apply_order_rc -ne 0 ]] && log_err "check-qemu-apply-order.sh exited $apply_order_rc"
+    [[ $chain_rc       -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
     log_err "self-check FAIL — fix the patch invariants above before re-running install"
     return 1
 }
@@ -416,7 +448,7 @@ main() {
                     log_info "KVM 패치 (nested-vmx-msr-mask-spr / tsx-ctrl-write-shadow / mcu-opt-ctrl-shadow / nested-vmx-preempt-disable / hv-reference-tsc / hv-stimer-defaults / hv-synic-simp-siefp / hv-cpuid-40000005-6 / hv-crash-ctl) 는 모듈 08 실행 시 적용 (option 9)"
                 fi
                 if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
-                    log_info "QEMU 패치 (v7-madt-x2apic / v8-srat-x2apic-affinity / v9-mcfg-base / v10-oem-uniformity / v11-dmar-cap-mask / v12-bert-pptt) 는 모듈 09 재실행 필요 (option a)"
+                    log_info "QEMU 패치 (v7-madt-x2apic / v8-srat-x2apic-affinity / v12b-mcfg-base / v10-oem-uniformity / v11-dmar-cap-mask / v12-bert-pptt) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
                 log_ok "R10.1 번들 완료 — anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 일관성 달성"
@@ -508,7 +540,7 @@ if [[ $# -gt 0 ]]; then
             echo "  --full           전체 자동 설치 (self-check 실패 시 중단)"
             echo "  --module NAME    개별 모듈 실행"
             echo "  --dump           SMBIOS 정보 덤프"
-            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (R23 F6 pristine-symbol 게이트 포함; QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
+            echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (R23 F6 pristine-symbol + R24 F3 env-collisions + R24 F4 apply-order 게이트 포함; QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
             echo "  --version        버전 표시"
             echo "  --help, -h       이 도움말 표시"
             ;;

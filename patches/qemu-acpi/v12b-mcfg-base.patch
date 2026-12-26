@@ -1,4 +1,4 @@
-# StealthVM R10 D4 v9-mcfg-base (R20 F1 pristine-rewrite)
+# StealthVM R10 D4 v9-mcfg-base (R20 F1 pristine-rewrite; R24 F6 renamed to v12b-mcfg-base)
 #
 # QEMU 11.0.3 upstream computes MCFG base from pci_hole64 start, which
 # on q35 lands at 0xB0000000 for the default pci-hole64 size.  Real Intel
@@ -16,7 +16,9 @@
 # R20 F1 rewrite notes:
 #   - Original v9 hunk 1 added stealthvm_mcfg_base_for_persona() to
 #     hw/i386/acpi-build.c assuming build_mcfg lived there (pre-R13).
-#     Since R13 v12.5 moved MCFG plumbing to hw/acpi/stealthvm.c, we
+#     Since R13's env-helpers patch (shipped as v12.5-env-helpers,
+#     renamed to v12a-env-helpers in R24 F1) moved MCFG plumbing to
+#     hw/acpi/stealthvm.c, we
 #     extend stealthvm_mcfg_base() in that TU to accept a chipset
 #     override before the range-validation step.  No changes to
 #     build_mcfg() are needed; the extended stealthvm_mcfg_base()
@@ -28,8 +30,11 @@
 #
 # Gated: STEALTHVM_ACPI_DEEP_MCFG_BASE unset or "0" -> upstream default.
 #
-# Order dependency: v12.5-env-helpers.patch must apply first so
-# hw/acpi/stealthvm.c exists.
+# Order dependency: v12a-env-helpers.patch must apply first so
+# hw/acpi/stealthvm.c exists.  (Pre-R24 F1 the helper was named
+# v12.5-env-helpers.patch; the R24 F1 rename puts it before v9 under
+# both module-09 bash glob and `sort -V`, so the ordering is now
+# collation-robust rather than relying on glob order alone.)
 
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
 --- a/hw/acpi/stealthvm.c

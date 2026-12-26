@@ -29,7 +29,7 @@ mkdir -p "${STEALTHVM_RUN_DIR}"
 acpi_preflight() {
     [[ "${STEALTHVM_ACPI_DEEP_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
-    for p in v7-madt-x2apic.patch v8-srat-x2apic-affinity.patch v9-mcfg-base.patch v10-oem-uniformity.patch v11-dmar-cap-mask.patch v12-bert-pptt.patch; do
+    for p in v7-madt-x2apic.patch v8-srat-x2apic-affinity.patch v12b-mcfg-base.patch v10-oem-uniformity.patch v11-dmar-cap-mask.patch v12-bert-pptt.patch; do
         [[ -r "${PATCH_DIR}/${p}" ]] || die_m "missing ${PATCH_DIR}/${p}"
     done
     if [[ "${QEMU_PATCH}" == "true" ]]; then

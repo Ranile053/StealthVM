@@ -188,7 +188,7 @@ apply_stealthvm_acpi() {
         # OEM uniformity, DMAR cap-mask, BERT+PPTT)
         ["v7-madt-x2apic.patch"]="$prefix/acpi-deep-env"
         ["v8-srat-x2apic-affinity.patch"]="$prefix/acpi-deep-env"
-        ["v9-mcfg-base.patch"]="$prefix/acpi-deep-env"
+        ["v12b-mcfg-base.patch"]="$prefix/acpi-deep-env"
         ["v10-oem-uniformity.patch"]="$prefix/acpi-deep-env"
         ["v11-dmar-cap-mask.patch"]="$prefix/acpi-deep-env"
         ["v12-bert-pptt.patch"]="$prefix/acpi-deep-env"

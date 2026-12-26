@@ -76,11 +76,11 @@ is applied first by `apply_autovirt_base()` and is **not** part of this loop.
 | `v6-pcihp-cleanup.patch`           | R8.1 D2b  | `.pcihp-cleanup-apply` (m22) | Strip QEMU's PCNT/_E01/S00..S1F pcihp AML; emit Intel RPxx statics. |
 | `v7-madt-x2apic.patch`             | R10 D4    | `acpi-deep-env` (m31)    | MADT: suppress type-0 for x2APIC CPUs, use APIC-ID as ACPI UID. |
 | `v8-srat-x2apic-affinity.patch`    | R10 D4    | `acpi-deep-env` (m31)    | SRAT type-2 x2APIC affinity + minimal HMAT stub for multi-die guests. |
-| `v9-mcfg-base.patch`               | R10 D4    | `acpi-deep-env` (m31)    | MCFG base per chipset persona (consumer / W580 / Z790 / C621 / C741). |
+| `v12b-mcfg-base.patch`             | R10 D4 (renamed R24 F6) | `acpi-deep-env` (m31)    | MCFG base per chipset persona (consumer / W580 / Z790 / C621 / C741). Renamed from `v9-mcfg-base.patch` to land after `v12a-env-helpers.patch` in both `sort` and `sort -V` collations. |
 | `v10-oem-uniformity.patch`         | R10 D4    | `acpi-deep-env` (m31)    | Replace per-table `BOCHS ` fallback with uniform host OEM-ID/Table-ID. |
 | `v11-dmar-cap-mask.patch`          | R10 D4    | `acpi-deep-env` (m31)    | VT-d CAP/ECAP bits AND-masked to real PCH-gen or scalable-server silhouette. |
 | `v12-bert-pptt.patch`              | R10 D4    | `acpi-deep-env` (m31)    | Emit BERT (48-byte header + GESB) + Intel 3-level PPTT. |
-| `v12.5-env-helpers.patch`          | R13 D1    | `acpi-deep-env` (m31)    | New TU `hw/acpi/stealthvm.c` with env + HMAT/PPTT helpers used by v13-v17. |
+| `v12a-env-helpers.patch`           | R13 D1    | `acpi-deep-env` (m31)    | New TU `hw/acpi/stealthvm.c` with env + HMAT/PPTT helpers used by v13-v17.  (R24 F1 renamed from `v12.5-env-helpers.patch` so the filename sorts before `v9`/`v17` under both glob and `sort -V`.) |
 | `v13-amd-srat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD per-CCD SRAT type-2 + DIMM memory affinity from `STEALTHVM_AMD_PROFILE`. |
 | `v14-amd-hmat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD HMAT (MPDA + 4 SLLBI) + SLIT NxN matrix with Zen4 latency values. |
 | `v15-amd-pptt.patch`               | R11 D4    | `.amd-acpi-apply` (m35)  | AMD 4-level PPTT (Package -> CCD -> CCX -> Core -> Thread) with L1/L2/L3. |
@@ -143,7 +143,7 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
   이 버전의 라인 넘버에 맞춰져 있어, 다른 QEMU 메이저로 포팅하려면
   dry-run (`git apply --check`) 후 fuzz-3 적용 결과를 로그에서 확인해야
   합니다. 보통 v4/v5/v6의 `acpi-build.c` 앵커가 가장 먼저 틀어집니다.
-- **QEMU 8.2 / 9.x / 10.x** -- untested. v12.5 helpers (new TU) land cleanly
+- **QEMU 8.2 / 9.x / 10.x** -- untested. v12a helpers (new TU; R24 F1 rename of v12.5) land cleanly
   on any QEMU with the meson acpi source-set; v2/v3 PIO/DMA signature hooks
   depend on upstream `fw_cfg.c` keeping `FW_CFG_SIGNATURE` / `FW_CFG_DMA_SIGNATURE`
   constants, which have been stable since 2.x.
@@ -182,38 +182,64 @@ that PASSed under R22 still PASSes under R23.
 | `v6-pcihp-cleanup.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 hunk-count fix |
 | `v7-madt-x2apic.patch`          | **PASS** (R23 F2) | **PASS** | fail | R23 F2: stealthvm helper + macros local to acpi-build.c; API-preserving; per-CPU type-0 suppression against `hw/acpi/x86.c` deferred to R24 |
 | `v8-srat-x2apic-affinity.patch` | **PASS** (R23 F3) | **PASS** | fail | R23 F3: three hunks re-anchored to pristine 11.0.3; `x86ms->smp.*` -> `machine->smp.*`; HMAT piggy-backed on pristine NUMA guard |
-| `v9-mcfg-base.patch`            | fail (order-only) | **PASS** | depends on v12.5 | R20 F1 retarget to `hw/acpi/stealthvm.c`. PASSes when v12.5 is applied first (module 09 glob order does this); the `sort -V` numeric order places v12.5 after v9, so v9 reports "can't find file to patch". See R24 deferral list. |
+| `v12b-mcfg-base.patch`          | **PASS** (R24 F6 rename) | **PASS** | depends on v12a | R20 F1 retarget to `hw/acpi/stealthvm.c`. Applies after the env-helpers patch creates that TU. Renamed from `v9-mcfg-base.patch` to `v12b-mcfg-base.patch` in R24 F6 so `sort -V` also places it after `v12a` (numeric `v9 < v12a` collation hazard eliminated). PASS under both module-09 glob and `sort -V` collations. |
 | `v10-oem-uniformity.patch`      | **PASS** | **PASS** | **PASS** | applies against pristine (3 hunks with fuzz) |
 | `v11-dmar-cap-mask.patch`       | **PASS** | **PASS** | **PASS** | R20 F1 pristine-rewrite |
 | `v12-bert-pptt.patch`           | **PASS** (R23 F4) | **PASS** | fail | R23 F4: `X86MachineState` -> `MachineState`; dropped imagined `acpi_has_iommu()` / `x86_iommu_get_type()` symbols |
-| `v12.5-env-helpers.patch`       | PASS (helper)    | PASS (helper) | **PASS** | New files only (no scored toward the /15; helper counted separately) |
+| `v12a-env-helpers.patch`        | PASS (helper)    | PASS (helper) | **PASS** | New files only (no scored toward the /15; helper counted separately).  R24 F1 renamed from `v12.5-env-helpers.patch` so the filename sorts before `v9`/`v17` under both glob and `sort -V`. |
 | `v13-amd-srat-ccd.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 scaffold-only rewrite |
 | `v14-amd-hmat-ccd.patch`        | **PASS** | **PASS** | **PASS** | R20 F1 hunk-count fix |
 | `v15-amd-pptt.patch`            | **PASS** (R23 F5) | **PASS** | fail | R23 F5: BUNDLE strategy; three TU-local helpers inlined; nine stale symbols removed; `STEALTHVM_PPTT_NODE_PROCESSOR` replaced by literal `0` |
 | `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | **PASS** | R20 F1 pristine body rewrite -- gated on `STEALTHVM_IVHD_FLAGS_SPOOF` |
-| `v17-amd-mcfg-ivrs.patch`       | fail (order-only) | **PASS** | depends on v12.5 | R20 F1 retarget to `hw/acpi/stealthvm.c`. Same strict-numeric-order caveat as v9; PASSes under module 09 glob order. |
+| `v17-amd-mcfg-ivrs.patch`       | **PASS** (R24 F1) | **PASS** | depends on v12a | R20 F1 retarget to `hw/acpi/stealthvm.c`. Same strict-numeric-order caveat as v9 pre-R24; R24 F1 renamed the helper (`v12.5` -> `v12a`) so `sort -V` now places the helper before v17 and this column flipped to PASS. |
 
-**Summary (R23 F1..F5)**: 13 / 15 scored patches apply cleanly under a
-strict `sort -V` numeric order against pristine 11.0.3 + autovirt-base
-(up from R22's 8 / 15; delta +5, newly passing: v3, v7, v8, v12, v15 --
-exactly the five R23 rewrites).  Module 09's production bash-glob order
-(which places `v12.5` before `v9` / `v17`) reports 15 / 15.  The
-remaining `sort -V` FAILs are **order-only**: v9 and v17 patch
-`hw/acpi/stealthvm.c`, which `v12.5-env-helpers.patch` creates; `sort -V`
-places v12.5 after v9 / v17 whereas module 09 puts it first.  The R24
-deferral list carries Option (B) rename (`v12.5` ->
-`autovirt-env-helpers.patch` or similar) to flatten this.
+**Summary (R23 F1..F5, updated by R24 F1)**: At R23 F1..F5 landing
+13 / 15 scored patches applied cleanly under a strict `sort -V` numeric
+order against pristine 11.0.3 + autovirt-base (up from R22's 8 / 15;
+delta +5, newly passing: v3, v7, v8, v12, v15 -- exactly the five R23
+rewrites).  Module 09's production bash-glob order (which placed
+`v12.5` before `v9` / `v17`) reported 15 / 15.  The two remaining
+`sort -V` FAILs were **order-only**: v9 and v17 patch
+`hw/acpi/stealthvm.c`, which the env-helpers patch creates; at the time
+`v12.5-env-helpers.patch` was its filename and `sort -V` placed v12.5
+after v9 / v17 whereas module 09 put it first.  **R24 F1** then
+renamed the helper to `v12a-env-helpers.patch` (taking R23's deferred
+Option (B)).  Under `sort -V`, `v12a` now sorts before `v12..v17` so
+**v17 flipped from fail to PASS**; `v12a` still sorts AFTER `v9`
+(because `v9 < v10 < v11 < v12a` numerically), so **v9 remains
+order-only FAIL under `sort -V`** -- the R24 F1 rename closed one
+of the two R23 sort -V FAILs, not both.  Module 09's glob column is
+unchanged at 15 / 15.  R24 F4 adds a static apply-order gate that
+makes this divergence visible (RC=1 on a dev box with a tree); R25
+F2 scope is to close the remaining `v9` divergence.
 
 **Pristine-only floor:** 9 / 15 against a pristine 11.0.3 tree with NO
 AutoVirt base applied (the `(a)` AutoVirt-base-dependent patches fail
 without the base, as their R20 F1 / R23 preamble notes declare).
 
 **R23 F6 pristine-symbol static gate:** All 17 patches
-(`autovirt-base.patch` + the 15 scored v* + v12.5 helper) pass
+(`autovirt-base.patch` + the 15 scored v* + v12a helper -- renamed
+from `v12.5` in R24 F1) pass
 `tests/check-qemu-patch-pristine-symbols.sh` against the pinned
 R19 tree-wide snapshot: 707 candidate identifiers, 0 stale.  See
 `docs/kvm-build-validation.md` section "QEMU patch set --
 pristine-symbol static gate (R23 F6)" for the algorithm.
+
+**R24 F3 env-collisions static gate:** Scans every `+line` of
+`patches/qemu-acpi/v*.patch` for `STEALTHVM_*` env references and
+cross-references against `stealthvm.conf.example` + this README's
+env-vars section. As of R24 F7 (inline fix), the 10 `STEALTHVM_AMD_HMAT_*`
+env vars are documented in `stealthvm.conf.example`; gate RC=0.
+See `docs/kvm-build-validation.md` section "QEMU patch set --
+env-collisions static gate (R24 F3)".
+
+**R24 F4 apply-order static gate:** Patches a pristine tree twice
+(plain `sort` and `sort -V`) and compares per-patch outcomes.  As of
+R24 F6 (inline fix: `v9-mcfg-base.patch` renamed to `v12b-mcfg-base.patch`
+so it sorts after its `v12a-env-helpers.patch` dependency in both
+collations), both collations apply cleanly 16/16; gate RC=0.
+See `docs/kvm-build-validation.md` section "QEMU patch set --
+apply-order static gate (R24 F4)".
 
 ### How to verify locally
 

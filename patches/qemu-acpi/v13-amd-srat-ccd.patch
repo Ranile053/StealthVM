@@ -25,8 +25,9 @@
 #   STEALTHVM_SRAT_X2APIC_FORCE    - must be 1 when STEALTHVM_AMD_PROFILE set
 #   STEALTHVM_PROFILE_NAME         - must NOT be an Intel profile
 #
-# Order dependency: v12.5-env-helpers.patch must apply first so
+# Order dependency: v12a-env-helpers.patch must apply first so
 # stealthvm_env_u32() / stealthvm_srat_x2apic_forced() are declared.
+# (Pre-R24 F1 the helper was spelled v12.5-env-helpers.patch.)
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c

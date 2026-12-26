@@ -1,23 +1,26 @@
 # StealthVM R11 D4 -- v17-amd-mcfg-ivrs (R20 F1 pristine rewrite)
 #
-# 1. Per-socket MCFG default (overrides v12.5's upstream default when
-#    STEALTHVM_MCFG_BASE unset AND STEALTHVM_AMD_PROFILE set):
+# 1. Per-socket MCFG default (overrides the env-helpers patch's upstream
+#    default when STEALTHVM_MCFG_BASE unset AND STEALTHVM_AMD_PROFILE set):
 #      SP5 (genoa-9654/9354, bergamo-9754, turin-9755) -> 0xE0000000
 #      SP6 (siena-8534pn)                              -> 0xC0000000
-#    Both pass v12.5's [0x40000000, 0xFC000000] validation.
+#    Both pass the env-helpers patch's [0x40000000, 0xFC000000] validation.
 #
 # 2. amd_iommu PCI BDF pinned to 00:00.2 at realize time when
 #    STEALTHVM_AMD_PROFILE set -- matches Zen4 lspci canonical output.
 #
 # R20 F1: original v17 hunk 1 patched hw/i386/acpi-build.c assuming the
-# stealthvm_mcfg_base() helper lived there (pre-v12.5 private copy).
-# After R13 v12.5 moved the helper into the new hw/acpi/stealthvm.c TU,
-# v17 was re-anchored to patch that file instead; the g_getenv() check
+# stealthvm_mcfg_base() helper lived there (pre-R13 private copy).  After
+# R13's env-helpers patch moved the helper into the new hw/acpi/stealthvm.c
+# TU, v17 was re-anchored to patch that file instead; the g_getenv() check
 # is inlined (no stealthvm_amd_profile_set() cross-TU dep).
 #
-# Order dependency: v12.5-env-helpers.patch must apply first so
-# hw/acpi/stealthvm.c exists; module 09 applies v* in alphanumeric
-# order, which honors this (v12.5 precedes v17).
+# Order dependency: v12a-env-helpers.patch must apply first so
+# hw/acpi/stealthvm.c exists; module 09 applies v* in alphanumeric order,
+# which honors this (v12a precedes v17).  The helper was named
+# v12.5-env-helpers.patch before R24 F1; the R24 F1 rename additionally
+# makes `sort -V` place the helper before v17, so a strict-numeric
+# harness is no longer required to work around the old collation.
 
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
 --- a/hw/acpi/stealthvm.c

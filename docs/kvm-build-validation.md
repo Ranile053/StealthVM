@@ -393,7 +393,8 @@ static checkers without forcing a multi-hundred-MB QEMU checkout into CI.
    `stdin` is `/dev/null` so a stray "File to patch:" prompt can never
    hang CI; the first diagnostic line of any failure is shown in-table.
 5. Tally PASS/FAIL and print a summary table (rows in apply order).
-6. Exit 0 if `scored_pass >= QEMU_ACPI_MIN_PASS` (default 13), else 1.
+6. Exit 0 if `scored_pass >= QEMU_ACPI_MIN_PASS` (default 15 after R24 F2;
+   was 12 in R22/R23, 13 pre-R22), else 1.
 
 ## Apply order (load-bearing)
 
@@ -404,21 +405,26 @@ block in `patches/qemu-acpi/README.md` uses.  After R22 F1 deleted
 `v2-cumulative.patch`:
 
 ```
-v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
+v10 v11 v12 v12a v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
 ```
 
 (Pre-R22 the glob included `v2` after `v17`; its payload now lives in
 `patches/qemu-acpi/autovirt-base.patch`, applied before this chain by
-`apply_autovirt_base()` and not scored by this smoke test.)
+`apply_autovirt_base()` and not scored by this smoke test.  Pre-R24 F1
+the helper slot was spelled `v12.5`; see R24 F1 below.)
 
 This order is deliberate, not a bug to be "fixed" into numeric order.
-`v12.5-env-helpers.patch` **creates** `hw/acpi/stealthvm.c`, and both
-`v9-mcfg-base.patch` and `v17-amd-mcfg-ivrs.patch` patch that new file.
-`v12.5` sorts *before* `v9`/`v17` only in alphanumeric order — numeric
-re-sorting would run `v9` before `v12.5` and break it. The smoke test
-keeps glob order so it reproduces module 09's real behaviour, including
-this dependency.  See R22 F2/F3 in `tests/check-qemu-acpi-chain.sh` for
-the recorded decision.
+`v12a-env-helpers.patch` **creates** `hw/acpi/stealthvm.c`, and both
+`v12b-mcfg-base.patch` and `v17-amd-mcfg-ivrs.patch` patch that new
+file. R24 F1 renamed the helper from `v12.5-env-helpers.patch` to
+`v12a-env-helpers.patch`; R24 F6 then renamed `v9-mcfg-base.patch` to
+`v12b-mcfg-base.patch` so both consumer files sort strictly between
+`v12-bert-pptt` and `v13-amd-srat-ccd` in every collation (plain
+`sort`, `sort -V`, and bash-glob). With both renames shipped, no
+collation can run a consumer before the helper and break the chain.
+The smoke test keeps glob order so it reproduces module 09's real
+behaviour exactly. See R22 F2/F3, R24 F1 and R24 F6 in
+`tests/check-qemu-acpi-chain.sh` for the recorded decision.
 
 ## Scored set (the "/15" after R22 F1) vs. helpers
 
@@ -428,12 +434,15 @@ The scored denominator is the **integer-numbered table-shaping patches**
 `patches/qemu-acpi/autovirt-base.patch`), dropping the denominator from
 "/16" (R20 / R21) to "/15" (R22+).
 
-Interstitial *helper* patches — a fractional version like `v12.5`, or any
-`*env-helpers*` patch — are applied in-sequence but tallied on a separate
-`helper` line, **not** in the `/15`. They add new translation units, not
-spoofed ACPI tables, so counting them would inflate coverage. The script
-classifies a patch as a helper via `is_helper()`
-(`^v[0-9]+\.[0-9]+-` or `*env-helpers*`).
+Interstitial *helper* patches — any `*env-helpers*` patch (currently
+`v12a-env-helpers.patch`; was `v12.5-env-helpers.patch` pre-R24 F1), or
+a fractional version like `v12.5` — are applied in-sequence but tallied
+on a separate `helper` line, **not** in the `/15`. They add new
+translation units, not spoofed ACPI tables, so counting them would
+inflate coverage. The script classifies a patch as a helper via
+`is_helper()` (`*env-helpers*` or `^v[0-9]+\.[0-9]+-`); the fractional
+branch is retained as a safety net for future interstitial spellings and
+matches no shipping patch after R24 F1.
 
 ## Tree selection, AutoVirt base, threshold
 
@@ -441,11 +450,14 @@ classifies a patch as a helper via `is_helper()`
 | --- | --- | --- |
 | QEMU tree | `$1`, then `$QEMU_ACPI_TREE` | none → skip, exit 0 |
 | AutoVirt base | `$ACPI_AUTOVIRT_BASE_PATCH`, then `patches/qemu-acpi/autovirt-base.patch` | none → skipped, 6 dependent patches fail (R22 F1; was 7 pre-R22 when v2 was still in-tree) |
-| pass threshold | `$QEMU_ACPI_MIN_PASS` | 12 (R22 F1; was 13 pre-R22) |
+| pass threshold | `$QEMU_ACPI_MIN_PASS` | 15 (R24 F2; was 12 in R22/R23, 13 pre-R22) |
 | patch dir | `$QEMU_ACPI_PATCH_DIR` | `patches/qemu-acpi` |
 
-The default threshold is **12** (R22 F1 lowered it from 13 to track the
-"/15" scored denominator).  It intentionally assumes an AutoVirt base is
+The default threshold is **15** (R24 F2 raised it from 12 to track the
+actual pass count once R23 brought all 15 scored patches to PASS against
+`pristine 11.0.3 + autovirt-base`; previously 12 was an honest floor
+while 3 of the 15 were still fragile).  It intentionally assumes an
+AutoVirt base is
 supplied: without one, the remaining AutoVirt-dependent patches fail and
 the run lands at 9/15 after R22 F1 (was 9/16 pre-R22, before
 `v2-cumulative.patch` was deleted).  Operators running a pristine-only
@@ -469,7 +481,7 @@ bash tests/check-qemu-acpi-chain.sh
 # Against a pristine (no-base) tree, assert the R22 9/15 floor:
 QEMU_ACPI_MIN_PASS=9 bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
 
-# With an AutoVirt base, default 12/15 bar (R22 F1; was 13/16 pre-R22):
+# With an AutoVirt base, default 15/15 bar (R24 F2; was 12/15 in R22/R23, 13/16 pre-R22):
 ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt.patch \
     bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
 ```
@@ -512,7 +524,7 @@ scored : 9/15 passed    helper : 1/1    threshold : 12
 | --- | --- |
 | PASS (scored, 9) | v5, v6, v9, v10, v11, v13, v14, v16, v17 |
 | FAIL (scored, 6) | v3, v4, v7, v8, v12, v15 — the AutoVirt-dependent remnant after v2's deletion |
-| PASS (helper, 1) | v12.5 |
+| PASS (helper, 1) | v12a (R24 F1 rename of v12.5) |
 
 The pass/fail split matches `patches/qemu-acpi/README.md`'s R22 F1
 status table and `autovirt-requirements.md` exactly: the FAIL rows are
@@ -576,6 +588,33 @@ bring them into PASS, clearing the default 12/15 bar.
   (v12.5 rename to sort earlier in every collation).  No chain-script
   body change; default `MIN_PASS` stays at 12 (R22 F1 value).  See
   `docs/r23-release-notes.md` for the full scope split.
+- R24 F1: `patches/qemu-acpi/v12.5-env-helpers.patch` renamed to
+  `patches/qemu-acpi/v12a-env-helpers.patch` to execute R23's
+  Option (B) (helper filename that sorts earlier in every collation).
+  Under `sort -V` the glob now expands with the helper between
+  `v12` and `v13` (`... v12 v12a v13 ...`) instead of after `v120+`,
+  so a strict-numeric harness no longer places `v9`/`v17` before the
+  helper -- the two order-only `sort -V` FAILs documented in the R23
+  changelog entry go away without a body edit.  Module 09's bash-glob
+  order already placed the helper at position 4 and is unaffected
+  (`.` < `a` in ASCII so `v12.5` and `v12a` share the same slot under
+  glob).  Chain-smoke helper classification is preserved: the
+  `is_helper()` basename check already matches `*env-helpers*`
+  regardless of the version prefix.  No patch-body or apply-order
+  changes; `MIN_PASS` stays at 15 (R24 F2 value).
+- R24 F2: chain-smoke threshold tightened from 12 to 15 in
+  `tests/check-qemu-acpi-chain.sh` (default `MIN_PASS`, help/usage
+  string, and summary printf all updated).  R23 brought the actual
+  scored pass count to 15/15 against `pristine 11.0.3 + autovirt-base`,
+  so the 12 floor was leaving room for up to 3 silent regressions to
+  slip past CI; R24 F2 closes that gap by raising the floor to the
+  actual pass count.  Verified RC=0 with the new default against the
+  pinned R19 tree-wide snapshot + repo-local `autovirt-base.patch`,
+  RC=1 with `QEMU_ACPI_MIN_PASS=16` (one above the floor), and RC=0
+  with `QEMU_ACPI_MIN_PASS=14` (below the new default -- 15 still
+  clears a lowered bar).  No patch-body or apply-order changes; at
+  the time F2 landed, the R24 Option (B) rename was still deferred
+  (it was subsequently taken in R24 F1).
 
 # QEMU patch set — pristine-symbol static gate (R23 F6)
 
@@ -729,3 +768,105 @@ turned up.
   checker (R19 F7 / R20 F6 S6) and the QEMU hunk-count checker
   (R20 F6). Verified clean on the current R23 tree; verified it flags
   the exact three R21 regressions when fed a synthesised broken v7.
+
+# QEMU patch set — env-collisions static gate (R24 F3)
+
+## Motivation
+
+R20..R23 added env-vars across `patches/qemu-acpi/v*.patch` to dial
+in per-SKU ACPI shaping (HMAT bandwidth, PPTT cache sizes, SRAT
+affinity). Those vars have to be documented in **one of two**
+corpora so operators can set them without reading the patch bodies:
+
+- `stealthvm.conf.example` — the user-facing conf file.
+- `patches/qemu-acpi/README.md` env-vars table — the integrator-
+  facing reference.
+
+Nothing catches the drift when a new v* patch lands a new
+`getenv("STEALTHVM_*")` but forgets to add the var to either
+corpus. The R24 F3 gate is that catch.
+
+## What it does
+
+For every `+line` of `patches/qemu-acpi/v*.patch` the checker:
+
+1. Extracts every `STEALTHVM_*` env name seen inside `getenv(...)`
+   or `g_getenv(...)` on the patch side.
+2. Extracts every `STEALTHVM_*` name documented in
+   `stealthvm.conf.example` and in `patches/qemu-acpi/README.md`
+   env-vars table.
+3. Reports:
+   - COLLISION: an env var declared in a patch body AND in a doc
+     corpus but under incompatible shapes (e.g. same name, two
+     different value domains). Current tree: 0.
+   - UNDOCUMENTED_ENV: an env var consumed by a patch body that
+     no doc corpus mentions. Current tree: 11 (the
+     `STEALTHVM_AMD_HMAT_*` family consumed by `v14-amd-hmat-ccd`
+     + `STEALTHVM_HMAT` consumed by `v12a-env-helpers`; shipped
+     pre-R24, surfaced by this gate).
+4. Exits 1 if any finding; 0 otherwise.
+
+## install.sh integration
+
+Mandatory static tier (no tree required). `install.sh --self-check`
+runs it unconditionally; a failure fails `--self-check` and `--full`
+unless `STEALTHVM_SKIP_ENV_COLLISIONS_GATE=1` is set.
+
+## Changelog
+
+- R24 F3: initial drop of
+  `tests/check-stealthvm-env-collisions.sh` (~293 lines of bash).
+  Scans `patches/qemu-acpi/v*.patch` for `STEALTHVM_*` env usage and
+  cross-references against `stealthvm.conf.example` +
+  `patches/qemu-acpi/README.md`. Wired into
+  `install.sh --self-check` as a mandatory tree-free tier. Current
+  tree: 0 collisions, 11 UNDOCUMENTED_ENV findings; closing those
+  out is R25 F1 scope.
+
+# QEMU patch set — apply-order static gate (R24 F4)
+
+## Motivation
+
+`patches/qemu-acpi/*.patch` have to apply with the same pass / fail
+outcome under every sane filename collation. Module 09 uses bash
+glob (alphanumeric); `install.sh --self-check`'s chain-smoke uses
+the same; a well-meaning rewrite to `for p in $(ls v*.patch | sort
+-V)` would silently change the applied subset because `sort -V`
+places the env-helpers helper at a different slot than bash glob.
+R23 shipped Option (A) — keep the harness in glob order — but left
+the collation-divergence invariant ungated. R24 F1 narrowed the
+divergence (renamed `v12.5` -> `v12a` so `sort -V` + glob both
+place the helper before v10..v17) but did not eliminate it (`sort
+-V` still places `v9` before `v12a`). R24 F4 is the gate that makes
+the remaining divergence visible instead of latent.
+
+## What it does
+
+Patches a pristine QEMU 11.0.3 tree twice:
+
+1. Once in plain `sort` (alphanumeric / glob) order.
+2. Once in `sort -V` (numeric) order.
+
+For each run it tallies PASS / idempotent / FAIL per patch and
+compares. If the two per-patch outcomes diverge the gate exits 1
+and prints the offending patch(es). A single pass count below the
+chain-smoke threshold is NOT a FAIL at this gate — divergence is.
+
+## install.sh integration
+
+Optional dynamic tier (same gating as the chain-apply smoke: runs
+only when `QEMU_ACPI_VERIFY_TREE` is exported or a positional tree
+arg is passed). CI-safe self-skip exit 0 otherwise.
+`STEALTHVM_SKIP_APPLY_ORDER_GATE=1` skips the gate even with a tree
+configured.
+
+## Changelog
+
+- R24 F4: initial drop of `tests/check-qemu-apply-order.sh`
+  (~222 lines of bash). Patches a pristine tree twice (plain
+  `sort` and `sort -V`) and compares per-patch outcomes. Wired
+  into `install.sh --self-check` under the same tree gate as the
+  chain-apply smoke. Current tree: `sort` PASS=16, `sort -V`
+  PASS=15 (v9 fails under `sort -V` only); exits 1 with a
+  "collations DIVERGE" message. Closing the divergence is R25 F2
+  scope.
