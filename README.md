@@ -1,27 +1,21 @@
 # StealthVM
 
-**Anti-Detect VM Builder** — KVM/QEMU 가상 머신 자동 구축 도구
+**Anti-Detect KVM/QEMU Builder** — 가상 머신의 하이퍼바이저 지문을 체계적으로 제거하는 자동화 도구
 
-> 커널 보안 연구·견고성 분석을 위한 테스트베드 환경 구축 자동화
+> 커널 보안 연구·견고성 분석·가상화 공격면 연구 전용. 완전히 통제되는 격리 테스트베드에서만 사용하십시오.
+
+**Status (R25, Dec 2026)**: 38 modules · 45 patches · 8 static gates all RC=0
 
 ## Overview
 
-기존 도구(AutoVirt 등)가 커버하지 못하는 **8대 VM 탐지 축**을 모두 대응합니다:
+StealthVM 은 KVM/QEMU/libvirt 위에 가상 머신을 **"정상 베어메탈로 보이도록"** 자동으로 조립한다. 각 모듈이 하나씩 특정 지문 벡터를 봉합하며, 결과물은 CPUID·MSR·RDTSC·SMBIOS·ACPI·PCI·TPM·Hyper-V enlightenment 서피스 전반에서 upstream QEMU 기본값과 구분되지 않는 상태의 VM 이다.
 
-| 탐지 축 | 대응 | 모듈 |
-|---------|------|------|
-| CPUID (hypervisor bit, vendor) | KVM 숨김 + Hyper-V enlightenment | XML Generator |
-| MSR (KVM 전용 레지스터) | ignore_msrs + PV enforce | Base Setup |
-| 타이밍 (RDTSC VM exit) | CPU 핀닝 + hugepages + TSC passthrough | Performance |
-| 하드웨어 (PCI/USB) | GPU/NVMe/NIC/USB 풀 passthrough | XML Generator |
-| 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS 위조 + OVMF ACPI OEM 패치 | OVMF Build + XML |
-| 레지스트리/WMI | 게스트 클린업 스크립트 | Guest Scripts |
-| TPM/측정부팅 | swtpm 제조사 위조 + 물리 TPM passthrough | TPM Setup |
-| 메모리/하이퍼바이저 | Hyper-V 행세 + KVM 소스 패치 | KVM Patch |
-| **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
-| **타이밍 / HV MSR / IOMMU** | TSC/LAPIC/HPET 일관성 + Hyper-V enlightenment MSR shaping + DMAR/IVRS 생성 | **R6.1 (모듈 16/17/18)** |
-| **RDTSC / PCI 토폴로지 / HV persona** | RDTSC bimodal jitter 평탄화 + TSC_DEADLINE VMX preemption-timer + PCI topology↔RMRR BDF 교차검증 + DSDT ACPI0030/AMDI0030 + Hyper-V TLFS v8 persona (HvCallGetVpIndexFromApicId, VP_ASSIST_PAGE, TIME_REF_COUNT, sgdt stub) | **R7.1 (모듈 19/20)** |
-| **Preempt-timer / pcihp / VM_UUID / MSR #GP** | VMX preemption-timer VMEXIT fire-latency, pcihp AML 식별자 제거, KVM_SET_STEALTHVM_VM_UUID ioctl + libvirt hook, MSR #GP selective shaping (HW whitelist) | **R8.1 (모듈 21/22/23)** |
+AutoVirt·Red-Pill-Detector·YAVB 같은 기존 도구가 커버하지 못하는 **깊이와 넓이**:
+
+- **커널 패치**: 24 개 KVM 패치가 RDTSC/MSR/SMM/PMU/LBR/Hyper-V/AMD/nested-VMX 지문을 소스 레벨에서 교정.
+- **QEMU 패치**: 21 개 패치가 ACPI 테이블(FADT/MADT/SRAT/HMAT/PPTT/BERT/DMAR/IVRS/MCFG/WAET) 과 메모리 레이아웃(E820/ECAM/PCI-hole), AMD SP5 루트 복합체, SMBIOS Genoa persona 를 호스트와 정합.
+- **38 orchestration modules**: TPM·OVMF·CPU 핀닝·hugepages·libvirt XML·IOMMU·SMBIOS·NIC·AppArmor·systemd 훅의 전 플로우.
+- **8 static gates**: 모든 패치가 `make` 없이 컴파일-가능 상태인지 CI-safe 로 검증.
 
 ## Quick Start
 
@@ -30,596 +24,572 @@
 git clone https://github.com/Ranile053/StealthVM.git
 cd StealthVM
 
-# 2. 설정 파일 생성 및 편집
+# 2. 설정 파일 생성 (836 줄 템플릿 — 아래 Configuration 섹션 참조)
 cp stealthvm.conf.example stealthvm.conf
-nano stealthvm.conf    # 하드웨어에 맞게 수정
+nano stealthvm.conf                 # SMBIOS/GPU_PCI/NVME_PCI/CPU 핀닝 등을 하드웨어에 맞게 수정
 
-# 3. 실행 (대화형 메뉴)
-chmod +x install.sh
-./install.sh
+# 3. 사전 점검 (파일 수정 없이 8 개 static gate 실행)
+chmod +x install.sh tests/*.sh
+./install.sh --self-check
 
-# 또는 전체 자동 설치
+# 4. 전체 자동 설치
 sudo ./install.sh --full
+
+# 또는 대화형 메뉴
+./install.sh
 ```
+
+**설치 전 반드시 설정**: `VM_NAME`, `VM_RAM`, `VM_VCPUS` (= `VM_SOCKETS*VM_CORES*VM_THREADS`), `SMBIOS_SYS_*`, `GPU_PCI`, `NVME_PCI`, `GUEST_CPUS`/`HOST_CPUS` (겹치면 안 됨), `HUGEPAGE_*`, `CPUID_VENDOR`, `CPUID_BRAND`, `STEALTHVM_SEED` (공통 루트 시드), `STEALTHVM_PROFILE` (SKU 식별자, `auto` 로 두면 `CPUID_BRAND` 에서 추론).
 
 ## Requirements
 
 ### 하드웨어
-- **CPU**: AMD-V (SVM) 또는 Intel VT-x + VT-d (IOMMU) 지원
-- **GPU**: 패스스루용 별도 dGPU (NVIDIA/AMD) + 호스트용 iGPU 또는 2nd GPU
-- **RAM**: 32GB+ 권장 (게스트 16GB + 호스트 + hugepages)
-- **저장장치**: NVMe SSD ×2 권장 (각각 호스트/게스트 전용)
+- **CPU**: Intel VT-x + VT-d (IOMMU) 또는 AMD-V (SVM) + AMD-Vi. x2APIC·x86_64·NX·XSAVE 필수.
+- **GPU**: 패스스루용 별도 dGPU (NVIDIA/AMD) + 호스트용 iGPU 또는 2nd GPU.
+- **RAM**: 32 GB+ 권장 (게스트 16 GB + 호스트 + 1G hugepages).
+- **저장**: NVMe SSD ×2 권장 (호스트 / 게스트 전용).
 
 ### 소프트웨어
-- **OS**: Arch Linux (기본), Debian/Ubuntu, Fedora, openSUSE
-- **커널**: Linux 5.15+ (VFIO, hugepages 지원)
+- **OS**: Arch Linux (기본), Debian/Ubuntu 22.04+, Fedora 38+, openSUSE Tumbleweed.
+- **커널**: Linux 5.15+ (VFIO/hugepages). KVM 소스 패치 사용 시 **v6.6** 트리 (R12 이후 upstream 재검증 기준).
+- **빌드체인**: `gcc`, `patch`, `iasl`, `rustc` (TPM latency injector), `python3` (ACPI AML randomizer).
+
+### 설치가 수정하는 호스트 상태
+- `/etc/default/grub` (IOMMU / `isolcpus` / `hugepages` / `tsc=reliable`)
+- `/etc/modprobe.d/` (`kvm_amd enable_lbrv`, `vfio-pci ids`)
+- `/etc/stealthvm/` (0400 secrets: `hv-salt`, `hv-seed`)
+- `/opt/stealthvm/` (0600 state tree: `profile-env`, `tsc-env`, `rdtsc-env`, `iommu-env`, `pci-topology-env`, `amd-acpi-env`, ...)
+- `/etc/apparmor.d/local/abstractions/stealthvm-kvm` (선택, 모듈 26)
+- `/etc/libvirt/hooks/qemu.d/*` (VM UUID / anchor / salt 훅)
+- `/etc/systemd/system/` (`stealthvm-hv-salt`, `stealthvm-rdtsc-shape`, `stealthvm-anchor-cookie-gc.timer`, `stealthvm-amd-platform` 등)
+
+## Detection Vector Coverage
+
+| 탐지 축 | 완화 전략 | 핵심 모듈 / 패치 |
+|---|---|---|
+| CPUID hypervisor bit, HV vendor | KVM 숨김 + Hyper-V persona 전체 광고 | m11, `hv-persona-full.patch`, `amd-cpuid-persona.patch` |
+| CPUID topology / brand / TSC-freq 자기모순 | preflight 교차검증 (vendor↔brand↔socket×core×thread↔TSC) | m11 |
+| MSR silent-zero (ignore_msrs=1) 지문 | 모델 조건부 #GP + plausible emulation | m25, `msr-gp-shaping.patch`, `perf-msrs-gp-shaping.patch` |
+| RDTSC VMEXIT cost 노출 | post-exit l1_tsc_offset shim + 2-exit shadow window | m19, `rdtsc-flatten.patch`, `tsc-deadline-latency.patch` |
+| MTRR/PAT/SMRR/SMI 지터 | per-microarch 코퍼스 + heavy-tail SMI mixture | m15, `mtrr-shaping.patch`, `smm-latency.patch` |
+| PMU / LBR / PERF_CAPABILITIES | brand-resolved MSR 0x345/0xCE/0x1AD + CPUID.1:EDX[21] | m15, `pmu-lbr.patch`, `perf-msrs-gp-shaping.patch` |
+| 메모리 레이아웃 (E820 / ECAM / PCI-hole) | UEFI-style overlay + power-of-2 hole + vendor-matched ECAM | m14, `e820-normalize.patch`, `pci-hole-randomize.patch` |
+| IOMMU DMAR / RMRR / IVRS | per-seed RMRR + brand-conditioned DMAR Flags + IVHD 0x5E spoof | m18, m20, v4/v5/v11/v16 |
+| ACPI MADT dual-emit (type 0 + type 9) | APIC-ID > 255 에서 type 9 only, companion HMAT | m31, `v7-madt-x2apic.patch`, `v8-srat-x2apic-affinity.patch` |
+| ACPI BERT/PPTT 누락 | 테이블 추가 + AMD-shaped 4-level PPTT | m31, m35, `v12-bert-pptt.patch`, `v15-amd-pptt.patch` |
+| ACPI OEM 분산 (BOCHS/BXPC) | fw_cfg_set_pio_signature + OEM uniformity | m03 (OVMF), m09, `autovirt-base.patch`, `v10-oem-uniformity.patch` |
+| SMBIOS 완전 하드닝 (Types 0/1/2/3/4/11/17/22) | 월별 노트북/서버 persona 로테이션 + 교차 검증 | m10, m33, `v1-amd-genoa.patch` |
+| PCI 토폴로지 ↔ RMRR BDF ↔ DSDT HID 정합 | 벤더별 BDF 코퍼스 + segment HID + PEHP CRS | m20, m22, `v5-dsdt-iommu.patch`, `v6-pcihp-cleanup.patch` |
+| PCI-hotplug 식별자 (PCNT/_E01/S00..S1F) | 완전 제거 + Intel PCH RPxx 정적 템플릿 | m22, `v6-pcihp-cleanup.patch` |
+| TPM 제조사 (SWTPMnnnn) | libtpms 재빌드 + EK/PCR0/latency 주입 | m04, m13 |
+| TPM 응답 즉시성 | Rust cdylib LD_PRELOAD (Infineon SLB9670 지연 분포) | m13, `templates/tpm/latency-inject.rs` |
+| Hyper-V TLFS v5 vs v8 vs v9 persona 불일치 | per-leaf replace-in-place + reference-TSC v9 + STIMER defaults + SIMP/SIEFP 레이아웃 | m17, m30, `hv-*` 10 개 패치 |
+| Hyper-V nested enlightenment (TLB flush / IPI / evmcs) | observational trace + 5 개 nested patches (default OFF) | m32, `hv-nested-*.patch` x5 |
+| per-VM uniqueness (VP_INDEX / TIME_REF_COUNT) | KVM_SET_STEALTHVM_VM_UUID ioctl + anchor cookie | m23, m27, `stealthvm-uuid-ioctl.patch`, `anchor-migration.patch` |
+| AMD persona (microcode / RAPL / CPPC / SP5) | MSR shadow + CPPC emulation + SP5 북브리지 + PSP BAR | m33-m38, `amd-*.patch` x7, `v1-amd-root-complex.patch`, `v2-amd-psp.patch` |
+| AMD multi-CCD topology (SRAT/HMAT/PPTT) | CCD 프록시미티 + MPDA + SLLBI 4-block | m35, v13/v14/v15/v16/v17 |
+| AMD IBS MSR 윈도우 (0xC0011030..39) | host-side shadow reset — guest quiescent 보장 | m37 |
+| NIC VM-vendor OUI | IEEE MA-L 검증된 OUI 풀 → macvtap passthrough | m12 |
+| VMX preempt-timer fire-latency | preempt-timer-latency ndelay() shim | m21, `preempt-timer-latency.patch` |
+| nested-VMX cap self-report | per-profile clear/preserve mask (MSR 0x485/0x48B/0x48C) | m24, `nested-vmx-msr-mask*.patch` |
+| side-channel MSRs (ARCH_CAP/TSX_CTRL/MCU_OPT_CTRL) | profile-stable corpus + write-shadow | m28, `sidechan-msrs.patch`, `tsx-ctrl-write-shadow.patch`, `mcu-opt-ctrl-shadow.patch` |
+| 레지스트리 / WMI / 드라이버 흔적 (게스트) | Windows PowerShell 클린업 + verify | `guest/cleanup.ps1`, `guest/verify.ps1` |
 
 ## Project Structure
 
 ```
 StealthVM/
-├── install.sh                 # 메인 런처 (대화형 메뉴)
-├── stealthvm.conf.example     # 설정 파일 템플릿
+├── install.sh                   # 메인 런처 (대화형 메뉴 + --full / --self-check)
+├── stealthvm.conf.example       # 836-line 설정 템플릿
+├── conf.d/                      # /etc/stealthvm/conf.d 스타일 dispatcher 조각 (R13)
 ├── lib/
-│   └── common.sh              # 공통 유틸리티
-├── modules/
-│   ├── 01-base-setup.sh       # KVM/QEMU/libvirt 패키지 설치
-│   ├── 02-iommu-vfio.sh       # IOMMU + VFIO 설정 + initramfs
-│   ├── 03-ovmf-build.sh       # 커스텀 OVMF 빌드 (ACPI OEM 패치)
-│   ├── 04-tpm-setup.sh        # swtpm 설정 + 제조사 위조 (R4-D4 확장)
-│   ├── 05-performance.sh      # CPU 핀닝, hugepages, 거버너 (R4-D4 커널 cmdline/NUMA)
-│   ├── 06-xml-generate.sh     # 안티디텍트 libvirt XML 생성기 (R4 D1+D2+D3+D4 통합)
-│   ├── 07-deploy.sh           # VM 디스크 생성 + 정의 + 시작
-│   ├── 08-kvm-patch.sh        # KVM 소스 패치 (고급)
-│   ├── 09-qemu-acpi-hardening.sh  # QEMU 소스 ACPI 하드닝 (AML 랜덤화·host OEM)
-│   ├── 10-smbios-hardening.sh # R4-D1: Types 0/1/2/3/4/11/17/22 완전 하드닝 + 월별 프로필
-│   ├── 11-cpuid-hardening.sh  # R4-D2: 벤더/토폴로지/brand 교차검증 + PV-MSR enforce
-│   ├── 12-nic-hardening.sh    # R4-D3: OUI 풀 랜덤 MAC + macvtap passthrough + virtio 블랙리스트
-│   ├── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
-│   ├── 14-memory-layout-hardening.sh  # R5-D1+D3: E820 overlay + ECAM/PCI hole 랜덤화
-│   ├── 15-pmu-lbr-hardening.sh        # R5-D2+D4: MTRR/PAT/SMM/PMU/LBR MSR shaping
-│   ├── 16-timing-hardening.sh         # R6-D1: TSC/CPUID 0x15-0x16/ARAT/HPET 일관성
-│   ├── 17-hv-msr-hardening.sh         # R6-D2: Hyper-V MSR shaping + 비밀 salt + systemd-apply
-│   └── 18-iommu-acpi.sh               # R6-D3: DMAR/IVRS + per-seed RMRR/BDFs
+│   └── common.sh                # log_* / die / detect_distro / detect_cpu 공통 유틸
+├── modules/                     # 39 orchestration scripts (00-38)
 ├── patches/
-│   ├── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
-│   ├── qemu-memory/           # R5-D1+D3: e820-normalize + pci-hole-randomize (qemu v11.0.3)
-│   └── kvm/                   # R5-D2+D4: mtrr-shaping + smm-latency + pmu-lbr (linux 6.6+)
+│   ├── kvm/                     # 24 KVM 소스 패치 (v6.6 upstream)
+│   ├── qemu-acpi/               # 16 QEMU ACPI 패치 + autovirt-base.patch + DSL 템플릿
+│   ├── qemu-amd-pci/            # 2 AMD SP5 북브리지 / PSP 패치
+│   ├── qemu-memory/             # 2 E820 overlay / PCI-hole 패치
+│   └── qemu-smbios/             # 1 AMD Genoa SMBIOS persona
 ├── scripts/
-│   ├── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
-│   └── probe/                 # R5 자체점검 (mtrr-pat-check.sh)
+│   ├── acpi/                    # AML randomizer, iasl banner stripper, spoof_acpi
+│   └── probe/                   # mtrr-pat-check (R5.1 자체점검)
 ├── templates/
-│   ├── hooks/
-│   │   └── qemu               # libvirt QEMU 훅 스크립트
-│   └── tpm/                   # R4-D4: EK 인증서 주입, PCR0 reference, TPM 응답 지연 주입기
-│       ├── ek-cert-inject.sh
-│       ├── pcr0-reference.sh
-│       └── latency-inject.rs
+│   ├── apparmor/                # libvirt-qemu stealthvm-kvm abstraction
+│   ├── hooks/qemu               # 레거시 라이프사이클 훅
+│   ├── libvirt-hooks/qemu.d/    # 현대 chain-dispatcher 훅 (80-vm-uuid, 85-anchor)
+│   ├── hv-salt/                 # 0400 salt 설치 헬퍼
+│   ├── hv-v9/                   # TLFS v9 코퍼스 (reference-TSC / STIMER)
+│   ├── rdtsc/                   # RDTSC/TSC_DEADLINE systemd oneshot
+│   ├── sidechan/                # ARCH_CAP / TSX_CTRL / VMX_PROCBASED_CTLS2 코퍼스
+│   ├── systemd/                 # anchor-cookie GC, hv-salt, tmpfiles.d
+│   ├── tpm/                     # EK cert inject, PCR0 reference, Rust latency injector
+│   ├── profile-corpus.sh        # 프로파일 코퍼스 단일 출처
+│   ├── profile-corpus.d/        # Intel 16 SKU + AMD 4 SKU per-SKU MSR overlays
+│   ├── amd-pci-topology.sh      # AMD EPYC SKU 별 PCI 토폴로지 코퍼스
+│   ├── stealthvm-anchor-helper.c
+│   ├── stealthvm-set-vm-uuid.c
+│   ├── stealthvm-msr-model-corpus.sh
+│   └── uapi-stealthvm-anchor.h  # UAPI 폴백 헤더
+├── tests/                       # 8 static gates + 3 helpers (ABI/conf/anchor)
 ├── guest/
-│   ├── verify.ps1             # 게스트 내 탐지 벡터 검증
-│   └── cleanup.ps1            # 게스트 VM 아티팩트 제거
+│   ├── verify.ps1               # Windows 안티-디텍션 점검기
+│   └── cleanup.ps1              # VirtIO/QEMU 잔여물 제거
 └── docs/
-    ├── DETECTION-VECTORS.md   # 탐지 벡터 상세 문서
-    └── research/              # AutoVirt ACPI 분석 보고서 + R1→R2→R3 변경 이력
+    ├── DETECTION-VECTORS.md     # 탐지 벡터 × 모듈 매트릭스
+    ├── kvm-build-validation.md  # 8 static gates 레퍼런스
+    ├── r{12,13,22,23,24,25}-release-notes.md
+    └── research/                # AutoVirt ACPI 분석 + R1→R2→R3 변경 이력
 ```
 
-## Modules
+## Modules (39 total, grouped)
 
-### 01 — Base Setup
-KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치하고 KVM 모듈 옵션(`ignore_msrs`, `report_ignored_msrs`)을 설정합니다.
+### 기초 (00-07)
+| # | File | 역할 |
+|---|---|---|
+| 00 | `00-profile-env.sh` | **R13**: profile 단일 출처 `/opt/stealthvm/profile-env` (0600) 생성 |
+| 01 | `01-base-setup.sh` | KVM/QEMU/libvirt/OVMF/swtpm/iasl 패키지 설치 (Arch/Debian/Fedora) |
+| 02 | `02-iommu-vfio.sh` | `*_iommu=on`, VFIO 바인딩, `isolcpus`, hugepages 커널 cmdline |
+| 03 | `03-ovmf-build.sh` | BOCHS/BXPC → 실제 OEM (ALASKA/AMI 등) 교체 OVMF 빌드 |
+| 04 | `04-tpm-setup.sh` | libtpms 재빌드 (`TPM_PT_MANUFACTURER` readback 검증) + EK/PCR0/latency 주입 |
+| 05 | `05-performance.sh` | CPU 핀닝, hugepages, IRQ 어피니티, `tsc=reliable`/`nohz_full` 커널 cmdline |
+| 06 | `06-xml-generate.sh` | **핵심**: SMBIOS/CPUID/NIC/TPM/TSC/IOMMU/PCI-topology 하위 env 통합 → libvirt XML |
+| 07 | `07-deploy.sh` | qcow2 생성, swtpm 시작, 도메인 정의 + start |
 
-### 02 — IOMMU / VFIO
-IOMMU 커널 파라미터, VFIO 모듈 로딩, GPU vfio-pci 바인딩, initramfs 갱신을 자동화합니다. CPU 격리(`isolcpus`)와 hugepages 커널 파라미터도 여기서 설정합니다.
+### 소스 패치 오케스트레이션 (08-09)
+| # | File | 역할 |
+|---|---|---|
+| 08 | `08-kvm-patch.sh` | **R13**: `patches/kvm/*.patch` 정렬 루프 → 커널 소스 패치 + `kvm.ko` 재빌드 |
+| 09 | `09-qemu-acpi-hardening.sh` | **R22 F1 + R25 F5**: autovirt-base + v3..v17 체인; entry-level `.autovirt-applied` sentinel (R25) |
 
-### 03 — Custom OVMF Build
-edk2 소스에서 OVMF 를 직접 빌드합니다. **핵심**: ACPI 테이블의 OEM ID 를 `BOCHS`/`BXPC` 에서 실제 OEM 값(`ALASKA`/`AMI` 등)으로 패치합니다. Secure Boot + TPM 2.0 + SMM 활성화.
+### R4 — 하드웨어 persona 심화 (10-13)
+| # | File | 역할 |
+|---|---|---|
+| 10 | `10-smbios-hardening.sh` | **R4-D1**: Types 0/1/2/3/4/11/17/22 월별 노트북 persona 로테이션 |
+| 11 | `11-cpuid-hardening.sh` | **R4-D2**: topology/TSC-freq/brand 자기모순 사전 검증 + vendor 교차 |
+| 12 | `12-nic-hardening.sh` | **R4-D3**: IEEE MA-L OUI 풀 + macvtap 판정 + virtio 블랙리스트 |
+| 13 | `13-tpm-timing-deep.sh` | **R4-D4**: libtpm-latency.so (rustc) 빌드 + swtpm 소스 재패치 |
 
-### 04 — TPM Setup
-swtpm 초기화 및 제조사 ID 위조를 수행합니다. 옵션으로 libtpms 소스를 패치하여 `TPM_PT_MANUFACTURER` 반환값을 실제 TPM 칩 벤더(Infineon/STMicro/Intel/AMD)로 변경합니다.
+### R5 — 메모리 레이아웃 + MSR shaping (14-15)
+| # | File | 역할 |
+|---|---|---|
+| 14 | `14-memory-layout-hardening.sh` | **R5.1 D1+D3**: ECAM 벤더-분리 풀, pci-hole64 power-of-2, E820/PCI-hole 랜덤화 |
+| 15 | `15-pmu-lbr-hardening.sh` | **R5.1 D2+D4**: SKU 별 turbo bins, perf_caps, SMRR TSEG 풀, heavy-tail SMI 지터 |
 
-### 05 — Performance
-CPU 핀닝(vcpupin), hugepages 할당, IRQ 어피니티 조정, CPU 거버너 설정, cgroup 슬라이스 생성을 수행합니다. **타이밍 사이드채널 완화**의 핵심 모듈입니다.
+### R6 — 타이밍 / HV MSR / IOMMU ACPI (16-18)
+| # | File | 역할 |
+|---|---|---|
+| 16 | `16-timing-hardening.sh` | **R6.1 D1**: TSC/LAPIC/HPET coherence (`tsc-env` / `tsc-adjust.env` 단일 권위) |
+| 17 | `17-hv-msr-hardening.sh` | **R6.1 D2**: hypercall-page per-seed stub + partition salt (0400) + sysfs push |
+| 18 | `18-iommu-acpi.sh` | **R6.1 D3**: per-seed RMRR, 벤더별 BDF, brand-conditioned DMAR Flags |
 
-### 06 — XML Generator (핵심)
-모든 안티디텍트 설정이 반영된 완전한 libvirt 도메인 XML 을 생성합니다:
-- SMBIOS 전체 위조 (Type 0/1/2/3/4/17)
-- Hyper-V enlightenment 전체 활성화
-- KVM hidden state
-- CPU host-passthrough + invtsc
-- GPU/NVMe/NIC/USB passthrough
-- TPM 2.0 (swtpm 또는 passthrough)
-- virtio 디바이스 완전 제거
-- `nodefaults` + 최소 에뮬레이션
+### R7 — RDTSC / PCI 토폴로지 / HV persona full (19-20)
+| # | File | 역할 |
+|---|---|---|
+| 19 | `19-rdtsc-shaping.sh` | **R7.1 D1**: per-seed RDTSC jitter + TSC_DEADLINE arm/fire (`rdtsc-env` 0600) |
+| 20 | `20-pci-topology-hardening.sh` | **R7 D2**: xHCI/iGPU BDF + PCIHP HID + RMRR BDF 리스트 (18 소비, 06 소비) |
 
-### 07 — Deploy
-가상 디스크 생성, swtpm 시작, VM 도메인 정의, libvirt 훅 설치, Windows ISO 연결, VM 시작을 자동화합니다.
+### R8 — preempt-timer / pcihp / VM-UUID / MSR #GP (21-23)
+| # | File | 역할 |
+|---|---|---|
+| 21 | `21-preempt-timer-latency.sh` | **R8.1 D1**: VMX preempt-timer host 지원 검증 + `preempt-timer-latency` KVM 패치 |
+| 22 | `22-pcihp-hardening.sh` | **R8 D2**: PCNT/_E01/S00..S1F/_GPE._L01/_L02 제거 + Intel PCH RPxx 템플릿 |
+| 23 | `23-vm-uuid-plumbing.sh` | **R8.1 D3**: `KVM_SET_STEALTHVM_VM_UUID` helper + libvirt qemu.d 훅 |
 
-### 08 — KVM Patch (고급)
-KVM 소스 패치 가이드를 제공합니다:
-- CPUID Hyper-V MaxLeaf 제한
-- KVM PV MSR 완전 차단 (enforce_cpuid = true)
-- steal time 보고 비활성화
+### R9 — nested VMX / perf-MSR #GP / AppArmor / anchor migration / side-channel (24-28)
+| # | File | 역할 |
+|---|---|---|
+| 24 | `24-fastpath-nested.sh` | **R9 D1**: fastpath-preempt-timer + nested-vmx-msr-mask 패치 오케스트레이터 |
+| 25 | `25-perf-msrs-gp.sh` | **R9.1 D2**: perf-msrs pre-dispatch #GP gate (audit-hardened, 0600 state) |
+| 26 | `26-apparmor.sh` | **R9 D3**: libvirt-qemu `stealthvm-kvm` AppArmor abstraction |
+| 27 | `27-anchor-migration.sh` | **R9 D3**: live-migration-aware anchor cookie + 선택 KVM 패치 |
+| 28 | `28-sidechan-msrs.sh` | **R9.1 D4**: `IA32_ARCH_CAPABILITIES` + `IA32_TSX_CTRL` profile-stable shaping |
 
-### 09 — QEMU ACPI 하드닝 (R3, 고급)
-QEMU 소스를 직접 패치하여 ACPI 표면 지문을 제거합니다. AML 바이트 랜덤화, 누락된 테이블(HPET/MCFG/WAET 등) 보강, host OEM ID 이식, AML SHA256 해시 검증, TPM2 EventLog 플레이스홀더, DMAR/IVRS placeholders 등을 수행합니다.
+### R10 — profile 통합 / HV v9 / ACPI deep tables (29-31)
+| # | File | 역할 |
+|---|---|---|
+| 29 | `29-profile-coherence.sh` | **R10 D2**: profile/sidechan/fastpath/smbios env 가 같은 persona 쓰는지 검증 |
+| 30 | `30-hv-v9-persona.sh` | **R10 D3**: TLFS v9 reference-TSC + STIMER defaults + SYNIC SIMP/SIEFP + CPUID 0x40000005/6 |
+| 31 | `31-acpi-deep-tables.sh` | **R10 D4**: MADT/SRAT x2APIC, MCFG base, OEM uniformity, DMAR cap mask, BERT/PPTT 토글 |
 
-### 10 — SMBIOS 완전 하드닝 (R4-D1, 신규)
-Types 0/1/2/3/4/11/17/22 를 QEMU `-smbios` + libvirt sysinfo 로 완전 채웁니다. 월별 노트북 프로필 로테이션(Dell XPS 15 9510 / Lenovo ThinkPad T14 G3 / HP EliteBook 840 G9 / Samsung Galaxy Book 3 Pro) + `Default string`·`00000000`·`To be filled by O.E.M.` placeholder 검사. SMBIOS_SEED 로 재현 가능한 serial 생성.
+### R11-R12 — HV nested / AMD persona (32-36)
+| # | File | 역할 |
+|---|---|---|
+| 32 | `32-hv-nested.sh` | **R12.1 D1**: fastpath-xmm / evmcs-trace / directhypercall / enlighten-vmentry-mode / AMD nested-TLB (모두 기본 OFF) |
+| 33 | `33-amd-smbios.sh` | **R11 C3**: AMD persona SMBIOS 봉투 + libvirt `<qemu:commandline>` bridge |
+| 34 | `34-amd-msr-shaping.sh` | **R11 D3**: AMD Zen4/Zen5 MSR sysfs knob (amd_persona/amd_patch_level/amd_rapl_tdp_w) |
+| 35 | `35-amd-acpi-deep.sh` | **R11 D4 + R16 F8**: v13 SRAT/CCD + v14 HMAT + v15 Zen4 PPTT + v16 IVRS + v17 SP5/SP6 MCFG |
+| 36 | `36-amd-platform.sh` | **R11 D5 + R16 F8**: AMD microcode (MSR 0x8B) / RAPL / CPPC + SP5 root complex + PSP stub |
 
-### 11 — CPUID 심화 은닉 (R4-D2, 신규)
-`host-passthrough` + preflight 교차검증: 호스트 CPU vendor ↔ `CPUID_VENDOR` ↔ `SMBIOS_CPU_MANUFACTURER` 가 일치해야 통과. VM_SOCKETS×VM_CORES×VM_THREADS 가 CPUID_BRAND 의 코어수와 일치해야 통과. 결과로 `-cpu host,kvm-pv-enforce-cpuid=on,model-id=...,tsc-frequency=...,-kvmclock,-kvm-asyncpf,...` 를 06 이 생성합니다.
+### R17-R20 — AMD IBS / RAPL (37-38)
+| # | File | 역할 |
+|---|---|---|
+| 37 | `37-amd-ibs-shaping.sh` | **R17**: AMD IBS 10-MSR 윈도우 (0xC0011030..39) host-side shadow reset |
+| 38 | `38-amd-rapl.sh` | **R20 F4**: AMD RAPL 운영자 오버라이드 (`stealthvm_amd_rapl_tdp_uw` / `amd_rapl_taskspec` / `amd_rapl_canonical` sysfs live push) |
 
-### 12 — NIC 하드닝 (R4-D3, 신규)
-IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택하여 MAC 생성. 물리 Ethernet 감지 시 `macvtap` passthrough, 없으면 e1000e 폴백. virtio-net 은 블랙리스트 — 06 의 `validate_xml()` 이 전수 재검사.
+## Patch Set
 
-### 13 — TPM / 타이밍 심화 (R4-D4, 신규)
-`TPM_PT_MANUFACTURER` 를 libtpms 재빌드로 실제 Infineon/STM/Nuvoton/Intel/AMD 값으로 교체 (설치 직후 `tpm2_getcap` readback 검증). EK 인증서 주입(`templates/tpm/ek-cert-inject.sh`), PCR0 reference 시드(`templates/tpm/pcr0-reference.sh`), 응답 지연 주입기(`templates/tpm/latency-inject.rs` -> LD_PRELOAD). 커널 cmdline 에 `tsc=reliable` + `isolcpus` + `hugepages` 삽입(선택적).
+### KVM (`patches/kvm/`) — 24 patches, Linux v6.6
 
-## Guest Scripts
+**인프라**
+- `00-stealthvm-params-def.patch` — StealthVM 모듈 파라미터 단일 출처 (`stealthvm_params.c`)
+- `kconfig-hv-stealth.patch` — `CONFIG_KVM_HYPERV_STEALTH` (default n) + Makefile 와이어
 
-Windows 게스트에서 실행하는 PowerShell 스크립트:
+**R5 — MTRR/PAT/SMRR/SMI/PMU/LBR**
+- `mtrr-shaping.patch`, `smm-latency.patch`, `pmu-lbr.patch`
 
-### verify.ps1
-VM 탐지 벡터 10개 축을 자동 점검하고 통과율을 표시합니다:
-- SMBIOS/WMI, ACPI 테이블, PCI 디바이스, 디스크/네트워크
-- 레지스트리, 드라이버, TPM, Secure Boot, 타이밍
+**R6.1 — Hyper-V MSR shaping**
+- `hv-msr-shape.patch` — TSC/APIC freq, VP_INDEX crc, GUEST_OS_ID strict, TLFS v5 synthesis
 
-### cleanup.ps1
-VM 아티팩트를 자동 제거합니다:
-- VirtIO/QEMU 드라이버 잔여물
-- 레지스트리 VM 흔적
-- Guest Agent 서비스
-- 유령 디바이스/드라이버 패키지
+**R7.1 — RDTSC + TSC_DEADLINE + HV persona full**
+- `rdtsc-flatten.patch` — post-exit `l1_tsc_offset` shim + 2-exit shadow window
+- `tsc-deadline-latency.patch` — WRMSR(0x6E0) arm + fire latency (VMCS 0x482E)
+- `hv-persona-full.patch` — HvCallGetVpIndexFromApicId, cluster-IPI, VP_ASSIST, TIME_REF_COUNT sha256 anchor
 
-## Configuration
+**R8.1 — preempt-timer / UUID / MSR #GP**
+- `preempt-timer-latency.patch`, `tsc-adjust-multisocket.patch`
+- `stealthvm-uuid-ioctl.patch` — `KVM_SET_STEALTHVM_VM_UUID` + `KVM_QUEUE_STEALTHVM_VM_UUID`
+- `msr-gp-shaping.patch` — MODEL-conditional allowlist (SKX/CLX/ICX/ADL/RPL/SPR/CFL)
 
-`stealthvm.conf.example` 을 복사하여 편집합니다. 주요 설정:
+**R9 — fastpath / nested-VMX / perf-MSR / anchor migration / side-channel**
+- `fastpath-preempt-timer.patch` — gate `vmx_exit_handlers_fastpath` for preemption timer + WRMSR
+- `nested-vmx-msr-mask.patch`, `nested-vmx-msr-mask-spr.patch`, `nested-vmx-preempt-disable.patch`
+- `perf-msrs-gp-shaping.patch` — pre-dispatch #GP (0x345 post-lock, 0xCE/0x38E RO, 0x38F/0x38D dynamic)
+- `anchor-migration.patch` — `KVM_{GET,SET}_STEALTHVM_ANCHOR_STATE`
+- `sidechan-msrs.patch` — IA32_ARCH_CAPABILITIES + IA32_TSX_CTRL fixed-u64 corpus
 
+**R10 — HV TLFS v9 / write-shadows**
+- `hv-reference-tsc.patch`, `hv-stimer-defaults.patch`, `hv-synic-simp-siefp.patch`
+- `hv-cpuid-40000005-6.patch`, `hv-crash-ctl.patch`
+- `tsx-ctrl-write-shadow.patch`, `mcu-opt-ctrl-shadow.patch`
+
+**R12 — HV nested enlightenment (default OFF)**
+- `hv-nested-fastpath-xmm.patch` — observational classifier + tracepoint
+- `hv-evmcs-trace-counter.patch` — L1 eVMCS clean-fields observation
+- `hv-directhypercall-toggle.patch` — tri-state CPUID 0x4000000A bit 17
+- `hv-enlighten-vmentry-mode.patch` — eVMCS `enlighten_vmentry` observation
+- `hv-amd-nested-enlightened-tlb.patch` — AMD persona CPUID 0x4000000A bit 22
+
+**R11 — AMD persona**
+- `amd-cpuid-persona.patch` — CPUID 0x0/0x1/0x80000008/1D/1E/1F
+- `amd-msr-corpus.patch` — Zen4 shadow for `[0xC0010000, 0xC001FFFF]`
+- `amd-microcode-version.patch` — MSR 0x8B (MSR_AMD64_PATCH_LEVEL)
+- `amd-cppc.patch` — MSRs 0xC00102B0..B4 (CPPC CAP1/ENABLE/CAP2/REQ/STATUS)
+- `amd-rapl.patch` — MSRs 0xC0010299/9A/9B (energy counters)
+
+### QEMU-ACPI (`patches/qemu-acpi/`) — 16 patches + autovirt-base, 11.0.3
+
+| Patch | 역할 | 특이사항 |
+|---|---|---|
+| `autovirt-base.patch` | fw_cfg_set_pio_signature + 하위 패치용 공통 스캐폴딩 | shared base — v3~v17 가 전부 의존 |
+| `v3-delta.patch` | DMA-path twin of fw_cfg PIO vendor-signature setter | R23 pristine rewrite |
+| `v4-iommu.patch` | DMAR/IVRS 빌더 — INTR_REMAP 강제, RMRR 범위 파싱 | R6.1 D3 |
+| `v5-dsdt-iommu.patch` | DSDT Device(IOMU)/IOMX/PEHP + 벤더별 `_CRS` MMIO | **F4 baseline** (fuzz=3 re-anchors) |
+| `v6-pcihp-cleanup.patch` | PCNT/_E01/S00..S1F/_GPE 제거 + Intel RPxx 템플릿 | **F4 baseline** |
+| `v7-madt-x2apic.patch` | MADT type 0 dual-emit 수정 — APIC-ID > 255 에서 type 9 only | R23 pristine rewrite |
+| `v8-srat-x2apic-affinity.patch` | SRAT type 2 per-CPU (die index) + multi-die HMAT | R23 pristine rewrite |
+| `v10-oem-uniformity.patch` | 모든 ACPI 테이블 OEM 헤더 통일 (`ALASKA`/`INTEL`/`_ASUS_`/`DELL`) | R10 D4 |
+| `v11-dmar-cap-mask.patch` | DMAR `VTD_CAP_REG`/`VTD_ECAP_REG` 벤더별 silicon 값 | R10 D4 |
+| `v12-bert-pptt.patch` | BERT (WHEA/APEI) + PPTT (scheduler topology) 추가 | R23 pristine rewrite |
+| `v12a-env-helpers.patch` | `hw/acpi/stealthvm.c` — v13/v14/v15/v17 공용 helper | **R24 F1** (v12.5→v12a 개명) |
+| `v12b-mcfg-base.patch` | MCFG base 칩셋 persona 오버라이드 테이블 | **R24 F6** (v9→v12b 개명), **F4 baseline** |
+| `v13-amd-srat-ccd.patch` | AMD multi-CCD proximity-domain (Genoa/Bergamo/Siena/Turin) | **F4 baseline** |
+| `v14-amd-hmat-ccd.patch` | AMD HMAT (MPDA per-CCD + SLLBI 4-block: local 12/14 ns, cross 85/90 ns) | R24 HMAT env vars |
+| `v15-amd-pptt.patch` | AMD 4-level PPTT (socket/CCD/CCX/core + per-core L1D/L1I/L2) | **F4 baseline**, R23 F1 |
+| `v16-ivrs-cap-mask.patch` | IVHD flags byte 0xD1 → 0x5E (real Zen4 Genoa) | R20 F1 |
+| `v17-amd-mcfg-ivrs.patch` | per-socket MCFG default (SP5 → 0xE0000000, SP6 → 0xC0000000) + IOMMU BDF pin | **F4 baseline** |
+
+**F4 baseline**: 6 패치가 `patch -F3` 재적용 시 context 가 다른 위치에 재앵커됨. Module 09 의 entry-level `.autovirt-applied` sentinel (R25 F5) 이 production 에서 재적용 자체를 차단해 완화.
+
+### QEMU-AMD-PCI (`patches/qemu-amd-pci/`) — 2 patches
+
+- `v1-amd-root-complex.patch` — `hw/pci-host/amd_sp5.c` (NEW) AMD SP5 북브리지 (vendor 0x1022 / dev 0x14B1 Genoa Northbridge) + `-global q35-pcihost.amd-persona=on` fallback
+- `v2-amd-psp.patch` — `TYPE_AMD_PSP` PCI 디바이스 (vendor 0x1022 / dev 0x1485, class 0x108000) + bar0 1 MiB
+
+### QEMU-Memory (`patches/qemu-memory/`) — 2 patches
+
+- `e820-normalize.patch` — UEFI-style E820 overlay + `STEALTHVM_MEMLAYOUT_NO_RESMEM_END` tri-state
+- `pci-hole-randomize.patch` — `STEALTHVM_ECAM_BASE/SIZE` / `STEALTHVM_MAX_RAM_BELOW_4G` / `STEALTHVM_PCI_HOLE64_SIZE` env 로 `q35_host_initfn()` + `pc_machine_initfn()` 오버라이드
+
+### QEMU-SMBIOS (`patches/qemu-smbios/`) — 1 patch
+
+- `v1-amd-genoa.patch` — AMD EPYC Genoa/Bergamo/Siena/Turin persona 벤더 테이블, Type 4 `processor_manufacturer_str` + `family2` (0xB3 Zen / 0xC0 Zen5)
+
+## Static Verification Tier (8 gates, all RC=0 on R25)
+
+패치가 `patch -F3` 로는 깨끗이 적용되지만 `make` 시점에 깨지는 class 를 CI-safe 로 봉합. `tests/*.sh` 가 패치/모듈/설정 트리를 **텍스트 레벨**로 검증하므로 Windows CI 에서도 실행 가능.
+
+| # | Gate | 무엇을 잡나 | Era |
+|---|---|---|---|
+| 1 | `check-qemu-patch-counts.sh` | `@@ -A,B +C,D @@` 헤더가 body 와 실제로 일치하는지 | R20 F6 |
+| 2 | `check-kvm-symbol-collisions.sh` | 중복 var def (S1), storage-class 충돌 (S2), 중복 `module_param` (S3), 중복 `EXPORT_SYMBOL` (S4), undefined extern (S5), orphan `MODULE_PARM_DESC` (S6) | R19 F7 + R20 F6 |
+| 3 | `check-qemu-patch-pristine-symbols.sh` | +라인의 identifier (arrow `x->Y`, call `Y(`, **dot `x.Y`** R25 F1) 가 pristine QEMU 11.0.3 에 존재하는지 | R23 F6 + R25 F1 |
+| 4 | `check-stealthvm-env-collisions.sh` | STEALTHVM_* env default literal 충돌 + 미문서화 env | R24 F3 |
+| 5 | `check-qemu-apply-order.sh` | `sort` vs `sort -V` 양쪽 콜레이션에서 체인 적용 결과 동일한지 | R24 F4 |
+| 6 | `check-qemu-patch-module-wiring.sh` | 모든 `v*.patch` 가 module 09 `gate_for` 에 있고, 모든 entry 가 실제 파일 참조하는지 | **R25 F3** |
+| 7 | `check-qemu-patch-apply-idempotent.sh` | `--fuzz=3` 재적용 시 silent DOUBLE_APPLY — baseline allowlist 밖이면 fail | **R25 F4** |
+| 8 | `check-qemu-acpi-chain.sh` | 풀 체인 dynamic apply smoke (QEMU 소스 트리 필요; 없으면 CI-safe skip) | R21 F6 → R24 F2 |
+
+**실행**: `./install.sh --self-check` 가 8 개를 모두 돌린다. 개별 실행: `bash tests/<gate>.sh`. 모든 gate 는 pristine QEMU 트리가 없으면 CI-safe skip (exit 0).
+
+## Configuration (`stealthvm.conf.example`, 836 lines)
+
+설정은 46 개 그룹으로 나뉘어 있고, 대부분은 `""` 혹은 `auto` 로 두면 `STEALTHVM_SEED` 로부터 유도된다. **반드시 설정해야 하는 변수** (아래 묶음) 20 개를 제외하면 그대로 둬도 동작한다.
+
+### 반드시 설정
 ```bash
-# 물리 머신의 dmidecode 출력으로 채울 것
+# VM 식별 / 리소스
+VM_NAME="win11-stealth"
+VM_RAM="16"                              # GiB; hugepage 수와 일치
+VM_VCPUS="8"
+VM_SOCKETS=1; VM_CORES=4; VM_THREADS=2   # 곱 = VM_VCPUS 필수 (R4-D2 preflight)
+
+# SMBIOS — dmidecode 출력 그대로 복사 권장
 SMBIOS_SYS_MANUFACTURER="ASUSTeK COMPUTER INC."
 SMBIOS_SYS_PRODUCT="ROG STRIX B550-F GAMING"
+SMBIOS_CPU_MANUFACTURER="GenuineIntel"
+# (전 블록은 example 파일 참조)
 
-# GPU passthrough BDF (lspci -nn | grep VGA)
+# SMBIOS 프로파일 — 월별 로테이션(""), 혹은 고정 (dell_xps_15_9510 등)
+SMBIOS_PROFILE=""
+SMBIOS_SEED=""                           # VM_NAME sha256 로부터 자동 유도
+
+# GPU / NVMe
 GPU_PCI="01:00.0"
-
-# NVMe passthrough (lspci -nn | grep NVMe)
+GPU_AUDIO_PCI="01:00.1"
+GPU_VENDOR_ID="10de"
+GPU_DEVICE_ID="2504"
 NVME_PCI="03:00.0"
 
-# CPU 핀닝 (lscpu -e 로 토폴로지 확인)
+# NIC
+NIC_PASSTHROUGH_MODE="auto"              # auto/direct/none
+
+# CPU 핀닝
 GUEST_CPUS="4-11"
 HOST_CPUS="0-3"
+ISOLATE_CPUS="true"
+
+# Hugepages
+HUGEPAGE_SIZE="1G"
+HUGEPAGE_COUNT="16"                      # VM_RAM / 1G
+
+# CPUID (R4-D2 교차검증)
+CPUID_VENDOR="GenuineIntel"              # SMBIOS_CPU_MANUFACTURER 와 호스트 CPU 와 일치
+CPUID_BRAND="Intel(R) Core(TM) i7-12700K CPU @ 3.60GHz"
+CPUID_TSC_FREQ="3600000"
+CPUID_STRICT="true"
+
+# 공통 시드 — R5+ 전 모듈의 유도 소스
+STEALTHVM_SEED=""                        # 비우면 VM_NAME+machine-id+YYYYMM
+
+# profile persona — R10 single source of truth
+STEALTHVM_PROFILE="auto"                 # auto/off/adl/adl-p/rpl/rpl-s/skx/clx/icx/spr/genoa/...
+
+# 호스트 CPU 벤더
+STEALTHVM_HOST_VENDOR="auto"             # /proc/cpuinfo 폴백
+
+# 마스터 게이트
+KVM_PATCH="true"                         # R5+ KVM 패치 전체의 strict NO-OP 게이트
+QEMU_PATCH="true"                        # QEMU 소스 패치
+QEMU_ACPI_BUILD="true"                   # module 09 ACPI 하드닝
+MEMLAYOUT_HARDENING="true"               # R5 D1/D3
+PMU_LBR_HARDENING="true"                 # R5 D2/D4
+
+# TPM
+TPM_TYPE="swtpm"                         # swtpm/passthrough
+TPM_MANUFACTURER="IFX"                   # IFX/STM/INTC/AMD/NTC
+TPM_MANUFACTURER_FULL="Infineon"
+
+# ACPI OEM
+ACPI_OEM_ID="ALASKA"
+ACPI_OEM_TABLE_ID="A M I"
+ACPI_CREATOR_ID="AMI "
 ```
+
+### 피쳐 플래그 — 과거 라운드 호환 유지
+R13 이후 모든 R{N} shaping 모듈은 default 가 빈 문자열/0 이어서, 설정하지 않으면 R{N-1} 과 **byte-identical** 로 동작한다. 추가 shaping 을 켜려면 해당 변수를 `1`/`true` 로 설정하거나 특정 값을 지정하면 된다.
+
+주요 피쳐 플래그:
+```bash
+STEALTHVM_ACPI_DEEP_ENABLE="0"        # R10 D4 MADT/SRAT/MCFG/OEM/DMAR/BERT
+STEALTHVM_HV_V9_ENABLE="0"            # R10 D3 TLFS v9 persona
+STEALTHVM_PERF_MSR_GP_SHAPING="0"     # R9.1 D2 (initramfs modprobe 필요 시만)
+STEALTHVM_AMD_IBS_SHADOW_RESET="0"    # R17 — AMD 전용
+STEALTHVM_HMAT=""                     # R24 — v14 HMAT emission (빈 값이면 off)
+STEALTHVM_AMD_HMAT_LOCAL_RD_NS=""     # R24 — Zen 4 기본값 사용
+# ... (총 10 개의 STEALTHVM_AMD_HMAT_* dial)
+```
+
+**전체 변수 목록은 `stealthvm.conf.example` 과 `patches/qemu-acpi/README.md` 참조.**
+
+## Guest Scripts (Windows 11)
+
+VM 안에서 관리자 권한으로 실행:
+
+### `guest/verify.ps1`
+10 개 탐지 축을 자동 점검하고 PASS/FAIL 통과율을 표시: SMBIOS/WMI, ACPI 테이블, PCI 디바이스, 디스크/네트워크, 레지스트리, 드라이버, TPM, Secure Boot, 타이밍.
+
+### `guest/cleanup.ps1`
+설치 후 1회 실행 권장: VirtIO/QEMU 드라이버 잔여물 제거, 레지스트리 VM 흔적 삭제, Guest Agent 서비스 비활성화, 유령 디바이스/드라이버 패키지 제거.
+
+## Operator Workflows
+
+### 첫 설치 (전체 자동)
+```bash
+cp stealthvm.conf.example stealthvm.conf
+nano stealthvm.conf                     # Required 블록 수정
+sudo ./install.sh --self-check          # 8 gates 검증 (호스트 상태 안 건드림)
+sudo ./install.sh --full                # 전체 플로우: 01→38 순차 실행
+sudo reboot                             # IOMMU + isolcpus + hugepages 적용
+sudo virsh start win11-stealth
+# → guest/verify.ps1 로 검증
+```
+
+### 대화형 (선택 실행)
+```bash
+sudo ./install.sh                       # 메뉴 UI
+# 1 = 전체 설치, 2 = 선택 모듈, 3 = 재설치, 9 = self-check
+```
+
+### 재설치 / 업데이트
+R5+ 의 모듈은 대부분 idempotent 하다. 특히 module 09 는 R25 F5 이후 `.autovirt-applied` sentinel 로 재실행을 차단한다. 강제 재적용:
+```bash
+sudo rm /opt/stealthvm/.autovirt-applied
+sudo rm /opt/stealthvm/qemu-${QEMU_VERSION}/.autovirt-applied
+sudo ./install.sh --module 09
+```
+
+### 개발자 self-check (파일 수정 없음)
+```bash
+./install.sh --self-check
+# 또는 개별 gate:
+bash tests/check-qemu-patch-apply-idempotent.sh
+bash tests/check-qemu-patch-module-wiring.sh
+# 모두 pristine QEMU 트리 미존재 시 CI-safe skip (exit 0)
+```
+
+### 로그 / 디버깅
+```bash
+# 설치 로그
+/var/log/stealthvm-install.log
+# libvirt 훅 로그 (VM UUID / anchor)
+/var/log/libvirt/hooks/*.log
+# 모듈별 state
+ls -la /opt/stealthvm/           # profile-env, tsc-env, rdtsc-env, iommu-env, ...
+sudo cat /etc/stealthvm/hv-salt  # 0400 root — salt 확인
+```
+
+## Round History (compressed)
+
+| R | Theme | 주요 산출 |
+|---|---|---|
+| R1-R3 | 기초 anti-detect 파이프라인 | AutoVirt 대비 SMBIOS/ACPI/Hyper-V 확장 |
+| R4 (D1-D4) | SMBIOS / CPUID / NIC / TPM 심화 | 월별 persona 로테이션, preflight 교차검증 |
+| R5.1 | 메모리 레이아웃 + MSR shaping | ECAM/E820 랜덤화, SMRR TSEG 풀, heavy-tail SMI |
+| R6.1 | 타이밍 / HV MSR / IOMMU ACPI | TSC coherence, HV hypercall-page, per-seed RMRR |
+| R7.1 | RDTSC + PCI 토폴로지 + HV persona full | post-exit TSC shim, TLFS v8, PCI topology↔RMRR BDF |
+| R8.1 | preempt-timer / pcihp / VM-UUID / MSR #GP | VMX preempt-timer fire-latency, PCNT/_E01 제거, per-VM UUID ioctl |
+| R9 | fastpath / nested-VMX / AppArmor / anchor migration / side-channel | 5 개 추가 KVM 패치 + migration-aware anchor |
+| R10 | profile 통합 / HV v9 / ACPI deep tables | single source of truth profile, TLFS v9 reference-TSC |
+| R11 | AMD persona 전체 | AMD CPUID/MSR/CPPC/microcode/RAPL + SP5 북브리지 + PSP |
+| R12 / R12.1 | HV nested enlightenment + Kconfig 분리 | fastpath-xmm/evmcs/directhypercall/enlighten-vmentry/AMD-TLB, `CONFIG_KVM_HYPERV_STEALTH` |
+| R13 | Build-correctness pass (no new features) | v6.6 upstream + fresh-checkout 재검증 101 결함 fix |
+| R14-R17 | AMD MSR / microcode / IBS | AMD 심화 |
+| R18 | KVM static gate | `check-kvm-symbol-collisions.sh` 도입 (R18 F6) |
+| R19 | 체인 apply smoke | `check-qemu-acpi-chain.sh` |
+| R20 | AMD RAPL / qemu-acpi F1 cap mask | 모듈 38 + v11/v16/v17 F1 |
+| R21 | autovirt-base ship | `autovirt-base.patch` repo-local |
+| R22 | tree-hygiene | v2-cumulative 제거, 레거시 compat 폐기 |
+| R23 | pristine QEMU rewrite + pristine-symbol gate | v3/v7/v8/v12/v15 rewrite, `check-qemu-patch-pristine-symbols.sh` |
+| R24 | 파일명 콜레이션 안전성 + 2 new gates | v12.5→v12a, v9→v12b, env-collisions + apply-order |
+| R25 | dot-access coverage + module-wiring + apply-idempotent + m09 entry sentinel | 3 new features on existing gate, 2 new gates, actual production mitigation |
+
+**상세**: `docs/r{12,13,22,23,24,25}-release-notes.md`.
 
 ## vs AutoVirt
 
-| 기능 | AutoVirt | StealthVM |
-|------|:--------:|:---------:|
-| 패키지 설치 | ✅ | ✅ |
-| GPU passthrough | ✅ | ✅ |
-| CPUID 숨김 | ✅ | ✅ |
-| **SMBIOS 위조** | ❌ | ✅ |
-| **ACPI OEM 패치** | ❌ | ✅ |
-| **Hyper-V enlightenment** | ❌ | ✅ |
-| **NVMe/NIC/USB passthrough** | ❌ | ✅ |
-| **CPU 핀닝/hugepages** | ❌ | ✅ |
-| **TPM 제조사 위조** | ⚠️ 기초 | ✅ |
-| **KVM 소스 패치** | ❌ | ✅ |
-| **게스트 검증/클린업** | ❌ | ✅ |
-| **libvirt 훅** | ❌ | ✅ |
-| **E820 overlay + ECAM 랜덤화** | ❌ | ✅ R5 |
-| **MTRR/PAT/SMRR/SMM 지터/PMU/LBR shaping** | ❌ | ✅ R5 |
+| 기능 | AutoVirt | StealthVM R25 |
+|---|:---:|:---:|
+| 패키지 설치 / GPU passthrough / CPUID 숨김 | ✅ | ✅ |
+| SMBIOS 완전 하드닝 (Types 0/1/2/3/4/11/17/22 + persona 로테이션) | ❌ | ✅ |
+| ACPI OEM 패치 (BOCHS → ALASKA/INTEL/DELL 통일) | ❌ | ✅ |
+| Hyper-V enlightenment (v5/v8/v9 persona) | ❌ | ✅ |
+| NVMe/NIC/USB passthrough | ❌ | ✅ |
+| CPU 핀닝 / hugepages | ❌ | ✅ |
+| TPM 제조사 위조 (libtpms 재빌드 + EK/PCR0/latency) | ⚠️ 기초 | ✅ |
+| KVM 소스 패치 (24 patches) | ❌ | ✅ |
+| 게스트 검증 / 클린업 (PowerShell) | ❌ | ✅ |
+| libvirt 훅 체인 | ❌ | ✅ |
+| E820 overlay + ECAM/PCI-hole 랜덤화 | ❌ | ✅ R5 |
+| MTRR/PAT/SMRR/SMM/PMU/LBR shaping (per-microarch) | ❌ | ✅ R5 |
+| RDTSC post-exit TSC shim | ❌ | ✅ R7 |
+| VMX preempt-timer fire-latency | ❌ | ✅ R8 |
+| per-VM UUID → KVM anchor | ❌ | ✅ R8 |
+| MSR #GP shaping (silent-zero 대체) | ❌ | ✅ R8/R9 |
+| AMD persona 전체 (Zen4/Zen5 + SP5/SP6 + PSP + RAPL) | ❌ | ✅ R11-R20 |
+| Hyper-V TLFS v9 persona | ❌ | ✅ R10 |
+| Hyper-V nested enlightenment (opt-in) | ❌ | ✅ R12 |
+| ACPI deep tables (MADT x2APIC, SRAT, HMAT, PPTT, BERT, DMAR, IVRS) | ❌ | ✅ R10/R11 |
+| Static verification tier (8 gates) | ❌ | ✅ R18-R25 |
 
-## R5 → R5.1 (2025-12)
+## Troubleshooting
 
-**Correctness fixes**
-- `apply_r5_kvm_patches` now uses a `cp -al` hardlink shim instead of
-  symbolic-link trickery. The old shim never resolved `patch -p1` paths
-  and GNU patch's atomic-rename would have overwritten the links anyway,
-  so all three R5 KVM patches silently did nothing. Hardlinks give patch
-  real files to replace; only patched files get new inodes.
-- `write_modprobe_conf` now detects the host CPU vendor and only emits
-  `options kvm_amd enable_lbrv=...` on AMD. `enable_lbrv` is a SVM-only
-  module parameter, so R5 on Intel hosts produced a modprobe rejection
-  that silently disabled the whole R5 modprobe stanza.
+### `--self-check` 가 fail
+- `check-qemu-patch-apply-idempotent.sh` NEW DOUBLE_APPLY: 새 패치가 `--fuzz=3` 재적용 시 재앵커 중. 해당 패치의 context 를 유일하게 다듬거나, `BASELINE_DOUBLE_APPLY` 에 추가 (rationale 주석 필수).
+- `check-qemu-patch-module-wiring.sh` MISSING_WIRING: 새 패치의 `gate_for[...]` 엔트리를 `modules/09-qemu-acpi-hardening.sh` 에 추가.
+- `check-qemu-patch-pristine-symbols.sh` STALE_SYMBOL / STALE_DOT_FIELD: +라인의 identifier 가 pristine QEMU 11.0.3 에 없음. 심볼 오타이거나 `autovirt-base` 로 추가해야 함.
 
-**Fingerprint depth**
-- SMRR_PHYSBASE/PHYSMASK pulled from an 8-entry Intel BIOS 2019-2024
-  TSEG pool with size-matched PHYSMASK (no more 0xAB800000 constant).
-- TURBO_RATIO_LIMIT bins are now per-SKU and monotonically non-increasing
-  across core-count boundaries (no more flat 8-byte fill).
-- IA32_PERF_CAPABILITIES is dispatched per CPUID brand to the
-  microarchitecture-correct value (SKL / ICL+ / ADL+).
-- MTRRCAP VCNT and WC are dispatched per microarch; AMD Zen2+ correctly
-  reports WC=1 (R5 forced WC=0).
-- pci-hole64-size is now drawn from power-of-2 {32, 64, 128} GiB only;
-  real UEFI firmware never reports 47 or 91 GiB.
-- ECAM base is vendor-matched: AMD hosts get {0xE0, 0xF0}_000000 only.
-- SMI entry latency is now a heavy-tailed three-bucket mixture
-  (85% @ 5-15us, 10% @ 50-200us, 5% @ 500-2000us), not a flat 20-50us.
-- `STEALTHVM_MEMLAYOUT_NO_RESMEM_END` is tri-state (on/off/auto);
-  `auto` falls back to stock, closing the inverse fingerprint.
+### `./install.sh --full` 중 module 09 가 fail
+- `./install.sh --self-check` 로 패치 체인 사전 검증. pass 하면 `/tmp/stealthvm-m09-*.log` 확인.
+- `.autovirt-applied` sentinel 존재 시 (R25 F5): module 09 가 재실행을 차단. 강제 재적용은 `sudo rm $QEMU_DIR/.autovirt-applied`.
 
+### `virsh start` 가 AppArmor DENIED
+- `modules/26-apparmor.sh` 가 실행됐는지 확인. `STEALTHVM_APPARMOR_ENABLE=true` 필요.
+- `sudo aa-status | grep libvirt` → `libvirt-<uuid>` 프로파일에 `stealthvm-kvm` abstraction 포함되어야 함.
 
-## R6.1 — 타이밍 / HV MSR / IOMMU ACPI 하드닝
+### 게스트에서 `tpm2_getcap` 가 여전히 SWTPMnnnn 리턴
+- `modules/04` 가 `TPM_PATCH_SOURCE=true` 로 실행됐는지 확인 (libtpms 소스 패치 + 재빌드 필요).
+- `tpm2_getcap -c properties-fixed TPM_PT_MANUFACTURER` 값이 설정한 `TPM_MANUFACTURER` 와 일치해야 함.
 
-R6.1은 R6 검증자가 짚은 5개 블로커와 5개 신규 지문을 봉합한 번들입니다.
+### Windows 에서 `vgk.sys` / `EasyAntiCheat_EOS.sys` 가 VM detect
+- `guest/verify.ps1` 로 축별 통과율 확인. 특히:
+  - CPUID 0x40000000 `KVMKVMKVM` 노출 → `11-cpuid-hardening.sh` 재실행 + `HV_VENDOR_ID` 설정 재검증.
+  - TPM 벤더 `SWTM` → `modules/04` `TPM_MANUFACTURER` + readback 체크.
+  - ACPI OEM `BOCHS/BXPC` → `modules/03` (OVMF) + `modules/09` (QEMU) 둘 다 필요.
 
-### 블로커 수정
+## Development
 
-1. **module 06 source order** — `lib/common.sh` 소스가 die/warn 호출 블록 **이전**으로 이동
-2. **invalid `pmttmr` timer 제거** — libvirt 스키마 밖. ACPI PM 타이머 부재는 QEMU 측 ACPI 패치에서 처리
-3. **TSC single authority** — 모듈 17이 CPUID 0x16 재유도를 중단, 모듈 16의 `/opt/stealthvm/tsc-env` HOST_TSC_HZ를 소스로 함
-4. **ARAT 동적 정책** — host ARAT=1에서만 require, 0에서는 disable. HPET 존재와 짝맞춤
-5. **`apply_qemu_patches` 재구성** — 정의되지 않은 헬퍼를 호출하는 대신 모듈 09 재실행으로 위임
+### 패치 추가 흐름
+1. `patches/<subsystem>/<name>.patch` 작성 (`patch -p1` 포맷, unified diff).
+2. `./install.sh --self-check` → 8 gate 중 어느 것이 fail 하는지 확인.
+3. 필요 시 `modules/09-qemu-acpi-hardening.sh` 의 `gate_for` 맵에 엔트리 추가.
+4. 새 env 변수 사용 시 `stealthvm.conf.example` + `patches/qemu-acpi/README.md` 둘 다에 문서화 (gate 4 가 체크).
+5. pristine QEMU 트리에 없는 identifier 사용 시 `autovirt-base.patch` 로 선행 추가 (gate 3 이 체크).
+6. 라운드 종료 시 `docs/r{N}-release-notes.md` 작성.
 
-### 새 지문 수정
+### 테스트 스타일
+- 모든 테스트는 pristine 트리 미존재 시 `exit 0` (CI-safe skip).
+- `set -Eeuo pipefail` 필수.
+- `info:` / `warn:` / `err:` / `ok:` / `FAIL:` 로그 프리픽스.
+- Exit code 규약: 0 clean, 1 violation, 2 setup error.
 
-1. **RMRR 범위 시드 유도** — USB base {0x9B..0xA2}_000000, iGPU base {0x79..0x7F}_000000 pool에서 sha256(seed|rmrr|tag)로 선택. BDF도 벤더별 분기
-2. **DMAR Flags 분포** — brand별 ADL/RPL/SKX/CLX/ICX/AMD 분류 후 Flags를 분포 추첨
-3. **Hyper-V 하이퍼콜 페이지 지터** — NOP 인코딩 permutation + prologue 길이 3-16바이트 + 중간 slack NOPs + 랜덤 tail padding. SHA256이 per-seed 유일
-4. **Salt 비밀화** — `/etc/modprobe.d/`에서 제거, `/etc/stealthvm/hv-salt` (0400 root) + `stealthvm-hv-salt.service`가 sysfs로 push
-5. **env 스키마 통합** — 모듈 16/17/18/06이 `/opt/stealthvm/{tsc-env,hv-env,iommu-env}`를 일관된 네이밍으로 공유
+### 코드 스타일
+- Bash: POSIX 지향 + bash array. shellcheck 통과 (`conf-example-lint.sh` 가 체크).
+- C: KVM/QEMU 는 원 프로젝트 스타일 (Linux kernel / QEMU codingstyle).
+- Python: `scripts/acpi/*.py` 는 PEP 8.
 
+## Documentation
 
-## R7.1 — RDTSC + PCI 토폴로지 + HV persona (2026-12-21)
-
-R7.1 완성. R7 draft 의 8개 blocker 중 치명적인 3개가 봉합됐고 교차검증 2건이 반영됐다.
-
-### BLOCKER 1 — rdtsc-flatten WRMSR/RDMSR 불변 보존
-`arch/x86/kvm/x86.c` 의 post-exit hide hook 이 `MSR_IA32_TSC` WRMSR/RDMSR VMEXIT 에서는 `l1_tsc_offset` 를 건드리지 않도록 세 단계 gate 추가:
-- `kvm_set_msr_common`/`kvm_get_msr_common` 의 `MSR_IA32_TSC` case 에서 per-vcpu flag `stealthvm_rdtsc_tsc_msr_pending` 셋.
-- post_exit 가 flag 를 소비하고 return (gates a/b).
-- 추가로 2-exit shadow window (gate c) 로 `WRMSR; <unrelated exit>; RDMSR` 패턴 보호.
-- vendor-neutral (VMX `EXIT_REASON_MSR_{READ,WRITE}`, SVM `SVM_EXIT_MSR` 양쪽 공통 dispatcher 통과).
-
-### BLOCKER 7 — HV TIME_REF_COUNT anchor 반-호스트부팅 & 비-시드-고정
-`stealthvm_hv_init_partition_anchor()` 신규. `anchor = ktime_get_boottime_ns() - sha256(STEALTHVM_SEED | vm_uuid | sysctl_bootid)[0..7] mod (365일 ns)`
-- sysctl_bootid 는 매 호스트 재부팅마다 커널이 재생성 → anchor 재부팅 stable 아님.
-- vm_uuid 로 per-VM uniqueness.
-- crypto_shash 실패 시 jhash2 fallback (seed_offset=0 금지).
-- `memzero_explicit` 로 stack 상 seed 흔적 제거.
-- CRASH_CTL reset 경로가 anchor 를 0 으로 clear 후 재초기화 (raw ktime 미사용).
-
-### BLOCKER 8 + 교차검증 — VP index 3면 정합
-세 VP index 노출 surface 를 R6.1 `stealthvm_hv_shape_vp_index()` 로 통일:
-1. `HvCallGetVpIndexFromApicId` (0x0074) 응답.
-2. VP-assist-page offset 0x08 (`put_unaligned_le32` 로 little-endian 기록).
-3. `HvCallSendSyntheticClusterIpi(_Ex)` recipient array 를 shape→raw 로 역변환 후 `kvm_hv_send_ipi()` 호출 (fast XMM + slow GPA 양쪽 처리).
-
-### 교차검증 — TLFS v5 vs v8 충돌
-`stealthvm_hv_tlfs_v8` 커널 기본값 `false`. `stealthvm_hv_fill_tlfs_v8()` 가 R6.1 가 이미 append 한 0x40000080..0x40000085 slot 을 (function, index) 로 찾아 **replace-in-place**. Leaf count 불변, `kvm_find_cpuid_entry` 가 반환하는 slot 이 유일.
-
-### 교차 그룹 — env 파일 소유권 분리
-- `/opt/stealthvm/iommu-env` ← **모듈 18 전유**: `STEALTHVM_DSDT_IOMMU_HID`, `STEALTHVM_RMRR_RANGES`.
-- `/opt/stealthvm/pci-topology-env` ← **모듈 20 전유**: `STEALTHVM_PCI_*_BDF`, `STEALTHVM_PCIHP_HID`, `STEALTHVM_PCI_TOPO_SNIPPET`, `STEALTHVM_RMRR_BDF_LIST`.
-- `/opt/stealthvm/rdtsc-env` ← **모듈 19 전유, 0600 root:root**: `RDTSC_*`, `TSC_DEADLINE_*`.
-- 모듈 06 은 iommu-env 먼저 source 후 pci-topology-env source → 어떤 순서에서도 HID stomp 불가.
-
-### Reshape — rdtsc-env 비밀 노출 차단
-세 값은 `SHA256(STEALTHVM_SEED | tag)` 결정론적 유도이므로 joint codomain (~1.8M) 으로 seed 역탐 가능. 완화책:
-- `/opt/stealthvm/rdtsc-env` 및 `${STEALTHVM_PREFIX}/seed` 모두 `0600 root:root`.
-- `/etc/modprobe.d/kvm-stealthvm-r7.conf` 는 **마스터 gate (`stealthvm_rdtsc_hide_vmexit=1`)만** 포함 — per-seed 값이 dmesg/audit/`modinfo -F parm` 로 새지 않도록.
-- `stealthvm-rdtsc-shape.service` (oneshot) 가 boot 시 0600 env 를 읽어 `/sys/module/kvm/parameters/*` 로 inject. 하드닝: `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_SYS_MODULE`, `ReadOnlyPaths=${rdtsc-env}`, `ReadWritePaths=/sys/module/kvm/parameters`.
-- sysfs-live 로그는 값 대신 `<redacted>` 출력, apply 스크립트 종료 전 `unset` 로 환경에서 scrub.
-
-### R7.1 — DSDT PEHP CRS 오버랩 수정
-R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x1000)` 를 걸었으나 IOAPIC 윈도우와 겹친다. 실제 Intel OEM DSDT 는 ACPI0033 에 MMIO `_CRS` 를 주지 않는다 (hotplug 명령/제어 레지스터는 per-port PCIe config space 로 접근). R7.1 은 빈 resource template 를 emit.
-
-### 알려진 제약 (R7.1)
-- VMX preemption timer 경로는 `apic_timer_fn` 을 우회하므로 fire-latency shaping 미적용 (R7.2 drop 에서 preempt-timer VMEXIT handler 에 `stealthvm_tsc_deadline_fire_delay` 호출 예정 — 심볼은 이미 `EXPORT_SYMBOL_GPL`).
-- `modules/16-timing-hardening.sh` 생성 `tsc-adjust.env` 는 여전히 소비자 없음.
-- `ignore_msrs=1` silent-zero, `stealthvm_lock_perf_msrs` silent-drop fingerprint 는 R7.1 범위 밖.
-- QEMU pcihp 고유 식별자 (`PCNT`, per-slot `_E01`) 는 Device(PEHP) 주입 후에도 남음 — 완전 제거는 pcihp off + 정적 슬롯 템플릿 필요 (별도 drop).
-
-### 파일 트리 추가
-```
-├── modules/
-│   ├── 19-rdtsc-shaping.sh           # R7.1 D1 (0600 env + systemd oneshot)
-│   └── 20-pci-topology-hardening.sh  # R7.1 D2 (env 분리; HID 소유권 m18)
-├── patches/
-│   ├── kvm/
-│   │   ├── rdtsc-flatten.patch       # R7.1 D1 (WRMSR invariant)
-│   │   ├── tsc-deadline-latency.patch
-│   │   └── hv-persona-full.patch     # R7.1 D3 (B7+B8+cross-group)
-│   └── qemu-acpi/
-│       └── v5-dsdt-iommu.patch       # R7.1 D2 (PEHP CRS fix)
-└── templates/
-    └── rdtsc/
-        ├── stealthvm-rdtsc-shape-apply
-        └── stealthvm-rdtsc-shape.service
-```
-
-## R8.1 Bundle
-
-| Design | File(s) | Status |
-|---|---|---|
-| D1 preempt-timer latency | `patches/kvm/preempt-timer-latency.patch`, `patches/kvm/tsc-adjust-multisocket.patch`, `modules/21-preempt-timer-latency.sh` | shipped |
-| D2b pcihp eradication + Intel PCH topology | `patches/qemu-acpi/v6-pcihp-cleanup.patch`, `modules/22-pcihp-hardening.sh` | shipped |
-| D3 per-VM UUID -> KVM anchor | `patches/kvm/stealthvm-uuid-ioctl.patch`, `templates/stealthvm-set-vm-uuid.c`, `templates/libvirt-hooks/qemu.d/80-stealthvm-vm-uuid.sh`, `modules/23-vm-uuid-plumbing.sh` | shipped |
-| D4 KVM MSR #GP shaping | `patches/kvm/msr-gp-shaping.patch`, `templates/stealthvm-msr-model-corpus.sh`, `modules/01-base-setup.sh` (conditional) | shipped |
-
-### Apply order
-1. `modules/01-base-setup.sh` — conditional modprobe config (shaping only when patched kvm.ko loaded).
-2. `modules/02..20` — unchanged R7.1 flow.
-3. `modules/21-preempt-timer-latency.sh` — reads `/opt/stealthvm/rdtsc-env`.
-4. `modules/22-pcihp-hardening.sh` — reads `/opt/stealthvm/smbios-env`; emits XML + QEMU marker.
-5. `modules/23-vm-uuid-plumbing.sh` — installs `/usr/local/sbin/stealthvm-set-vm-uuid` + libvirt hook.
-
-Install via `./install.sh` -> `i`.
-
-### R7.1 README:308-312 closures
-- line 309 VMX preempt-timer fire-latency — closed by D1.
-- line 310 tsc-adjust.env orphan — closed by D1 (consumer in m16).
-- line 311 KVM MSR shaping — partial closure by D4; silent-drop on perf-MSR writes still open.
-- line 312 hv-persona-full.patch:373 build fail + shared anchor — closed by D3.
-
-### Verification
-- D1: `guest> perf stat -e msr/tsc_deadline_arm/ -I 1` — latency histogram multi-bin.
-- D2b: `guest> iasl -d /sys/firmware/acpi/tables/DSDT && grep -cE 'PCNT|_E01|DEVNO|PRMV' DSDT.dsl` -> 0; `grep 'Name (_ADR' DSDT.dsl` -> only 0x001{C,D,B,A}00xx.
-- D3: `guest> rdmsr 0x40000020` on two co-resident VMs returns values differing by more than boottime drift.
-- D4: `guest> rdmsr 0x606` -> 0x000A0E03 (ADL) or 0x000A1003 (Xeon-SP), not 0; `rdmsr 0xdeadbeef` -> #GP.
+- [`docs/DETECTION-VECTORS.md`](docs/DETECTION-VECTORS.md) — 탐지 벡터 × 모듈 매트릭스 (Vanguard / EAC / CrowdStrike)
+- [`docs/kvm-build-validation.md`](docs/kvm-build-validation.md) — 8 static gates 상세 레퍼런스
+- [`docs/r25-release-notes.md`](docs/r25-release-notes.md) — 최신 라운드 상세
+- [`patches/qemu-acpi/README.md`](patches/qemu-acpi/README.md) — ACPI 패치 체인 적용 순서 + env 변수 문서
+- [`patches/qemu-acpi/autovirt-requirements.md`](patches/qemu-acpi/autovirt-requirements.md) — AutoVirt base 심볼 요구사항
 
 ## Disclaimer
 
-이 도구는 **커널 보안 연구, 견고성 분석, 가상화 보안 연구** 목적으로 제작되었습니다. 연구자가 완전히 통제하는 격리 테스트베드 환경에서의 사용을 전제합니다.
+이 도구는 **커널 보안 연구, 견고성 분석, 가상화 보안 연구** 목적으로 제작되었다. 연구자가 완전히 통제하는 격리 테스트베드 환경에서의 사용을 전제한다. 상용 안티-치트/안티-바이러스/안티-봇 시스템을 **우회할 목적으로 사용하는 것은 각 서비스의 이용약관 위반이며**, 저자는 그러한 사용에 어떠한 책임도 지지 않는다.
 
 ## License
 
 GPL-3.0
-
-## R9.1 - VMX fastpath + nested VMX + perf-MSR #GP + anchor migration + sidechan MSRs
-
-R9.1 is a corrected re-spin of R9 that addresses four audit-blocker
-findings and three cross-group / reshape findings from the R9 review.
-Deployments that applied an earlier R9 draft MUST re-run modules
-24/25/27/28 to pick up the following corrections; the kernel-side
-patches change ioctl struct size (D3) and reserved-bit computation
-(D2) so partial installs can diverge silently from the documented
-behaviour.
-
-### Blocker summary (closed in R9.1)
-
-| ID | Vector                                                    | Fix                                                                                                                                                                     |
-|----|-----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| B1 | anchor-migration leaked host CLOCK_BOOTTIME epoch         | Cookie now carries elapsed_ns not absolute anchor_ns; dest reconstructs new_start = now - elapsed. Version-gated UAPI (v1).                                             |
-| B2 | PERF_GLOBAL_CTRL reserved mask hard-coded to 4 GP PMCs    | Mask computed dynamically from vcpu_to_pmu(vcpu)->nr_arch_gp_counters; ICX/SPR (8 GP) no longer #GP legitimate writes to bits 4-7.                                      |
-| B3 | FIXED_CTR_CTRL reserved mask hard-coded to 3 fixed PMCs   | Mask computed dynamically from nr_arch_fixed_counters (4 bits per ctr); ICL+ (4 fixed, TOPDOWN.SLOTS) accepted. ANY_THREAD (bit 63) folded out to avoid fingerprint.    |
-| B4 | ADL IA32_ARCH_CAPABILITIES value did not match prose/HW   | Full corpus rewritten against public msr-tools dumps (2024-era ucode). Added companion IA32_TSX_CTRL shaping consistent with ARCH_CAP bit 7.                            |
-
-### Cross-group + reshape summary
-
-| ID | Vector                                                    | Fix                                                                                                                                                                     |
-|----|-----------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| X1 | nested VMX MISC rate forced to 5 on all hosts             | Rate now cross-checked against L0 at module init; pre-Haswell hosts get pass-through + warn. Independent module param stealthvm_nested_vmx_misc_rate.                   |
-| X2 | nested VMX procbased_ctls2 over-clear (RDRAND/RDSEED)     | Per-profile clear-mask preserves bits present on all Broadwell+ silicon (RDRAND_EXITING, RDSEED_EXITING, TSC_SCALING); only variable bits (30, 31) cleared per profile. |
-| X3 | handle_fastpath_preemption_timer promoted to global T sym | Function stays `static`; gate implemented via __always_inline helpers so no new kallsyms entry appears.                                                                 |
-| X4 | modules/25 wrote /etc/modprobe.d/ by default (audit tell) | Primary path is sysfs oneshot driven from /opt/stealthvm/perf-msrs-env (0600). modprobe.d file only when STEALTHVM_PERF_MSR_GP_SHAPING=1 (opt-in); stale file scrubbed.  |
-
-### Deployment steps
-
-1. Ensure modules/11-cpuid-hardening.sh has run; it writes
-   /opt/stealthvm/profile-env (0600) which 24 and 28 both source.
-2. Build + install the five patched KVM patches:
-     patches/kvm/fastpath-preempt-timer.patch
-     patches/kvm/nested-vmx-msr-mask.patch
-     patches/kvm/perf-msrs-gp-shaping.patch
-     patches/kvm/anchor-migration.patch
-     patches/kvm/sidechan-msrs.patch
-   (modules/24 and modules/27 apply them in-tree when KVM_PATCH=true).
-3. Run the bundle: `./install.sh j`.
-4. Reboot (patched kvm.ko / kvm_intel.ko take effect at module load).
-5. Verify:
-     cat /sys/module/kvm/parameters/stealthvm_perf_msr_gp_shaping   # Y
-     cat /sys/module/kvm/parameters/stealthvm_sidechan_msrs_enable  # Y
-     cat /sys/module/kvm/parameters/stealthvm_sidechan_msrs_profile # 1 (adl)
-     cat /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled # Y
-     cat /sys/module/kvm_intel/parameters/stealthvm_nested_vmx_mask_profile # 1
-     ls /etc/modprobe.d/kvm-stealthvm-r9.conf  # must NOT exist in default deploy
-
-### Anchor migration operator protocol
-
-- Source host at libvirt migrate/begin EXTRA_ARG="begin": hook invokes
-  `stealthvm-anchor-helper --get <qemu_pid> <cookie_path>`. Cookie file
-  carries VERSION=1 and ELAPSED_NS=<u64>.
-- Operator transports the cookie out-of-band (rsync / scp) from
-  /var/lib/stealthvm/anchor-cookies/send/ on the source to
-  /var/lib/stealthvm/anchor-cookies/recv/ on the destination.
-- Destination host at libvirt started/begin: hook invokes
-  `stealthvm-anchor-helper --set <qemu_pid> <cookie_path>` with
-  STEALTHVM_ANCHOR_SET_POLICY honoured. Dest kernel computes
-  new_start = ktime_get_boottime_ns() - elapsed_ns.
-- Failure modes:
-     -ENOTTY       anchor-migration.patch not applied; non-fatal, skip.
-     -EOPNOTSUPP   cookie version != 1; helper logs, skips.
-     -EBUSY        dest already lazy-armed; strict policy skips, force overrides.
-     -ERANGE       dest boottime < elapsed_ns; rare; retry after dest uptime grows.
-
-### Known compatibility boundaries
-
-- Pre-Haswell host silicon (IA32_VMX_MISC rate < 5): module 24 logs a
-  pr_warn_once and forces pass-through for IA32_VMX_MISC[4:0] regardless
-  of override. Operators should set STEALTHVM_NESTED_VMX_MASK_PROFILE=0
-  on such hosts; the Broadwell-successor personas would themselves be
-  fingerprints.
-- kvm.ko hot-reload with running VMs: modules/25 skips live reload when
-  virsh reports active guests. Setting value takes effect at next boot.
-- Hyper-V partition anchor non-migrated boot: preserved via R7.1
-  stealthvm_hv_init_partition_anchor; R9.1 D3 only affects migration.
-
-## R10 — anchor-helper ABI + SPR + TSX/MCU write-shadow + HV v9 + ACPI v7-v12
-
-### Overview
-
-R10 closes the four classes of fingerprint the R9.1 audit surfaced:
-
-1. **D1 — anchor-helper ABI lockstep.** `templates/stealthvm-anchor-helper.c` is rewritten against the real UAPI (`struct stealthvm_anchor_state = { u8 vm_uuid[16]; u64 elapsed_ns; u32 flags; u32 version }`, 32B v=1). SET writes `version=1` before the ioctl (the R9 draft left it zero, so the kernel's mandatory `version != STEALTHVM_ANCHOR_STATE_VERSION` check returned `-EINVAL` on every migration — dest TRC silently reset). `tests/anchor-helper-abi-test.sh` + `tests/anchor-helper-abi-check.c` + `tests/anchor-abi-manifest.expected` + `templates/uapi-stealthvm-anchor.h` form a CI harness that fails the install if helper source and kernel UAPI drift. Cookies move to `/run/stealthvm/anchor-cookies` (tmpfs, cleared on reboot) with a systemd-tmpfiles entry and a `stealthvm-anchor-cookie-gc.timer` enforcing `STEALTHVM_ANCHOR_COOKIE_TTL_SEC`. UUID mismatch on SET exits 42 before the ioctl.
-
-2. **D2 — SPR nested-VMX + TSX/MCU write-shadow + preempt-disable + cross-module coherence.** `patches/kvm/nested-vmx-msr-mask-spr.patch` adds profile=4 (clear BIT(31) only; preserve BUS_LOCK_DETECTION). `patches/kvm/tsx-ctrl-write-shadow.patch` adds a per-vCPU u32 shadow for MSR 0x122 so `wrmsr 0x122 <v>; rdmsr 0x122` returns `<v & 0x3>` instead of the R9 D4 static corpus constant. `patches/kvm/mcu-opt-ctrl-shadow.patch` adds a feature-gated u64 shadow for MSR 0x123 (bit [0] RNGDS_MITG_DIS) — profiles that clear ARCH_CAP bit 9 still #GP. `patches/kvm/nested-vmx-preempt-disable.patch` reads IA32_VMX_MISC at `late_initcall` time and forces profile=OFF with `pr_err` when host rate < 5 (closes the pre-Haswell auto-disable gap README X1 already promised). `modules/29-profile-coherence.sh` runs after 24/28 and halts the install when STEALTHVM_PROFILE_* in `/opt/stealthvm/profile-env` disagrees with `/opt/stealthvm/fastpath-env`, `/opt/stealthvm/sidechan-env`, or `/opt/stealthvm/smbios-env`'s chipset tag.
-
-3. **D3 — Hyper-V TLFS v9 persona.** Five patches (`hv-reference-tsc`, `hv-stimer-defaults`, `hv-synic-simp-siefp`, `hv-cpuid-40000005-6`, `hv-crash-ctl`) extend `patches/kvm/hv-persona-full.patch`. `modules/30-hv-v9-persona.sh` pushes per-profile GPA placements (SIMP/SIEFP) and STIMER defaults from `templates/hv-v9/{reference-tsc-corpus.sh,stimer-corpus.sh}`.
-
-4. **D4 — ACPI deep tables v7–v12.** Six QEMU ACPI patches (`v7-madt-x2apic`, `v8-srat-x2apic-affinity`, `v12b-mcfg-base` (renamed from `v9-mcfg-base` in R24 F6 to land after its `v12a-env-helpers` dependency; R25 F3 adds a static `check-qemu-patch-module-wiring.sh` gate that verifies every rename stays wired into `modules/09-qemu-acpi-hardening.sh`'s `gate_for` map), `v10-oem-uniformity`, `v11-dmar-cap-mask`, `v12-bert-pptt`). `modules/31-acpi-deep-tables.sh` toggles each via `STEALTHVM_ACPI_DEEP_*` and ties them into the module 09 QEMU patch pass.
-
-### Install
-
-```bash
-./install.sh    # option k) R10 bundle
-```
-
-This runs modules in the order **11 → ABI preflight → 24 → 25 → 26 → 27 → 28 → 29 → 30 → 31 → 06**. Option j (R9.1) is left unchanged for operators who do not want D2-D4.
-
-### Defaults
-
-Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFILE=auto` derives the profile from `CPUID_BRAND` via the mapping table in `modules/11-cpuid-hardening.sh`. Rollback: set `STEALTHVM_PROFILE=off`, `STEALTHVM_ANCHOR_MIGRATION_UNINSTALL=1`, `systemctl disable stealthvm-anchor-cookie-gc.timer`.
-
-### Apply order
-
-- **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
-- **QEMU ACPI patches:** autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt → v12a-env-helpers → v12b-mcfg-base → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs.
-
-## R11 — AMD Zen4/Zen5 persona corpus
-
-R11 ships a full AMD-side persona for the SMBIOS/ACPI/MSR surfaces that had been Intel-only through R10, letting the stealth stack wear an EPYC Genoa, Bergamo, Siena, or Turin face instead of only an Intel Xeon/ADL persona.
-
-### Profiles
-
-`STEALTHVM_PROFILE_NAME` picks the AMD SKU:
-
-- `genoa-9654` / `genoa-9354` — Zen4 Genoa (96c / 32c, SP5).
-- `bergamo-9754` — Zen4c Bergamo (128c, SP5).
-- `siena-8534pn` — Zen4 Siena (64c, SP6).
-- `turin-9755` — Zen5 Turin (128c, SP5).
-
-### D2 — persona externs (central storage)
-
-The old per-module file-scope copies of the AMD persona variables are now resolved against single-definition storage in `patches/kvm/stealthvm_params.c`. Ten R11 externs live there:
-
-- `stealthvm_amd_persona`
-- `stealthvm_amd_cpuid_vendor`
-- `stealthvm_amd_cpuid_brand`
-- `stealthvm_amd_cpuid_fms`
-- `stealthvm_amd_topology`
-- `stealthvm_amd_cache_topology`
-- `stealthvm_amd_ccd_layout`
-- `stealthvm_amd_core_count`
-- `stealthvm_amd_thread_count`
-- `stealthvm_amd_socket`
-
-All modules (24/25/27/28/29/30 that touch AMD paths) now `extern` these instead of redeclaring, closing the duplicate-storage fingerprint R10 D2 cross-module coherence check flagged.
-
-### D5 — microcode / RAPL / CPPC externs
-
-Three further external symbols land in `stealthvm_params.c` for the AMD performance/power surfaces:
-
-- `stealthvm_amd_microcode_revision` — matches the SKU's shipped microcode revision.
-- `stealthvm_amd_rapl` — RAPL energy-reporting MSR corpus (MSR_RAPL_POWER_UNIT, MSR_PKG_ENERGY_STATUS, MSR_CORE_ENERGY_STATUS).
-- `stealthvm_amd_cppc` / `stealthvm_amd_cppc_caps` / `stealthvm_amd_cppc_req` — Collaborative Processor Performance Control (MSR 0xC00102B0..0xC00102B3) with per-SKU nominal/highest/lowest/guaranteed performance tuples.
-
-### SMBIOS Type 4 shaping
-
-`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0xB3` (Zen), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
-
-### ACPI deep tables
-
-`modules/35-amd-acpi-deep.sh` wires the AMD-specific ACPI patch set into the module 09 QEMU patch pass:
-
-- `v13-amd-srat-ccd` — SRAT affinity entries matched to the SKU's CCD/CCX layout (per-CCD proximity domains).
-- `v14-amd-hmat-ccd` — HMAT latency/bandwidth matrix with intra-CCD vs inter-CCD numbers from real EPYC dumps.
-- `v15-amd-pptt` — PPTT with correct CCD → CCX → core cluster → thread hierarchy.
-- `v16-ivrs-cap-mask` — IVRS IOMMU capability mask matched to the SP5/SP6 IOMMU revision.
-- `v17-amd-mcfg-ivrs` — joint MCFG/IVRS base coherence so the two tables cross-validate.
-
-Each table is toggled via `STEALTHVM_ACPI_DEEP_*` just like the Intel v7–v12 set.
-
-### MSR corpus
-
-`modules/34-amd-msr-shaping.sh` installs four AMD MSR corpora:
-
-- `amd-rapl` — RAPL triplets per SKU (already covered via the D5 extern).
-- `amd-cppc` — CPPC caps/req matching the SKU's P-state envelope.
-- `amd-microcode-version` — PMU-gated microcode version MSR (0x8B) returning the shipped revision.
-- `amd-msr-corpus` — remaining per-SKU non-architectural MSRs (HWCR, TOP_MEM, VM_CR, etc.) pulled from real EPYC rdmsr sweeps.
-
-All four corpora are consumed by the central `stealthvm_params.c` externs rather than kept as per-file constants.
-
-## R12 — Hyper-V TLFS v9 nested enlightenments
-
-R12 is the Hyper-V surface enlargement pass: five new patches extend `patches/kvm/hv-persona-full.patch` with the TLFS v9 nested-virtualization enlightenments a modern Hyper-V root partition exposes.
-
-### D1 — patches
-
-- `D1a hv-nested-fastpath-xmm` — fastpath hypercall ABI through XMM0..XMM5 (as opposed to GPR-only), matching TLFS v9 §15.3.1. Opt-in via `stealthvm_hv_fastpath_xmm`.
-- `D1b hv-evmcs-trace-counter` — enlightened-VMCS access-trace counter exposed through the KVM-stats channel; feeds the UAPI ioctl listed below.
-- `D1c hv-directhypercall-toggle` — toggle for the DirectHypercall facility (TLFS v9 §15.10), letting the guest issue direct hypercalls without the slow trampoline when `stealthvm_hv_directhypercall=1`.
-- `D1d hv-enlighten-vmentry-mode` — three-mode enlightened VM-entry state machine (off / passthrough / shaped) controlled by `stealthvm_hv_enlighten_vmentry_mode`.
-- `D1e hv-amd-nested-enlightened-tlb` — AMD-side nested-enlightened-TLB enlightenment (TLFS v9 §15.5.2) so the AMD persona paths in R11 can carry the matching Hyper-V surface.
-
-### Kconfig gate
-
-A new master gate `CONFIG_KVM_HYPERV_STEALTH=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
-
-### R12.1 — sysfs names
-
-The five new `kvm.ko` module parameters (strict NO-OP default):
-
-- `hv_fastpath_xmm`
-- `hv_evmcs_trace`
-- `hv_directhypercall`
-- `hv_enlighten_vmentry_mode`
-- `hv_amd_nested_tlb`
-
-### UAPI ioctls
-
-Two new ioctls on the `KVMIO` number space, carrying R12.1 counters out to userspace:
-
-- `KVM_GET_HV_EVMCS_STATS` (`_IOR(KVMIO, 0xF9, struct kvm_hv_evmcs_stats)`) — returns the eVMCS access-trace counter plus per-field hit buckets.
-- `KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE` (`_IOR(KVMIO, 0xFA, struct kvm_hv_enlighten_vmentry_state)`) — reports the current mode + the shaped-state diff vs. hardware VMCS.
-
-### Defaults & orchestration
-
-All five sysfs nodes ship default=0 (OFF). Opt in by dropping an override into `conf/stealthvm.conf.d/32-hv-nested.conf`. `modules/32-hv-nested.sh` is the orchestrator: on each install it sources the conf.d override, writes the five sysfs values, and emits an `stealthvm-hv-nested.service` oneshot so the values survive reboot.
-
-## R13 — Build-correctness & cross-stack coherence
-
-R13 is a build-pass and cross-stack coherence sweep across R11 + R12 + the R10 holdovers:
-
-### Kconfig build pass
-
-Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTH={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
-
-### KVM linkage: central `stealthvm_params.c`
-
-All 33 externs touched by R7–R12 now have single-definition storage in `patches/kvm/stealthvm_params.c`, resolving the duplicate-storage tells R10 D2 only partially covered. Each module (24/25/27/28/29/30/32/33/34/35) `extern`s rather than redeclares.
-
-### QEMU linkage
-
-- `v12a-env-helpers` — new helper pass that threads `STEALTHVM_PROFILE_*` env values into the QEMU ACPI patch order, so v7–v17 pick up the same profile envelope as the KVM side. (R24 F1 renamed it from `v12.5-env-helpers` so the filename sorts before `v9`/`v17` under both glob and `sort -V`. R25 F2 added the matching `gate_for["v12a-env-helpers.patch"]="-"` row to `modules/09-qemu-acpi-hardening.sh`, closing the "gate_for 미정의" warning the R24 F1 rename left behind.)
-- `v13-amd-srat-ccd` — now links against the central `stealthvm_amd_ccd_layout` extern rather than carrying its own copy of the CCD layout corpus.
-
-### AMD persona unify
-
-The following module files are deduped against the central externs: `amd-cpuid-persona`, `amd-cppc`, `amd-rapl`, `amd-microcode`, `amd-msr-corpus`. R13 collapses the per-file corpora into lookup tables consumed from `stealthvm_params.c`.
-
-### `lib/common.sh` helpers
-
-Two new shared helpers:
-
-- `log_module_start <id> <description>` — standard one-line banner so module ordering is grep-able.
-- `require_cmd <cmd> [<package-hint>]` — single point for the "command missing" error message R7–R12 modules re-implemented several times.
-
-### `modules/00-profile-env.sh` extraction
-
-The `STEALTHVM_PROFILE_*` derivation logic that lived inside `11-cpuid-hardening.sh` is extracted into `modules/00-profile-env.sh`, so R11/R12/R13 modules can source the profile env without pulling in the full CPUID pass.
-
-### `install.sh` conf.d dispatcher + `--help` self-list
-
-`install.sh` now dispatches the `conf/stealthvm.conf.d/*.conf` fragments in lexical order and prints a self-list of the available modules and bundles with `--help`.
-
-### R14 deferred
-
-Three items slip to R14:
-
-- Pre-R12 KVM patch regen against the final `stealthvm_params.c` layout (the R11 patches still reference the old file-scope symbols in a handful of hunks).
-- `docs/DETECTION-VECTORS.md` full matrix refresh so every R10/R11/R12 vector gets a row.
-- README R10 raw diff cleanup — closed by this F10 pass.
