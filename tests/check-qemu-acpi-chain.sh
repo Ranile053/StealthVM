@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# tests/check-qemu-acpi-chain.sh -- StealthVM R21 (F6 chain-smoke)
+#
+# Full-chain *apply* smoke test for patches/qemu-acpi/.
+#
+# The R20 F6 static gate (tests/check-qemu-patch-counts.sh) only validates
+# that each hunk header's "@@ -A,B +C,D @@" counts match its body; it never
+# touches a source tree. This script is the complementary dynamic gate: it
+# copies a real QEMU 11.0.3 source tree and actually runs `patch -F3` for
+# the whole v2..v17 chain in module-09 order, then reports how many of the
+# 16 scored ACPI patches apply cleanly.
+#
+# It is deliberately CI-safe: with no QEMU tree available it prints a skip
+# line and exits 0, so it can sit in the same pre-build tier as the static
+# checkers without forcing a multi-hundred-MB QEMU checkout into CI.
+#
+# ---------------------------------------------------------------------
+# Usage
+#   tests/check-qemu-acpi-chain.sh [QEMU_SRC_TREE]
+#   QEMU_ACPI_TREE=/path/to/qemu-11.0.3 tests/check-qemu-acpi-chain.sh
+#
+# Tree selection (first non-empty wins):
+#   1. $1                  positional arg
+#   2. $QEMU_ACPI_TREE     environment
+#   (neither set -> skip, exit 0)
+#
+# AutoVirt base (applied FIRST, uncounted; see patches/qemu-acpi/README.md
+# and autovirt-requirements.md). Discovery mirrors module 09:
+#   1. $ACPI_AUTOVIRT_BASE_PATCH          environment (path to a patch)
+#   2. patches/qemu-acpi/autovirt-base.patch   repo-local drop-in
+#   (neither present -> skipped with a note; the 7 AutoVirt-dependent
+#    patches v2/v3/v4/v7/v8/v12/v15 are then expected to FAIL)
+#
+# ---------------------------------------------------------------------
+# Apply order
+#   == module 09's order == bash glob of v*.patch (alphanumeric filename
+#   order): v10 v11 v12 v12.5 v13 v14 v15 v16 v17 v2 v3 v4 v5 v6 v7 v8 v9.
+#   This mirrors modules/09-qemu-acpi-hardening.sh (which iterates
+#   "$pdir"/*.patch) and patches/qemu-acpi/README.md's manual repro block.
+#
+#   The order is load-bearing: v12.5-env-helpers.patch CREATES
+#   hw/acpi/stealthvm.c, and it sorts BEFORE v9/v17 (which patch that new
+#   file) only in alphanumeric order. Re-sorting into numeric order would
+#   put v9 before v12.5 and break it -- so this script intentionally keeps
+#   glob order rather than "fixing" it.
+#
+# Scored set (the "/16")
+#   The 16 integer-numbered table-shaping patches v2..v17. Interstitial
+#   helper patches -- a fractional version like v12.5, or any *env-helpers*
+#   patch -- are applied in-sequence but are NOT part of the /16: they add
+#   new translation units, not spoofed ACPI tables, and are tallied on a
+#   separate "helper" line. This matches module 09's gate_for map, which
+#   lists exactly 16 qemu-acpi entries (v12.5 is not among them).
+#
+# ---------------------------------------------------------------------
+# Exit
+#   0 - no tree configured (CI-safe skip), OR scored_pass >= threshold
+#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 13)
+#   2 - setup error (tree arg is not a dir, patch(1) missing,
+#       patches/qemu-acpi/ missing, or no v*.patch files found)
+#
+# Overrides
+#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 13)
+#   ACPI_AUTOVIRT_BASE_PATCH=/path    AutoVirt base (see above)
+#   QEMU_ACPI_PATCH_DIR=/path         override patches/qemu-acpi location
+#
+# Intended wiring: optional dynamic tier of install.sh --self-check, run
+# only when QEMU_ACPI_VERIFY_TREE is exported (see install.sh self_check()).
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+PATCH_DIR="${QEMU_ACPI_PATCH_DIR:-${REPO_ROOT}/patches/qemu-acpi}"
+MIN_PASS="${QEMU_ACPI_MIN_PASS:-13}"
+
+info() { printf 'ok  : %s\n' "$*"; }
+note() { printf 'note: %s\n' "$*"; }
+warn() { printf 'warn: %s\n' "$*" >&2; }
+err()  { printf 'FAIL: %s\n' "$*" >&2; }
+
+# ---------------------------------------------------------------------
+# Tree selection -- skip (exit 0) when nothing is configured.
+# ---------------------------------------------------------------------
+TREE="${1:-${QEMU_ACPI_TREE:-}}"
+if [[ -z "$TREE" ]]; then
+    cat <<'EOF'
+SKIP: no QEMU source tree configured.
+      tests/check-qemu-acpi-chain.sh is a full-chain apply smoke test; it
+      needs a QEMU 11.0.3 source tree to patch. Provide one via:
+        tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
+        QEMU_ACPI_TREE=/path/to/qemu-11.0.3 tests/check-qemu-acpi-chain.sh
+      Exiting 0 (CI-safe skip -- no tree is not a failure).
+EOF
+    exit 0
+fi
+
+if [[ ! -d "$TREE" ]]; then
+    err "QEMU tree is not a directory: $TREE"
+    exit 2
+fi
+command -v patch >/dev/null 2>&1 || { err "patch(1) not found in PATH"; exit 2; }
+[[ -d "$PATCH_DIR" ]] || { err "patches dir missing: $PATCH_DIR"; exit 2; }
+
+# ---------------------------------------------------------------------
+# Scratch copy -- never patch the caller's tree in place.
+# ---------------------------------------------------------------------
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/qemu-acpi-chain.XXXXXX")"
+cleanup() { rm -rf -- "$WORK"; }
+trap cleanup EXIT
+TREEWORK="$WORK/tree"
+cp -a -- "$TREE" "$TREEWORK" 2>/dev/null || cp -R -- "$TREE" "$TREEWORK"
+[[ -d "$TREEWORK/hw" ]] || \
+    warn "copied tree has no hw/ dir -- is '$TREE' really a QEMU source tree?"
+
+# ---------------------------------------------------------------------
+# apply_one <patchfile>
+#   Runs `patch -p1 -F3 --forward` against the scratch tree, discarding
+#   rejects and backups. Returns patch(1)'s exit status (0 = all hunks
+#   applied, possibly with fuzz; non-zero = at least one reject / trouble).
+#   On failure, echoes the first diagnostic line to stdout for the table.
+#   stdin is /dev/null so a "File to patch:" prompt can never hang CI.
+# ---------------------------------------------------------------------
+apply_one() {
+    local pf="$1" out rc=0
+    out="$(patch -p1 -F3 --forward --no-backup-if-mismatch \
+                 --reject-file=/dev/null -i "$pf" -d "$TREEWORK" 2>&1 </dev/null)" || rc=$?
+    if (( rc != 0 )); then
+        printf '%s\n' "$out" \
+            | grep -m1 -E 'FAILED|rejected|No such file|malformed|can.t find|Reversed|Only garbage' \
+            || true
+    fi
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------
+# AutoVirt base (uncounted) -- applied first if present.
+# ---------------------------------------------------------------------
+BASE_STATUS="absent"
+base_patch=""
+if [[ -n "${ACPI_AUTOVIRT_BASE_PATCH:-}" ]]; then
+    if [[ -r "$ACPI_AUTOVIRT_BASE_PATCH" ]]; then
+        base_patch="$ACPI_AUTOVIRT_BASE_PATCH"
+    else
+        warn "ACPI_AUTOVIRT_BASE_PATCH set but unreadable: $ACPI_AUTOVIRT_BASE_PATCH"
+    fi
+elif [[ -r "$PATCH_DIR/autovirt-base.patch" ]]; then
+    base_patch="$PATCH_DIR/autovirt-base.patch"
+fi
+
+if [[ -n "$base_patch" ]]; then
+    if apply_one "$base_patch" >/dev/null; then
+        BASE_STATUS="applied"
+    else
+        BASE_STATUS="FAILED"
+        warn "AutoVirt base patch did not apply cleanly: $base_patch"
+    fi
+fi
+
+# ---------------------------------------------------------------------
+# Ordered chain: glob = module-09 order.
+# ---------------------------------------------------------------------
+shopt -s nullglob
+chain=( "$PATCH_DIR"/v*.patch )
+shopt -u nullglob
+(( ${#chain[@]} > 0 )) || { err "no v*.patch files under $PATCH_DIR"; exit 2; }
+
+# A patch is an (uncounted) helper if it is a fractional version (v12.5-*)
+# or carries the *env-helpers* name -- infrastructure, not a scored table.
+is_helper() {
+    local b; b="$(basename "$1")"
+    [[ "$b" == *env-helpers* ]] && return 0
+    [[ "$b" =~ ^v[0-9]+\.[0-9]+- ]] && return 0
+    return 1
+}
+
+declare -a rows=()
+scored_total=0
+scored_pass=0
+helper_total=0
+helper_pass=0
+
+for pf in "${chain[@]}"; do
+    b="$(basename "$pf")"
+    if diag="$(apply_one "$pf")"; then res="PASS"; else res="FAIL"; fi
+    if is_helper "$pf"; then
+        helper_total=$((helper_total + 1))
+        if [[ "$res" == PASS ]]; then helper_pass=$((helper_pass + 1)); fi
+        rows+=("$(printf '%-34s %-4s [helper]%s' "$b" "$res" "${diag:+  -- $diag}")")
+    else
+        scored_total=$((scored_total + 1))
+        if [[ "$res" == PASS ]]; then scored_pass=$((scored_pass + 1)); fi
+        rows+=("$(printf '%-34s %-4s%s' "$b" "$res" "${diag:+  -- $diag}")")
+    fi
+done
+
+# ---------------------------------------------------------------------
+# Summary table (rows in apply order).
+# ---------------------------------------------------------------------
+echo
+echo "QEMU ACPI chain apply smoke -- module-09 order, patch -F3 --forward"
+printf '  tree          : %s\n' "$TREE"
+printf '  autovirt-base : %s%s\n' "$BASE_STATUS" "${base_patch:+ ($base_patch)}"
+echo "----------------------------------- ------"
+printf '%-34s %s\n' "patch (apply order)" "result"
+echo "----------------------------------- ------"
+for r in "${rows[@]}"; do printf '%s\n' "$r"; done
+echo "----------------------------------- ------"
+printf 'scored : %d/%d passed    helper : %d/%d    threshold : %d\n' \
+    "$scored_pass" "$scored_total" "$helper_pass" "$helper_total" "$MIN_PASS"
+
+if (( MIN_PASS > scored_total )); then
+    warn "threshold ($MIN_PASS) exceeds scored patch count ($scored_total) -- this run can never pass"
+fi
+
+echo
+if (( scored_pass >= MIN_PASS )); then
+    info "chain smoke PASS ($scored_pass/$scored_total scored patches applied >= threshold $MIN_PASS)"
+    exit 0
+else
+    err "chain smoke: only $scored_pass/$scored_total scored patches applied (threshold $MIN_PASS)"
+    if [[ "$BASE_STATUS" == "absent" ]]; then
+        warn "no AutoVirt base applied -- v2/v3/v4/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail."
+        warn "set ACPI_AUTOVIRT_BASE_PATCH=<path> (or drop patches/qemu-acpi/autovirt-base.patch) to raise coverage,"
+        warn "or lower the bar with QEMU_ACPI_MIN_PASS=<n> for a pristine-only (no-base) smoke."
+    fi
+    exit 1
+fi

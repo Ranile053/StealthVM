@@ -30,15 +30,22 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
   "v2 PM_TMR/MCFG coherence" + "v3 SMBIOS vendor passthrough" into one
   reviewable hunk, and adds the PIO-signature runtime hook.
 
-- **Optional AutoVirt base** -- AutoVirt ships `Intel-v11.0.3.patch`
-  under a third-party license that prevents direct inclusion here.
-  Module 09's `apply_autovirt_base()` applies it automatically when
-  either of these is present:
-  - `patches/qemu-acpi/autovirt-base.patch` (drop-in file), or
-  - `ACPI_AUTOVIRT_BASE_PATCH=/path/to/patch` env var.
-  Absent either, module 09 logs a warning and continues; v2 may still
-  apply cleanly against vanilla 11.0.3 if the AutoVirt-specific anchors
-  aren't touched by v2's hunks (dry-run with `git apply --check` first).
+- **AutoVirt base (now shipped repo-local, R21 F1)** -- The AutoVirt base
+  layer is no longer a bring-your-own-only hook. R21 F1 ships a
+  StealthVM-authored `patches/qemu-acpi/autovirt-base.patch` that provides the
+  base symbols the v2..v17 chain expects (the per-symbol contract is catalogued
+  in `autovirt-requirements.md`). Module 09's `apply_autovirt_base()` resolves
+  the base in this precedence order:
+  1. `ACPI_AUTOVIRT_BASE_PATCH=/path/to/patch` env var -- an operator's own
+     AutoVirt diff (e.g. the genuine third-party `Intel-v11.0.3.patch`, which a
+     third-party license still prevents us from vendoring). Applied with
+     `patch -F3` + soft-warn so a fuzzy re-anchor does not abort the install.
+  2. `patches/qemu-acpi/autovirt-base.patch` (shipped repo-local) -- applied
+     STRICT (`die` on failure): it is pinned to 11.0.3 and verified, so a
+     failure is a real error, not something to warn past.
+  The env var wins when both are present. Absent the env var, the shipped
+  repo-local patch is the default; a re-run is blocked from double-applying by
+  the `$QEMU_DIR/.autovirt-base-applied` sentinel.
 
 운영자가 꼭 기억할 것: **v1은 존재하지 않습니다**. v2-cumulative가 R5 D5 시점의
 전체 ACPI 베이스이고, v3-delta 이후 모든 패치는 그 위에 쌓입니다.
@@ -97,8 +104,9 @@ are replaced with values derived from the running host's FACP/SMBIOS.
 # Module 09 does this automatically; this block is for manual reproduction.
 cd /opt/stealthvm/build/qemu-acpi/qemu-11.0.3
 
-# 1. Optional AutoVirt base (third-party, not shipped here)
-#    patch -p1 --forward < ../../../patches/qemu-acpi/autovirt-base.patch
+# 1. AutoVirt base (R21 F1 ships this repo-local; module 09 applies it strict).
+#    Module 09 tries `git apply` first and falls back to the line below:
+patch -p1 --forward < ../../../patches/qemu-acpi/autovirt-base.patch
 
 # 2. StealthVM ACPI stack (v2 -> v17; module 09 does this in one loop)
 for p in ../../../patches/qemu-acpi/v*.patch; do
@@ -175,6 +183,16 @@ dependent and carry the R20 F1 preamble note
 `# Requires ACPI_AUTOVIRT_BASE_PATCH applied first`.  See
 `patches/qemu-acpi/autovirt-requirements.md` for the per-symbol list of
 expected AutoVirt-base additions.
+
+> **R21 F3 update -- full chain with the shipped base.** The table above is the
+> "pristine, no base" floor (what applies on a bare 11.0.3 tree). With
+> `patches/qemu-acpi/autovirt-base.patch` now shipped repo-local (R21 F1) and
+> applied first by `apply_autovirt_base()`, the 7 AutoVirt-dependent patches
+> (v2, v3, v4, v7, v8, v12, v15) resolve their base symbols, so the full
+> **v2 -> v17 chain applies against pristine 11.0.3**. To re-verify, run the
+> loop in "How to verify locally" below but apply the base first:
+> `patch -p1 -d <tree> --forward < patches/qemu-acpi/autovirt-base.patch`.
+> The per-symbol contract the base satisfies is in `autovirt-requirements.md`.
 
 ### How to verify locally
 
