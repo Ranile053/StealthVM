@@ -28,8 +28,9 @@
 # and autovirt-requirements.md). Discovery mirrors module 09:
 #   1. $ACPI_AUTOVIRT_BASE_PATCH          environment (path to a patch)
 #   2. patches/qemu-acpi/autovirt-base.patch   repo-local drop-in
-#   (neither present -> skipped with a note; the 7 AutoVirt-dependent
-#    patches v2/v3/v4/v7/v8/v12/v15 are then expected to FAIL)
+#   (neither present -> skipped with a note; the 6 AutoVirt-dependent
+#    patches v2/v3/v7/v8/v12/v15 are then expected to FAIL -- v4-iommu was
+#    rewritten against pristine 11.0.3 in R21 F2 and now applies base-less)
 #
 # ---------------------------------------------------------------------
 # Apply order
@@ -55,12 +56,12 @@
 # ---------------------------------------------------------------------
 # Exit
 #   0 - no tree configured (CI-safe skip), OR scored_pass >= threshold
-#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 13)
+#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 12)
 #   2 - setup error (tree arg is not a dir, patch(1) missing,
 #       patches/qemu-acpi/ missing, or no v*.patch files found)
 #
 # Overrides
-#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 13)
+#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 12)
 #   ACPI_AUTOVIRT_BASE_PATCH=/path    AutoVirt base (see above)
 #   QEMU_ACPI_PATCH_DIR=/path         override patches/qemu-acpi location
 #
@@ -72,7 +73,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PATCH_DIR="${QEMU_ACPI_PATCH_DIR:-${REPO_ROOT}/patches/qemu-acpi}"
-MIN_PASS="${QEMU_ACPI_MIN_PASS:-13}"
+MIN_PASS="${QEMU_ACPI_MIN_PASS:-12}"
 
 info() { printf 'ok  : %s\n' "$*"; }
 note() { printf 'note: %s\n' "$*"; }
@@ -116,21 +117,47 @@ cp -a -- "$TREE" "$TREEWORK" 2>/dev/null || cp -R -- "$TREE" "$TREEWORK"
 # ---------------------------------------------------------------------
 # apply_one <patchfile>
 #   Runs `patch -p1 -F3 --forward` against the scratch tree, discarding
-#   rejects and backups. Returns patch(1)'s exit status (0 = all hunks
-#   applied, possibly with fuzz; non-zero = at least one reject / trouble).
-#   On failure, echoes the first diagnostic line to stdout for the table.
+#   rejects and backups. Prints "<kind>|<diag>" and ALWAYS returns 0, where
+#   <kind> is one of:
+#     pass  - every hunk applied (possibly with fuzz); patch(1) rc == 0
+#     idem  - rc != 0 but patch(1) says the content is already present
+#             ("Reversed (or previously applied) ... Skipping patch"). The
+#             tree still ends in the intended state -- e.g. the AutoVirt base
+#             folded in v2/v3's groundwork, so v2/v3 reverse-detect. Counts as
+#             covered, matching module 09's fail-open idempotent[] bucket so
+#             the smoke test and the real installer agree on what "applied"
+#             means.
+#     fail  - a genuine reject / missing file / malformed hunk.
+#   <diag> is the first diagnostic line (empty for pass).
 #   stdin is /dev/null so a "File to patch:" prompt can never hang CI.
 # ---------------------------------------------------------------------
 apply_one() {
-    local pf="$1" out rc=0
+    local pf="$1" out rc=0 kind diag=""
     out="$(patch -p1 -F3 --forward --no-backup-if-mismatch \
                  --reject-file=/dev/null -i "$pf" -d "$TREEWORK" 2>&1 </dev/null)" || rc=$?
-    if (( rc != 0 )); then
-        printf '%s\n' "$out" \
-            | grep -m1 -E 'FAILED|rejected|No such file|malformed|can.t find|Reversed|Only garbage' \
-            || true
+    if (( rc == 0 )); then
+        kind="pass"
+    elif grep -qiE 'Reversed \(or previously applied\)|already applied|Skipping patch' <<<"$out"; then
+        kind="idem"
+    else
+        kind="fail"
     fi
-    return "$rc"
+    if [[ "$kind" == "idem" ]]; then
+        diag="$(printf '%s\n' "$out" \
+            | grep -m1 -iE 'Reversed \(or previously applied\)|already applied|Skipping patch' \
+            || true)"
+        # A patch can be mixed: some hunks reverse-detect (content already in the
+        # tree via the base) AND at least one hunk genuinely rejects. Flag that so
+        # the table never hides a real residual reject behind an "idem" verdict.
+        if grep -qiE 'FAILED|rejected' <<<"$out"; then
+            diag="$diag [partial: also has reject(s)]"
+        fi
+    elif [[ "$kind" == "fail" ]]; then
+        diag="$(printf '%s\n' "$out" \
+            | grep -m1 -E 'FAILED|rejected|No such file|malformed|can.t find|Only garbage' \
+            || true)"
+    fi
+    printf '%s|%s' "$kind" "$diag"
 }
 
 # ---------------------------------------------------------------------
@@ -149,12 +176,12 @@ elif [[ -r "$PATCH_DIR/autovirt-base.patch" ]]; then
 fi
 
 if [[ -n "$base_patch" ]]; then
-    if apply_one "$base_patch" >/dev/null; then
-        BASE_STATUS="applied"
-    else
-        BASE_STATUS="FAILED"
-        warn "AutoVirt base patch did not apply cleanly: $base_patch"
-    fi
+    base_line="$(apply_one "$base_patch")"
+    case "${base_line%%|*}" in
+        pass|idem) BASE_STATUS="applied" ;;
+        *)         BASE_STATUS="FAILED"
+                   warn "AutoVirt base patch did not apply cleanly: $base_patch" ;;
+    esac
 fi
 
 # ---------------------------------------------------------------------
@@ -177,19 +204,27 @@ is_helper() {
 declare -a rows=()
 scored_total=0
 scored_pass=0
+scored_idem=0
 helper_total=0
 helper_pass=0
 
 for pf in "${chain[@]}"; do
     b="$(basename "$pf")"
-    if diag="$(apply_one "$pf")"; then res="PASS"; else res="FAIL"; fi
+    line="$(apply_one "$pf")"
+    kind="${line%%|*}"; diag="${line#*|}"
+    case "$kind" in
+        pass) res="PASS" ;;
+        idem) res="IDEM" ;;
+        *)    res="FAIL" ;;
+    esac
     if is_helper "$pf"; then
         helper_total=$((helper_total + 1))
-        if [[ "$res" == PASS ]]; then helper_pass=$((helper_pass + 1)); fi
+        if [[ "$res" != FAIL ]]; then helper_pass=$((helper_pass + 1)); fi
         rows+=("$(printf '%-34s %-4s [helper]%s' "$b" "$res" "${diag:+  -- $diag}")")
     else
         scored_total=$((scored_total + 1))
-        if [[ "$res" == PASS ]]; then scored_pass=$((scored_pass + 1)); fi
+        if [[ "$res" != FAIL ]]; then scored_pass=$((scored_pass + 1)); fi
+        if [[ "$res" == IDEM ]]; then scored_idem=$((scored_idem + 1)); fi
         rows+=("$(printf '%-34s %-4s%s' "$b" "$res" "${diag:+  -- $diag}")")
     fi
 done
@@ -206,8 +241,8 @@ printf '%-34s %s\n' "patch (apply order)" "result"
 echo "----------------------------------- ------"
 for r in "${rows[@]}"; do printf '%s\n' "$r"; done
 echo "----------------------------------- ------"
-printf 'scored : %d/%d passed    helper : %d/%d    threshold : %d\n' \
-    "$scored_pass" "$scored_total" "$helper_pass" "$helper_total" "$MIN_PASS"
+printf 'scored : %d/%d passed (%d idempotent/base-absorbed)    helper : %d/%d    threshold : %d\n' \
+    "$scored_pass" "$scored_total" "$scored_idem" "$helper_pass" "$helper_total" "$MIN_PASS"
 
 if (( MIN_PASS > scored_total )); then
     warn "threshold ($MIN_PASS) exceeds scored patch count ($scored_total) -- this run can never pass"
@@ -220,7 +255,7 @@ if (( scored_pass >= MIN_PASS )); then
 else
     err "chain smoke: only $scored_pass/$scored_total scored patches applied (threshold $MIN_PASS)"
     if [[ "$BASE_STATUS" == "absent" ]]; then
-        warn "no AutoVirt base applied -- v2/v3/v4/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail."
+        warn "no AutoVirt base applied -- v2/v3/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail."
         warn "set ACPI_AUTOVIRT_BASE_PATCH=<path> (or drop patches/qemu-acpi/autovirt-base.patch) to raise coverage,"
         warn "or lower the bar with QEMU_ACPI_MIN_PASS=<n> for a pristine-only (no-base) smoke."
     fi

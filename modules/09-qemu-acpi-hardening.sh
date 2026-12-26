@@ -89,10 +89,13 @@ apply_autovirt_base() {
     #   - env-var  (operator BYO AutoVirt diff): soft-warn `patch -F3`. The
     #     operator owns an arbitrary patch that may not line up with pinned
     #     11.0.3, so a fuzzy re-anchor must NOT abort the whole install.
-    #   - repo-local (our SHIPPED, verified artifact): STRICT `die` on failure.
-    #     It is pinned to 11.0.3 and verified to apply, so a failure is a real
-    #     error — failing fast here beats a downstream pile of confusing
-    #     v2..v17 rejects in apply_stealthvm_acpi() (which hard-dies anyway).
+    #   - repo-local (our SHIPPED, verified artifact): `die` on hard failure.
+    #     It is pinned to 11.0.3 and verified to apply — `git apply` first
+    #     (exact), else a fuzzy `patch --forward` re-anchor, since the shipped
+    #     diff carries small context offsets vs pristine that git apply rejects.
+    #     A genuine reject (even fuzzy) is a real error — failing fast here beats
+    #     a downstream pile of confusing v2..v17 rejects in
+    #     apply_stealthvm_acpi() (which hard-dies anyway).
     log_step "AutoVirt 베이스 패치 (선택)"
     cd "$QEMU_DIR"
 
@@ -115,8 +118,11 @@ apply_autovirt_base() {
         log_warn "ACPI_AUTOVIRT_BASE_PATCH set but unreadable: ${ACPI_AUTOVIRT_BASE_PATCH}"
     elif [[ -f "$PATCH_DIR/autovirt-base.patch" ]]; then
         # Repo-local fallback — SHIPPED, verified artifact (R21 F1), pinned to
-        # QEMU 11.0.3. STRICT apply: die on failure (R21 F3 decision; rationale
-        # in the header comment above). Preserves the pre-R18 `die` contract.
+        # QEMU 11.0.3. Tries `git apply` first (exact); the shipped base normally
+        # lands via the `patch --forward` fallback (small context offsets vs
+        # pristine), and dies only if even the fuzzy apply rejects (R21 F3
+        # decision; rationale in the header comment above). Preserves the pre-R18
+        # `die`-on-hard-failure contract.
         log_info "베이스 패치 적용: $PATCH_DIR/autovirt-base.patch"
         git apply --check "$PATCH_DIR/autovirt-base.patch" 2>/dev/null && git apply "$PATCH_DIR/autovirt-base.patch" || \
             patch -p1 --forward < "$PATCH_DIR/autovirt-base.patch" || \
