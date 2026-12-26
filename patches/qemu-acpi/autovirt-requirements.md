@@ -1,4 +1,4 @@
-# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1 / R22 F1 / R23 F1..F5)
+# StealthVM qemu-acpi: AutoVirt Base Patch Requirements (R20 F1 / R22 F1 / R23 F1..F5 / R24 F1 / R24 F6 / R25 F5)
 
 > **Status (R23 F1..F5):** R21 F1 produced `patches/qemu-acpi/autovirt-base.patch`
 > to the symbol contract below, and module 09 ships it repo-local.  R22 F1
@@ -23,6 +23,26 @@
 > block at the bottom records what R23 landed and what moved to R24.
 > An operator can still substitute the genuine third-party AutoVirt diff via
 > `ACPI_AUTOVIRT_BASE_PATCH`; see `README.md` ("AutoVirt base") for precedence.
+>
+> **Status (R25 F5):** R25 F4's new `check-qemu-patch-apply-idempotent.sh`
+> gate found that six existing patches (`v5-dsdt-iommu`, `v6-pcihp-cleanup`,
+> `v12b-mcfg-base`, `v13-amd-srat-ccd`, `v15-amd-pptt`, `v17-amd-mcfg-ivrs`)
+> have at least one hunk whose pre-image context is repeated elsewhere in the
+> target file closely enough that `patch -F3 --forward` re-anchors against the
+> duplicate on re-apply -- silently doubling struct members, ACPI table entries,
+> or DSDT/SRAT/PPTT/IVRS bytes.  R25 F5 adds an entry-level
+> `.autovirt-applied` sentinel check to `apply_stealthvm_acpi()` in
+> `modules/09-qemu-acpi-hardening.sh`: the function short-circuits on any
+> re-invocation before the per-patch `--fuzz=3` loop runs, so the six baseline
+> patches cannot double-apply in production.  The sentinel path is
+> `$qemu_src/.autovirt-applied` (regular file, created by `touch` at the
+> end of the function; R25 F5 also fixed a `-d` -> `-f` typo in
+> `fetch_qemu_source()` at module line 55 that made the earlier check
+> always evaluate false).  Operators who deliberately want to re-apply
+> must `rm $QEMU_DIR/.autovirt-applied` first; the module log line now
+> documents the override path.  The six patches themselves remain on the
+> R26 deferment list for a proper context-uniqueness rewrite that removes
+> them from `BASELINE_DOUBLE_APPLY`.
 
 ## Overview
 

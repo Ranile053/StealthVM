@@ -52,7 +52,12 @@ fetch_qemu_source() {
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
 
-    if [[ -d "$QEMU_DIR/.autovirt-applied" ]]; then
+    # R25 F5: prior tests used `-d` but the sentinel is created by `touch`
+    # at the end of apply_stealthvm_acpi() (regular file).  `-d` always
+    # evaluated false, so this branch never fired -- harmless side effect
+    # was a redundant re-extract.  Fixed to `-f` for what was always
+    # intended.  Co-serves the m09 entry-level idempotency sentinel check.
+    if [[ -f "$QEMU_DIR/.autovirt-applied" ]]; then
         log_info "기존 소스 재사용: $QEMU_DIR"
         return 0
     fi
@@ -158,6 +163,26 @@ apply_stealthvm_acpi() {
     [[ -d "$qemu_src" ]] || die "QEMU 소스 트리 없음: $qemu_src"
     cd "$qemu_src"
 
+    # R25 F5: entry-level idempotency sentinel.  Six baseline qemu-acpi
+    # patches (v5-dsdt-iommu, v6-pcihp-cleanup, v12b-mcfg-base, v13-amd-
+    # srat-ccd, v15-amd-pptt, v17-amd-mcfg-ivrs) re-anchor elsewhere in
+    # their target file under `patch -F3 --forward` on second invocation
+    # (confirmed by tests/check-qemu-patch-apply-idempotent.sh).  If
+    # apply_stealthvm_acpi() runs twice -- operator retry, nested install
+    # flow, orchestrator bug -- those six patches would silently double-
+    # apply, producing duplicated struct members, doubled ACPI table
+    # entries, and malformed DSDT/SRAT/PPTT/IVRS.  Short-circuit here
+    # before the per-patch loop.  Operators who explicitly want to
+    # re-apply (fresh QEMU tarball, patch-set rework) must delete the
+    # sentinel first:
+    #     rm "$QEMU_DIR/.autovirt-applied"
+    local apply_sentinel="$qemu_src/.autovirt-applied"
+    if [[ -f "$apply_sentinel" ]]; then
+        log_info "qemu-acpi: 이미 적용됨 (sentinel: $apply_sentinel) — 건너뛰기"
+        log_info "  강제 재적용: rm $apply_sentinel"
+        return 0
+    fi
+
     # Sentinel/env file prefix (m18/m22/m31/m35/m36 all write under this).
     local prefix="${STEALTHVM_PREFIX:-/opt/stealthvm}"
 
@@ -179,6 +204,15 @@ apply_stealthvm_acpi() {
         # patches/qemu-acpi/autovirt-requirements.md for the per-symbol
         # list of what the shipped base now provides.
         ["v3-delta.patch"]="-"
+        # R25 F2: v12a-env-helpers provides stealthvm_env_{flag,u32,u64}
+        # helpers consumed by v12b/v13/v14/v15/v16/v17 — must land before
+        # any patch that calls them.  Under both `sort` and `sort -V` it
+        # sits strictly after v3-delta (which doesn't call the helpers)
+        # and strictly before the consumers, so "-" (always apply) is
+        # safe.  R24 F1 renamed v12.5 -> v12a; before R25 F2 this map
+        # had no entry and the loop emitted a "gate_for[...]: 미정의"
+        # warning.
+        ["v12a-env-helpers.patch"]="-"
         # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
         ["v4-iommu.patch"]="$prefix/iommu-env"
         ["v5-dsdt-iommu.patch"]="$prefix/iommu-env"

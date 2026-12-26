@@ -206,12 +206,18 @@ self_check() {
     # R24 F3 + F4 static gates (both self-skip when preconditions absent).
     local env_coll_checker="$SCRIPT_DIR/tests/check-stealthvm-env-collisions.sh"
     local apply_order_checker="$SCRIPT_DIR/tests/check-qemu-apply-order.sh"
+    # R25 F3 static gate (pure-static; parses module 09 gate_for map).
+    local wiring_checker="$SCRIPT_DIR/tests/check-qemu-patch-module-wiring.sh"
+    # R25 F4 static gate (self-skips when pristine QEMU tree absent).
+    local idempotent_checker="$SCRIPT_DIR/tests/check-qemu-patch-apply-idempotent.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
     local pristine_rc=0
     local env_coll_rc=0
     local apply_order_rc=0
+    local wiring_rc=0
+    local idempotent_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -260,6 +266,29 @@ self_check() {
         log_warn "missing: $apply_order_checker (skipping R24 F4 apply-order gate)"
     fi
 
+    # R25 F3: qemu-acpi patch -> module 09 gate_for wiring gate.
+    # Pure-static; verifies every v*.patch has a gate_for row and every
+    # row references an on-disk patch.  Self-skips if module 09 or the
+    # patches dir are missing.
+    if [[ -f "$wiring_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-qemu-patch-module-wiring.sh"
+        bash "$wiring_checker" || wiring_rc=$?
+    else
+        log_warn "missing: $wiring_checker (skipping R25 F3 module-wiring gate)"
+    fi
+
+    # R25 F4: qemu-acpi patch-apply-idempotent (double-apply-safety) gate.
+    # Self-skips when no pristine QEMU tree is reachable, so this is safe
+    # to call unconditionally; when it does run, it needs patch(1).
+    if [[ -f "$idempotent_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-qemu-patch-apply-idempotent.sh"
+        bash "$idempotent_checker" || idempotent_rc=$?
+    else
+        log_warn "missing: $idempotent_checker (skipping R25 F4 idempotent gate)"
+    fi
+
     # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
     # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
     # (the static gates above need no tree, so default --self-check stays
@@ -280,7 +309,9 @@ self_check() {
 
     echo ""
     if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $pristine_rc -eq 0 \
-          && $env_coll_rc -eq 0 && $apply_order_rc -eq 0 && $chain_rc -eq 0 ]]; then
+          && $env_coll_rc -eq 0 && $apply_order_rc -eq 0 \
+          && $wiring_rc -eq 0 && $idempotent_rc -eq 0 \
+          && $chain_rc -eq 0 ]]; then
         log_ok "self-check PASS — every patch invariant holds"
         return 0
     fi
@@ -290,6 +321,8 @@ self_check() {
     [[ $pristine_rc    -ne 0 ]] && log_err "check-qemu-patch-pristine-symbols.sh exited $pristine_rc"
     [[ $env_coll_rc    -ne 0 ]] && log_err "check-stealthvm-env-collisions.sh exited $env_coll_rc"
     [[ $apply_order_rc -ne 0 ]] && log_err "check-qemu-apply-order.sh exited $apply_order_rc"
+    [[ $wiring_rc      -ne 0 ]] && log_err "check-qemu-patch-module-wiring.sh exited $wiring_rc"
+    [[ $idempotent_rc  -ne 0 ]] && log_err "check-qemu-patch-apply-idempotent.sh exited $idempotent_rc"
     [[ $chain_rc       -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
     log_err "self-check FAIL — fix the patch invariants above before re-running install"
     return 1

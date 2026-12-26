@@ -241,6 +241,55 @@ collations), both collations apply cleanly 16/16; gate RC=0.
 See `docs/kvm-build-validation.md` section "QEMU patch set --
 apply-order static gate (R24 F4)".
 
+**R25 F1 dot-access coverage extension:** Pristine-symbol gate now
+also classifies `x.Y` RHS member access (prev-char-is-alnum/`)`/`]`),
+with a per-patch `PATCH_FIELDS` whitelist harvested from designated-
+initializer LHS, `+typedef struct`/`+struct NAME`/`+static struct`
+field declarations (both the single-line `blocks[4]` idiom and the
+multi-line `win_osi` idiom). 743 candidates (36 new dot-field), 0
+stale; gate RC=0.
+
+**R25 F2 gate_for wiring (inline fix in m09):** Added
+`gate_for["v12a-env-helpers.patch"]="-"` to
+`modules/09-qemu-acpi-hardening.sh`, closing the "gate_for 미정의"
+warning the R24 F1 rename left behind.  Flagged by the new R25 F3
+gate below until this fix landed.
+
+**R25 F3 module-wiring static gate:** Parses the `declare -A
+gate_for=(...)` block in `modules/09-qemu-acpi-hardening.sh` and
+cross-checks every row against on-disk patches under
+`patches/{qemu-acpi,qemu-amd-pci,qemu-smbios,qemu-memory}`.  Flags
+`MISSING_WIRING` (patch exists but no gate_for row), `DANGLING_WIRING`
+(row references a missing patch), and `DUPLICATE_WIRING`.  Pure-
+static -- needs neither patch(1) nor a pristine tree.  20 rows,
+16 scored patches, 0/0/0; gate RC=0.  See
+`docs/kvm-build-validation.md` section "QEMU patch set --
+module-wiring static gate (R25 F3)".
+
+**R25 F4 patch-apply-idempotent static gate:** Copies pristine to
+scratch, applies the chain at `--fuzz=3` (production parity with
+module 09), then re-applies each patch at `--fuzz=3 --dry-run`.
+Classifies `IDEM_CLEAN` / `REJECT_CLEAN` / `DOUBLE_APPLY`.  Six
+patches (`v5-dsdt-iommu`, `v6-pcihp-cleanup`, `v12b-mcfg-base`,
+`v13-amd-srat-ccd`, `v15-amd-pptt`, `v17-amd-mcfg-ivrs`) re-anchor
+elsewhere under fuzz slop on re-apply; these live in a hard-coded
+`BASELINE_DOUBLE_APPLY` allowlist with the m09 F5 sentinel as the
+production mitigation.  A new DOUBLE_APPLY outside the baseline
+fails RC=1.  IDEM=8, REJECT=2, DOUBLE_APPLY(baseline)=6,
+DOUBLE_APPLY(new)=0; gate RC=0.  See `docs/kvm-build-validation.md`
+section "QEMU patch set -- apply-idempotent static gate (R25 F4)".
+
+**R25 F5 module-09 entry sentinel (inline fix in m09):** Added
+`-f "$qemu_src/.autovirt-applied"` short-circuit at the entry of
+`apply_stealthvm_acpi()` so the F4 baseline cannot double-apply in
+production; also fixed the `-d` -> `-f` typo in `fetch_qemu_source()`
+at module line 55.  Operators who deliberately want to re-apply must
+delete the sentinel first (the m09 log line now documents this).
+
+As of R25, the static tier is **8 gates, all RC=0**: patch-counts,
+kvm-symbol-collisions, pristine-symbols, env-collisions, apply-order,
+module-wiring, apply-idempotent, acpi-chain.
+
 ### How to verify locally
 
 ```sh

@@ -866,7 +866,154 @@ configured.
   (~222 lines of bash). Patches a pristine tree twice (plain
   `sort` and `sort -V`) and compares per-patch outcomes. Wired
   into `install.sh --self-check` under the same tree gate as the
-  chain-apply smoke. Current tree: `sort` PASS=16, `sort -V`
-  PASS=15 (v9 fails under `sort -V` only); exits 1 with a
-  "collations DIVERGE" message. Closing the divergence is R25 F2
-  scope.
+  chain-apply smoke. R24 F6 closed the collation divergence by
+  renaming `v9-mcfg-base.patch` to `v12b-mcfg-base.patch`, so on
+  R24+ both collations PASS=16; gate RC=0.
+
+# QEMU patch set — module-wiring static gate (R25 F3)
+
+## Motivation
+
+`modules/09-qemu-acpi-hardening.sh` ships a `declare -A gate_for=(...)`
+associative array mapping every applied `*.patch` basename to its
+sentinel-path gate (`-` for "always apply", else a path a sibling
+module writes when its orchestrator ran). The glob loop over
+`*.patch` picks any new patch up automatically, but if the gate_for
+row is missing the operator sees a `gate_for[$base] 미정의 — 시도
+(future patch?)` warning and the orchestrator-gate check is skipped.
+If an entry references a patch file that no longer exists (typo,
+delete without cleanup, rename without consumer update), the row is
+silent dead weight.
+
+R24 F1 renamed `v12.5-env-helpers.patch` to `v12a-env-helpers.patch`
+but did not add the matching gate_for row, so every install log on
+R24 showed the "미정의" warning. R24 F6 renamed `v9-mcfg-base.patch`
+to `v12b-mcfg-base.patch` and updated both consumers (modules/09,
+modules/31), but left no static check that the rename was fully
+wired. R25 F3 is that gate.
+
+## Invariant it enforces
+
+For every patch file under `patches/qemu-acpi/v*.patch`
+(excluding `autovirt-base.patch`, which has its own
+`.autovirt-base-applied` sentinel path), there must be exactly one
+`gate_for["<basename>"]="<sentinel>"` row in
+`modules/09-qemu-acpi-hardening.sh`. For every gate_for row, the
+referenced patch file must exist on disk under
+`patches/{qemu-acpi,qemu-amd-pci,qemu-smbios,qemu-memory}/`. No
+basename may appear in gate_for twice.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | Clean -- every patch has a row, every row resolves, no duplicates |
+| 1    | `MISSING_WIRING` (patch exists, no row) OR `DANGLING_WIRING` (row exists, no patch) OR `DUPLICATE_WIRING` |
+| 2    | Setup error (module 09 file missing, patches dir missing) |
+
+## install.sh integration
+
+Pure-static tier -- needs neither `patch(1)` nor a pristine QEMU
+tree. Wired into `install.sh --self-check` unconditionally, between
+the R24 F4 apply-order gate and the R25 F4 apply-idempotent gate.
+
+## Changelog
+
+- R25 F3: initial drop of `tests/check-qemu-patch-module-wiring.sh`
+  (~310 lines of bash). Awk state machine parses the
+  `declare -A gate_for=(...)` block; three classification passes
+  (`MISSING_WIRING`, `DANGLING_WIRING`, `DUPLICATE_WIRING`). On
+  R25 (with R25 F2 inline fix adding the `v12a-env-helpers` row):
+  20 gate_for rows, 16 scored patches, 0/0/0, RC=0.
+
+# QEMU patch set — apply-idempotent static gate (R25 F4)
+
+## Motivation
+
+Module 09 applies qemu-acpi patches with
+`patch -p1 --forward --fuzz=3`. The R24 F4 apply-order gate proves
+every patch applies cleanly the first time; it does NOT exercise
+the "same patch re-applied silently via fuzz slop" hazard class.
+If a sentinel-logic bug or orchestrator retry causes
+`apply_stealthvm_acpi()` to run twice, fuzz=3 can re-anchor a hunk
+against a different occurrence of its pre-image inside the same
+file -- silently doubling struct members, ACPI table entries, or
+DSDT/SRAT/PPTT/IVRS bytes. The gate catches this class statically,
+pre-build.
+
+## Invariant it enforces
+
+For every patch that applies cleanly in Phase 1 (full chain at
+`--fuzz=3`, sort -V order, production parity with module 09 and
+apply-order.sh), a Phase 2 re-apply at `--fuzz=3 --dry-run` against
+the already-patched tree must classify as `IDEM_CLEAN` (patch(1)
+reports "Reversed (or previously applied)" or "already applied")
+or `REJECT_CLEAN` (non-zero exit with "FAILED at Hunk" /
+"can't find file" / rejected markers). A zero exit with NO reversed
+marker is a `DOUBLE_APPLY` -- the exact production hazard.
+
+## Baseline allowlist
+
+The R25 F4 real-tree sweep found six patches whose hunks silently
+re-anchor under fuzz slop on re-apply:
+
+- `v5-dsdt-iommu.patch`
+- `v6-pcihp-cleanup.patch`
+- `v12b-mcfg-base.patch`
+- `v13-amd-srat-ccd.patch`
+- `v15-amd-pptt.patch`
+- `v17-amd-mcfg-ivrs.patch`
+
+These live in a hard-coded `BASELINE_DOUBLE_APPLY=(...)` array at
+the top of the script. The production hazard is mitigated at the
+module 09 entry layer (R25 F5 adds a `-f .autovirt-applied`
+short-circuit at the entry of `apply_stealthvm_acpi()` so the chain
+is never applied twice unless the operator deletes the sentinel
+first). Reducing the baseline (rewriting the six patches so their
+pre-image context is unique in the target file) is on the R26
+deferment list.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0    | Every eligible patch is `IDEM_CLEAN` / `REJECT_CLEAN`, OR every `DOUBLE_APPLY` is in `BASELINE_DOUBLE_APPLY`, OR no pristine tree reachable (CI-safe skip) |
+| 1    | `DOUBLE_APPLY` detected outside the baseline allowlist |
+| 2    | Setup error (patch(1) missing, patches dir missing, no v*.patch files, explicit `$1` not a directory) |
+
+## install.sh integration
+
+Dynamic tier that self-skips with RC=0 when no pristine QEMU tree
+is reachable, so CI without a QEMU checkout stays green. When a
+snapshot IS present (via `$1`, `STEALTHVM_PRISTINE_QEMU`,
+`QEMU_ACPI_TREE`, or the bundled fallback path) the gate runs
+unconditionally -- wired into `install.sh --self-check` right
+after the R25 F3 module-wiring gate.
+
+## Changelog
+
+- R25 F4: initial drop of `tests/check-qemu-patch-apply-idempotent.sh`
+  (~359 lines of bash). Phase 1 at `--fuzz=3` (production parity),
+  Phase 2 re-apply test at `--fuzz=3 --dry-run`. Hard-coded
+  `BASELINE_DOUBLE_APPLY` for the six patches that re-anchor under
+  fuzz slop, mitigated by R25 F5 entry-level `.autovirt-applied`
+  sentinel. On R25: IDEM=8, REJECT=2, DOUBLE_APPLY(baseline)=6,
+  DOUBLE_APPLY(new)=0, RC=0. Adversarial synthesis (patch with
+  duplicated context) trips the gate with `DOUBLE_APPLY(new)` and
+  RC=1.
+
+## Summary — the R25 static tier
+
+With R25 the static patch-validation tier is **8 gates, all RC=0**
+on the shipping tree:
+
+| Gate                                          | Needs patch(1) | Needs pristine tree |
+|-----------------------------------------------|----------------|---------------------|
+| `check-qemu-patch-counts.sh`                  | no             | no                  |
+| `check-kvm-symbol-collisions.sh`              | no             | no                  |
+| `check-qemu-patch-pristine-symbols.sh`        | no             | yes (soft-skip)     |
+| `check-stealthvm-env-collisions.sh`           | no             | no                  |
+| `check-qemu-apply-order.sh`                   | yes            | yes (soft-skip)     |
+| `check-qemu-patch-module-wiring.sh` (R25 F3)  | no             | no                  |
+| `check-qemu-patch-apply-idempotent.sh` (R25 F4) | yes          | yes (soft-skip)     |
+| `check-qemu-acpi-chain.sh`                    | yes            | yes (opt-in)        |

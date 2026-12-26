@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/check-qemu-patch-pristine-symbols.sh -- StealthVM R23 F6
+# tests/check-qemu-patch-pristine-symbols.sh -- StealthVM R23 F6 / R25 F1
 #
 # Static (pre-apply, pre-compile) checker over patches/qemu-acpi/*.patch
 # that flags identifiers added to +lines whose names do not exist
@@ -19,14 +19,32 @@
 # --------------------
 # 1. Extract, from every hunk's +added lines (ignoring +++ headers and
 #    block-comment continuations):
-#       - field accesses  x->Y   (captured identifier = Y)
-#       - function calls  Y(     (captured identifier = Y)
-#    Dot-style field accesses (x.Y) are deliberately out of scope here:
-#    locally-declared anonymous struct arrays legitimately introduce
-#    their own field names (autovirt-base win_osi.osi, v14 blocks[k].*v)
-#    and the checker has no cheap way to tell those apart from stale
-#    references to a field pristine never defined.  The R21 regression
-#    we are guarding against is arrow-level.
+#       - arrow field accesses   x->Y   (captured identifier = Y)
+#       - function calls          Y(     (captured identifier = Y)
+#       - dot   field accesses   x.Y    (captured identifier = Y)
+#         [R25 F1 extension: the char IMMEDIATELY before the dot must
+#         be alnum / `)` / `]`, i.e. an RHS member access -- so
+#         designated-initializer LHS (`+   .sig = "HMAT"`, prev=space)
+#         and free-floating `.ident` (prev=`{` / `,` / SOL) are skipped
+#         by construction.  Float literals (`0.5`) also skip because
+#         the regex demands [A-Za-z_] immediately after the dot.]
+# 1a.For dot-access RHS, a per-patch PATCH_FIELDS whitelist (PF) is
+#    built from the SAME +lines of the current patch, so field names
+#    legitimately INTRODUCED by this patch resolve without ad-hoc
+#    special-casing.  The two known idioms we must preserve are
+#    autovirt-base win_osi[].osi/.osys and v14 blocks[].data_type /
+#    .local_v / .xccd_v / .xsock_v / .xboth_v.  PATCH_FIELDS harvests:
+#       (a) designated-initializer LHS:  `+   .ident = ...`
+#       (b) +typedef struct { ... TYPE ident; ... } NAME;   field decls
+#       (c) +struct NAME { ... TYPE ident; ... };            field decls
+#       (d) +static (const)? struct { ... TYPE ident; ... } ...[N]
+#                 = ... ;    anonymous-struct field decls
+#    PF is a LAST-RESORT allow: the pristine, autovirt-added, builtin
+#    whitelist, and stealthvm_* namespace all get first bite, so PF
+#    only resolves names that THIS patch itself introduces.  A stale
+#    RHS access `foo->bar.baz` whose `baz` is neither in pristine nor
+#    declared on any +line of this patch is still caught -- this is
+#    the exact R21-class drift we extend to dot-level in R25 F1.
 # 2. For each captured identifier IDENT, allow it if ANY of these hold:
 #       - stealthvm_* / STEALTHVM_* prefix  (patch-added helper namespace)
 #       - built-in whitelist              (C keywords/types, libc, glib,
@@ -442,15 +460,8 @@ extract_candidates() {
             }
             # strip string literals so they do not feed candidate matches
             gsub(/"[^"]*"/, "", line)
-            # extract -> field accesses (task scope: field access x->y).
-            # Dot field accesses (ms->smp.sockets, blocks[k].data_type)
-            # are deliberately NOT scanned: locally-declared struct
-            # arrays (autovirt-base win_osi.osi, v14 blocks[k].*v)
-            # legitimately introduce their own field names, and the
-            # checker has no cheap way to tell them apart from stale
-            # references to a field that pristine never defined. The
-            # R21 regression we are guarding against is arrow-level
-            # (x86ms->numa_nodes); dot-level drift is a future tier.
+            # extract -> arrow field accesses (x->Y).  The R21-class
+            # regression (x86ms->numa_nodes) lives here.
             s = line
             while (match(s, /->[A-Za-z_][A-Za-z0-9_]*/)) {
                 ident = substr(s, RSTART + 2, RLENGTH - 2)
@@ -462,6 +473,29 @@ extract_candidates() {
             while (match(s, /[A-Za-z_][A-Za-z0-9_]*\(/)) {
                 ident = substr(s, RSTART, RLENGTH - 1)
                 printf "CALL\t%d\t%s\n", NR, ident
+                s = substr(s, RSTART + RLENGTH)
+            }
+            # R25 F1: extract dot-style field accesses (RHS .ident).
+            # The char IMMEDIATELY before the dot gates emission:
+            #   alnum / `)` / `]`   -> RHS member access -> DOT_FIELD
+            #   space/`{`/`,`/SOL    -> designated-init LHS or free-
+            #                           floating, deliberately skipped
+            # Chained-dot access (foo.bar.baz) emits DOT_FIELD for the
+            # first segment via this scan; the second segment, once
+            # matched, has RSTART == 1 in the advanced s and is not
+            # emitted -- a conservative false-negative that current
+            # patches never exercise.  Each DOT_FIELD is then run
+            # through the same allow rules as FIELD/CALL, with a last-
+            # resort PATCH_FIELDS fallback added in the filter awk.
+            s = line
+            while (match(s, /\.[A-Za-z_][A-Za-z0-9_]*/)) {
+                ident = substr(s, RSTART + 1, RLENGTH - 1)
+                if (RSTART > 1) {
+                    prev = substr(s, RSTART - 1, 1)
+                    if (prev ~ /[A-Za-z0-9_)\]]/) {
+                        printf "DOT_FIELD\t%d\t%s\n", NR, ident
+                    }
+                }
                 s = substr(s, RSTART + RLENGTH)
             }
         }
@@ -560,6 +594,172 @@ harvest_self_defined() {
     ' "$patch" | sort -u
 }
 
+#   harvest_patch_fields PATCH_PATH
+#     Identifiers legitimately INTRODUCED by this patch as struct field
+#     names.  R25 F1 only: DOT_FIELD candidates emitted by
+#     extract_candidates fall back to this set (per-patch PF) as a
+#     last-resort allow, after pristine / autovirt / whitelist /
+#     stealthvm_* checks.  Two concerns are captured with the same
+#     comment- and string-stripping hygiene as extract_candidates:
+#
+#       (a) designated-initializer LHS:  `+   .ident = ...`
+#           The char before the dot must NOT be alnum/`)`/`]` (else it
+#           would be an RHS comparison like `x.ident == y`), and the
+#           char after `=` must NOT be another `=` (else it is the
+#           equality operator `==`, not an initializer).
+#
+#       (b/c/d) struct-body field decls, via a two-state machine:
+#           -  in_struct=0: a +line that matches
+#                  struct ([NAME][[:space:]]*)? {
+#              opens the struct body.  If `}` is on the SAME line
+#              (v14 single-line idiom), the fields are emitted
+#              immediately and state stays at 0.  Otherwise state goes
+#              to 1 and `buf` captures the tail after `{`.
+#           -  in_struct=1: every subsequent +line is appended to buf
+#              (prefixed with newline).  A +line containing `}` chops
+#              buf at the `}`, emits fields, and resets state to 0.
+#           state resets at every diff/---/@@ boundary, so struct
+#           bodies never leak across files or hunks.
+#
+#     emit_fields_from(body) splits the body text on `;`, then each
+#     piece on `,`.  The first comma-piece must look like
+#         ^[[:space:]]*TYPE_WORD[[:space:]]+
+#     (a type keyword followed by whitespace); its LAST identifier-
+#     token is the field name (array suffix `[N]` stripped first).
+#     Subsequent comma-pieces drop a leading `*` / whitespace and take
+#     their first identifier as the field name.  This yields the full
+#     {data_type, local_v, xccd_v, xsock_v, xboth_v} set for v14 and
+#     {osi, osys} for autovirt-base.
+#
+#     Forward decls (`+struct MachineState;`) and pointer params
+#     (`+struct BIOSLinker *linker`) never match the struct-open regex
+#     because it requires `{`, so they do not open state.
+#
+#     PATCH_FIELDS is INTENTIONALLY narrower than "every +line word":
+#     it only harvests names that the patch declares (rule a-d), so
+#     a stale typo-style RHS dot access (e.g. `foo.data_typex` when
+#     the struct declares `data_type`) is still flagged.
+harvest_patch_fields() {
+    local patch="$1"
+    awk '
+        function emit_fields_from(body,    n, parts, i, piece, subparts, m, j, first_piece, rest, name) {
+            n = split(body, parts, ";")
+            for (i = 1; i <= n; i++) {
+                piece = parts[i]
+                sub(/^[[:space:]]+/, "", piece)
+                sub(/[[:space:]]+$/, "", piece)
+                if (piece == "") continue
+                m = split(piece, subparts, ",")
+                if (m == 0) continue
+                first_piece = subparts[1]
+                sub(/^[[:space:]]+/, "", first_piece)
+                # First sub-piece must begin with TYPE_WORD + whitespace.
+                if (!match(first_piece, /^[A-Za-z_][A-Za-z0-9_]*[[:space:]]+/)) continue
+                rest = substr(first_piece, RLENGTH + 1)
+                # Strip array suffix and trailing whitespace.
+                sub(/\[.*$/, "", rest)
+                sub(/[[:space:]]+$/, "", rest)
+                # Last identifier-token is the field name.
+                if (match(rest, /[A-Za-z_][A-Za-z0-9_]*$/)) {
+                    name = substr(rest, RSTART, RLENGTH)
+                    if (name != "") print name
+                }
+                # Subsequent comma-pieces are additional names in the
+                # same declaration: strip leading ws/*, then array
+                # suffix, then take the first identifier.
+                for (j = 2; j <= m; j++) {
+                    name = subparts[j]
+                    sub(/^[[:space:]*]+/, "", name)
+                    sub(/\[.*$/, "", name)
+                    if (match(name, /^[A-Za-z_][A-Za-z0-9_]*/)) {
+                        print substr(name, RSTART, RLENGTH)
+                    }
+                }
+            }
+        }
+        BEGIN { in_hunk = 0; in_struct = 0; buf = "" }
+        /^diff --git / || /^--- / { in_hunk = 0; in_struct = 0; buf = ""; next }
+        /^\+\+\+/                { in_hunk = 0; in_struct = 0; buf = ""; next }
+        /^@@ /                   { in_hunk = 1; in_struct = 0; buf = ""; next }
+        !in_hunk { next }
+        /^\+/ {
+            line = substr($0, 2)
+            # strip trailing // line comment
+            p = index(line, "//")
+            if (p > 0) line = substr(line, 1, p - 1)
+            # skip pure block-comment continuation lines
+            if (line ~ /^[[:space:]]*\*/) next
+            if (line ~ /^[[:space:]]*\/\*/) next
+            # strip inline /* ... */ pieces
+            while (1) {
+                p = index(line, "/*")
+                if (p == 0) break
+                q = index(substr(line, p), "*/")
+                if (q == 0) { line = substr(line, 1, p - 1); break }
+                line = substr(line, 1, p - 1) substr(line, p + q + 1)
+            }
+            # strip string literals
+            gsub(/"[^"]*"/, "", line)
+
+            # Rule (a): designated-initializer LHS -- `.ident = ...`
+            # Runs on every +line regardless of in_struct state.
+            s = line
+            while (match(s, /\.[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/)) {
+                ok = 1
+                if (RSTART > 1) {
+                    prev = substr(s, RSTART - 1, 1)
+                    if (prev ~ /[A-Za-z0-9_)\]]/) ok = 0
+                }
+                # Reject if the char after `=` is another `=` (so this
+                # is an equality operator `==`, not a designated init).
+                nextpos = RSTART + RLENGTH
+                if (ok && nextpos <= length(s)) {
+                    nextc = substr(s, nextpos, 1)
+                    if (nextc == "=") ok = 0
+                }
+                if (ok) {
+                    m2 = substr(s, RSTART, RLENGTH)
+                    sub(/^\./, "", m2)
+                    sub(/[[:space:]]*=.*$/, "", m2)
+                    if (m2 != "") print m2
+                }
+                s = substr(s, RSTART + RLENGTH)
+            }
+
+            # Rules (b/c/d): struct-body field decls via state machine.
+            if (in_struct == 0) {
+                # struct-open: "struct [NAME] {"  on this +line
+                if (match(line, /struct[[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]*)?\{/)) {
+                    after = substr(line, RSTART + RLENGTH)
+                    cp = index(after, "}")
+                    if (cp > 0) {
+                        # Single-line struct { ... } (v14 idiom):
+                        # emit fields and keep in_struct at 0.
+                        body = substr(after, 1, cp - 1)
+                        emit_fields_from(body)
+                    } else {
+                        # Multi-line struct { ... (autovirt-base idiom):
+                        # buffer tail and switch to in_struct=1.
+                        in_struct = 1
+                        buf = after
+                    }
+                }
+            } else {
+                # in_struct == 1: accumulate until `}` is seen.
+                cp = index(line, "}")
+                if (cp > 0) {
+                    buf = buf "\n" substr(line, 1, cp - 1)
+                    emit_fields_from(buf)
+                    in_struct = 0
+                    buf = ""
+                } else {
+                    buf = buf "\n" line
+                }
+            }
+        }
+    ' "$patch" | sort -u
+}
+
 # ---------------------------------------------------------------------
 # Main loop.
 # ---------------------------------------------------------------------
@@ -576,6 +776,7 @@ fi
 total_violations=0
 total_patches=0
 total_candidates=0
+total_dot_candidates=0
 
 for patch in "${patches[@]}"; do
     total_patches=$(( total_patches + 1 ))
@@ -593,17 +794,25 @@ for patch in "${patches[@]}"; do
     # is still caught -- see harvest_self_defined() above.
     harvest_self_defined "$patch" > "$TMP/self.ids"
 
+    # R25 F1: build this patch's PATCH_FIELDS set (designated-init LHS
+    # + struct-body field decls).  Last-resort allow for DOT_FIELD
+    # candidates only; FIELD and CALL paths are unchanged.
+    harvest_patch_fields "$patch" > "$TMP/fields.ids"
+
     # Extract candidate identifiers and filter.
     extract_candidates "$patch" > "$TMP/candidates.tsv"
     cand_count="$(wc -l < "$TMP/candidates.tsv" | tr -d ' ')"
     total_candidates=$(( total_candidates + cand_count ))
+    dot_count="$(awk -F'\t' '$1 == "DOT_FIELD" { c++ } END { print (c ? c : 0) }' "$TMP/candidates.tsv")"
+    total_dot_candidates=$(( total_dot_candidates + dot_count ))
 
     awk -v patch_label="$label" \
         -v is_autovirt="$is_autovirt" \
         -v wl="$TMP/whitelist.ids" \
         -v pr="$TMP/pristine.ids" \
         -v av="$TMP/autovirt.ids" \
-        -v sa="$TMP/self.ids" '
+        -v sa="$TMP/self.ids" \
+        -v pf="$TMP/fields.ids" '
         BEGIN {
             while ((getline x < wl) > 0) WL[x] = 1
             close(wl)
@@ -613,6 +822,8 @@ for patch in "${patches[@]}"; do
             close(av)
             while ((getline x < sa) > 0) SA[x] = 1
             close(sa)
+            while ((getline x < pf) > 0) PF[x] = 1
+            close(pf)
             violations = 0
         }
         {
@@ -633,7 +844,18 @@ for patch in "${patches[@]}"; do
             # on the patch side is precisely the R21-class bug we want
             # to catch.
             if (kind == "CALL" && (ident in SA)) next
-            printf "STALE_SYMBOL\t%s:L%d\t%s\t%s\n", patch_label, line, kind, ident
+            # R25 F1: DOT_FIELD candidates fall back to this patchs
+            # own introduced field names (designated-init LHS + struct
+            # body decls) as the LAST-RESORT allow.  All the stricter
+            # pristine/autovirt/whitelist checks above still get first
+            # bite, so a stale typo in a dot access is still caught
+            # unless the patch itself declares that exact name.
+            if (kind == "DOT_FIELD" && (ident in PF)) next
+            if (kind == "DOT_FIELD") {
+                printf "STALE_DOT_FIELD\t%s:L%d\t%s\t%s\n", patch_label, line, kind, ident
+            } else {
+                printf "STALE_SYMBOL\t%s:L%d\t%s\t%s\n", patch_label, line, kind, ident
+            }
             violations++
         }
         END {
@@ -642,31 +864,33 @@ for patch in "${patches[@]}"; do
     ' "$TMP/candidates.tsv" >> "$TMP/violations.log" && rc=0 || rc=$?
 
     if [[ $rc -ne 0 ]]; then
-        # Count violations found by this patch.
-        v=$(grep -cE "^STALE_SYMBOL[[:space:]]${label//\//\\/}:" "$TMP/violations.log" 2>/dev/null || echo 0)
+        # Count violations found by this patch (both STALE_SYMBOL and
+        # STALE_DOT_FIELD tag classes).
+        v=$(grep -cE "^(STALE_SYMBOL|STALE_DOT_FIELD)[[:space:]]${label//\//\\/}:" "$TMP/violations.log" 2>/dev/null || echo 0)
         total_violations=$(( total_violations + v ))
     fi
 done
 
 if [[ -s "$TMP/violations.log" ]]; then
     echo "" >&2
-    echo "R23 F6: STALE_SYMBOL violations (identifier on a +line does not appear in pristine):" >&2
+    echo "R25 F1 (R23 F6 base): STALE_SYMBOL / STALE_DOT_FIELD violations (identifier on a +line does not resolve):" >&2
     sort -u "$TMP/violations.log" >&2
 fi
 
 echo ""
 printf "info: scanned %d patch(es), %d candidate identifier(s) under %s\n" \
     "$total_patches" "$total_candidates" "$PATCH_DIR"
+printf "info: dot-field candidates: %d\n" "$total_dot_candidates"
 printf "info: pristine snapshot: %s (%d unique identifiers)\n" \
     "$SNAPSHOT" "$(wc -l < "$TMP/pristine.ids" | tr -d ' ')"
 printf "info: autovirt-added whitelist: %d identifier(s)\n" \
     "$(wc -l < "$TMP/autovirt.ids" | tr -d ' ')"
 
 if [[ $total_violations -eq 0 ]]; then
-    echo "ok  : every +line identifier resolves against pristine, autovirt-base, or the whitelist"
+    echo "ok  : every +line identifier resolves against pristine, autovirt-base, patch-fields, or the whitelist"
     exit 0
 else
     uniq_v=$(sort -u "$TMP/violations.log" | wc -l | tr -d ' ')
-    echo "FAIL: $uniq_v unique STALE_SYMBOL violation(s) -- see stderr above" >&2
+    echo "FAIL: $uniq_v unique STALE_SYMBOL / STALE_DOT_FIELD violation(s) -- see stderr above" >&2
     exit 1
 fi
