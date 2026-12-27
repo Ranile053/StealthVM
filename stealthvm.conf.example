@@ -88,17 +88,36 @@ SMBIOS_PROFILE=""
 # 재빌드 시 같은 VM 에 대해 동일한 serial/UUID 를 얻으려면 고정 값 지정.
 SMBIOS_SEED=""
 
+# ── 공통 결정론적 시드 (modules 16/17/18/19/20) ──────────────
+# AR-15: STEALTHVM_SEED 는 timing(16)/HV-MSR(17)/IOMMU-ACPI(18)/rdtsc(19)/
+# PCI-topology(20) shaping 모듈이 요구하는 '운영자 제공' 입력이다. 어떤
+# 모듈도 이 값을 자동 생성하지 않는다 (과거 주석/오류문은 "module 01/14 가
+# 설정"이라 했으나 그런 생산자는 코드에 없다). 비워 두면 위 모듈들은
+# fail-closed 로 중단한다 — 의도된 안전 동작이며, 자동 생성은 추가하지 않는다.
+# 재현 가능한 shaping 이 필요하면 고정 문자열을 직접 지정한다.
+STEALTHVM_SEED=""
+
 # ── GPU Passthrough ─────────────────────────────────────────
-# lspci -nn | grep -i vga
-GPU_PCI="01:00.0"
-GPU_AUDIO_PCI="01:00.1"
+# AR-04: 물리 장치 기본값은 비워 둔다. 예시 BDF/ID 를 그대로 수락하면
+# 동일 모델의 "관리용" GPU 나 호스트가 쓰는 장치가 vfio 로 묶이거나
+# 게스트에 선언될 수 있다 (이 도구는 지정 장치의 소유권을 검증하지 않음).
+# 반드시 본인 호스트에서 값을 확인해 채운다:
+#   lspci -nn | grep -i vga      (BDF 와 [vendor:device] 를 함께 보여줌)
+# 비워 두면 02-iommu-vfio / 06-xml-generate 는 GPU passthrough 를 건너뛴다.
+# GPU_PCI 를 지정하면 GPU_VENDOR_ID/GPU_DEVICE_ID 도 함께 지정해야 한다(02 가 강제).
+# ⚠ 호스트 부팅 GPU·루트 디스크·사용 중 장치를 지정하지 않도록 직접 확인할 것.
+GPU_PCI=""
+GPU_AUDIO_PCI=""
 GPU_VBIOS=""
-GPU_VENDOR_ID="10de"
-GPU_DEVICE_ID="2484"
-GPU_AUDIO_DEVICE_ID="228b"
+GPU_VENDOR_ID=""
+GPU_DEVICE_ID=""
+GPU_AUDIO_DEVICE_ID=""
 
 # ── NVMe Passthrough ───────────────────────────────────────
-NVME_PCI="03:00.0"
+# AR-04: 비워 두면 passthrough 생략. 지정 시 해당 NVMe 가 호스트에서
+# 마운트/부팅에 쓰이지 않는지 반드시 직접 확인할 것 (도구는 검증하지 않음).
+#   lspci -nn | grep -i nvme
+NVME_PCI=""
 
 # ── NIC Passthrough / 에뮬레이션 (R4 D3-mac-virtio) ────────
 # 별도 PCIe NIC 의 BDF
@@ -668,13 +687,19 @@ STEALTHVM_SIDECHAN_PROFILE="adl"
 # IGNORED and OVERWRITTEN at install time to match.
 #
 # Accepted values (resolved via templates/profile-corpus.sh profile_resolve):
-#   auto    -> derive from CPUID_BRAND via the 11-cpuid-hardening table
 #   off     -> strict upstream (NO-OP for every shaping stack)
 #   adl | adl-p | rpl | rpl-s        -> client (CPUID 0x906A3 / 0xB06F2)
 #   skx | skx-sp | clx | clx-sp      -> SKX/CLX SP server
 #   icx | icx-sp                     -> ICX SP server
 #   spr | spr-sp                     -> SPR-SP (requires R10 D2 patches)
-STEALTHVM_PROFILE="auto"
+#   (AMD rows: genoa | bergamo | siena | turin — lib/profile-env.sh 참고)
+#
+# AR-11: 'auto' 는 이 단계에서 지원하지 않는다. profile-env writer(modules/00)
+# 가 다른 모든 모듈보다 먼저 실행되는데, host CPUID 파생은 CPU 감지
+# 단계(modules/11) 이후에야 가능하므로 00 단계에서 'auto' 는 해석할 수 없다.
+# 반드시 위의 구체 프로필 중 하나를 지정한다 (미지정 시 기본값 adl-p).
+# 'auto' 를 넣으면 00 이 호스트를 변경하기 전에 명확한 오류로 중단한다.
+STEALTHVM_PROFILE="adl-p"
 
 # --- R10 D1 - Anchor-helper + cookie hardening (module 27) ---
 # Cookie dir is now a tmpfs under /run (cleared on reboot).

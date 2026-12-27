@@ -42,7 +42,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
-: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set (shared with R5 modules 14/15)}"
+: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${TSC_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-env}"

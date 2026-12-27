@@ -64,6 +64,30 @@ fp_preflight() {
     log "HOST_TSC_HZ=${host_hz} (sanity gate only; nested masks are persona-stable)"
 
     PROFILE_INT=$(fp_profile_to_int "${STEALTHVM_NESTED_VMX_MASK_PROFILE}")
+
+    # AR-14: this module takes its mask profile from the standalone
+    # STEALTHVM_NESTED_VMX_MASK_PROFILE, while modules/28 and the coherence
+    # gate (modules/29) read /opt/stealthvm/profile-env. stealthvm.conf
+    # documents the two MUST stay in lockstep ("Mismatch is itself a
+    # fingerprint ... MUST match STEALTHVM_PROFILE_INT"). Rather than silently
+    # emit a mask that disagrees with the active persona, REPORT the conflict
+    # and fail closed when this module is actually shaping (PROFILE_INT != 0)
+    # and a readable profile-env carries a different base-family int. We do
+    # NOT auto-rewrite this module's input from profile-env (that is a source-
+    # unification change, out of scope here); we only refuse incoherent input.
+    # If profile-env is absent (24 run before 00/11), the check is skipped and
+    # prior behaviour is preserved.
+    if [[ "${PROFILE_INT}" -ne 0 ]]; then
+        local pe pe_int
+        pe="${STEALTHVM_PROFILE_ENV_FILE:-${STEALTHVM_PREFIX}/profile-env}"
+        if [[ -r "${pe}" ]]; then
+            pe_int=$( set +u; . "${pe}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_PROFILE_INT:-}" )
+            if [[ "${pe_int}" =~ ^[0-9]+$ && "${pe_int}" != "${PROFILE_INT}" ]]; then
+                die_m "STEALTHVM_NESTED_VMX_MASK_PROFILE='${STEALTHVM_NESTED_VMX_MASK_PROFILE}' (int ${PROFILE_INT}) 가 활성 ${pe} 의 STEALTHVM_PROFILE_INT=${pe_int} 와 충돌합니다. 두 값을 lockstep 로 맞추거나(STEALTHVM_PROFILE 에 일치) 이 오버라이드를 제거하세요."
+            fi
+        fi
+    fi
+
     case "${STEALTHVM_FASTPATH_SHAPE_ENABLED}" in
         0|1) ;;
         *)   die_m "STEALTHVM_FASTPATH_SHAPE_ENABLED must be 0 or 1" ;;

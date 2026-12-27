@@ -142,8 +142,16 @@ main() {
                 mode="direct"
                 log_ok "macvtap passthrough 확정: dev=${dev} mode=passthrough"
             else
-                log_warn "NIC_PASSTHROUGH_MODE=direct 지정되었으나 macvtap 후보 없음 — e1000e 폴백"
-                mode="network"
+                # AR-17: 'direct' 는 필수 모드다 (stealthvm.conf: "direct = macvtap
+                # 필수, 없으면 abort"). 이전에는 후보가 없으면 mode=network 로
+                # 기록해 06-xml-generate 가 게스트를 기본 libvirt 네트워크에
+                # 연결했다 — 운영자가 요구한 것과 다른 네트워크다. 기본 네트워크로
+                # 자동 강등하지 않고 fail-closed 로 중단한다. 설정 자체는 쓰지
+                # 않으므로 06 이 과거 conf 를 재사용하지 않는다.
+                die "NIC_PASSTHROUGH_MODE=direct 이지만 적합한 유선 macvtap 후보가 없습니다. \
+기본 네트워크로 폴백하지 않고 중단합니다. 유선 인터페이스를 up+carrier 상태로 연결하거나 \
+NIC_MACVTAP_DEV 로 장치를 지정하거나, 에뮬레이션을 원하면 NIC_PASSTHROUGH_MODE 를 \
+auto/none 으로 변경하세요."
             fi
             ;;
         auto)

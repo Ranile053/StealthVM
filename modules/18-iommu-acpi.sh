@@ -46,7 +46,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_RMRR_IGPU:=1}"
 : "${STEALTHVM_RMRR_IGPU_BDF:=auto}"    # R6.1: per-vendor select
 : "${STEALTHVM_QEMU_BIN:=/opt/stealthvm/qemu/bin/qemu-system-x86_64}"
-: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set by R5 module 14}"
+: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 mkdir -p "${STEALTHVM_RUN_DIR}"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"

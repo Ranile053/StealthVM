@@ -43,7 +43,7 @@ fi
 : "${TIMING_FORCE_HPET:=auto}"
 : "${VM_SOCKETS:=1}"
 : "${CPUID_BRAND:?CPUID_BRAND must be set by module 11 or stealthvm.conf}"
-: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set by module 01}"
+: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 log_module_start "16-timing-hardening" "TSC / LAPIC / HPET coherence"
 
