@@ -63,6 +63,13 @@ RECV_DIR="${COOKIE_DIR}/recv"
 HOOK_ENABLED="${STEALTHVM_ANCHOR_HOOK_ENABLE:-1}"
 TRANSPORT="${STEALTHVM_ANCHOR_COOKIE_TRANSPORT:-}"
 LOG="/var/log/stealthvm/anchor-hook.log"
+# AR-62: modules/27-anchor-migration.sh records the operator's SET policy
+# (strict|force|lazy) in this 0600 root-owned env file. The hook PARSES it
+# (anchor_set_policy below) so a 'strict' deployment records destination-side
+# anchor state-loss as a distinct, operator-visible failure instead of the
+# silent default-anchor fallback. State-loss events are appended here:
+ENV_FILE="${STEALTHVM_ANCHOR_ENV_FILE:-/opt/stealthvm/anchor-migration-env}"
+STATE_LOSS_LOG="/var/log/stealthvm/anchor-state-loss.log"
 
 install -d -m 0700 -o root -g root "$(dirname "${LOG}")" 2>/dev/null || true
 
@@ -196,6 +203,46 @@ run_transport() {
     [[ "${rc}" -eq 0 ]] || log "transport rc=${rc} tag=$(uuid_tag "${uuid}")"
 }
 
+anchor_set_policy() {
+    # AR-62: return the SET policy recorded by modules/27-anchor-migration.sh.
+    # PARSE (never source) the single policy line out of the 0600 env file so a
+    # tampered/extra line can't execute. If the file is absent or unreadable
+    # (hook present without the module's env, or an operator removed it) fall
+    # back to the pre-AR-62 behaviour -- treat it as non-strict -- so we never
+    # fabricate strict state-loss records we cannot attribute to a real policy.
+    local p=""
+    if [[ -r "${ENV_FILE}" ]]; then
+        p=$(sed -n 's/^[[:space:]]*STEALTHVM_ANCHOR_SET_POLICY=\([A-Za-z]*\).*/\1/p' \
+            "${ENV_FILE}" 2>/dev/null | head -n1)
+    fi
+    case "${p}" in
+        strict|force|lazy) printf '%s' "${p}" ;;
+        *)                 printf 'lazy' ;;
+    esac
+}
+
+record_state_loss() {
+    # AR-62: under the 'strict' policy, a destination --set that cannot apply the
+    # migrated anchor (no recv cookie was delivered, or the helper rejected it)
+    # is a state-continuity LOSS. This hook STILL exits 0 -- its documented
+    # contract (see header: "EVERY path exits 0") is that an anchor error must
+    # never abort a libvirt migration or domain start; returning non-zero here
+    # would turn a missing best-effort cookie into a FAILED VM start, a
+    # regression. 'strict' therefore means the loss is recorded as a DISTINCT,
+    # operator-visible failure (a dedicated append-only log + an unmistakable
+    # log line) instead of the silent "dest will use default anchor" fallback
+    # that upper layers read as success.
+    local tag="$1" reason="$2"
+    install -d -m 0700 -o root -g root "$(dirname "${STATE_LOSS_LOG}")" 2>/dev/null || true
+    {
+        printf '[%s] strict-state-loss %s/%s/%s reason=%s tag=%s\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+            "${OP:-?}" "${SUB_OP:-?}" "${EXTRA_ARG:-}" "${reason}" "${tag}"
+    } >> "${STATE_LOSS_LOG}" 2>/dev/null || true
+    chmod 0600 "${STATE_LOSS_LOG}" 2>/dev/null || true
+    log "STATE-LOSS(strict) reason=${reason} tag=${tag} recorded -> ${STATE_LOSS_LOG}"
+}
+
 # --- Actions ----------------------------------------------------------------
 do_get() {
     local uuid pid path ts tag
@@ -237,9 +284,18 @@ do_set() {
     path=$(cookie_latest_in_recv "${uuid}")
     if [[ -z "${path}" || ! -r "${path}" ]]; then
         log "--set: no recv cookie for tag=${tag}; skipping (dest will use default anchor)"
+        # AR-62: no anchor state was delivered to this destination. Under strict
+        # this is a recorded state-loss; the migration/start still proceeds.
+        if [[ "$(anchor_set_policy)" == "strict" ]]; then
+            record_state_loss "${tag}" "no-recv-cookie"
+        fi
         return 0
     fi
     if ! pid=$(get_qemu_pid); then
+        # AR-62: NOT recorded as strict state-loss -- the recv cookie is still
+        # present and preserved, so reconnect/begin can retry the --set once the
+        # incoming QEMU is up. Recording here would be a false positive on the
+        # normal start-up race.
         log "--set: no qemu pid (incoming QEMU not up yet?); skipping tag=${tag}"
         return 0
     fi
@@ -259,6 +315,11 @@ do_set() {
         # restricted (0700) recv dir; the cookie-gc timer still sweeps genuinely
         # stale cookies by TTL, and the helper enforces a UUID match on re-apply.
         log "--set FAILED rc=${rc} pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}") (preserved for retry)"
+        # AR-62: the helper rejected a cookie we actually had -- under strict,
+        # record the loss (still non-fatal to the libvirt operation).
+        if [[ "$(anchor_set_policy)" == "strict" ]]; then
+            record_state_loss "${tag}" "helper-rc-${rc}"
+        fi
     fi
     return 0
 }

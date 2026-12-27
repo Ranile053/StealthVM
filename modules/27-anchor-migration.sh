@@ -186,12 +186,23 @@ am_summary() {
 main() {
     log "begin"
     [[ "${STEALTHVM_ANCHOR_MIGRATION_UNINSTALL}" == "1" ]] && am_uninstall
+    # AR-62: am_preflight rejects an unsupported STEALTHVM_ANCHOR_SET_POLICY
+    # (strict|force|lazy) BEFORE anything is installed.
     am_preflight
     am_build_helper
     am_cookie_dirs
-    am_install_hook
     am_apply_patch
     am_write_env
+    # AR-62: install (ACTIVATE) the libvirt hook LAST -- only after the helper is
+    # built, the KVM patch step has run, and the policy/env file has been
+    # written. Previously am_install_hook ran BEFORE am_apply_patch and
+    # am_write_env (and reloaded libvirtd), so a failure in either left a LIVE
+    # hook with no recorded policy and, under KVM_PATCH, no patched module -- an
+    # unsynced state the upper layers saw as a successful install. Activating
+    # last means a mid-install failure never leaves the hook enabled, and the
+    # env file the hook now consults for its SET policy always exists before the
+    # hook can fire.
+    am_install_hook
     am_summary
     log "done"
 }
