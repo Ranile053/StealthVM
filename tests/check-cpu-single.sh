@@ -23,6 +23,9 @@
 #   (c) (a)+(b) hold across the in-template branches (NVMe disk on/off,
 #       TPM swtpm/passthrough) -- the CPU region is branch-independent and is
 #       proven so by actually rendering the heredoc under each combination.
+#   (d) HV_POLICY selects between the full <hyperv> feature group plus active
+#       hypervclock timer ("features", default) and omitting both ("hidden").
+#       Invalid values fail closed before emitting XML.
 #
 # This gate is pure-static + a self-contained render (bash/awk only); it never
 # self-skips: it either verifies the tree or fails loudly. It does NOT and
@@ -79,6 +82,15 @@ RAW_CPU_RE="<qemu:arg[[:space:]][^>]*value='-cpu'"
 echo "── (1) static source checks on $MOD ───────────────────────────────"
 # (a) no second raw -cpu qemu:arg
 forbid "$MOD" "$RAW_CPU_RE" "A[no-raw-cpu-arg] raw '-cpu' qemu:arg"
+# HV_POLICY contract and fail-closed helper.
+need "$MOD" "^[[:space:]]*resolve_hv_policy\\(\\) \\{" "A[hv-policy resolver]"
+need "$MOD" "features \\| hidden" "A[hv-policy accepted values]"
+need "$MOD" "HV_POLICY 값입니다" "A[hv-policy error diagnostic]"
+if grep -qF 'HV_POLICY="${HV_POLICY:-features}"' stealthvm.conf.example; then
+    ok "A[conf hv-policy default] HV_POLICY=\${HV_POLICY:-features}"
+else
+    fail "A[conf hv-policy default] missing from stealthvm.conf.example"
+fi
 # exactly one <cpu> element drives libvirt's single -cpu.
 # NOTE: patterns are anchored to the start-of-element ("^[[:space:]]*<...") so
 # they match the ACTUAL XML element only, NOT the documentation comment that
@@ -117,6 +129,18 @@ trap 'rm -f "$RENDER"' EXIT
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""'
     printf '%s\n' 'hp_num=1; hp_unit=GiB; HOST_TSC_HZ=2304000000'
     printf '%s\n' 'STEALTHVM_IOMMU_MODEL=""'
+    # Extract the real policy resolver from the module; invalid values must
+    # fail before the template writes anything.
+    printf '%s\n' 'resolve_hv_policy() {'
+    awk '
+        $0 ~ /^resolve_hv_policy\(\) \{/ { grab=1; next }
+        grab && $0 == "}" { exit }
+        grab { print }
+    ' "$MOD"
+    printf '%s\n' '}'
+    printf '%s\n' 'hv_policy="$(resolve_hv_policy)" || exit 1'
+    printf '%s\n' 'hypervclock_present=yes'
+    printf '%s\n' '[[ "$hv_policy" == hidden ]] && hypervclock_present=no'
     # Extract the heredoc body: everything strictly between the line that opens
     # "cat <<XMLEOF" and the first line that is exactly "XMLEOF".
     printf '%s\n' 'cat <<XMLEOF'
@@ -176,6 +200,89 @@ render_one "nvme=off,tpm=swtpm"      ""            "swtpm"
 render_one "nvme=on ,tpm=swtpm"      "0000:01:00.0" "swtpm"
 render_one "nvme=off,tpm=passthru"   ""            "passthrough"
 render_one "nvme=on ,tpm=passthru"   "0000:01:00.0" "passthrough"
+
+echo ""
+echo "── (3) HV_POLICY modes: features/default vs hidden, fail-closed ──────"
+
+ERROR_LOG="$(mktemp "${TMPDIR:-/tmp}/hv-policy-err.XXXXXX")"
+trap 'rm -f "$RENDER" "$ERROR_LOG"' EXIT
+
+render_policy() {
+    # $1=policy value, $2=output file; returns renderer exit code
+    HV_POLICY="$1" NVME_PCI="" TPM_TYPE="swtpm" bash "$RENDER" >"$2" 2>"$ERROR_LOG"
+}
+
+DEFAULT_XML="$(mktemp "${TMPDIR:-/tmp}/hv-default.XXXXXX")"
+EMPTY_XML="$(mktemp "${TMPDIR:-/tmp}/hv-empty.XXXXXX")"
+FEATURES_XML="$(mktemp "${TMPDIR:-/tmp}/hv-features.XXXXXX")"
+HIDDEN_XML="$(mktemp "${TMPDIR:-/tmp}/hv-hidden.XXXXXX")"
+trap 'rm -f "$RENDER" "$ERROR_LOG" "$DEFAULT_XML" "$EMPTY_XML" "$FEATURES_XML" "$HIDDEN_XML"' EXIT
+
+env -u HV_POLICY NVME_PCI="" TPM_TYPE="swtpm" bash "$RENDER" >"$DEFAULT_XML" 2>"$ERROR_LOG" \
+    || fail "default (HV_POLICY unset) render failed"
+render_policy "" "$EMPTY_XML" || fail "HV_POLICY empty render failed"
+render_policy "features" "$FEATURES_XML" || fail "HV_POLICY=features render failed"
+render_policy "hidden" "$HIDDEN_XML" || fail "HV_POLICY=hidden render failed"
+
+if cmp -s "$DEFAULT_XML" "$EMPTY_XML" && cmp -s "$DEFAULT_XML" "$FEATURES_XML"; then
+    ok "unset, empty, and explicit features produce identical XML"
+else
+    fail "default/empty/features outputs differ"
+fi
+
+if grep -qE "^[[:space:]]*<hyperv([[:space:]>])" "$DEFAULT_XML" \
+   && grep -qF "<timer name='hypervclock' present='yes'/>" "$DEFAULT_XML"; then
+    ok "default includes the <hyperv> group and active hypervclock timer"
+else
+    fail "default missing <hyperv> group or active hypervclock timer"
+fi
+
+if grep -qE "^[[:space:]]*<hyperv([[:space:]>])|^[[:space:]]*</hyperv>" "$HIDDEN_XML" \
+   || grep -qF 'HV_' "$HIDDEN_XML" \
+   || grep -qF "<timer name='hypervclock' present='yes'/>" "$HIDDEN_XML"; then
+    fail "hidden output still contains Hyper-V block/HV_*/active hypervclock"
+else
+    ok "hidden omits <hyperv>, HV_* output, and active hypervclock"
+fi
+
+local_base_re='<cpu mode='"'"'host-passthrough'"'"' check='"'"'partial'"'"' migratable='"'"'off'"'"'>|<feature policy='"'"'disable'"'"' name='"'"'hypervisor'"'"'/>|<hidden state='"'"'on'"'"'/>|<cache mode='"'"'passthrough'"'"'/>'
+if grep -qE "$local_base_re" "$HIDDEN_XML" \
+   && grep -qF "<timer name='kvmclock' present='no'/>" "$HIDDEN_XML" \
+   && grep -qF "<timer name='hypervclock' present='no'/>" "$HIDDEN_XML" \
+   && grep -qE "^[[:space:]]*<timer name='tsc'[^>]*frequency=" "$HIDDEN_XML"; then
+    ok "hidden preserves base CPU/hypervisor/kvmclock/TSC policy and disables hypervclock"
+else
+    fail "hidden lost a base policy element"
+fi
+
+# The only intended difference: the whole <hyperv>...</hyperv> block disappears
+# and hypervclock present flips yes -> no. Everything else must match bytes.
+awk '
+    /^[[:space:]]*<hyperv mode='"'"'custom'"'"'>[[:space:]]*$/ { skip=1; next }
+    skip && /^[[:space:]]*<\/hyperv>[[:space:]]*$/ { skip=0; next }
+    !skip { print }
+' "$FEATURES_XML" | sed "s/<timer name='hypervclock' present='yes'\\/>/<timer name='hypervclock' present='no'\\/>/" | sed '/^[[:space:]]*$/d' >"$ERROR_LOG.features-minus"
+sed '/^[[:space:]]*$/d' "$HIDDEN_XML" >"$ERROR_LOG.hidden-normalized"
+if cmp -s "$ERROR_LOG.features-minus" "$ERROR_LOG.hidden-normalized"; then
+    ok "hidden differs from features only by omitted <hyperv> block and timer state (ignoring blank lines)"
+else
+    fail "hidden changed unrelated output (- features-minus-block, + hidden)"
+    diff -u "$ERROR_LOG.features-minus" "$ERROR_LOG.hidden-normalized" | head -40 >&2 || true
+fi
+rm -f "$ERROR_LOG.features-minus" "$ERROR_LOG.hidden-normalized"
+
+if invalid_out="$(HV_POLICY="not-a-policy" NVME_PCI="" TPM_TYPE="swtpm" bash "$RENDER" 2>"$ERROR_LOG")"; then
+    fail "invalid HV_POLICY exited zero"
+else
+    invalid_rc=$?
+    if [[ -n "$invalid_out" ]]; then
+        fail "invalid HV_POLICY emitted partial XML"
+    elif [[ "$invalid_rc" -eq 1 ]] && grep -qF "지원하지 않는 HV_POLICY" "$ERROR_LOG"; then
+        ok "invalid HV_POLICY fails closed (exit 1, no XML, diagnostic)"
+    else
+        fail "invalid HV_POLICY error contract mismatch (rc=$invalid_rc)"
+    fi
+fi
 
 echo ""
 if (( violations == 0 )); then

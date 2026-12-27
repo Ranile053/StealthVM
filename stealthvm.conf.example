@@ -225,7 +225,19 @@ QEMU_BUILD_TYPE="release"
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 
-# ── Hyper-V Enlightenment (R4 D2-cpuid-deep) ───────────────
+# ── Hyper-V Enlightenment 정책 (R4 D2-cpuid-deep) ──────────
+# HV_POLICY selects whether the optional <hyperv> feature group is rendered:
+#   features  include <hyperv mode='custom'> using the HV_* values below and
+#             keep the hypervclock timer active (default, legacy behavior).
+#             Enabling Hyper-V also populates the hypervisor vendor leaf
+#             (0x40000000+) even when CPUID.1:ECX[31] is cleared.
+#   hidden    omit the entire <hyperv> block and set hypervclock present='no'.
+#             This avoids emitting hv-* CPU options; the HV_* values below are
+#             unused. The existing kvm=off and hypervisor-present suppressions
+#             remain in effect.
+# Any other value is a fatal configuration error. Unset or empty means features.
+# HV_POLICY may be overridden from the environment because of the expansion form.
+HV_POLICY="${HV_POLICY:-features}"
 HV_RELAXED="on"
 HV_VAPIC="on"
 HV_SPINLOCKS="on"
