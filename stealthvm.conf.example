@@ -277,7 +277,10 @@ CPUID_VENDOR="GenuineIntel"              # GenuineIntel | AuthenticAMD
 #   24c/32t  : i9-13900K / 14900K (8P+16E)
 CPUID_BRAND="Intel(R) Core(TM) i7-11800H @ 2.30GHz"
 
-# CPUID 0x15 / 0x16 nominal TSC frequency (Hz). invtsc 와 결합 사용.
+# CPUID_TSC_FREQ — 명목 TSC 주파수(Hz). QEMU -cpu tsc-frequency=<hz> 로 전달되어
+# KVM_SET_TSC_KHZ, Hyper-V TSC 주파수 leaf 0x40000010, invtsc(CONSTANT_TSC) 게이팅에
+# 영향을 준다. basic CPUID 0x15/0x16 은 여기서 채워지지 않는다 — 그 leaf 들은
+# host-passthrough 에서 KVM 패치가 호스트값을 forwarding 한다(아래 CPUID_TIMING_PASSTHROUGH).
 #   i7-11800H  -> 2304000000 (2.3 GHz)
 #   i9-13900K  -> 3000000000 (3.0 GHz)
 #   Ryzen 9 5900X -> 3700000000 (3.7 GHz)
@@ -296,6 +299,20 @@ LG_SHMEM_SIZE="128M"
 
 # ── KVM 소스 패치 ──────────────────────────────────────────
 KVM_PATCH="false"
+
+# R23 CPUID16 — host-passthrough 게스트가 호스트 CPUID 타이밍 정보 leaf
+# 0x15(TSC/코어 크리스털 클럭)·0x16(프로세서 base/max/bus MHz)을 그대로
+# 관찰하도록 KVM 패치(patches/kvm/cpuid-timing-passthrough.patch)를 활성화.
+#   • 전제조건 : KVM_PATCH=true 로 패치된 kvm.ko + <cpu mode='host-passthrough'>.
+#   • 최대 leaf 경계 : 게스트 CPUID.0:EAX 가 요청 leaf 보다 작으면 노출 안 함.
+#   • 호스트 지원 경계 : 호스트가 leaf 미지원이면 0 을 창작하지 않음(upstream 보존).
+#   • 명시적 guest CPUID entry 가 있으면 그것이 우선(KVM 이 먼저 매칭).
+#   • true  → 08-kvm-patch.sh 가 패치된 kvm.ko 의 빌드·설치에 성공한 뒤에만
+#            (STEALTHVM_KVM_BUILD=1) /etc/modprobe.d/kvm-stealthvm-cpuid16.conf 에
+#            'options kvm cpuid_timing_passthrough=1' 기록(kvm.ko insmod 시 ON).
+#            패치만 적용하는 기본 실행(STEALTHVM_KVM_BUILD=0)에서는 쓰지 않음.
+#   • false → 조각 미작성/제거 + 커널 param 기본값 0 → upstream 과 동일(OFF).
+CPUID_TIMING_PASSTHROUGH="true"
 
 # ── 다운로드 소스 무결성 + 패치 적용 안전 (SV-031 / SV-062) ─
 # 모듈 08(커널)·09(QEMU)는 wget 로 받은 소스 tarball 을 압축 해제 전에

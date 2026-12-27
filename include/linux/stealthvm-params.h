@@ -185,6 +185,24 @@ extern unsigned int stealthvm_amd_cppc_nominal;
 extern unsigned int stealthvm_amd_cppc_highest;
 
 /*
+ * ---- R23 CPUID16: host CPUID timing-info leaf passthrough (kvm.ko) ----
+ *
+ * Gate for stealthvm_cpuid_forward_timing_leaf() (arch/x86/kvm/cpuid.c,
+ * patches/kvm/cpuid-timing-passthrough.patch).  When set, a KVM
+ * host-passthrough guest that executes CPUID basic leaf 0x15 (TSC /
+ * core-crystal clock) or 0x16 (processor base/max/bus frequency MHz)
+ * with NO explicit guest CPUID entry observes the host's real register
+ * values instead of all-zero -- bounded by the guest max basic leaf
+ * (CPUID.0:EAX) and by actual host support (nothing is fabricated).
+ *
+ * Storage/EXPORT/module_param live in arch/x86/kvm/stealthvm_params.c;
+ * cpuid.c is the sole in-tree consumer and declares the extern inline
+ * (R11 D2 persona pattern).  Default 0 == strict upstream behaviour.
+ * sysfs: /sys/module/kvm/parameters/cpuid_timing_passthrough
+ */
+extern bool         stealthvm_cpuid_timing_passthrough;
+
+/*
  * ---- Accessor helpers ----
  *
  * stealthvm_amd_persona_enabled() is defined by R11 D2 in

@@ -10,7 +10,7 @@
 #   • CPUID 0x40000001..6          — KVM/HV feature leaf
 #   • CPUID 0x80000002..4          — brand string (model-id)
 #   • CPUID 0xB / 0x1F             — topology (sockets×cores×threads 검증)
-#   • CPUID 0x15 / 0x16            — TSC freq (tsc-frequency 명시)
+#   • CPUID 0x15 / 0x16            — host timing-info (KVM 패치가 호스트값 forwarding; tsc-frequency 아님)
 #   • MSR 0x4B564D00..07           — KVM PV (kvm-pv-enforce-cpuid=on)
 #   • Host CPU 벤더 불일치          — validate_cpu_vendor (die)
 # ═══════════════════════════════════════════════════════════════
@@ -194,7 +194,7 @@ show_summary() {
     echo "${hv_feature_summary}"
     echo "   [v] CPUID 0x80000002..4         brand string         — -cpu model-id=..."
     echo "   [v] CPUID 0xB / 0x1F            topology             — sockets*cores*threads 검증"
-    echo "   [v] CPUID 0x15 / 0x16           TSC freq             — tsc-frequency=${CPUID_TSC_FREQ:-2304000000}"
+    echo "   [v] CPUID 0x15 / 0x16           host timing-info     — KVM 패치 forwarding (CPUID_TIMING_PASSTHROUGH)"
     echo "   [v] MSR 0x4B564D00..07          KVM PV               — kvm-pv-enforce-cpuid=on"
     echo "   [v] MSR unknown read behavior   non-#GP leak         — enforce=on, -kvmclock,-kvm-*"
     echo "   [v] Host vendor != SMBIOS       detection            — validate_cpu_vendor (die)"

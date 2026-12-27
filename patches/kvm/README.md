@@ -74,6 +74,27 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                                      seeded from stealthvm_vm_uuid). Strict no-op when
                                      stealthvm_msr_gp_shaping=0 (default).
 
+## R23.1
+- `cpuid-timing-passthrough.patch` - forward host CPUID basic timing-info
+                              leaves 0x15 (TSC / core-crystal clock) and 0x16
+                              (processor base/max/bus MHz) to a KVM
+                              host-passthrough guest at the final emulation
+                              boundary (kvm_cpuid()).  Runs ONLY when no
+                              explicit guest entry exists for the leaf
+                              (an explicit entry always wins); bounded by the
+                              guest max basic leaf (CPUID.0:EAX) and by actual
+                              host support (never fabricates a value when the
+                              host lacks the leaf).  Gated on the kvm.ko param
+                              cpuid_timing_passthrough (default 0 = strict
+                              upstream).  Storage in
+                              arch/x86/kvm/stealthvm_params.c; consumer in
+                              arch/x86/kvm/cpuid.c.  Activated through
+                              /etc/modprobe.d/kvm-stealthvm-cpuid16.conf, which
+                              modules/08 writes only after a
+                              STEALTHVM_KVM_BUILD=1 build + install succeeded and
+                              CPUID_TIMING_PASSTHROUGH=true.  A patch-only run
+                              never writes it: a stock kvm.ko has no such param.
+
 ## Apply order
 `modules/08-kvm-patch.sh` applies the full series in this explicit
 dependency order (the `priority` array in `apply_r1_r12_patches()`). It is
@@ -119,6 +140,7 @@ before its base `-mask.patch`) against pristine linux-6.6.
 35. sidechan-msrs
 36. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
 37. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
+38. cpuid-timing-passthrough      (R23; extends 00-stealthvm-params-def TU, pristine cpuid.c)
 
 ## Build
 ```

@@ -262,6 +262,9 @@ self_check() {
     local apply_order_checker="$SCRIPT_DIR/tests/check-qemu-apply-order.sh"
     # SV-048: KVM struct kvm_hv anchor git-apply gate (self-skips, needs Linux tree).
     local struct_anchor_checker="$SCRIPT_DIR/tests/check-kvm-struct-anchor-apply.sh"
+    # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate (resolves
+    # reference/linux by default; self-skips 77 only if no pristine tree).
+    local cpuid16_checker="$SCRIPT_DIR/tests/check-kvm-cpuid16-forward.sh"
     # R23 remaining-11 regression gates (pure static, never self-skip).
     local r23_profile_tsx_checker="$SCRIPT_DIR/tests/check-profile-tsx-ctrl.sh"
     local r23_amd_persona_checker="$SCRIPT_DIR/tests/check-amd-persona-coverage.sh"
@@ -285,6 +288,7 @@ self_check() {
     local env_coll_rc=0
     local apply_order_rc=0
     local struct_anchor_rc=0
+    local cpuid16_rc=0
     local r23_profile_tsx_rc=0
     local r23_amd_persona_rc=0
     local r23_anchor_rc=0
@@ -351,6 +355,19 @@ self_check() {
         bash "$struct_anchor_checker" || struct_anchor_rc=$?
     else
         log_err "missing: $struct_anchor_checker (NOT_RUN)"; struct_anchor_rc=200   # AR-52
+    fi
+
+    # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate. Verifies
+    # the patch applies (pristine cpuid.c + 00-params TU, documented order),
+    # asserts the forwarding / max-basic-leaf / explicit-entry / disabled-no-op
+    # logic, and runs the algorithmic behavioural model. Self-skips 77 only if
+    # no pristine Linux tree is reachable (reference/linux is the default).
+    if [[ -f "$cpuid16_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-kvm-cpuid16-forward.sh"
+        bash "$cpuid16_checker" || cpuid16_rc=$?
+    else
+        log_warn "missing: $cpuid16_checker (skipping R23 CPUID16 gate)"
     fi
 
     # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
@@ -437,6 +454,7 @@ self_check() {
         "check-stealthvm-env-collisions.sh=$env_coll_rc" \
         "check-qemu-apply-order.sh=$apply_order_rc" \
         "check-kvm-struct-anchor-apply.sh=$struct_anchor_rc" \
+        "check-kvm-cpuid16-forward.sh=$cpuid16_rc" \
         "check-profile-tsx-ctrl.sh=$r23_profile_tsx_rc" \
         "check-amd-persona-coverage.sh=$r23_amd_persona_rc" \
         "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \

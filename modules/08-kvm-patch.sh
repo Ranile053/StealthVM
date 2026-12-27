@@ -298,6 +298,7 @@ apply_r1_r12_patches() {
         patches/kvm/sidechan-msrs.patch
         patches/kvm/tsx-ctrl-write-shadow.patch
         patches/kvm/mcu-opt-ctrl-shadow.patch
+        patches/kvm/cpuid-timing-passthrough.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -567,7 +568,6 @@ install_and_reload() {
 
     local kernel_src="$STEALTHVM_KERNEL_SRC"
     local dst="/lib/modules/${KERNEL_VERSION}/updates"
-
     # AR-31: gather built modules first. The pre-R23 loop `continue`d past every
     # missing .ko and still ran depmod + reported success even with ZERO modules
     # installed. Refuse to touch the running release path on an empty build.
@@ -700,7 +700,78 @@ generate_patch_manifest() {
     log_ok "매니페스트: $manifest"
 }
 
+# -----------------------------------------------------------------------------
+# R23 CPUID16 — modprobe.d fragment for cpuid_timing_passthrough
+#
+#   The fragment loads kvm.ko with cpuid_timing_passthrough=1, which turns on
+#   the host CPUID 0x15/0x16 forwarding (module default 0 = strict upstream).
+#   Only a kvm.ko built with patches/kvm/cpuid-timing-passthrough.patch has that
+#   parameter, so the fragment must not exist alongside a stock kvm.ko.
+#   Contract (pinned by tests/check-kvm-cpuid16-forward.sh):
+#
+#     * CPUID_TIMING_PASSTHROUGH!=true — an existing fragment is removed and
+#       none is written, whether or not this run builds.
+#     * STEALTHVM_KVM_BUILD!=1 (patch-only) — none is written. An existing one
+#       stays only if the installed kvm.ko has the parameter.
+#     * STEALTHVM_KVM_BUILD=1 — removed before the build and written again only
+#       after build and install both succeeded, so a failed or interrupted run
+#       leaves none behind.
+# -----------------------------------------------------------------------------
+CPUID16_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-cpuid16.conf"
+
+# True if the kvm.ko that modprobe would load for $KERNEL_VERSION has the
+# parameter. Looked up by name through the depmod index, so updates/ versus the
+# distro copy resolves exactly as it does for modprobe. The output is captured
+# first because `modinfo | grep -q` can fail with SIGPIPE under pipefail.
+cpuid16_param_supported() {
+    local parms
+    parms="$(sudo modinfo -k "$KERNEL_VERSION" -F parm kvm 2>/dev/null)" || return 1
+    grep -q '^cpuid_timing_passthrough:' <<<"$parms"
+}
+
+remove_cpuid16_modprobe() {
+    local reason="$1"
+    [[ -e "$CPUID16_MODPROBE_CONF" ]] || return 0
+    sudo rm -f "$CPUID16_MODPROBE_CONF" || die "제거 실패: $CPUID16_MODPROBE_CONF"
+    log_info "removed $CPUID16_MODPROBE_CONF — $reason"
+}
+
+prune_cpuid16_modprobe() {
+    if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" != "true" ]]; then
+        log_info "CPUID_TIMING_PASSTHROUGH=false — CPUID 0x15/0x16 forwarding 비활성(upstream 동작)"
+        remove_cpuid16_modprobe "CPUID_TIMING_PASSTHROUGH=false"
+    elif [[ -e "$CPUID16_MODPROBE_CONF" ]] && ! cpuid16_param_supported; then
+        remove_cpuid16_modprobe "적재될 kvm.ko 에 cpuid_timing_passthrough 파라미터 없음"
+    fi
+}
+
+# The only writer. main() calls it only after build + install succeeded.
+write_cpuid16_modprobe() {
+    [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" ]] || return 0
+    if ! cpuid16_param_supported; then
+        log_warn "설치된 kvm.ko 에 cpuid_timing_passthrough 파라미터 없음 — $CPUID16_MODPROBE_CONF 미작성"
+        log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 cpuid-timing-passthrough.patch 를 적용하지 않음)"
+        return 0
+    fi
+    sudo install -d -m 755 "$(dirname "$CPUID16_MODPROBE_CONF")"
+    sudo tee "$CPUID16_MODPROBE_CONF" >/dev/null <<'MODPROBE'
+# StealthVM R23 CPUID16 — host CPUID timing-info leaf passthrough.
+# Makes a host-passthrough guest observe the host's real CPUID basic
+# leaves 0x15 (TSC/crystal) and 0x16 (processor MHz) instead of 0, bounded
+# by the guest max basic leaf and host support. Consumed by the patched
+# kvm.ko (patches/kvm/cpuid-timing-passthrough.patch). Kernel default is 0
+# (upstream); this line opts in.
+options kvm cpuid_timing_passthrough=1
+MODPROBE
+    log_ok "  $CPUID16_MODPROBE_CONF (options kvm cpuid_timing_passthrough=1)"
+    log_info "  적용: 패치된 kvm.ko 재장전 후 유효 (modprobe -r kvm_intel kvm_amd kvm && modprobe ...)"
+}
+
 main() {
+    # Before the KVM_PATCH gate and before anything that can die, so that a
+    # switched-off or stale cpuid16 fragment is gone however this run ends.
+    prune_cpuid16_modprobe
+
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
         log_info "KVM 소스 패치 비활성 (stealthvm.conf: KVM_PATCH=true 로 변경)"
         log_info "대부분의 경우 kvm=off + hv_vendor_id + ignore_msrs 로 충분"
@@ -723,13 +794,19 @@ main() {
     # application first. Set STEALTHVM_KVM_BUILD=1 to run the full
     # build/install/depmod chain.
     if [[ "${STEALTHVM_KVM_BUILD:-0}" == "1" ]]; then
+        remove_cpuid16_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         # AR-29: propagate build failure. The pre-R23 `build && install` made a
         # failed build short-circuit silently; main then fell through to the
         # completion banner and returned 0, reporting success on a broken build.
         build_kvm_module || die "KVM 모듈 빌드 실패 — 설치/완료 보고 중단 (위 make 오류 확인)"
         install_and_reload
+        write_cpuid16_modprobe
     else
         log_info "STEALTHVM_KVM_BUILD=0 (default) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
+        if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" && ! -e "$CPUID16_MODPROBE_CONF" ]]; then
+            log_info "CPUID 0x15/0x16 forwarding: 이번 실행은 $CPUID16_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
+            log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm cpuid_timing_passthrough=1' 을 직접 기록"
+        fi
     fi
 
     print_config_hint
