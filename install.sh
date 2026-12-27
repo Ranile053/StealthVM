@@ -268,6 +268,11 @@ self_check() {
     local r23_anchor_checker="$SCRIPT_DIR/tests/check-anchor-migration-cohesion.sh"
     local r23_kvm_wiring_checker="$SCRIPT_DIR/tests/check-kvm-r23-wiring.sh"
     local r23_qemu_acpi_checker="$SCRIPT_DIR/tests/check-qemu-acpi-r23-fixes.sh"
+    # AR-64: generic shell-safety gate -- pure-static (never self-skips); now
+    # part of self_check so regressions in post-install-only shell inputs
+    # (scripts/, the extensionless apply helpers/hooks, conf.example) are
+    # tallied instead of being silently outside the self-check corpus.
+    local r23_shell_safety_checker="$SCRIPT_DIR/tests/check-shell-safety.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -280,6 +285,7 @@ self_check() {
     local r23_anchor_rc=0
     local r23_kvm_wiring_rc=0
     local r23_qemu_acpi_rc=0
+    local r23_shell_safety_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -348,7 +354,8 @@ self_check() {
         "check-amd-persona-coverage.sh=$r23_amd_persona_checker" \
         "check-anchor-migration-cohesion.sh=$r23_anchor_checker" \
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
-        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker"; do
+        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
+        "check-shell-safety.sh=$r23_shell_safety_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -363,6 +370,7 @@ self_check() {
                 check-anchor-migration-cohesion.sh) r23_anchor_rc=$grc ;;
                 check-kvm-r23-wiring.sh)          r23_kvm_wiring_rc=$grc ;;
                 check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
+                check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
             esac
         else
             log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
@@ -372,6 +380,7 @@ self_check() {
                 check-anchor-migration-cohesion.sh) r23_anchor_rc=200 ;;
                 check-kvm-r23-wiring.sh)            r23_kvm_wiring_rc=200 ;;
                 check-qemu-acpi-r23-fixes.sh)       r23_qemu_acpi_rc=200 ;;
+                check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
             esac
         fi
     done
@@ -424,6 +433,7 @@ self_check() {
         "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_rc" \
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
+        "check-shell-safety.sh=$r23_shell_safety_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in

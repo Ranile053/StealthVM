@@ -218,7 +218,7 @@ reports RC=0 on the shipped tree.
 ### Gates actually wired into `self_check()`
 
 `self_check()` invokes the gates below in this tally order (the `for entry in
-...` list in `install.sh`). Eleven are always invoked; the twelfth
+...` list in `install.sh`). Twelve are always invoked; the thirteenth
 (chain-apply) is an opt-in dynamic smoke:
 
 | # | gate (`tests/`) | kind | self-skip behaviour |
@@ -234,11 +234,16 @@ reports RC=0 on the shipped tree.
 | 9 | `check-anchor-migration-cohesion.sh` | static | never |
 | 10 | `check-kvm-r23-wiring.sh` | static | never |
 | 11 | `check-qemu-acpi-r23-fixes.sh` | static | never |
-| 12 | `check-qemu-acpi-chain.sh` | dynamic, opt-in | runs only when `QEMU_ACPI_VERIFY_TREE` is exported; otherwise recorded NOT_REQUESTED (rc 201) and excluded from the tally |
+| 12 | `check-shell-safety.sh` (AR-64) | static | never (pure static; scans every tracked `*.sh` + extensionless shell helpers + `conf.example`) |
+| 13 | `check-qemu-acpi-chain.sh` | dynamic, opt-in | runs only when `QEMU_ACPI_VERIFY_TREE` is exported; otherwise recorded NOT_REQUESTED (rc 201) and excluded from the tally |
 
-`tests/` also ships `conf-example-lint.sh`, `check-shell-safety.sh` and the
-`anchor-helper-abi-test.sh` ABI harness; these are **not** part of
-`--self-check` (the ABI preflight runs separately inside the R10 bundle).
+AR-64: `check-shell-safety.sh` is wired into `self_check()` (row 12 above) so a
+shell-safety regression in a post-install-only input (e.g. `scripts/acpi/*.sh`,
+the extensionless apply helpers/hooks under `templates/`, or the shell-sourced
+`conf.example`) is tallied rather than living outside the self-check corpus.
+`tests/` also ships `conf-example-lint.sh` and the `anchor-helper-abi-test.sh`
+ABI harness; these are **not** part of `--self-check` (the ABI preflight runs
+separately inside the R10 bundle).
 
 ### Exit codes
 

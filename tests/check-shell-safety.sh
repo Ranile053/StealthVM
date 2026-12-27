@@ -36,17 +36,68 @@ cd "$REPO_ROOT"
 info() { printf 'info: %s\n' "$*"; }
 err()  { printf 'FAIL: %s\n' "$*" >&2; }
 
-# Enumerate shell scripts: *.sh under the code dirs + install.sh. Sorted and
-# de-duplicated. The gate's own file is included -- its pattern *definitions*
-# live on lines that do not themselves match (verified by the self-test at
-# the bottom of this header's CI usage).
-mapfile -t scripts < <(
-    {
-        find modules lib templates tests -type f -name '*.sh' 2>/dev/null
-        [[ -f install.sh ]] && echo "install.sh"
-    } | sort -u
-)
+# AR-64: enumerate shell inputs from the FULL TRACKED file list (git ls-files),
+# not a hand-picked set of directories. The previous list walked only
+# modules/lib/templates/tests for *.sh (+install.sh), silently excluding tracked
+# shell inputs that live elsewhere or carry no .sh extension -- e.g.
+# scripts/acpi/*.sh, scripts/probe/*.sh, and the extensionless apply helpers /
+# hooks under templates/ that run only AFTER install. A regression in any of
+# those never reached this gate's tally. We now include (1) every tracked *.sh,
+# (2) every tracked extensionless file whose first line is a sh/bash shebang,
+# and (3) the shell-sourced stealthvm.conf.example, then reconcile the scanned
+# set against the tracked *.sh total so a coverage gap is reported, never
+# silent. The gate's own file is included; its pattern definitions live on lines
+# that do not themselves match (A/B are anchored so the `scan` calls do not
+# self-trip -- see the comment-filter in scan()).
+declare -a scripts=()
+declare -a excluded=()
+have_git=0
+if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then have_git=1; fi
+
+tracked_sh_total=0
+if (( have_git )); then
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        scripts+=("$p"); tracked_sh_total=$(( tracked_sh_total + 1 ))
+    done < <(git -C "$REPO_ROOT" ls-files -- '*.sh' | sort -u)
+
+    # (2) tracked extensionless files whose first line is a sh/bash shebang.
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        case "$p" in *.*) continue ;; esac               # has an extension
+        if [[ ! -f "$REPO_ROOT/$p" ]]; then excluded+=("$p (tracked but not a regular file)"); continue; fi
+        if head -n1 -- "$REPO_ROOT/$p" 2>/dev/null \
+             | grep -qE '^#![[:print:]]*(bash|[/ ]sh|dash|ksh|zsh)([[:space:]]|$)'; then
+            scripts+=("$p")
+        fi
+    done < <(git -C "$REPO_ROOT" ls-files | sort -u)
+
+    # (3) shell-sourced example config.
+    [[ -f "$REPO_ROOT/stealthvm.conf.example" ]] && scripts+=("stealthvm.conf.example")
+else
+    # Fallback outside a git worktree: widen the directory walk to scripts/ and
+    # include install.sh + conf.example. (Best-effort; the git path above is
+    # authoritative in CI / self-check.)
+    mapfile -t scripts < <(
+        { find modules lib templates tests scripts -type f -name '*.sh' 2>/dev/null
+          [[ -f install.sh ]] && echo "install.sh"
+          [[ -f stealthvm.conf.example ]] && echo "stealthvm.conf.example"
+        } | sort -u )
+fi
+mapfile -t scripts < <(printf '%s\n' "${scripts[@]}" | sort -u)
 (( ${#scripts[@]} > 0 )) || { err "no shell scripts found under $REPO_ROOT"; exit 2; }
+
+# AR-64: reconcile against the tracked list -- every tracked *.sh must be in the
+# scanned set. (True by construction on the git path; this guards the fallback
+# and any future filter change from silently dropping tracked scripts.)
+coverage_gap=0
+if (( have_git )); then
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        printf '%s\n' "${scripts[@]}" | grep -qxF "$p" || {
+            err "coverage: tracked script NOT scanned: $p"; coverage_gap=$(( coverage_gap + 1 )); }
+    done < <(git -C "$REPO_ROOT" ls-files -- '*.sh' | sort -u)
+fi
 
 violations=0
 
@@ -81,11 +132,18 @@ for f in "${scripts[@]}"; do
 done
 
 echo ""
-info "shell-safety gate: scanned ${#scripts[@]} script(s)"
-total=$(( violations + syntax_bad ))
+# AR-64: report actual coverage -- how many tracked shell inputs were scanned,
+# and anything tracked-but-excluded (with a reason), so completeness is visible
+# rather than assumed from the gate's name.
+info "shell-safety gate: scanned ${#scripts[@]} shell input(s) (tracked *.sh=${tracked_sh_total}, +extensionless shell + conf.example)"
+if (( ${#excluded[@]} > 0 )); then
+    local_e=""
+    for local_e in "${excluded[@]}"; do info "  excluded: ${local_e}"; done
+fi
+total=$(( violations + syntax_bad + coverage_gap ))
 if (( total == 0 )); then
-    echo "ok  : no bare-statement increment traps, no count-fallback multiline, no syntax errors"
+    echo "ok  : no bare-statement increment traps, no count-fallback multiline, no syntax errors; all tracked shell scripts covered"
     exit 0
 fi
-err "shell-safety gate: ${violations} pattern violation(s) + ${syntax_bad} syntax failure(s)"
+err "shell-safety gate: ${violations} pattern violation(s) + ${syntax_bad} syntax failure(s) + ${coverage_gap} coverage gap(s)"
 exit 1
