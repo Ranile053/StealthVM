@@ -15,7 +15,7 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1116,6 +1116,13 @@
+@@ -1178,6 +1178,13 @@
  
  	struct hv_partition_assist_pg *hv_pa_pg;
  	struct kvm_hv_syndbg hv_syndbg;
@@ -29,13 +29,12 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
  };
  
  struct msr_bitmap_range {
-
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -34,6 +34,10 @@
- #include <linux/spinlock.h>
+@@ -35,6 +35,10 @@
  #include <linux/crc32c.h>
+ #include <linux/stealthvm-params.h>
  #include <linux/eventfd.h>
 +#include <linux/delay.h>
 +#include <linux/uuid.h>
@@ -44,10 +43,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <crypto/hash.h>
  
  #include <asm/apicdef.h>
-@@ -108,6 +112,83 @@
- static bool stealthvm_hv_tlfs5 __read_mostly = true;
+@@ -233,6 +237,83 @@
  module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
-
+ MODULE_PARM_DESC(stealthvm_hv_tlfs5,
+ 	"R6.1 D2: synthesize Hyper-V TLFS v5 nested CPUID leaves 0x40000080..0x4000008A.");
++
 +/* R7.1 D3: TLFS layout pins - canonical home (deduplicated from sister patches). */
 +static_assert(offsetof(struct hv_vp_assist_page, nested_control) == 32);
 +static_assert(offsetof(struct hv_vp_assist_page, enlighten_vmentry) == 40);
@@ -124,11 +124,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static int  stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu, u64 param_gpa, u64 *result_gpa, u16 rep_cnt);
 +static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
 +void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
-+
+ 
  #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
  #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
- #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
-@@ -1478,7 +1553,17 @@
+@@ -1749,10 +1830,20 @@
+ 		}
+ 		break;
  	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
 +			hv->stealthvm_hv_crash_p[msr - HV_X64_MSR_CRASH_P0] = data;
@@ -146,7 +147,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		}
  		if (host)
  			return kvm_hv_msr_set_crash_ctl(kvm, data);
-@@ -1698,6 +1783,16 @@
+ 
+@@ -1957,6 +2048,22 @@
  		break;
  	case HV_X64_MSR_TIME_REF_COUNT:
  		data = get_time_ref_counter(kvm);
@@ -158,12 +160,18 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +				stealthvm_hv_init_partition_anchor(kvm);
 +				start = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
 +			}
-+			data = (now > start) ? (now - start) / 100ULL : 0ULL;
++			/*
++			 * SV-044: when no VM UUID has been populated yet the anchor
++			 * stays unset (init is a no-op); keep stock time-ref counting
++			 * instead of formatting uptime/100 and retry on the next read.
++			 */
++			if (start)
++				data = (now > start) ? (now - start) / 100ULL : 0ULL;
 +		}
  		break;
  	case HV_X64_MSR_REFERENCE_TSC:
  		data = hv->hv_tsc_page;
-@@ -2694,8 +2789,27 @@
+@@ -3087,7 +3194,26 @@
  			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
  			break;
  		}
@@ -178,7 +186,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			}
 +		}
  		ret = kvm_hv_send_ipi(vcpu, &hc);
- 		break;
++		break;
 +
 +	case STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_get_vp_idx) {
@@ -187,13 +195,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			break;
 +		}
 +		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
-+		break;
+ 		break;
  	case HVCALL_POST_DEBUG_DATA:
  	case HVCALL_RETRIEVE_DEBUG_DATA:
- 		if (unlikely(hc.fast)) {
-@@ -2963,6 +3077,10 @@
- 		}
- 	}
+@@ -3422,11 +3548,268 @@
+ 		stealthvm_hv_fill_nested_tlfs5(cpuid_entries, &nent,
+ 					       ARRAY_SIZE(cpuid_entries));
  
 +	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
 +	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
@@ -202,10 +209,10 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	if (copy_to_user(entries, cpuid_entries,
  			 nent * sizeof(struct kvm_cpuid_entry2)))
  		return -EFAULT;
-@@ -2970,6 +3088,260 @@
- 	return 0;
- }
  
+ 	return 0;
++}
++
 +/* ==== R7.1 D3 helpers ==== */
 +
 +/* BLOCKER-8 + CROSS-GROUP: route VpIndex output through R6.1 shape helper. */
@@ -217,11 +224,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	struct kvm_vcpu *target;
 +	u32 apic_id, found_idx;
 +	unsigned long i;
++	u16 rep;
 +
 +	if (!rep_cnt) rep_cnt = 1;
 +
-+	for (i = 0; i < rep_cnt; i++) {
-+		if (kvm_read_guest(kvm, param_gpa + i * sizeof(u32),
++	for (rep = 0; rep < rep_cnt; rep++) {
++		if (kvm_read_guest(kvm, param_gpa + rep * sizeof(u32),
 +				   &apic_id, sizeof(apic_id)))
 +			return HV_STATUS_INVALID_PARAMETER;
 +
@@ -229,7 +237,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		kvm_for_each_vcpu(i, target, kvm) {
 +			if (kvm_apic_id(target->arch.apic) == apic_id) {
 +				if (READ_ONCE(stealthvm_hv_vp_index_crc))
-+					found_idx = stealthvm_hv_vpindex((u32)target->vcpu_idx);
++					found_idx = stealthvm_hv_vpindex(kvm, (u32)target->vcpu_idx);
 +				else
 +					found_idx = (u32)target->vcpu_idx;
 +				break;
@@ -239,7 +247,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		if (found_idx == (u32)-1)
 +			return HV_STATUS_INVALID_PARAMETER;
 +
-+		if (kvm_write_guest(kvm, *result_gpa + i * sizeof(u32),
++		if (kvm_write_guest(kvm, *result_gpa + rep * sizeof(u32),
 +				    &found_idx, sizeof(found_idx)))
 +			return HV_STATUS_INVALID_PARAMETER;
 +	}
@@ -258,8 +266,9 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	ndelay(lo + (get_random_u32() % (hi - lo)));
 +}
 +
-+/* CROSS-GROUP FIX: VP-assist-page VpIndex at 0x08 shaped via R6.1 helper. */
-+static int stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
++/* CROSS-GROUP FIX: VP-assist-page VpIndex at 0x08 shaped via R6.1 helper.
++ * __maybe_unused: write-path wiring (stealthvm_hv_vp_assist_full) is deferred. */
++static int __maybe_unused stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
 +{
 +	u8  page[STEALTHVM_HV_VP_ASSIST_LEN];
 +	u32 shaped_vp_idx;
@@ -268,7 +277,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	page[0x00] = 0x01;
 +
 +	if (READ_ONCE(stealthvm_hv_vp_index_crc))
-+		shaped_vp_idx = stealthvm_hv_vpindex((u32)vcpu->vcpu_idx);
++		shaped_vp_idx = stealthvm_hv_vpindex(vcpu->kvm, (u32)vcpu->vcpu_idx);
 +	else
 +		shaped_vp_idx = (u32)vcpu->vcpu_idx;
 +	put_unaligned_le32(shaped_vp_idx, &page[STEALTHVM_HV_VP_ASSIST_VPIDX_OFF]);
@@ -281,7 +290,9 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	return kvm_vcpu_write_guest(vcpu, gpa, page, sizeof(page));
 +}
 +
-+static bool stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
++/* __maybe_unused: GUEST_OS_ID vendor cross-check wiring
++ * (stealthvm_hv_guest_os_id_vendor_check) is deferred. */
++static bool __maybe_unused stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
 +{
 +	struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0x40000000);
 +	if (!e) return false;
@@ -355,7 +366,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +		raw_vp = (u32)-1;
 +		kvm_for_each_vcpu(i, tv, kvm) {
-+			if (stealthvm_hv_vpindex((u32)tv->vcpu_idx) == shaped_vp) {
++			if (stealthvm_hv_vpindex(kvm, (u32)tv->vcpu_idx) == shaped_vp) {
 +				raw_vp = (u32)tv->vcpu_idx;
 +				break;
 +			}
@@ -379,46 +390,44 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +void stealthvm_hv_init_partition_anchor(struct kvm *kvm)
 +{
 +	struct kvm_hv *hv = to_kvm_hv(kvm);
-+	struct crypto_shash *tfm = NULL;
-+	struct shash_desc *desc = NULL;
-+	u8  digest[SHA256_DIGEST_SIZE];
 +	u8  input[STEALTHVM_HV_SEED_LEN + sizeof(uuid_t) + sizeof(uuid_t)];
-+	u64 seed_offset = 0, year_ns, now_ns;
++	u64 seed_offset, year_ns, now_ns;
 +	size_t off = 0;
-+	int rc;
 +
 +	if (!stealthvm_hv_is_active() || !READ_ONCE(stealthvm_hv_time_ref_partition))
 +		return;
 +	if (READ_ONCE(hv->stealthvm_hv_partition_start_ns))
 +		return;
++	/*
++	 * R8.2 C1 / SV-044: never derive from the all-zero placeholder UUID.
++	 * Pending-apply at kvm_create_vm() or KVM_SET_STEALTHVM_VM_UUID
++	 * populates the UUID before the first vCPU runs; if neither has run
++	 * yet, leave the anchor unset and let the caller retry.
++	 */
++	if (!READ_ONCE(kvm->arch.stealthvm_vm_uuid_set))
++		return;
 +
 +	year_ns = 365ULL * 24ULL * 60ULL * 60ULL * NSEC_PER_SEC;
 +
-+	memcpy(input + off, stealthvm_hv_seed, STEALTHVM_HV_SEED_LEN);
-+	off += STEALTHVM_HV_SEED_LEN;
-+	memcpy(input + off, kvm->arch.stealthvm_vm_uuid.b, sizeof(uuid_t));
-+	off += sizeof(uuid_t);
-+	if (uuid_is_null(&sysctl_bootid))
-+		generate_random_uuid(sysctl_bootid.b);
-+	memcpy(input + off, sysctl_bootid.b, sizeof(uuid_t));
-+	off += sizeof(uuid_t);
++	/* SV-044: domain-separated per-VM salt (shared KDF, includes the
++	 * shared boot seed + boot id; entropy ensured inside the helper). */
++	seed_offset = stealthvm_derive_salt(kvm, "partition-anchor-v1");
++	if (!seed_offset) {
++		/* Allocation/crypto failure fallback: keep the anchor
++		 * deterministic for this boot/VM instead of collapsing to
++		 * the bare host uptime. */
++		stealthvm_boot_entropy_ensure();
++		memcpy(input + off, stealthvm_hv_seed, STEALTHVM_HV_SEED_LEN);
++		off += STEALTHVM_HV_SEED_LEN;
++		memcpy(input + off, kvm->arch.stealthvm_vm_uuid.b, sizeof(uuid_t));
++		off += sizeof(uuid_t);
++		memcpy(input + off, stealthvm_boot_id.b, sizeof(uuid_t));
++		off += sizeof(uuid_t);
++		seed_offset = ((u64)jhash2((const u32 *)input, off/4, 0x5A17BEEFU) << 32) |
++			      jhash2((const u32 *)input, off/4, 0xDEADC0DEU);
++		if (!seed_offset) seed_offset = 1;
++	}
 +
-+	tfm = crypto_alloc_shash("sha256", 0, 0);
-+	if (IS_ERR(tfm)) { tfm = NULL; goto fallback; }
-+	desc = kzalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-+	if (!desc) goto fallback;
-+	desc->tfm = tfm;
-+	rc = crypto_shash_digest(desc, input, off, digest);
-+	if (rc) goto fallback;
-+	seed_offset = get_unaligned_be64(digest);
-+	goto reduce;
-+
-+fallback:
-+	seed_offset = ((u64)jhash2((const u32 *)input, off/4, 0x5A17BEEFU) << 32) |
-+		      jhash2((const u32 *)input, off/4, 0xDEADC0DEU);
-+	if (!seed_offset) seed_offset = 1;
-+
-+reduce:
 +	seed_offset %= year_ns;
 +	if (!seed_offset) seed_offset = 1;
 +
@@ -430,10 +439,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +	hv->stealthvm_hv_partition_generation++;
 +
-+	memzero_explicit(digest, sizeof(digest));
 +	memzero_explicit(input,  sizeof(input));
-+	kfree(desc);
-+	if (tfm) crypto_free_shash(tfm);
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_hv_init_partition_anchor);
 +
@@ -458,8 +464,6 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	hv->stealthvm_hv_crash_ctl = 0;
 +
 +	WRITE_ONCE(hv->stealthvm_hv_in_reset, false);
-+}
-+
- /* ===== StealthVM R6.1 D2 helpers ========================================== */
+ }
  
- static bool stealthvm_hv_guest_os_id_valid(u64 data)
+ /* ===== StealthVM R6.1 D2 helpers ========================================== */

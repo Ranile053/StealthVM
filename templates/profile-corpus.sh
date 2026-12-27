@@ -49,6 +49,15 @@
 #       layout is documented in that patch; values here MUST match
 #       stealthvm_sidechan_arch_caps() in the patch.
 #
+#   STEALTHVM_PROFILE_TSX_CTRL
+#       IA32_TSX_CTRL (MSR 0x122) default for the same profile.  Not an
+#       independent corpus literal: profile_tsx_ctrl() derives it from
+#       the row's STEALTHVM_PROFILE_INT so it cannot drift from
+#       stealthvm_sidechan_tsx_ctrl() in sidechan-msrs.patch.  Rows whose
+#       generation still has TSX silicon (int 2 = SKX/CLX, int 3 = ICX;
+#       post-code TSX runtime-disabled) read 0x3; fuse-removed rows
+#       (int 1 = ADL/RPL, int 4 = SPR, off) read 0x0.
+#
 #   STEALTHVM_PROFILE_VMX_MISC_RATE
 #       Preempt-timer TSC-rate bits [4:0] of IA32_VMX_MISC (MSR 0x485).
 #       Module 24 / patches/kvm/nested-vmx-msr-mask.patch programs
@@ -429,6 +438,25 @@ profile_misc_rate() { profile_field "$1" 5; }
 profile_ctls2()     { profile_field "$1" 6; }
 profile_sidechan()  { profile_field "$1" 7; }
 
+# profile_tsx_ctrl <canonical-name>
+#   Derive IA32_TSX_CTRL (MSR 0x122) from existing corpus data: the
+#   canonical profile integer is exactly the selector used by
+#   stealthvm_sidechan_tsx_ctrl() in patches/kvm/sidechan-msrs.patch.
+#     1 ADL/RPL, 4 SPR : TSX fuse-removed -> 0x0
+#     2 SKX/CLX, 3 ICX : TSX present, mitigated -> 0x3
+#     0 off / others   : 0x0 (shaping is a NO-OP for off)
+#   Emitting a value from the same selector (rather than a second table)
+#   keeps profile-env and the kernel-side shaper in lockstep.
+profile_tsx_ctrl() {
+    local name="${1:?profile name}"
+    local int
+    int=$(profile_int "${name}") || return 1
+    case "${int}" in
+        2|3) printf '0x3\n' ;;
+        *)   printf '0x0\n' ;;
+    esac
+}
+
 # -------------------------------------------------------------------
 # profile_export_env <canonical-name>
 # Emits the exact body that modules/00-profile-env.sh will install at
@@ -440,7 +468,9 @@ profile_sidechan()  { profile_field "$1" 7; }
 profile_export_env() {
     local name="${1:?profile name}"
     local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
+    local tsx_ctrl
     [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
+    tsx_ctrl=$(profile_tsx_ctrl "${name}") || return 1
     IFS='|' read -r -a p <<<"${row}"
     cat <<EOF
 # /opt/stealthvm/profile-env  --  StealthVM R9 D5 corpus-derived
@@ -456,6 +486,7 @@ STEALTHVM_PROFILE_NAME=${p[0]}
 STEALTHVM_PROFILE_INT=${p[1]}
 STEALTHVM_PROFILE_CPUID_SIGNATURE=${p[2]}
 STEALTHVM_PROFILE_ARCH_CAP=${p[3]}
+STEALTHVM_PROFILE_TSX_CTRL=${tsx_ctrl}
 STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
 STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
 STEALTHVM_PROFILE_SIDECHAN=${p[6]}
@@ -556,12 +587,21 @@ profile_validate_modules() {
         # evidence of a cross-row drift: CPUID sig (3), ARCH_CAP (4),
         # CTLS2 mask (6). Skip MISC rate (5) and SIDECHAN flag (7).
         for val in "${field[2]}" "${field[3]}" "${field[5]}"; do
-            [[ "${val}" == 0x00000000* ]] && continue   # off-row zeroes
+            # SV-060: the old `== 0x00000000*` prefix test skipped EVERY
+            # ARCH_CAP value (they all have a zero high dword, e.g.
+            # 0x00000000000020EB), so ARCH_CAP cross-row drift was never
+            # checked. Match only genuinely all-zero values (the 'off' row's
+            # 0x00000000 / 0x0000000000000000) so real values stay indexed.
+            [[ "${val}" =~ ^0x0+$ ]] && continue   # off-row zeroes only
             OWNERS["${val}"]+="${key} "
         done
     done
 
-    local status=0 f line_no line hit owner
+    # SV-043: line_no must be initialized before the arithmetic below; under
+    # `set -u` the first `line_no=$(( line_no + 1 ))` referenced an unset
+    # variable and crashed validate on its very first row (which, once module
+    # 00 is wired, aborts install with a bogus 'cross-row drift' fatal).
+    local status=0 f line_no=0 line hit owner
     while IFS= read -r -d '' f; do
         while IFS= read -r line; do
             line_no=$(( line_no + 1 ))

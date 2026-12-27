@@ -20,15 +20,21 @@
 # Module param (0444 bool, default 1 only when stealthvm_hv_enable=1):
 #   stealthvm_hv_ref_tsc_v9
 #
+# APPLY ORDER (SV-048): the struct kvm_hv additions below anchor on the
+# hv-persona-full fields (stealthvm_hv_crash_ctl / stealthvm_hv_in_reset),
+# so patches/kvm/hv-persona-full.patch MUST be applied before this patch.
+# Each patch uses a DISTINCT struct anchor (persona-full: hv_pa_pg/hv_syndbg;
+# this patch: crash_ctl/in_reset) so both apply at zero fuzz, in order.
+#
 # ----
 #
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1116,6 +1116,13 @@
- 
- 	struct hv_partition_assist_pg *hv_pa_pg;
- 	struct kvm_hv_syndbg hv_syndbg;
+@@ -1123,6 +1123,13 @@ struct kvm_hv {
+ 	u64  stealthvm_hv_crash_p[5];
+ 	u64  stealthvm_hv_crash_ctl;
+ 	bool stealthvm_hv_in_reset;
 +
 +	/* R10 D3 (a) reference-TSC v9 state */
 +	u64  stealthvm_hv_ref_tsc_gpa;
@@ -58,7 +64,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
 @@ -129,6 +136,7 @@
  static int  stealthvm_hv_write_hypercall_page(struct kvm_vcpu *vcpu, u64 gpa);
- static u32  stealthvm_hv_vpindex(u32 vcpu_idx);
+ static u32  stealthvm_hv_vpindex(struct kvm *kvm, u32 vcpu_idx);
  static int  stealthvm_hv_setup_tsc_page(struct kvm *kvm, u64 tsc_ref_gpa);
 +static int  stealthvm_hv_write_ref_tsc_v9(struct kvm *kvm, bool recompute_scale);
  static void stealthvm_hv_fill_nested_tlfs5(struct kvm_cpuid_entry2 *entries,

@@ -36,10 +36,13 @@ reports RC=0 on the shipped tree.
 ## TL;DR -- what R24 changes
 
 - **F1. `patches/qemu-acpi/v12.5-env-helpers.patch` renamed to
-  `v12a-env-helpers.patch`.** Takes R23's deferred Option (B). The
-  new filename sorts strictly between `v12-bert-pptt` and
-  `v13-amd-srat-ccd` in every collation (glob / plain `sort` /
-  `sort -V`). Shipped source bytes inside `hw/acpi/stealthvm.c` and
+  `v12a-env-helpers.patch`.** Takes R23's deferred Option (B). Under
+  bash-glob and plain `sort` the new filename sorts between
+  `v12-bert-pptt` and `v13-amd-srat-ccd`; under `sort -V` it sorts just
+  before `v12-bert-pptt` (version order ranks `v12a` ahead of the
+  `v12-` spelling). In all three collations it still precedes its
+  consumers `v12b-mcfg-base` and `v17-amd-mcfg-ivrs` -- the ordering
+  invariant that matters. Shipped source bytes inside `hw/acpi/stealthvm.c` and
   `include/hw/acpi/stealthvm.h` retain their original `R13 v12.5:`
   attribution tags (historical source-code metadata; editing them
   would change shipped bytes).

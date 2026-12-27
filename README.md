@@ -423,8 +423,9 @@ behaviour.
   `stealthvm-anchor-helper --get <qemu_pid> <cookie_path>`. Cookie file
   carries VERSION=1 and ELAPSED_NS=<u64>.
 - Operator transports the cookie out-of-band (rsync / scp) from
-  /var/lib/stealthvm/anchor-cookies/send/ on the source to
-  /var/lib/stealthvm/anchor-cookies/recv/ on the destination.
+  /run/stealthvm/anchor-cookies/send/ on the source to
+  /run/stealthvm/anchor-cookies/recv/ on the destination. (The 85-hook
+  and module 27 use the same tmpfs path; see STEALTHVM_ANCHOR_COOKIE_DIR.)
 - Destination host at libvirt started/begin: hook invokes
   `stealthvm-anchor-helper --set <qemu_pid> <cookie_path>` with
   STEALTHVM_ANCHOR_SET_POLICY honoured. Dest kernel computes

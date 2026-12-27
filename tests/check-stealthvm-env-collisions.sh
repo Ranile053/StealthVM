@@ -60,12 +60,14 @@
 #    If the name is absent from all three, it is undocumented.
 #
 # Exit codes
-#   0 -- no collisions AND no undocumented names, OR CI-safe skip when
-#        patches/qemu-acpi/ is missing / empty.
+#   0 -- no collisions AND no undocumented names.
 #   1 -- at least one DEFAULT_COLLISION or UNDOCUMENTED_ENV violation.
 #   2 -- setup error (awk or grep unavailable; not applicable in any
 #        environment this checker is meant to run in -- reserved so
 #        callers can distinguish "tool busted" from "repo busted".)
+#   77 -- could NOT verify: patches/qemu-acpi/ missing / empty, so the
+#        gate had nothing to scan. This is NOT a pass -- install.sh
+#        self_check() surfaces it as SKIP (prerequisite unavailable).
 #
 # Overrides
 #   PATCH_DIR_OVERRIDE=/path   use /path instead of
@@ -92,16 +94,16 @@ err()  { printf 'FAIL: %s\n' "$*" >&2; }
 # CI-safe skip: no patches dir, or dir is empty of *.patch files.
 # -----------------------------------------------------------------
 if [[ ! -d "$PATCH_DIR" ]]; then
-    info "R24 F3 env-collisions gate: patch dir not found ($PATCH_DIR) -- skipping"
-    exit 0
+    err "R24 F3 env-collisions gate: could NOT verify -- patch dir not found ($PATCH_DIR). exit 77 = prerequisite unavailable, NOT a pass."
+    exit 77
 fi
 
 shopt -s nullglob
 patches=( "$PATCH_DIR"/*.patch )
 shopt -u nullglob
 if (( ${#patches[@]} == 0 )); then
-    info "R24 F3 env-collisions gate: no *.patch files under $PATCH_DIR -- skipping"
-    exit 0
+    err "R24 F3 env-collisions gate: could NOT verify -- no *.patch files under $PATCH_DIR. exit 77 = prerequisite unavailable, NOT a pass."
+    exit 77
 fi
 
 TMP="$(mktemp -d 2>/dev/null || mktemp -d -t stealthvm-r24-f3)"

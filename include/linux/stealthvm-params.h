@@ -51,6 +51,39 @@
 #define STEALTHVM_VENDOR_AMD     2
 
 #include <linux/types.h>
+#include <linux/uuid.h>
+
+/*
+ * ---- R23 (SV-014 / SV-015): KVM-owned boot entropy (kvm.ko) ----
+ *
+ * stealthvm_derive_salt() (arch/x86/kvm/x86.c) and
+ * stealthvm_hv_init_partition_anchor() (arch/x86/kvm/hyperv.c) both need a
+ * per-boot secret seed and a boot id.  Pre-R23 they referenced
+ * stealthvm_kvm_seed / STEALTHVM_SEED_LEN (declared nowhere -> link error)
+ * and drivers/char/random.c's static sysctl_bootid (not exported, and used
+ * inconsistently as a uuid_t in hyperv.c vs a raw buffer in x86.c).  Both
+ * now live here, owned by kvm.ko, with ONE type for every consumer:
+ *   - stealthvm_kvm_seed[STEALTHVM_SEED_LEN]  random per-boot seed
+ *   - stealthvm_boot_id (uuid_t)              KVM-owned boot id
+ * stealthvm_boot_entropy_ensure() populates both exactly once (first
+ * caller), so every consumer observes identical per-boot values.  Defined
+ * in arch/x86/kvm/stealthvm_params.c; exported for kvm-intel/kvm-amd.
+ */
+#define STEALTHVM_SEED_LEN 32
+struct kvm;
+extern u8     stealthvm_kvm_seed[STEALTHVM_SEED_LEN];
+extern uuid_t stealthvm_boot_id;
+void stealthvm_boot_entropy_ensure(void);
+
+/*
+ * R23 SV-044: per-VM salt derivation (arch/x86/kvm/x86.c,
+ * stealthvm-uuid-ioctl.patch).  Both consumers use a domain-separated
+ * info tag over seed|tag|boot-id|vm-uuid:
+ *   "partition-anchor-v1" -> stealthvm_hv_init_partition_anchor()
+ *   "vp-index-v1"         -> stealthvm_get_vp_index_salt()
+ */
+u64 stealthvm_derive_salt(const struct kvm *kvm, const char *info_tag);
+u64 stealthvm_get_vp_index_salt(struct kvm *kvm);
 
 /*
  * ---- R11 D1: Hyper-V nested enlightenments (kvm.ko) ----
@@ -154,17 +187,15 @@ extern unsigned int stealthvm_amd_cppc_highest;
 /*
  * ---- Accessor helpers ----
  *
- * svm.c carries vcpu-local shadows and the EXPORT_SYMBOL_GPL that
- * x86.c calls into. Declaring the hook here keeps the extern-in-.c
- * forward decl out of amd-msr-corpus.patch.
- *
  * stealthvm_amd_persona_enabled() is defined by R11 D2 in
  * arch/x86/kvm/stealthvm_params.c; D1e's R12 patch consumes it for
  * the kernel-side cross-check.
+ *
+ * SV-012: stealthvm_svm_shape_msr() is NO LONGER declared here. It is a
+ * private (static) helper in svm.c, invoked by core through the
+ * kvm_x86_ops.stealthvm_shape_msr static-call op
+ * (KVM_X86_OP_OPTIONAL_RET0), so core never imports a kvm-amd.ko symbol.
  */
-struct kvm_vcpu;
-int  stealthvm_svm_shape_msr(struct kvm_vcpu *vcpu, bool write,
-                             u32 index, u64 *data);
 bool stealthvm_amd_persona_enabled(void);
 
 #endif /* _LINUX_STEALTHVM_PARAMS_H */

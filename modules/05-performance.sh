@@ -44,7 +44,14 @@ setup_hugepages() {
 
     if [[ "$size" == "1G" ]]; then
         local available
-        available=$(grep -c 'pdpe1gb' /proc/cpuinfo 2>/dev/null || echo 0)
+        # SV-035: `grep -c` prints "0" AND exits 1 when there is no match, so
+        # `|| echo 0` appended a second line -> available=$'0\n0', which makes
+        # the `-eq 0` arithmetic test error out (and, under set -e, abort)
+        # exactly on the no-1G-page CPUs the 2M fallback below exists to serve.
+        # Swallow grep's non-match exit and normalize to a single integer.
+        available=$(grep -c 'pdpe1gb' /proc/cpuinfo 2>/dev/null || true)
+        available=${available//[^0-9]/}
+        available=${available:-0}
         if [[ "$available" -eq 0 ]]; then
             log_warn "CPU 가 1G hugepages 미지원 — 2M 으로 전환"
             size="2M"

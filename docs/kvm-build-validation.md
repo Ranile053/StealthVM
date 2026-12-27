@@ -418,9 +418,11 @@ This order is deliberate, not a bug to be "fixed" into numeric order.
 `v12b-mcfg-base.patch` and `v17-amd-mcfg-ivrs.patch` patch that new
 file. R24 F1 renamed the helper from `v12.5-env-helpers.patch` to
 `v12a-env-helpers.patch`; R24 F6 then renamed `v9-mcfg-base.patch` to
-`v12b-mcfg-base.patch` so both consumer files sort strictly between
-`v12-bert-pptt` and `v13-amd-srat-ccd` in every collation (plain
-`sort`, `sort -V`, and bash-glob). With both renames shipped, no
+`v12b-mcfg-base.patch`. Under plain `sort` and bash-glob both files
+sort between `v12-bert-pptt` and `v13-amd-srat-ccd`; under `sort -V`
+they sort just before `v12-bert-pptt` (version order ranks `v12a` /
+`v12b` ahead of the `v12-` spelling). In all three collations the
+helper `v12a` still precedes its consumers (`v12b`, `v17`), so no
 collation can run a consumer before the helper and break the chain.
 The smoke test keeps glob order so it reproduces module 09's real
 behaviour exactly. See R22 F2/F3, R24 F1 and R24 F6 in

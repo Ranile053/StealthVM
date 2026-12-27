@@ -34,7 +34,10 @@ extern "C" {
 }
 
 fn real_write() -> WriteFn {
-    let mut guard = REAL_WRITE.lock().unwrap();
+    // SV-071: this is reachable from the extern "C" write() below, so a panic
+    // here would unwind across the FFI boundary (UB / process abort, crashing
+    // swtpm). Recover from a poisoned mutex instead of unwrapping.
+    let mut guard = REAL_WRITE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
         unsafe {
             let p = dlsym(-1isize as *mut c_void, b"write\0".as_ptr());
@@ -49,7 +52,12 @@ fn real_write() -> WriteFn {
 }
 
 fn sample_gauss(mean_ms: u64, stddev_ms: u64) -> u64 {
-    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    // SV-071: do not panic across the FFI boundary if the clock is before the
+    // epoch; fall back to a 0 seed (jitter source only, not correctness).
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let seed = ns as u64;
     let u1 = ((seed.wrapping_mul(2862933555777941757)
                   .wrapping_add(3037000493)) as f64 / u64::MAX as f64).abs().max(1e-10);

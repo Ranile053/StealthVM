@@ -69,7 +69,7 @@ index b3f1e02..c4a5d13 100644
 +		lo |= (u32)r;
 +		msrs->misc_low = lo;
 +	}
-@@ -208,4 +216,40 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
+@@ -208,3 +216,39 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
  }
  EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
  
@@ -109,4 +109,3 @@ index b3f1e02..c4a5d13 100644
 +}
 +late_initcall(stealthvm_nested_vmx_init);
 +
- @@ -1842,6 +1943,13 @@ void nested_vmx_setup_ctls_msrs(struct vmcs_config *vmcs_conf, u32 ept_caps)

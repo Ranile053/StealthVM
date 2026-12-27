@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# tests/check-kvm-r23-wiring.sh -- StealthVM R23 SV-044 regression gate.
+#
+# The UUID queue / salt helpers in patches/kvm/stealthvm-uuid-ioctl.patch
+# were dead code.  This gate pins the call sites that make them live:
+#   kvm_create_vm(): stealthvm_pending_apply(kvm) AFTER arch post-init
+#   stealthvm_hv_vpindex(): stealthvm_get_vp_index_salt(kvm)
+#   stealthvm_hv_init_partition_anchor(): stealthvm_derive_salt(...,"partition-anchor-v1")
+# and verifies the helpers are defined exactly once.
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+KDIR="${REPO_ROOT}/patches/kvm"
+UUIDP="${KDIR}/stealthvm-uuid-ioctl.patch"
+HVMSR="${KDIR}/hv-msr-shape.patch"
+HVPERSONA="${KDIR}/hv-persona-full.patch"
+HDR="${REPO_ROOT}/include/linux/stealthvm-params.h"
+
+fail=0
+err() { printf 'FAIL: %s\n' "$*" >&2; fail=$(( fail + 1 )); }
+ok()  { printf 'ok  : %s\n' "$*"; }
+
+for f in "${UUIDP}" "${HVMSR}" "${HVPERSONA}" "${HDR}"; do
+    [[ -r "${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 2; }
+done
+
+# 1. pending apply call exists in kvm_create_vm, after kvm_arch_post_init_vm.
+if ! awk '
+    /^diff --git a\/virt\/kvm\/kvm_main\.c / { in_file = 1 }
+    in_file && /^diff --git / && $0 !~ /virt\/kvm\/kvm_main\.c/ { in_file = 0 }
+    in_file && /kvm_arch_post_init_vm\(kvm\)/ { seen_post = NR }
+    in_file && /^\+[[:space:]]*stealthvm_pending_apply\(kvm\);/ { seen_call = NR }
+    END { exit !(seen_post && seen_call && seen_call > seen_post) }
+' "${UUIDP}"; then
+    err "kvm_create_vm() does not call stealthvm_pending_apply(kvm) after kvm_arch_post_init_vm()"
+fi
+grep -q '^+void stealthvm_pending_apply(struct kvm \*kvm);' "${UUIDP}" \
+    || err "kvm_main.c lacks the forward declaration for stealthvm_pending_apply()"
+grep -q '^+void stealthvm_pending_apply(struct kvm \*kvm)$' "${UUIDP}" \
+    || err "stealthvm_pending_apply() definition missing"
+
+# 2. Salt consumers.
+grep -q '^+[[:space:]]*salt = stealthvm_get_vp_index_salt(kvm);' "${HVMSR}" \
+    || err "hv-msr-shape.patch: stealthvm_hv_vpindex() does not call stealthvm_get_vp_index_salt(kvm)"
+grep -q '^+[[:space:]]*seed_offset = stealthvm_derive_salt(kvm, "partition-anchor-v1");' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: partition anchor does not call stealthvm_derive_salt(kvm, \"partition-anchor-v1\")"
+grep -q 'stealthvm_hv_vpindex(struct kvm \*kvm, u32 vcpu_idx)' "${HVMSR}" \
+    || err "stealthvm_hv_vpindex() signature was not updated to take struct kvm *"
+if grep -R -n 'stealthvm_hv_vpindex(u32 vcpu_idx)' "${KDIR}" >/dev/null 2>&1; then
+    err "stale stealthvm_hv_vpindex(u32 vcpu_idx) signature remains in patches/kvm"
+fi
+grep -q 'stealthvm_hv_vpindex(kvm, (u32)target->vcpu_idx)' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: HvCallGetVpIndexFromApicId call site not updated"
+grep -q 'stealthvm_hv_vpindex(vcpu->kvm, (u32)vcpu->vcpu_idx)' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: vp-assist-page call site not updated"
+
+# 3. Prototypes are visible to hyperv.c (unconditional include in hv-msr-shape).
+grep -q '^+#include <linux/stealthvm-params.h>' "${HVMSR}" \
+    || err "hv-msr-shape.patch does not include stealthvm-params.h unconditionally"
+grep -q '^u64 stealthvm_derive_salt(const struct kvm \*kvm, const char \*info_tag);' "${HDR}" \
+    || err "stealthvm-params.h missing stealthvm_derive_salt prototype"
+grep -q '^u64 stealthvm_get_vp_index_salt(struct kvm \*kvm);' "${HDR}" \
+    || err "stealthvm-params.h missing stealthvm_get_vp_index_salt prototype"
+
+# 4. Definitions exist exactly once across the KVM patch set.
+defs_derive="$(grep -h '^+u64 stealthvm_derive_salt(const struct kvm \*kvm, const char \*info_tag)$' "${KDIR}"/*.patch | wc -l | tr -d ' ')"
+defs_vp="$(grep -h '^+u64 stealthvm_get_vp_index_salt(struct kvm \*kvm)$' "${KDIR}"/*.patch | wc -l | tr -d ' ')"
+(( defs_derive == 1 )) || err "expected exactly 1 stealthvm_derive_salt definition, found ${defs_derive}"
+(( defs_vp == 1 )) || err "expected exactly 1 stealthvm_get_vp_index_salt definition, found ${defs_vp}"
+
+# 5. The partition anchor must refuse to derive from an unset UUID.
+grep -q '^+[[:space:]]*if (!READ_ONCE(kvm->arch.stealthvm_vm_uuid_set))' "${HVPERSONA}" \
+    || err "partition anchor no longer defers when vm_uuid_set is false"
+
+if (( fail == 0 )); then
+    ok "SV-044 wiring: pending_apply called in kvm_create_vm; both salt helpers consumed"
+    exit 0
+fi
+printf 'FAIL: kvm-r23-wiring gate: %d issue(s)\n' "${fail}" >&2
+exit 1

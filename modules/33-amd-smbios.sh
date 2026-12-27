@@ -4,8 +4,9 @@
 #
 # PURPOSE
 #   Publish the AMD-persona SMBIOS envelope (Dell PowerEdge R7625 Genoa,
-#   Dell PowerEdge R6615 Siena 8534PN, Supermicro H13SSL Bergamo) *and* the
-#   libvirt <qemu:commandline> override file that modules/06-xml-generate.sh
+#   Dell PowerEdge R6615 Siena 8534PN, Supermicro H13SSL Bergamo, Dell
+#   PowerEdge R7725 Turin) *and* the libvirt <qemu:commandline> override
+#   file that modules/06-xml-generate.sh
 #   includes when STEALTHVM_PERSONA=amd-*.
 #
 # R11 C3 FIX (profile-env schema divergence)
@@ -94,7 +95,7 @@ SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 
 # -----------------------------------------------------------------------------
 # Persona gate. Intel personas short-circuit with exit 0; unknown personas
-# die. Only amd-genoa / amd-siena / amd-bergamo proceed.
+# die. Only amd-genoa / amd-siena / amd-bergamo / amd-turin proceed.
 # -----------------------------------------------------------------------------
 amd_persona_gate() {
     [[ "${STEALTHVM_AMD_SMBIOS_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
@@ -107,10 +108,10 @@ amd_persona_gate() {
     : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT; rerun m11}"
 
     local persona="${STEALTHVM_PERSONA:-}"
-    [[ -n "${persona}" ]] || die_m "STEALTHVM_PERSONA unset; must be one of: amd-genoa, amd-siena, amd-bergamo, intel-*"
+    [[ -n "${persona}" ]] || die_m "STEALTHVM_PERSONA unset; must be one of: amd-genoa, amd-siena, amd-bergamo, amd-turin, intel-*"
 
     case "${persona}" in
-        amd-genoa|amd-siena|amd-bergamo)
+        amd-genoa|amd-siena|amd-bergamo|amd-turin)
             log "persona=${persona} -> AMD branch"
             ;;
         intel-*)
@@ -118,7 +119,7 @@ amd_persona_gate() {
             exit 0
             ;;
         *)
-            die_m "unknown STEALTHVM_PERSONA='${persona}' (expected amd-{genoa,siena,bergamo} or intel-*)"
+            die_m "unknown STEALTHVM_PERSONA='${persona}' (expected amd-{genoa,siena,bergamo,turin} or intel-*)"
             ;;
     esac
 }
@@ -195,6 +196,20 @@ amd_smbios_apply_profile() {
         SMBIOS_CPU_VERSION="AMD EPYC 9754 128-Core Processor"
         SMBIOS_CHIPSET="h13"
         ;;
+    amd-turin)
+        # Dell PowerEdge R7725 (1P Turin SP5 128c Zen5), fields mirror
+        # profile_amd_turin_9755() in templates/profile-corpus.sh.
+        SMBIOS_MANUFACTURER="Dell Inc."
+        SMBIOS_PRODUCT="PowerEdge R7725"
+        SMBIOS_VERSION="Not Specified"
+        SMBIOS_SKU="ModelName=PowerEdge R7725"
+        SMBIOS_FAMILY="PowerEdge"
+        SMBIOS_BIOS_VENDOR="Dell Inc."
+        SMBIOS_BIOS_VERSION="2.0.3"
+        SMBIOS_BIOS_DATE="10/01/2025"
+        SMBIOS_CPU_VERSION="AMD EPYC 9755 128-Core Processor"
+        SMBIOS_CHIPSET="sp5"
+        ;;
     *)
         die_m "amd_smbios_apply_profile: unreachable persona='${persona}'"
         ;;
@@ -232,6 +247,7 @@ amd_write_libvirt_override() {
         amd-genoa)   emit_fn="amd_genoa_emit_libvirt_fragment"   ;;
         amd-siena)   emit_fn="amd_siena_emit_libvirt_fragment"   ;;
         amd-bergamo) emit_fn="amd_bergamo_emit_libvirt_fragment" ;;
+        amd-turin)   emit_fn="amd_turin_emit_libvirt_fragment"   ;;
         *) die_m "amd_write_libvirt_override: unreachable persona='${STEALTHVM_PERSONA}'" ;;
     esac
     command -v "${emit_fn}" >/dev/null 2>&1 \
@@ -404,172 +420,9 @@ main() {
 }
 
 main "$@"
-
-# =============================================================================
-# BEGIN PATCH: templates/amd-pci-topology.sh  (R11 C3, Siena-8534PN addition)
-#
-# Splice this block into templates/amd-pci-topology.sh immediately AFTER the
-# existing Genoa helpers (just before the final
-#   if [[ "${STEALTHVM_LIB:-0}" == "1" ]]; then
-# section). The STEALTHVM_LIB export section is updated at the end of this
-# patch to add the Siena exports; the Genoa exports stay untouched.
-#
-# B had this block, A did not. On an amd-siena persona build without it,
-# modules/33-amd-smbios.sh above calls amd_siena_emit_libvirt_fragment and
-# dies with "does not export amd_siena_emit_libvirt_fragment", which is the
-# intended failure mode under R11 C3 (fail-closed instead of silently
-# falling back to the Genoa map on a Siena host).
-# -----------------------------------------------------------------------------
-#
-# AMD Siena / Dell PowerEdge R6615 (EPYC 8004 SP6, SKU 8534PN) stable BDF map:
-#
-#   BDF            | Vendor:Device | Class      | Role
-#   -------------- | ------------- | ---------- | -----------------------------
-#   00:00.0        | 0x1022:0x14D0 | 0x060000   | Root Complex host bridge (Siena)
-#   00:00.2        | 0x1022:0x149B | 0x080600   | AMD IOMMU (shared SP5/SP6 ID)
-#   00:01.0        | 0x1022:0x14D8 | 0x060400   | PCIe GPP bridge (Siena IOMS0)
-#   00:02.0        | 0x1022:0x14D8 | 0x060400   | PCIe GPP bridge (Siena IOMS1)
-#   00:03.0        | 0x1022:0x14D8 | 0x060400   | PCIe GPP bridge (Siena IOMS2)
-#                  |               |            |   -> virtio-net endpoint
-#                  |               |            |      at 01:00.0 (downstream)
-#   00:04.0        | 0x1022:0x14D9 | 0x060400   | PCIe_GPP bridge (NBIF, Siena)
-#   00:14.0        | 0x1022:0x790B | 0x0C0500   | SMBus controller (FCH, shared)
-#   00:14.3        | 0x1022:0x790E | 0x060100   | LPC bridge (FCH, shared)
-#   00:18.0        | 0x1022:0x14D0 | 0x060000   | Data Fabric F0 (Siena DF)
-#   00:18.1        | 0x1022:0x14D1 | 0x060000   | Data Fabric F1
-#   00:18.2        | 0x1022:0x14D2 | 0x060000   | Data Fabric F2
-#   00:18.3        | 0x1022:0x14D3 | 0x060000   | Data Fabric F3
-#   00:18.4        | 0x1022:0x14D4 | 0x060000   | Data Fabric F4
-#   00:18.5        | 0x1022:0x14D5 | 0x060000   | Data Fabric F5
-#   00:18.6        | 0x1022:0x14D6 | 0x060000   | Data Fabric F6
-#   00:18.7        | 0x1022:0x14D7 | 0x060000   | Data Fabric F7
-#   00:60.5        | 0x1022:0x1498 | 0x108000   | PSP/CCP crypto (Siena)
-#                  |               |            |   BAR0 = 0x80000000, 1 MiB
-#                  |               |            |   non-prefetchable MMIO
-#                  |               |            |   ECAM devfn = 0xC5 (00:0C.5)
-#
-#   01:00.0        | 0x1af4:0x1041 | 0x020000   | virtio-net endpoint
-#                  |               |            |   behind 00:03.0 GPP bridge
-#
-# The ECAM-legal PSP devfn is identical to Genoa's (0x0C.5) because PCIe
-# device numbers are still 5-bit on SP6; the "60.5" OEM label is preserved
-# for seed/log comparison. BAR0 base and size are identical because the
-# amd-psp QEMU device model lives at a persona-independent fixed slot
-# that patches/qemu-psp honors regardless of persona.
-#
-# declare -gA AMD_SIENA_BDFS=(
-#   [root_complex]="00:00.0|0x1022|0x14D0|0x060000|Root Complex host bridge (Siena)"
-#   [iommu]="00:00.2|0x1022|0x149B|0x080600|AMD IOMMU"
-#   [gpp_bridge_0]="00:01.0|0x1022|0x14D8|0x060400|PCIe GPP bridge IOMS0 (Siena)"
-#   [gpp_bridge_1]="00:02.0|0x1022|0x14D8|0x060400|PCIe GPP bridge IOMS1 (Siena)"
-#   [gpp_bridge_2]="00:03.0|0x1022|0x14D8|0x060400|PCIe GPP bridge IOMS2 (parent of 01:xx.x)"
-#   [gpp_bridge_nbif]="00:04.0|0x1022|0x14D9|0x060400|PCIe_GPP bridge NBIF (Siena)"
-#   [smbus]="00:14.0|0x1022|0x790B|0x0C0500|SMBus controller (FCH)"
-#   [lpc]="00:14.3|0x1022|0x790E|0x060100|LPC bridge (FCH)"
-#   [df_f0]="00:18.0|0x1022|0x14D0|0x060000|Data Fabric F0 (Siena)"
-#   [df_f1]="00:18.1|0x1022|0x14D1|0x060000|Data Fabric F1 (Siena)"
-#   [df_f2]="00:18.2|0x1022|0x14D2|0x060000|Data Fabric F2 (Siena)"
-#   [df_f3]="00:18.3|0x1022|0x14D3|0x060000|Data Fabric F3 (Siena)"
-#   [df_f4]="00:18.4|0x1022|0x14D4|0x060000|Data Fabric F4 (Siena)"
-#   [df_f5]="00:18.5|0x1022|0x14D5|0x060000|Data Fabric F5 (Siena)"
-#   [df_f6]="00:18.6|0x1022|0x14D6|0x060000|Data Fabric F6 (Siena)"
-#   [df_f7]="00:18.7|0x1022|0x14D7|0x060000|Data Fabric F7 (Siena)"
-#   [psp_ccp]="00:60.5|0x1022|0x1498|0x108000|PSP/CCP crypto Siena (BAR0=0x80000000 1MiB)"
-#   [virtio_net]="01:00.0|0x1af4|0x1041|0x020000|virtio-net-pci behind 00:03.0"
-# )
-#
-# # Siena shares the ECAM slot encoding with Genoa (PCIe dev# is 5-bit on SP6).
-# declare -gi AMD_SIENA_PSP_BAR0_BASE=$((0x80000000))
-# declare -gi AMD_SIENA_PSP_BAR0_SIZE=$((0x100000))   # 1 MiB
-# declare -g  AMD_SIENA_PSP_BDF_ADVERTISED="00:60.5"
-# declare -g  AMD_SIENA_PSP_BDF_ECAM="00:0C.5"
-# declare -g  AMD_SIENA_PSP_ADR="0x000C0005"
-# declare -g  AMD_SIENA_PSP_IVRS_DEVID="0x0065"   # (0x0C << 3) | 0x5
-# declare -g  AMD_SIENA_VIRTIO_PARENT_BDF="00:03.0"
-# declare -g  AMD_SIENA_VIRTIO_DOWNSTREAM_BUS="0x01"
-# declare -g  AMD_SIENA_VIRTIO_ENDPOINT_BDF="01:00.0"
-#
-# amd_siena_bdf_lookup() {
-#     local key="$1"
-#     local row="${AMD_SIENA_BDFS[${key}]:-}"
-#     if [[ -z "${row}" ]]; then
-#         printf 'amd-siena: unknown BDF key "%s"\n' "${key}" >&2
-#         return 1
-#     fi
-#     printf '%s\n' "${row%%|*}"
-# }
-#
-# amd_siena_collision_check() {
-#     local key bdf
-#     declare -A seen=()
-#     for key in "${!AMD_SIENA_BDFS[@]}"; do
-#         bdf="${AMD_SIENA_BDFS[${key}]%%|*}"
-#         if [[ -n "${seen[${bdf}]:-}" ]]; then
-#             printf 'amd-siena: BDF collision at %s between %s and %s\n' \
-#                 "${bdf}" "${seen[${bdf}]}" "${key}" >&2
-#             return 1
-#         fi
-#         seen[${bdf}]="${key}"
-#     done
-#     [[ "$(amd_siena_bdf_lookup iommu)"        == "00:00.2" ]] || return 2
-#     [[ "$(amd_siena_bdf_lookup gpp_bridge_2)" == "00:03.0" ]] || return 2
-#     [[ "$(amd_siena_bdf_lookup psp_ccp)"      == "00:60.5" ]] || return 2
-#     [[ "$(amd_siena_bdf_lookup virtio_net)"   == "01:00.0" ]] || return 2
-#     if [[ "$(amd_siena_bdf_lookup virtio_net)" == \
-#           "$(amd_siena_bdf_lookup gpp_bridge_2)" ]]; then
-#         printf 'amd-siena: R11 B5 regression -- virtio-net is at %s\n' \
-#             "$(amd_siena_bdf_lookup gpp_bridge_2)" >&2
-#         return 3
-#     fi
-#     return 0
-# }
-#
-# amd_siena_emit_libvirt_fragment() {
-#     cat <<'XML'
-# <qemu:commandline xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
-#   <!-- R11 C3 Siena-8534PN: identical ECAM layout to Genoa (same 5-bit
-#        PCIe dev#); amd-psp model honors persona-independent BAR0 base. -->
-#   <qemu:arg value='-device'/>
-#   <qemu:arg value='pcie-root-port,bus=pcie.0,addr=0x03.0x0,chassis=3,id=amd_gpp_bridge_2,port=0x3,x-speed=16,x-width=16'/>
-#
-#   <qemu:arg value='-netdev'/>
-#   <qemu:arg value='user,id=svnet0'/>
-#   <qemu:arg value='-device'/>
-#   <qemu:arg value='virtio-net-pci,netdev=svnet0,bus=amd_gpp_bridge_2,addr=0x00.0x0,id=amd_virtio_net0'/>
-#
-#   <qemu:arg value='-device'/>
-#   <qemu:arg value='amd-psp,bus=pcie.0,addr=0x0C.0x5,bar0-base=0x80000000,bar0-size=0x100000,id=amd_psp0,vendor-id=0x1022,device-id=0x1498'/>
-# </qemu:commandline>
-# XML
-# }
-#
-# amd_siena_summary() {
-#     local key
-#     for key in "${!AMD_SIENA_BDFS[@]}"; do
-#         printf '%-20s %s\n' "${key}" "${AMD_SIENA_BDFS[${key}]}"
-#     done
-# }
-#
-# -----------------------------------------------------------------------------
-# Update the STEALTHVM_LIB=1 export tail (the final `if` block) to add the
-# siena exports alongside the existing genoa exports:
-#
-#     export -f amd_genoa_bdf_lookup
-#     export -f amd_genoa_collision_check
-#     export -f amd_genoa_emit_libvirt_fragment
-#     export -f amd_siena_bdf_lookup            # <-- ADD (R11 C3)
-#     export -f amd_siena_collision_check       # <-- ADD (R11 C3)
-#     export -f amd_siena_emit_libvirt_fragment # <-- ADD (R11 C3)
-#
-# And extend the direct-run tail to also validate the Siena map when it is
-# defined:
-#
-#     amd_genoa_summary
-#     amd_genoa_collision_check
-#     if declare -p AMD_SIENA_BDFS >/dev/null 2>&1; then
-#         amd_siena_summary
-#         amd_siena_collision_check
-#     fi
-#
-# END PATCH: templates/amd-pci-topology.sh (R11 C3, Siena-8534PN addition)
-# =============================================================================
+# The per-persona libvirt fragment emitters live in
+# templates/amd-pci-topology.sh (table-driven from _AMD_TOPO_ROWS).  The
+# old commented "BEGIN PATCH" stub that used to live here was removed in
+# R23 SV-009 remediation: it named helpers that were never defined and
+# carried a stale Siena-only BDF map that disagreed with the shipped
+# topology table.

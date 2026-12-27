@@ -175,7 +175,7 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1988,5 +1988,194 @@
+@@ -1988,5 +1988,196 @@
      return true;
  }
  
@@ -199,6 +199,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 + * misc.tpm_version == TPM_VERSION_UNSPEC; a real -tpmdev + -device
 + * tpm-crb keeps QEMU's own build_tpm2() path, so no double-emit.
 + */
++#ifdef CONFIG_TPM /* SV-068: build_tpm2_stub + its caller reference misc.tpm_version, a CONFIG_TPM-only field */
 +static void build_tpm2_stub(GArray *table_data, BIOSLinker *linker,
 +                            const char *oem_id, const char *oem_table_id)
 +{
@@ -218,6 +219,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    build_append_int_noprefix(table_data, 0, 8);          /* Log Area Start Address */
 +    acpi_table_end(linker, &table);
 +}
++#endif /* CONFIG_TPM (SV-068) */
 +
 +/*
 + * R3-D2: BGRT (ACPI 6.1 section 5.2.22, length 56, revision 1).
@@ -370,7 +372,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
  static
  void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-@@ -2148,5 +2148,54 @@
+@@ -2148,5 +2148,56 @@
      acpi_add_table(table_offsets, tables_blob);
      build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
  
@@ -388,11 +390,13 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    /* TPM2: only if QEMU has no vTPM backend of its own -- otherwise
 +     * QEMU's build_tpm2() already ran further up and emitted a real
 +     * TPM2 table.  No double-emit. */
++#ifdef CONFIG_TPM /* SV-068: misc.tpm_version exists only under CONFIG_TPM */
 +    if (misc.tpm_version == TPM_VERSION_UNSPEC) {
 +        acpi_add_table(table_offsets, tables_blob);
 +        build_tpm2_stub(tables_blob, tables->linker,
 +                        x86ms->oem_id, x86ms->oem_table_id);
 +    }
++#endif
 +
 +    /* SRAT + SLIT: single-node fallback ONLY when the user did not
 +     * configure -numa.  QEMU's real build_srat()/build_slit() path is

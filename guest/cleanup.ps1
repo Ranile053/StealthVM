@@ -21,11 +21,39 @@ function Remove-IfExists {
     }
 }
 
+# ── SV-001 guard: never remove a boot-critical storage driver ───────────────
+# viostor (virtio-blk) and vioscsi (virtio-scsi) are the VirtIO *storage*
+# controllers. On a guest that boots from a virtio disk these are boot-start
+# drivers; deleting the .sys file or its service bricks the guest with
+# INACCESSIBLE_BOOT_DEVICE on the next reboot (unrecoverable without rescue
+# media). Only skip removal when the driver is actually boot-critical on THIS
+# machine: a service whose Start type is Boot (0) or System (1) is loaded by
+# the boot loader / early kernel. Drivers that are merely installed-but-unused
+# (Start = Automatic/Manual/Disabled, e.g. a SATA/NVMe-booted guest carrying a
+# leftover virtio INF) are still removed, so the cleanup's intent is preserved
+# everywhere it is safe.
+$bootCriticalStorage = @("viostor", "vioscsi")
+
+function Test-BootCriticalService {
+    param([string]$Name)
+    try {
+        $start = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -Name Start -ErrorAction Stop).Start
+        return ($start -eq 0 -or $start -eq 1)
+    } catch {
+        # No such service (or no Start value) -> not boot-critical.
+        return $false
+    }
+}
+
 # ── 1. VirtIO 드라이버 잔여물 ──────────────────────────────
 Write-Host "[ VirtIO / QEMU Artifacts ]" -ForegroundColor Cyan
 
 $virtioServices = @("viostor", "vioscsi", "vioser", "BalloonService", "netkvm", "pvpanic-pci")
 foreach ($svc in $virtioServices) {
+    if (($bootCriticalStorage -contains $svc) -and (Test-BootCriticalService $svc)) {
+        Write-Host "[KEPT] Boot-critical storage service: $svc (removal would make the guest unbootable)" -ForegroundColor DarkYellow
+        continue
+    }
     $service = Get-Service $svc -ErrorAction SilentlyContinue
     if ($service) {
         Stop-Service $svc -Force -ErrorAction SilentlyContinue
@@ -45,7 +73,13 @@ $virtioDriverPaths = @(
     "$env:SystemRoot\System32\drivers\viorng.sys"
 )
 foreach ($path in $virtioDriverPaths) {
-    Remove-IfExists $path "VirtIO driver: $(Split-Path $path -Leaf)"
+    $leaf = Split-Path $path -Leaf
+    $svcName = [System.IO.Path]::GetFileNameWithoutExtension($leaf)   # viostor.sys -> viostor
+    if (($bootCriticalStorage -contains $svcName) -and (Test-BootCriticalService $svcName)) {
+        Write-Host "[KEPT] Boot-critical storage driver: $leaf (removal would make the guest unbootable)" -ForegroundColor DarkYellow
+        continue
+    }
+    Remove-IfExists $path "VirtIO driver: $leaf"
 }
 
 # ── 2. 레지스트리 클린업 ───────────────────────────────────

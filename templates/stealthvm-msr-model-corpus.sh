@@ -20,9 +20,12 @@ stealthvm_msr_model_resolve() {
     local brand="${1:-}"
     brand="${brand^^}"
     case "${brand}" in
+        # SV-065: the ICX glob *XEON*PLATINUM*83*8* is MORE specific than the
+        # SKX glob *XEON*PLATINUM*83*; in a case the first match wins, so ICX
+        # Platinum 83x8 parts must be tested before SKX or they resolve to SKX.
+        *XEON*PLATINUM*83*8*|*XEON*GOLD*63*3*|*XEON*SILVER*43*)    printf '2\n' ;;  # ICX (most-specific first)
         *XEON*PLATINUM*83*|*XEON*GOLD*62*|*XEON*SILVER*42*)       printf '1\n' ;;  # SKX
         *XEON*PLATINUM*82*|*XEON*GOLD*52*|*XEON*SILVER*52*)       printf '1\n' ;;  # CLX
-        *XEON*PLATINUM*83*8*|*XEON*GOLD*63*3*|*XEON*SILVER*43*)    printf '2\n' ;;  # ICX
         *12900*|*13900*|*12700*|*13700*|*12600*|*13600*)           printf '3\n' ;;  # ADL/RPL
         *XEON*PLATINUM*84*|*XEON*GOLD*64*|*XEON*SILVER*44*)       printf '4\n' ;;  # SPR
         *9900*|*9700*|*9600*|*8700*|*8600*|*10900*|*10700*|*11900*) printf '5\n' ;; # CFL-R + CML/RKL

@@ -28,7 +28,7 @@ MODULE_TAG="[hv-msr]"
 log()  { printf '%s %s %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn() { printf '%s %s WARN %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die()  { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have() { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_HV_ENABLE:=1}"
 : "${STEALTHVM_HV_PARTITION_SALT:=auto}"
@@ -356,5 +356,11 @@ main "$@"
 STEALTHVM_HV_TLFS_V8="${STEALTHVM_HV_TLFS_V8:-1}"
 if [[ "$STEALTHVM_HV_TLFS_V8" == "1" ]]; then
     log_info "HV TLFS v8 override 활성"
-    echo "options kvm stealthvm_hv_tlfs_v8=1" >> /etc/modprobe.d/stealthvm-hv.conf
+    # SV-064: append idempotently — the old unconditional '>>' grew a duplicate
+    # 'options kvm ...' line on every run.
+    _hvconf="/etc/modprobe.d/stealthvm-hv.conf"
+    _hvline="options kvm stealthvm_hv_tlfs_v8=1"
+    if ! grep -qxF "$_hvline" "$_hvconf" 2>/dev/null; then
+        echo "$_hvline" | sudo tee -a "$_hvconf" >/dev/null
+    fi
 fi

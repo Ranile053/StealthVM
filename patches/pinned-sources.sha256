@@ -1,0 +1,54 @@
+# StealthVM — pinned source-archive SHA-256 manifest (SV-031 / SV-062)
+# ---------------------------------------------------------------------------
+# Standard `sha256sum` format, one entry per line:
+#
+#     <64-hex-digest>  <tarball-basename>
+#
+# Consumed by lib/common.sh:verify_source_sha256() via resolve_pinned_sha256().
+# Downloaded kernel/QEMU tarballs are verified against the matching entry here
+# BEFORE they are unpacked or used (modules/08-kvm-patch.sh,
+# modules/09-qemu-acpi-hardening.sh). Behaviour:
+#
+#   * entry present + digest matches     -> accept
+#   * entry present + digest MISMATCHES  -> hard fail (never bypassable)
+#   * NO entry for the tarball           -> hard fail, unless the operator
+#                                           sets STEALTHVM_ALLOW_UNVERIFIED_SRC=1
+#
+# WHY THIS FILE SHIPS WITHOUT ACTIVE ENTRIES
+# ------------------------------------------
+# Two of the three inputs cannot carry a universally-correct pin in-tree:
+#   - The KVM kernel source basename is derived from `uname -r` at install
+#     time (linux-<ver>.tar.xz), so it varies per host and cannot be pinned
+#     to a single digest here.
+#   - QEMU is pinned to a project-internal version (QEMU_ACPI_VERSION, default
+#     11.0.3); the authoritative upstream digest must be supplied by whoever
+#     builds against a specific mirror, not fabricated in this repo.
+# Shipping a wrong digest would fail-closed on a *legitimate* download, so the
+# manifest ships with NO active entries. Populate it (or use the per-source
+# env overrides) before a real build, or opt into the documented override.
+#
+# HOW TO POPULATE (operator / maintainer)
+# ---------------------------------------
+# 1. Obtain the authoritative digest from a trusted channel, e.g.:
+#        # kernel.org publishes detached signatures; or compute after an
+#        # out-of-band-verified download:
+#        sha256sum linux-6.6.tar.xz
+#        sha256sum qemu-11.0.3.tar.xz
+#    and verify it against the publisher's signed SHA256SUMS / GPG signature.
+# 2. Append the line(s) below (uncomment and replace the digest):
+#
+#   # linux-6.6.tar.xz        <-- match your exact uname -r / download name
+#   #0000000000000000000000000000000000000000000000000000000000000000  linux-6.6.tar.xz
+#
+#   # qemu-11.0.3.tar.xz
+#   #0000000000000000000000000000000000000000000000000000000000000000  qemu-11.0.3.tar.xz
+#
+# Per-source env overrides (take precedence over this file):
+#   STEALTHVM_KERNEL_SHA256=<hex>   (modules/08-kvm-patch.sh)
+#   STEALTHVM_QEMU_SHA256=<hex>     (modules/09-qemu-acpi-hardening.sh)
+#
+# Last-resort override (project STEALTHVM_ALLOW_* convention) — proceed with
+# an UNVERIFIED download when no pin is available (NOT when a pin mismatches):
+#   STEALTHVM_ALLOW_UNVERIFIED_SRC=1
+#
+# (no active entries — see "WHY THIS FILE SHIPS WITHOUT ACTIVE ENTRIES" above)

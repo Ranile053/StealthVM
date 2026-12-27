@@ -9,6 +9,8 @@
 #   amd_topology_resolve <profile>   -> populates STEALTHVM_AMD_TOPOLOGY_*
 #   amd_topology_qemu_args <profile> -> prints space-joined -device args
 #   amd_topology_list                -> prints known profile names
+#   amd_<family>_emit_libvirt_fragment -> per-persona <qemu:commandline>
+#                                         override consumed by m33
 #
 # Sourceable from modules/36-amd-platform.sh, callable as a CLI.
 #
@@ -89,6 +91,112 @@ amd_topology_qemu_args() {
     out+=" -device amd-psp,device-id=${STEALTHVM_AMD_TOPOLOGY_PSP_ID},addr=${STEALTHVM_AMD_TOPOLOGY_PSP_BDF#*:}"
     printf '%s\n' "${out# }"
 }
+
+# ---------------------------------------------------------------------
+# Per-persona libvirt <qemu:commandline> override fragments (m33).
+# One table-driven emitter, four family wrappers.  The row supplies every
+# BDF/ID; nothing below hardcodes a Genoa-only layout.
+# ---------------------------------------------------------------------
+
+# Convert a corpus PSP label (00:60.5, i.e. the shifted ECAM devfn byte)
+# or a conventional BDF into QEMU's `addr=<slot>.<function>` form.
+_amd_libvirt_psp_addr() {
+    local bdf="${1:?psp bdf required}" bus dev fn dev_num
+    IFS=':.' read -r bus dev fn <<<"${bdf}"
+    [[ -n "${bus}" && -n "${dev}" && -n "${fn}" ]] || return 1
+    dev_num=$(( 16#${dev} ))
+    # 0x60 in the OEM label is the devfn byte for slot 0x0c; the PCI slot
+    # field itself is only five bits.  Conventional slots pass through.
+    if (( dev_num > 0x1f )); then
+        dev_num=$(( dev_num >> 3 ))
+    fi
+    printf '0x%02x.0x%x' "${dev_num}" $(( 16#${fn} ))
+}
+
+_amd_emit_libvirt_fragment_for_profile() {
+    local want="${1:?profile required}" row prof socket host_bdf host_id
+    local iommu_bdf iommu_id psp_bdf psp_id root_ports df_fns
+    local rp rp_slot rp_dev rp_fn idx=0 net_idx="" psp_addr
+    local -a rp_arr=()
+
+    row="$(_amd_topology_lookup "${want}")" \
+        || { printf 'amd-pci-topology: unknown profile %q\n' "${want}" >&2; return 1; }
+    read -r prof socket host_bdf host_id iommu_bdf iommu_id psp_bdf psp_id root_ports df_fns <<<"${row}"
+    psp_addr="$(_amd_libvirt_psp_addr "${psp_bdf}")" \
+        || { printf 'amd-pci-topology: bad PSP BDF %q for %s\n' "${psp_bdf}" "${prof}" >&2; return 1; }
+
+    IFS=',' read -r -a rp_arr <<<"${root_ports}"
+    for rp in "${rp_arr[@]}"; do
+        rp_slot="${rp#*:}"          # e.g. 01.1 (slot.function)
+        rp_dev="${rp_slot%%.*}"
+        rp_fn="${rp_slot#*.}"
+        if [[ "${rp_dev}" == "03" && -z "${net_idx}" ]]; then
+            net_idx="${idx}"
+        fi
+        idx=$(( idx + 1 ))
+    done
+    if [[ -z "${net_idx}" ]]; then
+        printf 'amd-pci-topology: %s has no slot-3 root port for virtio-net\n' "${prof}" >&2
+        return 1
+    fi
+
+    printf '%s\n' '<qemu:commandline xmlns:qemu='"'"'http://libvirt.org/schemas/domain/qemu/1.0'"'"'>'
+    printf '  <!-- StealthVM AMD topology: profile=%s socket=%s host=%s/%s iommu=%s/%s psp=%s/%s -->\n' \
+        "${prof}" "${socket}" "${host_bdf}" "${host_id}" "${iommu_bdf}" "${iommu_id}" \
+        "${psp_bdf}" "${psp_id}"
+
+    idx=0
+    for rp in "${rp_arr[@]}"; do
+        rp_slot="${rp#*:}"
+        rp_dev="${rp_slot%%.*}"
+        rp_fn="${rp_slot#*.}"
+        printf "  <qemu:arg value='-device'/>\n"
+        printf "  <qemu:arg value='pcie-root-port,bus=pcie.0,addr=0x%s.0x%s,chassis=%d,id=amd_gpp_bridge_%d,port=0x%x,x-speed=16,x-width=16'/>\n" \
+            "${rp_dev}" "${rp_fn}" "${idx}" "${idx}" "${idx}"
+        idx=$(( idx + 1 ))
+    done
+
+    printf "  <qemu:arg value='-netdev'/>\n"
+    printf "  <qemu:arg value='user,id=svnet0'/>\n"
+    printf "  <qemu:arg value='-device'/>\n"
+    printf "  <qemu:arg value='virtio-net-pci,netdev=svnet0,bus=amd_gpp_bridge_%s,addr=0x00.0x0,id=amd_virtio_net0'/>\n" \
+        "${net_idx}"
+    printf "  <qemu:arg value='-device'/>\n"
+    printf "  <qemu:arg value='amd-psp,bus=pcie.0,addr=%s,bar0-base=0x80000000,bar0-size=0x100000,id=amd_psp0'/>\n" \
+        "${psp_addr}"
+    printf '%s\n' '</qemu:commandline>'
+}
+
+amd_genoa_emit_libvirt_fragment() {
+    local prof="${STEALTHVM_PROFILE_NAME:-genoa-9654}"
+    case "${prof}" in
+        genoa-9654|genoa-9354) ;;
+        *) prof="genoa-9654" ;;
+    esac
+    _amd_emit_libvirt_fragment_for_profile "${prof}"
+}
+
+amd_bergamo_emit_libvirt_fragment() {
+    _amd_emit_libvirt_fragment_for_profile bergamo-9754
+}
+
+amd_siena_emit_libvirt_fragment() {
+    _amd_emit_libvirt_fragment_for_profile siena-8534pn
+}
+
+amd_turin_emit_libvirt_fragment() {
+    _amd_emit_libvirt_fragment_for_profile turin-9755
+}
+
+# m33 sources this file with STEALTHVM_LIB=1 to consume the fragments in
+# the caller's shell; export the helpers for nested subshell consumers too.
+if [[ "${STEALTHVM_LIB:-0}" == "1" ]]; then
+    export -f amd_topology_list amd_topology_resolve amd_topology_qemu_args \
+        _amd_topology_lookup _amd_libvirt_psp_addr \
+        _amd_emit_libvirt_fragment_for_profile \
+        amd_genoa_emit_libvirt_fragment amd_bergamo_emit_libvirt_fragment \
+        amd_siena_emit_libvirt_fragment amd_turin_emit_libvirt_fragment
+fi
 
 # CLI entry point.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

@@ -296,9 +296,14 @@ apply_r5_kvm_patches() {
     log_info "apply_r5: shim 준비 완료 (mode=$copy_mode, dir=$shim)"
 
     local errors=0 applied=0 p pf log
+    # SV-039: a fixed /tmp/r5-*.log path is a symlink/clobber target when this
+    # runs as root. Use a per-run private directory with mode 0700.
+    local r5_logdir
+    r5_logdir=$(mktemp -d "${TMPDIR:-/tmp}/stealthvm-r5.XXXXXX") \
+        || { log_err "apply_r5: mktemp -d 실패"; rm -rf "$shim"; return 1; }
     for p in mtrr-shaping.patch smm-latency.patch pmu-lbr.patch; do
         pf="$R5_PATCH_DIR/$p"
-        log="/tmp/r5-${p}.log"
+        log="$r5_logdir/${p}.log"
         if [[ ! -f "$pf" ]]; then
             log_warn "skip: $p 누락"; continue
         fi
@@ -317,14 +322,24 @@ apply_r5_kvm_patches() {
         applied=$((applied+1))
     done
 
+    # SV-039: do NOT commit a partially-patched shim to the live kernel tree.
+    # If any R5 patch failed to apply (even after the per-patch rollback above),
+    # the shim may be internally inconsistent; syncing it would leave a
+    # half-shaped kvm.ko that builds into confusing failures. Fail closed:
+    # discard the shim and surface the log directory for triage.
+    if (( errors > 0 )); then
+        log_err "apply_r5: ${errors} 개 패치 실패 — '$kvm_src' 에 커밋하지 않고 shim 폐기 (fail-closed). 로그: $r5_logdir"
+        rm -rf "$shim"
+        return 1
+    fi
     if (( applied > 0 )); then
         if ! cp -a "$shim/arch/x86/kvm/." "$kvm_src/"; then
-            log_err "apply_r5: shim → '$kvm_src' 동기화 실패"
+            log_err "apply_r5: shim → '$kvm_src' 동기화 실패 (로그: $r5_logdir)"
             rm -rf "$shim"; return 1
         fi
         log_info "apply_r5: ${applied} 개 패치를 '$kvm_src' 로 커밋"
     fi
-    rm -rf "$shim"
+    rm -rf "$shim" "$r5_logdir"
     if (( errors == 0 )); then return 0; fi
     log_warn "apply_r5: ${errors} 개 패치 실패, ${applied} 개 적용됨"
     return 1

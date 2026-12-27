@@ -50,7 +50,7 @@ MODULE_TAG="[profile-env]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have()  { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
@@ -103,7 +103,7 @@ pe_write_env() {
     log "wrote ${STEALTHVM_PROFILE_ENV_FILE} (0600 root:root) profile=${canon}"
 }
 
-# Verify the file we just wrote sources cleanly and all six required
+# Verify the file we just wrote sources cleanly and all eight required
 # variables are set. Catches the case where a future corpus edit
 # forgets a field; downstream modules will have been written assuming
 # every field is present.
@@ -114,6 +114,7 @@ pe_verify_env() {
         STEALTHVM_PROFILE_INT
         STEALTHVM_PROFILE_CPUID_SIGNATURE
         STEALTHVM_PROFILE_ARCH_CAP
+        STEALTHVM_PROFILE_TSX_CTRL
         STEALTHVM_PROFILE_VMX_MISC_RATE
         STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK
         STEALTHVM_PROFILE_SIDECHAN
@@ -130,7 +131,7 @@ pe_verify_env() {
             fi
         done
     ) || die_m "profile-env missing required var; see stderr"
-    log "verified: all 7 STEALTHVM_PROFILE_* vars present"
+    log "verified: all 8 STEALTHVM_PROFILE_* vars present"
 }
 
 # Run the corpus validator across modules/*.sh. Fails install on any

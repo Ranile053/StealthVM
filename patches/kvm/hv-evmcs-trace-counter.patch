@@ -48,10 +48,10 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
  arch/x86/kvm/hyperv.c            | 42 +++++++++++++++++++
  arch/x86/kvm/hyperv.h            |  5 +++
  arch/x86/kvm/trace.h             | 42 +++++++++++++++++++
- arch/x86/kvm/vmx/nested.c        | 48 ++++++++++++++++++++++
+ arch/x86/kvm/vmx/nested.c        | 52 ++++++++++++++++++++++
  arch/x86/kvm/x86.c               |  5 +++
  include/uapi/linux/kvm.h         | 17 ++++++++
- 7 files changed, 173 insertions(+)
+ 7 files changed, 177 insertions(+)
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
@@ -192,6 +192,16 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
+@@ -17,5 +17,9 @@
+ #include "vmx.h"
+ #include "x86.h"
+ #include "smm.h"
++
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++#include <linux/stealthvm-params.h>
++#endif
+
+ static bool __read_mostly enable_shadow_vmcs = 1;
 @@ -3585,6 +3585,50 @@
  		return nested_vmx_failInvalid(vcpu);
 

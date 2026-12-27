@@ -299,6 +299,13 @@ ENV
 # ── Type 별 -smbios qemu:arg XML 조각 ──────────────────────
 xml_arg() { echo "      <qemu:arg value='-smbios'/>"; echo "      <qemu:arg value='$1'/>"; }
 
+# SV-036: QEMU QemuOpts parses a literal ',' as the separator between
+# key=value pairs, so a comma inside a value (e.g. "SAMSUNG ELECTRONICS CO.,
+# LTD." or "American Megatrends International, LLC.") silently truncates the
+# field and corrupts every pair after it. A literal comma in a value must be
+# doubled (',,'). Apply to all free-text -smbios field values below.
+smbios_esc() { printf '%s' "${1-}" | sed 's/,/,,/g'; }
+
 write_args() {
     sudo mkdir -p "$OUT_DIR"
     local ram_gib="${VM_RAM:-16}"
@@ -307,21 +314,19 @@ write_args() {
 
     {
     # Type 0 — libvirt sysinfo 가 vendor/version/date 처리하므로 release 만 보완
-    xml_arg "type=0,vendor=${PROF_BIOS_VENDOR},version=${PROF_BIOS_VERSION},date=${PROF_BIOS_DATE},release=${PROF_BIOS_REL_MAJOR}.${PROF_BIOS_REL_MINOR}"
+    xml_arg "type=0,vendor=$(smbios_esc "${PROF_BIOS_VENDOR}"),version=$(smbios_esc "${PROF_BIOS_VERSION}"),date=$(smbios_esc "${PROF_BIOS_DATE}"),release=${PROF_BIOS_REL_MAJOR}.${PROF_BIOS_REL_MINOR}"
     # Type 1 — SKU 추가
-    xml_arg "type=1,manufacturer=${PROF_SYS_MFG},product=${PROF_SYS_PRODUCT},version=${PROF_SYS_VERSION},serial=${SN_SYSTEM},uuid=${SMBIOS_SYS_UUID},sku=${PROF_SYS_SKU},family=${PROF_SYS_FAMILY}"
+    xml_arg "type=1,manufacturer=$(smbios_esc "${PROF_SYS_MFG}"),product=$(smbios_esc "${PROF_SYS_PRODUCT}"),version=$(smbios_esc "${PROF_SYS_VERSION}"),serial=$(smbios_esc "${SN_SYSTEM}"),uuid=${SMBIOS_SYS_UUID},sku=$(smbios_esc "${PROF_SYS_SKU}"),family=$(smbios_esc "${PROF_SYS_FAMILY}")"
     # Type 2 — Asset/Location 보완
-    xml_arg "type=2,manufacturer=${PROF_BOARD_MFG},product=${PROF_BOARD_PRODUCT},version=${PROF_BOARD_VERSION},serial=${SN_BOARD},asset=${PROF_BOARD_ASSET},location=${PROF_BOARD_LOC}"
+    xml_arg "type=2,manufacturer=$(smbios_esc "${PROF_BOARD_MFG}"),product=$(smbios_esc "${PROF_BOARD_PRODUCT}"),version=$(smbios_esc "${PROF_BOARD_VERSION}"),serial=$(smbios_esc "${SN_BOARD}"),asset=$(smbios_esc "${PROF_BOARD_ASSET}"),location=$(smbios_esc "${PROF_BOARD_LOC}")"
     # Type 3 — Chassis Type enum 반드시 (10=Notebook)
-    xml_arg "type=3,manufacturer=${PROF_CHASSIS_MFG},version=${PROF_CHASSIS_VERSION},serial=${SN_CHASSIS},asset=${PROF_CHASSIS_ASSET},sku=${PROF_SYS_SKU}"
+    xml_arg "type=3,manufacturer=$(smbios_esc "${PROF_CHASSIS_MFG}"),version=$(smbios_esc "${PROF_CHASSIS_VERSION}"),serial=$(smbios_esc "${SN_CHASSIS}"),asset=$(smbios_esc "${PROF_CHASSIS_ASSET}"),sku=$(smbios_esc "${PROF_SYS_SKU}")"
     # Type 4 — full population
-    xml_arg "type=4,sock_pfx=${PROF_CPU_SOCKET},manufacturer=${PROF_CPU_MFG},version=${PROF_CPU_VERSION},serial=To Be Filled By O.E.M.,asset=To Be Filled By O.E.M.,part=${PROF_CPU_PART},max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}"
-    # Type 11 — OEM Strings (벤더별 문자열 묶음, 쉼표 포함 값은 피함)
+    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}"
+    # Type 11 — OEM Strings (value= 하나당 문자열 하나; 콤마는 ',,' 로 이스케이프해 보존)
     local oem_val
     for oem_val in "${PROF_OEM_STRINGS[@]}"; do
-        # QEMU -smbios type=11 는 value= 하나당 문자열 하나만. 콤마가 들어있으면 삭제.
-        local clean="${oem_val//,/ }"
-        xml_arg "type=11,value=${clean}"
+        xml_arg "type=11,value=$(smbios_esc "${oem_val}")"
     done
     # Type 17 — DIMM 당 1개
     local i
