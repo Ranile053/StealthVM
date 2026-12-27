@@ -199,6 +199,14 @@ TPM_PCR0_REFERENCE_PATH=""
 OVMF_BUILD_CUSTOM="true"
 OVMF_CODE="/opt/stealthvm/ovmf/OVMF_CODE.fd"
 OVMF_VARS="/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd"
+# AR-26: module 03 builds edk2 from a PINNED, immutable revision (never a
+# moving branch). EDK2_REV is a tag or branch name checked out at --depth 1;
+# a prior worktree at a different revision is discarded and re-cloned. Set
+# EDK2_COMMIT to an exact 40-char SHA to additionally assert the resolved
+# HEAD (strongest reproducibility; the build aborts on mismatch). Adjust
+# EDK2_REV to a tag your patches/toolchain are known to build.
+EDK2_REV="edk2-stable202405"
+EDK2_COMMIT=""
 ACPI_OEM_ID="DELL  "
 ACPI_OEM_TABLE_ID="XPS1596"
 ACPI_CREATOR_ID="AMI "

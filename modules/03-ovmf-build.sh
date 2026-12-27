@@ -31,21 +31,50 @@ install_build_deps() {
 }
 
 clone_edk2() {
-    log_step "edk2 소스 클론"
+    log_step "edk2 소스 클론 (고정 리비전)"
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
 
+    # AR-26: build only from a PINNED, immutable revision in a clean workspace.
+    # The previous code cloned the moving 'main' branch (--depth 1 of whatever
+    # HEAD happened to be) and, on re-runs, `git pull --ff-only`ed it -- so two
+    # runs at the same StealthVM commit could compile different edk2 source, and
+    # a stale prior worktree left at another revision was reused as-is. We pin
+    # to EDK2_REV (a tag/branch) and optionally EDK2_COMMIT (an exact SHA),
+    # discard any cache whose checkout does not match the pin, and never pull a
+    # moving branch. The resolved commit is recorded for reproducibility.
+    local want_rev="${EDK2_REV:-edk2-stable202405}"
+    local want_commit="${EDK2_COMMIT:-}"
+
     if [[ -d "$EDK2_DIR/.git" ]]; then
-        log_info "기존 edk2 소스 갱신"
-        cd "$EDK2_DIR"
-        git pull --ff-only 2>/dev/null || true
-        git submodule update --init --recursive
-    else
-        git clone --depth=1 https://github.com/tianocore/edk2.git "$EDK2_DIR"
-        cd "$EDK2_DIR"
-        git submodule update --init --recursive
+        local have_rev
+        have_rev="$(git -C "$EDK2_DIR" describe --tags --exact-match 2>/dev/null \
+                    || git -C "$EDK2_DIR" rev-parse HEAD 2>/dev/null || echo '')"
+        if [[ "$have_rev" != "$want_rev" && ( -z "$want_commit" || "$have_rev" != "$want_commit" ) ]]; then
+            log_warn "기존 edk2 작업트리 리비전('$have_rev')이 고정값('$want_rev')과 불일치 — 오염 캐시 폐기 후 재클론"
+            rm -rf "$EDK2_DIR"
+        fi
     fi
-    log_ok "edk2 소스 준비 완료"
+
+    if [[ ! -d "$EDK2_DIR/.git" ]]; then
+        git clone --branch "$want_rev" --depth 1 \
+            https://github.com/tianocore/edk2.git "$EDK2_DIR" \
+            || die "edk2 고정 리비전 '$want_rev' 클론 실패 (stealthvm.conf 의 EDK2_REV 확인)"
+    fi
+    cd "$EDK2_DIR"
+    git submodule update --init --recursive || die "edk2 submodule 초기화 실패"
+
+    # Verify immutability of the checkout; NEVER `git pull`.
+    local head_sha head_desc
+    head_sha="$(git -C "$EDK2_DIR" rev-parse HEAD)"
+    head_desc="$(git -C "$EDK2_DIR" describe --tags --always 2>/dev/null || echo "$head_sha")"
+    if [[ -n "$want_commit" && "$head_sha" != "$want_commit" ]]; then
+        die "edk2 HEAD $head_sha 가 고정 커밋 EDK2_COMMIT=$want_commit 와 불일치 — 빌드 중단"
+    fi
+    printf 'edk2_rev=%s\nedk2_commit=%s\nedk2_describe=%s\nrecorded=%s\n' \
+        "$want_rev" "$head_sha" "$head_desc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        | sudo tee "$BUILD_DIR/edk2-source.manifest" >/dev/null
+    log_ok "edk2 소스 준비 완료 (rev=$want_rev commit=$head_sha)"
 }
 
 patch_acpi_oem() {
@@ -151,22 +180,47 @@ build_ovmf() {
 }
 
 enroll_secureboot_keys() {
-    log_step "Secure Boot 키 등록 (MS 키)"
+    log_step "Secure Boot 키 다운로드 (MS 키)"
 
-    local vars_template="$OUTPUT_DIR/OVMF_VARS.fd"
     local keys_dir="$BUILD_DIR/secureboot-keys"
     mkdir -p "$keys_dir"
     cd "$keys_dir"
 
-    # Microsoft Secure Boot 키 다운로드
+    # AR-27: download / verify / enroll / boot-check are DISTINCT states. The
+    # previous code ran three `wget ... || true` and printed "준비 완료"
+    # unconditionally, so a total download failure was reported as a ready
+    # trust state. We now track each certificate's download + non-empty check,
+    # fail closed if any is missing, and NEVER claim the keys are enrolled or
+    # verified -- enrollment happens later (first boot / virt-fw-vars) and is
+    # reported as an explicit still-pending state.
     local ms_base="https://raw.githubusercontent.com/microsoft/secureboot_objects/main"
-    wget -q "$ms_base/MicCorUEFCA2011_2011-06-27.crt" -O MsUefiCa.crt 2>/dev/null || true
-    wget -q "$ms_base/MicWinProPCA2011_2011-10-19.crt" -O MsWinPca.crt 2>/dev/null || true
-    wget -q "$ms_base/MicCorKEKCA2011_2011-06-24.crt" -O MsKek.crt 2>/dev/null || true
+    local -a names=(MsUefiCa MsWinPca MsKek)
+    local -a urls=(
+        "$ms_base/MicCorUEFCA2011_2011-06-27.crt"
+        "$ms_base/MicWinProPCA2011_2011-10-19.crt"
+        "$ms_base/MicCorKEKCA2011_2011-06-24.crt"
+    )
+    local i ok=0
+    local -a failed=()
+    for i in "${!names[@]}"; do
+        local out="${names[$i]}.crt"
+        if wget -q "${urls[$i]}" -O "$out" && [[ -s "$out" ]]; then
+            log_info "  다운로드 확인: ${out} ($(wc -c <"$out") bytes)"
+            ok=$((ok + 1))
+        else
+            rm -f "$out"
+            failed+=("${names[$i]}")
+            log_warn "  다운로드 실패: ${names[$i]}"
+        fi
+    done
 
-    log_info "Secure Boot 키 등록은 VM 첫 부팅 시 OVMF Setup 에서 수행"
-    log_info "또는 virt-fw-vars 도구로 VARS 에 직접 주입 가능"
-    log_ok "Secure Boot 키 준비 완료"
+    if (( ${#failed[@]} > 0 )); then
+        die "Secure Boot 키 다운로드 ${ok}/${#names[@]} 성공, 실패: ${failed[*]} — 네트워크/URL 확인 후 재실행. 등록은 수행되지 않았고 신뢰 상태는 미검증."
+    fi
+
+    # Downloaded only. Enrollment + boot verification are NOT done here.
+    log_ok "Secure Boot 키 다운로드 완료 (${ok}/${#names[@]}, ${keys_dir})"
+    log_warn "등록 미수행/미검증 상태: VM 첫 부팅 OVMF Setup 또는 virt-fw-vars 로 VARS 에 주입한 뒤 등록을 확인해야 함 (이 모듈은 다운로드까지만 보장)"
 }
 
 main() {
