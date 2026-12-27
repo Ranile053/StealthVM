@@ -57,15 +57,23 @@
 # (multi-TU extern redeclarations that modpost catches independently).
 #
 # Exit:
-#   0 - clean
+#   0 - clean: every patch parsed and no collision / undefined-extern / orphan
 #   1 - at least one issue detected
-#   2 - setup error (missing dirs, etc.)
+#   2 - could-not-verify: setup error (missing dirs, etc.) OR AR-54 INCOMPLETE --
+#       a patch declared an in-scope arch/x86/kvm/*.c +target in its headers but
+#       the parser tracked ZERO occurrences of it (unrecognised patch-header
+#       format), so that translation unit was never actually checked. "Parsed
+#       zero of something we required" is reported as incomplete, never a pass.
 #
 # Intended wiring: CI pre-build gate, same tier as
 # tests/conf-example-lint.sh.
 #
 # R19 F7: initial drop.
 # R20 F6: added S6 (orphan MODULE_PARM_DESC).
+# AR-54: accept BOTH unified-diff header formats (git "diff --git" AND plain
+#        "--- / +++"); if an expected in-scope C file is parsed as 0 occurrences
+#        the gate reports INCOMPLETE (exit 2) instead of silently passing a
+#        patch whose translation unit was never tracked.
 
 set -Eeuo pipefail
 
@@ -75,9 +83,15 @@ PATCH_DIR="${PATCH_DIR_OVERRIDE:-${REPO_ROOT}/patches/kvm}"
 
 fail_count=0
 pass_count=0
+# AR-54: in-scope target files a patch declared in its headers but the parser
+# tracked as 0 occurrences. Counted separately from fail_count so "we could not
+# parse what we were required to" reports INCOMPLETE (exit 2), not a pass.
+coverage_incomplete=0
 
 info() { printf 'ok  : %s\n' "$*"; pass_count=$((pass_count+1)); }
 err()  { printf 'FAIL: %s\n' "$*" >&2; fail_count=$((fail_count+1)); }
+# AR-54: parse-coverage gap reporter -- own category, does NOT bump fail_count.
+err_incomplete() { printf 'INCOMPLETE: %s\n' "$*" >&2; coverage_incomplete=$((coverage_incomplete+1)); }
 
 if [[ ! -d "$PATCH_DIR" ]]; then
     err "missing patches dir: $PATCH_DIR"
@@ -336,13 +350,35 @@ parse_patch() {
         cur_file = ""
         tracking = 0
         for (i = 1; i <= NF; i++) if ($i ~ /^b\//) { cur_file = substr($i, 3); break }
-        if (cur_file ~ /^arch\/x86\/kvm\/.*\.c$/) tracking = 1
+        # AR-54: emit a FILE marker for every in-scope +target the parser
+        # actually recognises, so the caller can prove each required
+        # translation unit was tracked (not silently skipped).
+        if (cur_file ~ /^arch\/x86\/kvm\/.*\.c$/) { tracking = 1; print "FILE\t" cur_file }
         next
     }
 
     # Skip diff hunk headers.
     /^@@/        { next }
-    /^\+\+\+ /   { next }
+
+    # AR-54: accept BOTH unified-diff header formats. A "git format-patch" patch
+    # carries a "diff --git a/... b/..." line (handled above); a plain "diff -u"
+    # / quilt-style patch carries ONLY "--- a/..." / "+++ b/...". The pre-AR-54
+    # parser derived the +target file from "diff --git" alone, so a patch using
+    # just --- / +++ set no cur_file, tracked nothing, yet still counted as a
+    # parsed patch -- a whole translation unit silently skipped. Derive the
+    # +target from "+++" as well (git patches re-confirm the same path here,
+    # which is harmless). This rule MUST stay above the /^\+/ body rule so a
+    # "+++" header is never mistaken for an added line.
+    /^\+\+\+ / {
+        process_buffer()
+        n = 0
+        cur_file = ""
+        tracking = 0
+        f = $2
+        sub(/^b\//, "", f)           # strip git b/ prefix if present
+        if (f ~ /^arch\/x86\/kvm\/.*\.c$/) { cur_file = f; tracking = 1; print "FILE\t" cur_file }
+        next
+    }
     /^--- /      { next }
 
     /^\+/ {
@@ -362,8 +398,56 @@ parse_patch() {
 patch_count=0
 for patch in "$PATCH_DIR"/*.patch; do
     [[ -f "$patch" ]] || continue
-    parse_patch "$patch"
     patch_count=$((patch_count + 1))
+    patch_base="$(basename "$patch")"
+
+    # AR-54: parse_patch appends symbol records to $RECORDS AND prints a
+    # "FILE\t<path>" marker on stdout for every in-scope (arch/x86/kvm/*.c)
+    # +target file it actually recognised and tracked. Capture those markers so
+    # we can prove the parser tracked the translation units the patch targets.
+    tracked_files="$(parse_patch "$patch" | awk -F'\t' '$1=="FILE"{print $2}' | sort -u)"
+
+    # Independently of the parser -- and deliberately WITHOUT re-using the
+    # parser's prefix-stripping logic -- extract the in-scope +target files the
+    # patch DECLARES in its headers, across BOTH formats:
+    #   "diff --git a/... b/arch/x86/kvm/*.c"   and   "+++ <prefix>arch/x86/kvm/*.c"
+    # The path is matched prefix-agnostically (b/, a/, or a git mnemonic prefix
+    # such as w/ i/ c/), so if a patch uses a header prefix the PARSER cannot
+    # bind (and therefore tracks 0 symbols for), that gap surfaces as INCOMPLETE
+    # rather than a silent pass. Keyed on header lines only so prose/body cannot
+    # false-match; a single awk pass that always exits 0 (a grep chain would
+    # trip `set -o pipefail` on a legitimately-no-match patch).
+    expected_files="$(awk '
+        /^diff --git / {
+            # Take the LAST in-scope path on the line (the b/ target), so a
+            # rename "a/...old.c b/...new.c" keys on new.c like the parser does.
+            s = $0; last = ""
+            while (match(s, /arch\/x86\/kvm\/[A-Za-z0-9_.\/-]+\.c/)) {
+                last = substr(s, RSTART, RLENGTH)
+                s = substr(s, RSTART + RLENGTH)
+            }
+            if (last != "") print last
+            next
+        }
+        /^\+\+\+ / {
+            if (match($0, /arch\/x86\/kvm\/[A-Za-z0-9_.\/-]+\.c/))
+                print substr($0, RSTART, RLENGTH)
+            next
+        }
+    ' "$patch" | sort -u)"
+
+    # AR-54: "parsed zero of something we required" => INCOMPLETE, never a silent
+    # pass. If the patch's headers name an in-scope .c file but the parser
+    # tracked zero occurrences of it, the input contract was not met (the header
+    # format was not recognised) and this TU's symbols were never checked.
+    if [[ -n "$expected_files" ]]; then
+        while IFS= read -r ef; do
+            [[ -z "$ef" ]] && continue
+            if ! printf '%s\n' "$tracked_files" | grep -qxF "$ef"; then
+                err_incomplete "$patch_base: required in-scope target '$ef' parsed as 0 occurrences (unrecognised patch-header format?) -- NOT verified"
+            fi
+        done <<< "$expected_files"
+    fi
 done
 
 if [[ $patch_count -eq 0 ]]; then
@@ -588,11 +672,22 @@ done < "$orphan_desc_report"
 # Summary.
 # ---------------------------------------------------------------------
 printf '\n'
-if [[ $fail_count -eq 0 ]]; then
+# AR-54: three-way verdict. A detected collision is a hard fail (exit 1). A
+# clean run in which the parser could not even track an in-scope file the patch
+# required is could-not-verify (exit 2) -- never a silent pass. Only a fully
+# parsed, collision-free run exits 0.
+if [[ $fail_count -gt 0 ]]; then
+    printf 'FAIL: %d issue(s) detected (%d patches, %d invariants checked)' \
+        "$fail_count" "$patch_count" 6 >&2
+    (( coverage_incomplete > 0 )) && \
+        printf ' (+%d in-scope target(s) parsed as 0 occurrences -- see INCOMPLETE above)' "$coverage_incomplete" >&2
+    printf '\n' >&2
+    exit 1
+elif [[ $coverage_incomplete -gt 0 ]]; then
+    printf 'INCOMPLETE: %d required in-scope target file(s) parsed as 0 occurrences across %d patch(es) -- input contract not met; NOT a pass\n' \
+        "$coverage_incomplete" "$patch_count" >&2
+    exit 2
+else
     info "no symbol collisions, undefined externs, or orphan MODULE_PARM_DESCs found in $PATCH_DIR"
     exit 0
-else
-    printf 'FAIL: %d issue(s) detected (%d patches, %d invariants checked)\n' \
-        "$fail_count" "$patch_count" 6 >&2
-    exit 1
 fi
