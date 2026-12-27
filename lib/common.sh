@@ -28,11 +28,16 @@ set -euo pipefail
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
-log_info()  { echo -e "${BLUE}[INFO]${NC}  $*"; }
-log_ok()    { echo -e "${GREEN}[OK]${NC}    $*"; }
-log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-log_err()   { echo -e "${RED}[ERROR]${NC} $*"; }
-log_step()  { echo -e "\n${BOLD}${CYAN}▶ $*${NC}"; }
+# AR-18: all human-readable diagnostics go to STDERR, never stdout. The pre-R23
+# log_* wrote to stdout, so any `val="$(some_fn)"` whose body logged a warning
+# (e.g. derive_host_tsc_hz, NIC detection) captured the colored "[WARN] ..."
+# text INTO the value and fed it to XML / arithmetic. Keeping logs on stderr
+# means command substitution captures only the intended data value.
+log_info()  { echo -e "${BLUE}[INFO]${NC}  $*" >&2; }
+log_ok()    { echo -e "${GREEN}[OK]${NC}    $*" >&2; }
+log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*" >&2; }
+log_err()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+log_step()  { echo -e "\n${BOLD}${CYAN}▶ $*${NC}" >&2; }
 
 die() { log_err "$@"; exit 1; }
 
@@ -214,16 +219,48 @@ check_command() {
 
 # ── GRUB cmdline 에 파라미터 추가 ───────────────────────────
 add_grub_param() {
+    # AR-22: the pre-R23 version (a) `grep`'d the WHOLE file so a param merely
+    # mentioned in a COMMENT counted as "already present" and was never added to
+    # the active line, and (b) its sed only matched the double-quoted
+    # GRUB_CMDLINE_LINUX form — single-quoted values or a different key silently
+    # produced NO substitution yet still logged success and set GRUB_UPDATED=1.
+    # We now target the ACTIVE (non-comment) assignment, support both quote
+    # styles, detect duplicates on the active value only, back up first, VERIFY
+    # the change landed, and ABORT (die) on a no-change / unrecognized line
+    # rather than reporting a false success.
     local param="$1"
     local grub_file="/etc/default/grub"
+    local key="${STEALTHVM_GRUB_KEY:-GRUB_CMDLINE_LINUX}"
+    [[ -f "$grub_file" ]] || die "GRUB 설정 없음: $grub_file"
 
-    if grep -q "$param" "$grub_file" 2>/dev/null; then
-        log_info "GRUB: '$param' 이미 존재"
-        return 0
+    local lineno
+    lineno="$(grep -nE "^[[:space:]]*${key}=" "$grub_file" | grep -vE '^[0-9]+:[[:space:]]*#' | tail -1 | cut -d: -f1)"
+    [[ -n "$lineno" ]] || die "GRUB: 활성 ${key}= 할당 없음 ($grub_file) — 무변경 중단, 수동 설정 필요 (키 변경: STEALTHVM_GRUB_KEY)"
+
+    local line q val
+    line="$(sed -n "${lineno}p" "$grub_file")"
+    if   [[ "$line" =~ ^[[:space:]]*${key}=\"(.*)\"[[:space:]]*$ ]]; then q='"'; val="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^[[:space:]]*${key}=\'(.*)\'[[:space:]]*$ ]]; then q="'"; val="${BASH_REMATCH[1]}"
+    else die "GRUB: ${key} 라인 인용 형식 미인식 (라인 ${lineno}) — 무변경 중단: $line"; fi
+
+    local t
+    for t in $val; do
+        [[ "$t" == "$param" ]] && { log_info "GRUB: '$param' 이미 존재 (${key})"; return 0; }
+    done
+
+    local newval newline
+    if [[ -z "$val" ]]; then newval="$param"; else newval="$val $param"; fi
+    newline="${key}=${q}${newval}${q}"
+
+    sudo cp -p "$grub_file" "${grub_file}.stealthvm.bak" 2>/dev/null || true
+    local tmp; tmp="$(mktemp)"
+    awk -v ln="$lineno" -v repl="$newline" 'NR==ln{print repl; next} {print}' "$grub_file" > "$tmp"
+    if ! sed -n "${lineno}p" "$tmp" | grep -qF -- "$param"; then
+        rm -f "$tmp"
+        die "GRUB: '$param' 적용 실패 (라인 ${lineno}) — 무변경 중단"
     fi
-
-    sudo sed -i "s/\(GRUB_CMDLINE_LINUX=\"[^\"]*\)/\1 $param/" "$grub_file"
-    log_ok "GRUB 파라미터 추가: $param"
+    sudo cp "$tmp" "$grub_file"; rm -f "$tmp"
+    log_ok "GRUB 파라미터 추가: $param (${key}, 라인 ${lineno})"
     GRUB_UPDATED=1
 }
 
@@ -343,6 +380,13 @@ require_cmd() {
 # every helper above is defined before profile-env.sh gets a chance to call
 # anything.
 _stealthvm_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# AR-03: identity persistence helpers (sv_persist_id / sv_gen_*). Sourced here
+# so every installer entry point and module has them available BEFORE it sources
+# stealthvm.conf, which uses them to pin VM_NAME / SMBIOS UUID / serials once.
+if [[ -r "${_stealthvm_common_dir}/identity.sh" ]]; then
+    # shellcheck source=identity.sh
+    . "${_stealthvm_common_dir}/identity.sh"
+fi
 if [[ -r "${_stealthvm_common_dir}/profile-env.sh" ]]; then
     # shellcheck source=profile-env.sh
     . "${_stealthvm_common_dir}/profile-env.sh"

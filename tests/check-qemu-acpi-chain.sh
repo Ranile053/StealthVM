@@ -77,10 +77,17 @@
 #
 # ---------------------------------------------------------------------
 # Exit
-#   0 - no tree configured (CI-safe skip), OR scored_pass >= threshold
-#   1 - scored_pass < threshold (QEMU_ACPI_MIN_PASS, default 15)
-#   2 - setup error (tree arg is not a dir, patch(1) missing,
-#       patches/qemu-acpi/ missing, or no v*.patch files found)
+#   0 - no tree configured (CI-safe skip), OR all REQUIRED steps succeeded AND
+#       scored_pass >= threshold
+#   1 - a required step FAILED: scored_pass < threshold (QEMU_ACPI_MIN_PASS,
+#       default 15), a scored patch rejected (including a mixed idem+reject --
+#       see AR-53 in apply_one), or a PRESENT AutoVirt base patch failed to
+#       apply (AR-53: a failed required base is no longer a warn-and-continue)
+#   2 - could-not-verify / incomplete: setup error (tree arg is not a dir,
+#       patch(1) missing, patches/qemu-acpi/ missing, or no v*.patch files), OR
+#       the required scored set is incomplete -- the threshold exceeds the
+#       number of scored patches present (e.g. some v*.patch files are missing),
+#       so the full required set was never evaluated (AR-53)
 #
 # Overrides
 #   QEMU_ACPI_MIN_PASS=N              scored passes required (default 15 --
@@ -148,14 +155,17 @@ cp -a -- "$TREE" "$TREEWORK" 2>/dev/null || cp -R -- "$TREE" "$TREEWORK"
 #   rejects and backups. Prints "<kind>|<diag>" and ALWAYS returns 0, where
 #   <kind> is one of:
 #     pass  - every hunk applied (possibly with fuzz); patch(1) rc == 0
-#     idem  - rc != 0 but patch(1) says the content is already present
-#             ("Reversed (or previously applied) ... Skipping patch"). The
-#             tree still ends in the intended state -- e.g. the AutoVirt base
-#             folded in v2/v3's groundwork, so v2/v3 reverse-detect. Counts as
-#             covered, matching module 09's fail-open idempotent[] bucket so
-#             the smoke test and the real installer agree on what "applied"
-#             means.
-#     fail  - a genuine reject / missing file / malformed hunk.
+#     idem  - rc != 0, patch(1) says the content is already present
+#             ("Reversed (or previously applied) ... Skipping patch"), AND no
+#             hunk rejected. The tree still ends in the intended state -- e.g.
+#             the AutoVirt base folded in v2/v3's groundwork, so v2/v3
+#             reverse-detect. Counts as covered, matching module 09's fail-open
+#             idempotent[] bucket so the smoke test and the real installer
+#             agree on what "applied" means.
+#     fail  - a genuine reject / missing file / malformed hunk. AR-53: this now
+#             INCLUDES a "mixed" patch whose output carries BOTH reject and
+#             already-applied markers -- reject wins, so a residual .rej can no
+#             longer hide behind an idem verdict and be scored as a pass.
 #   <diag> is the first diagnostic line (empty for pass).
 #   stdin is /dev/null so a "File to patch:" prompt can never hang CI.
 # ---------------------------------------------------------------------
@@ -165,25 +175,36 @@ apply_one() {
                  --reject-file=/dev/null -i "$pf" -d "$TREEWORK" 2>&1 </dev/null)" || rc=$?
     if (( rc == 0 )); then
         kind="pass"
+    elif grep -qiE 'FAILED|rejected|No such file|malformed|can.t find|Only garbage' <<<"$out"; then
+        # AR-53: a genuine reject / missing file / malformed hunk is a FAILURE,
+        # even when OTHER hunks of the same patch reverse-detect as already-
+        # applied. Pre-AR-53 the idempotent check ran FIRST, so a mixed
+        # "idem + reject" was labelled idem and counted as a pass -- hiding a
+        # residual .rej behind an "already applied" verdict. Reject markers now
+        # win over idempotent markers: FAILURE is separated from SKIP, and a
+        # bad marker combination can no longer read as covered.
+        kind="fail"
     elif grep -qiE 'Reversed \(or previously applied\)|already applied|Skipping patch' <<<"$out"; then
         kind="idem"
     else
         kind="fail"
     fi
     if [[ "$kind" == "idem" ]]; then
+        # Reaching here means rc != 0, reverse/already-applied markers present,
+        # and NO reject markers (those were caught above) -- a clean idempotent.
         diag="$(printf '%s\n' "$out" \
             | grep -m1 -iE 'Reversed \(or previously applied\)|already applied|Skipping patch' \
             || true)"
-        # A patch can be mixed: some hunks reverse-detect (content already in the
-        # tree via the base) AND at least one hunk genuinely rejects. Flag that so
-        # the table never hides a real residual reject behind an "idem" verdict.
-        if grep -qiE 'FAILED|rejected' <<<"$out"; then
-            diag="$diag [partial: also has reject(s)]"
-        fi
     elif [[ "$kind" == "fail" ]]; then
         diag="$(printf '%s\n' "$out" \
-            | grep -m1 -E 'FAILED|rejected|No such file|malformed|can.t find|Only garbage' \
+            | grep -m1 -iE 'FAILED|rejected|No such file|malformed|can.t find|Only garbage' \
             || true)"
+        # AR-53: if the failure co-occurs with reverse/already-applied markers,
+        # annotate it so the table shows this was a mixed idem+reject, not a
+        # plain reject -- but the verdict stays FAIL.
+        if grep -qiE 'Reversed \(or previously applied\)|already applied|Skipping patch' <<<"$out"; then
+            diag="$diag [mixed: reject + already-applied hunks]"
+        fi
     fi
     printf '%s|%s' "$kind" "$diag"
 }
@@ -203,11 +224,17 @@ elif [[ -r "$PATCH_DIR/autovirt-base.patch" ]]; then
     base_patch="$PATCH_DIR/autovirt-base.patch"
 fi
 
+# AR-53: a PRESENT-but-failed AutoVirt base is a required-step failure, not a
+# warn-and-continue. base_failed is consulted at verdict time so a broken base
+# fails the gate (exit 1) even if the scored tally would otherwise clear the
+# threshold. (base absent is still a legitimate skip -- see BASE_STATUS=absent.)
+base_failed=0
 if [[ -n "$base_patch" ]]; then
     base_line="$(apply_one "$base_patch")"
     case "${base_line%%|*}" in
         pass|idem) BASE_STATUS="applied" ;;
         *)         BASE_STATUS="FAILED"
+                   base_failed=1
                    warn "AutoVirt base patch did not apply cleanly: $base_patch" ;;
     esac
 fi
@@ -277,11 +304,34 @@ echo "----------------------------------- ------"
 printf 'scored : %d/%d passed (%d idempotent/base-absorbed)    helper : %d/%d    threshold : %d\n' \
     "$scored_pass" "$scored_total" "$scored_idem" "$helper_pass" "$helper_total" "$MIN_PASS"
 
-if (( MIN_PASS > scored_total )); then
-    warn "threshold ($MIN_PASS) exceeds scored patch count ($scored_total) -- this run can never pass"
+echo
+
+# AR-53: a present-but-failed AutoVirt base is a REQUIRED-step failure. The base
+# lays the groundwork the scored chain anchors against, so if it was found but
+# did not apply cleanly the run is untrustworthy regardless of the scored tally.
+# Fail closed BEFORE the threshold comparison.
+if (( base_failed )); then
+    err "chain smoke: AutoVirt base present but did NOT apply (${base_patch}) -- required step did not succeed"
+    exit 1
 fi
 
-echo
+# AR-53: separate INCOMPLETE from FAIL. If the threshold (the required number of
+# scored passes) exceeds the scored patches actually present, the required set
+# is incomplete -- e.g. some scored v*.patch files are missing from the tree, so
+# the full required set was never evaluated. That is "could not verify", not
+# "verified and below bar": report INCOMPLETE (exit 2) rather than letting a
+# shrunken scored_total be compared against the bar, and never pass.
+if (( MIN_PASS > scored_total )); then
+    # AR-53: print with an INCOMPLETE prefix (not err()'s "FAIL:") so the human
+    # label matches the exit-2 (could-not-verify) semantics.
+    printf 'INCOMPLETE: chain smoke: threshold %d exceeds scored patches present (%d) -- required scored set is incomplete (missing v*.patch files?); the full required set was never evaluated\n' \
+        "$MIN_PASS" "$scored_total" >&2
+    if [[ "$BASE_STATUS" == "absent" ]]; then
+        warn "no AutoVirt base applied -- set ACPI_AUTOVIRT_BASE_PATCH=<path> or drop patches/qemu-acpi/autovirt-base.patch."
+    fi
+    exit 2
+fi
+
 if (( scored_pass >= MIN_PASS )); then
     info "chain smoke PASS ($scored_pass/$scored_total scored patches applied >= threshold $MIN_PASS)"
     exit 0

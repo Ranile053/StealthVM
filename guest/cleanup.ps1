@@ -1,23 +1,53 @@
-# ═══════════════════════════════════════════════════════════════
+﻿# ═══════════════════════════════════════════════════════════════
 #  StealthVM 게스트 클린업 스크립트
 #  Windows 게스트 내에서 실행 — VM 아티팩트 제거
 #  관리자 권한 필수: powershell -ExecutionPolicy Bypass -File cleanup.ps1
 # ═══════════════════════════════════════════════════════════════
 
 #Requires -RunAsAdministrator
+#
+# AR-67: Runtime = Windows PowerShell 5.1+ (Desktop). File encoding = UTF-8 WITH
+# BOM, required so the Windows PowerShell loader reads the non-ASCII (Korean /
+# box-drawing) text in this file correctly on every system locale.
+
+param(
+    # AR-08 / AR-09: destructive cleanup is OPT-IN. The DEFAULT run performs a
+    # read-only inventory / diagnosis and changes NOTHING on the guest. Pass
+    # -Apply to actually remove artifacts. Even with -Apply, boot-critical or
+    # undeterminable storage items are preserved on every code path.
+    [switch]$Apply
+)
+
 $ErrorActionPreference = "SilentlyContinue"
 
 Write-Host ""
 Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host "  StealthVM Guest Cleanup" -ForegroundColor Cyan
 Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
+
+# AR-08 / AR-09: announce the active mode so an operator can see at a glance that
+# the default run makes no changes.
+if ($Apply) {
+    Write-Host "  MODE: APPLY (destructive) - opt-in enabled" -ForegroundColor Red
+} else {
+    Write-Host "  MODE: INVENTORY (read-only) - pass -Apply to remove artifacts" -ForegroundColor Green
+}
 Write-Host ""
 
 function Remove-IfExists {
     param([string]$Path, [string]$Description)
-    if (Test-Path $Path) {
-        Remove-Item -Path $Path -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path $Path)) { return }
+    # AR-08: default path is read-only; only -Apply actually deletes.
+    if (-not $Apply) {
+        Write-Host "[WOULD REMOVE] $Description" -ForegroundColor DarkCyan
+        return
+    }
+    try {
+        Remove-Item -Path $Path -Recurse -Force -ErrorAction Stop
         Write-Host "[REMOVED] $Description" -ForegroundColor Yellow
+    } catch {
+        # AR-09: report failures explicitly instead of swallowing them.
+        Write-Host "[FAILED]  $Description : $($_.Exception.Message)" -ForegroundColor Red
     }
 }
 
@@ -56,9 +86,22 @@ foreach ($svc in $virtioServices) {
     }
     $service = Get-Service $svc -ErrorAction SilentlyContinue
     if ($service) {
-        Stop-Service $svc -Force -ErrorAction SilentlyContinue
-        sc.exe delete $svc 2>$null
-        Write-Host "[REMOVED] Service: $svc" -ForegroundColor Yellow
+        # AR-08: removal is opt-in; default run only reports the candidate.
+        if (-not $Apply) {
+            Write-Host "[WOULD REMOVE] Service: $svc" -ForegroundColor DarkCyan
+            continue
+        }
+        try {
+            Stop-Service $svc -Force -ErrorAction Stop
+        } catch {
+            Write-Host "[FAILED]  Stop service: $svc : $($_.Exception.Message)" -ForegroundColor Red  # AR-09
+        }
+        $scOut = sc.exe delete $svc 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[REMOVED] Service: $svc" -ForegroundColor Yellow
+        } else {
+            Write-Host "[FAILED]  Delete service: $svc : $scOut" -ForegroundColor Red  # AR-09
+        }
     }
 }
 
@@ -106,12 +149,32 @@ $regPaths = @(
     "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1B36&DEV_0100*"
 )
 
+# AR-08: extend boot-critical protection to registry deletion. The VirtIO PCI
+# enumeration key (VEN_1AF4*) contains the subkey for the boot storage
+# controller; when viostor/vioscsi are boot-critical we cannot safely tell which
+# subkey is the boot device, so the whole VEN_1AF4 enum is preserved. Deletion
+# is also opt-in (-Apply); the default path only inventories.
+$virtioStorageLocked = (Test-BootCriticalService "viostor") -or (Test-BootCriticalService "vioscsi")
+
 foreach ($path in $regPaths) {
     $items = Get-Item $path -ErrorAction SilentlyContinue
-    if ($items) {
-        foreach ($item in $items) {
-            Remove-Item -Path $item.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $items) { continue }
+    foreach ($item in $items) {
+        # AR-08: never delete a registry item we cannot prove is safe to remove.
+        if ($virtioStorageLocked -and ($item.PSPath -match "VEN_1AF4")) {
+            Write-Host "[KEPT] Registry (boot-critical VirtIO storage enum): $($item.PSPath)" -ForegroundColor DarkYellow
+            continue
+        }
+        if (-not $Apply) {
+            Write-Host "[WOULD REMOVE] Registry: $($item.PSPath)" -ForegroundColor DarkCyan
+            continue
+        }
+        try {
+            Remove-Item -Path $item.PSPath -Recurse -Force -ErrorAction Stop
             Write-Host "[REMOVED] Registry: $($item.PSPath)" -ForegroundColor Yellow
+        } catch {
+            # AR-09: surface failures rather than swallowing them.
+            Write-Host "[FAILED]  Registry: $($item.PSPath) : $($_.Exception.Message)" -ForegroundColor Red
         }
     }
 }
@@ -124,8 +187,21 @@ $agents = @("QEMU Guest Agent", "QEMU-GA", "Spice Agent", "spice-webdavd")
 foreach ($agent in $agents) {
     $app = Get-WmiObject Win32_Product | Where-Object { $_.Name -match $agent }
     if ($app) {
-        $app.Uninstall()
-        Write-Host "[REMOVED] $agent" -ForegroundColor Yellow
+        # AR-08: product uninstall is opt-in; default run only reports it.
+        if (-not $Apply) {
+            Write-Host "[WOULD REMOVE] Product: $agent" -ForegroundColor DarkCyan
+            continue
+        }
+        try {
+            $rc = $app.Uninstall()
+            if ($rc -and $rc.ReturnValue -ne 0) {
+                Write-Host "[FAILED]  $agent (MSI return $($rc.ReturnValue))" -ForegroundColor Red  # AR-09
+            } else {
+                Write-Host "[REMOVED] $agent" -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host "[FAILED]  $agent : $($_.Exception.Message)" -ForegroundColor Red  # AR-09
+        }
     }
 }
 
@@ -133,9 +209,22 @@ $agentServices = @("QEMU-GA", "qemu-ga", "spice-agent", "spice-webdavd")
 foreach ($svc in $agentServices) {
     $service = Get-Service $svc -ErrorAction SilentlyContinue
     if ($service) {
-        Stop-Service $svc -Force -ErrorAction SilentlyContinue
-        sc.exe delete $svc 2>$null
-        Write-Host "[REMOVED] Agent service: $svc" -ForegroundColor Yellow
+        # AR-08: removal is opt-in; default run only reports the candidate.
+        if (-not $Apply) {
+            Write-Host "[WOULD REMOVE] Agent service: $svc" -ForegroundColor DarkCyan
+            continue
+        }
+        try {
+            Stop-Service $svc -Force -ErrorAction Stop
+        } catch {
+            Write-Host "[FAILED]  Stop service: $svc : $($_.Exception.Message)" -ForegroundColor Red  # AR-09
+        }
+        $scOut = sc.exe delete $svc 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[REMOVED] Agent service: $svc" -ForegroundColor Yellow
+        } else {
+            Write-Host "[FAILED]  Delete service: $svc : $scOut" -ForegroundColor Red  # AR-09
+        }
     }
 }
 
@@ -147,13 +236,36 @@ Write-Host "[ Ghost Devices ]" -ForegroundColor Cyan
 $env:DEVMGR_SHOW_NONPRESENT_DEVICES = 1
 
 # pnputil 로 VirtIO/QEMU 드라이버 패키지 제거
-$driverPackages = pnputil /enum-drivers 2>$null | Select-String -Pattern "VirtIO|Red Hat|QEMU|qemu" -Context 0,5
+# AR-08: extend boot-critical protection to driver-package deletion. Context is
+# widened so the surrounding INF / class lines are visible; a package that looks
+# like the boot storage controller (viostor/vioscsi/SCSIAdapter) is preserved
+# when that storage is boot-critical, and packages we cannot identify are never
+# auto-deleted. Deletion is opt-in (-Apply); the default path only inventories.
+$driverPackages = pnputil /enum-drivers 2>$null | Select-String -Pattern "VirtIO|Red Hat|QEMU|qemu" -Context 3,6
 if ($driverPackages) {
     foreach ($match in $driverPackages) {
-        $oemInf = ($match.Context.PostContext | Select-String "oem\d+\.inf").Matches.Value
-        if ($oemInf) {
-            pnputil /delete-driver $oemInf /force 2>$null
+        $block = (@($match.Context.PreContext) + @($match.Line) + @($match.Context.PostContext)) -join "`n"
+        $oemInf = ([regex]::Match($block, "oem\d+\.inf")).Value
+        if (-not $oemInf) {
+            # AR-08: cannot resolve the published INF -> status undeterminable -> preserve.
+            Write-Host "[KEPT] Driver package (unresolved INF, status undeterminable)" -ForegroundColor DarkYellow
+            continue
+        }
+        $looksStorage = ($block -match "viostor|vioscsi|SCSIAdapter|Storage")
+        if ($virtioStorageLocked -and $looksStorage) {
+            Write-Host "[KEPT] Driver package (boot-critical VirtIO storage): $oemInf" -ForegroundColor DarkYellow
+            continue
+        }
+        if (-not $Apply) {
+            Write-Host "[WOULD REMOVE] Driver package: $oemInf" -ForegroundColor DarkCyan
+            continue
+        }
+        $delOut = pnputil /delete-driver $oemInf /force 2>&1
+        if ($LASTEXITCODE -eq 0) {
             Write-Host "[REMOVED] Driver package: $oemInf" -ForegroundColor Yellow
+        } else {
+            # AR-09: report failures rather than swallowing them.
+            Write-Host "[FAILED]  Driver package: $oemInf : $delOut" -ForegroundColor Red
         }
     }
 }
@@ -162,33 +274,70 @@ if ($driverPackages) {
 Write-Host ""
 Write-Host "[ Event Log Cleanup ]" -ForegroundColor Cyan
 
-# VM 관련 이벤트가 기록된 로그 정리 (선택적)
-$logsToClean = @(
+# AR-09: event-log channels carry general forensic/operational history, so they
+# are NOT wiped by default. The default path reports each channel read-only; a
+# channel is cleared only under -Apply, and any failure is reported (not
+# swallowed with an empty catch).
+$logsToInspect = @(
     "Microsoft-Windows-Hyper-V-VmSwitch-Operational",
     "Microsoft-Windows-Kernel-PnP/Configuration"
 )
 
-foreach ($logName in $logsToClean) {
+foreach ($logName in $logsToInspect) {
+    if (-not $Apply) {
+        try {
+            $info = [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogInformation(
+                $logName, [System.Diagnostics.Eventing.Reader.PathType]::LogName)
+            Write-Host ("[INVENTORY] Event log: {0} ({1} records)" -f $logName, $info.RecordCount) -ForegroundColor DarkCyan
+        } catch {
+            Write-Host "[UNKNOWN] Event log: $logName : $($_.Exception.Message)" -ForegroundColor DarkYellow  # AR-09: report, don't swallow
+        }
+        continue
+    }
     try {
         [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.ClearLog($logName)
-        Write-Host "[CLEANED] Event log: $logName" -ForegroundColor Yellow
-    } catch {}
+        Write-Host "[CLEARED] Event log: $logName" -ForegroundColor Yellow
+    } catch {
+        Write-Host "[FAILED]  Event log: $logName : $($_.Exception.Message)" -ForegroundColor Red  # AR-09
+    }
 }
 
 # ── 6. WMI 캐시 갱신 ──────────────────────────────────────
 Write-Host ""
 Write-Host "[ WMI Rebuild ]" -ForegroundColor Cyan
 
-# WMI 리포지토리 재컴파일 (캐시된 VM 정보 제거)
-Write-Host "  WMI MOF 재컴파일 중..." -ForegroundColor DarkGray
-Get-ChildItem "$env:SystemRoot\System32\wbem\*.mof" | ForEach-Object {
-    mofcomp.exe $_.FullName 2>$null | Out-Null
+# AR-09: recompiling every *.mof touches general (non-VM) WMI state, so it is
+# NOT done by default. The default path runs a read-only repository health check;
+# the global recompile happens only under -Apply, with per-file failures reported.
+if (-not $Apply) {
+    $verify = winmgmt /verifyrepository 2>&1
+    Write-Host ("[INVENTORY] WMI repository: {0}" -f (($verify | Out-String).Trim())) -ForegroundColor DarkCyan
+} else {
+    Write-Host "  WMI MOF 재컴파일 중... (opt-in)" -ForegroundColor DarkGray
+    $mofFailures = 0
+    Get-ChildItem "$env:SystemRoot\System32\wbem\*.mof" -ErrorAction SilentlyContinue | ForEach-Object {
+        $mofOut = mofcomp.exe $_.FullName 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $mofFailures++
+            Write-Host "[FAILED]  mofcomp: $($_.Name) : $mofOut" -ForegroundColor Red  # AR-09
+        }
+    }
+    if ($mofFailures -eq 0) {
+        Write-Host "[OK] WMI 재컴파일 완료" -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] WMI 재컴파일 완료 ($mofFailures failure(s) reported above)" -ForegroundColor Red
+    }
 }
-Write-Host "[OK] WMI 재컴파일 완료" -ForegroundColor Green
 
 # ── 완료 ───────────────────────────────────────────────────
 Write-Host ""
 Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
-Write-Host "  Cleanup complete. Reboot recommended." -ForegroundColor Green
-Write-Host "  재부팅 후 verify.ps1 로 결과 확인" -ForegroundColor Green
+# AR-08 / AR-09: make the outcome unambiguous for each mode.
+if ($Apply) {
+    Write-Host "  Cleanup complete. Reboot recommended." -ForegroundColor Green
+    Write-Host "  재부팅 후 verify.ps1 로 결과 확인" -ForegroundColor Green
+} else {
+    Write-Host "  Inventory complete. No changes were made (read-only)." -ForegroundColor Green
+    Write-Host "  Re-run with -Apply to remove the items listed above." -ForegroundColor Green
+}
 Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan

@@ -1,4 +1,7 @@
 stealthvm.conf
+.stealthvm-identity.env
+.stealthvm-identity.env.lock
+.scratch/
 *.log
 *.swp
 *.swo

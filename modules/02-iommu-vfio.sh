@@ -24,6 +24,12 @@ main() {
 
     # GPU isolation (부팅 시 호스트 드라이버가 잡지 않도록)
     if [[ -n "${GPU_PCI:-}" ]]; then
+        # AR-04: GPU_PCI 를 지정했으면 vfio-pci.ids 에 쓸 vendor:device 도
+        # 반드시 함께 지정해야 한다. 비어 있으면 'vfio-pci.ids=:' 같은
+        # 잘못된 커널 파라미터가 GRUB 에 들어가므로 fail-closed 로 중단한다.
+        if [[ -z "${GPU_VENDOR_ID:-}" || -z "${GPU_DEVICE_ID:-}" ]]; then
+            die "GPU_PCI='${GPU_PCI}' 를 지정했으나 GPU_VENDOR_ID/GPU_DEVICE_ID 가 비어 있습니다. 'lspci -nn' 의 [vendor:device] 값을 stealthvm.conf 에 설정하세요."
+        fi
         local gpu_ids="${GPU_VENDOR_ID}:${GPU_DEVICE_ID}"
         [[ -n "${GPU_AUDIO_DEVICE_ID:-}" ]] && gpu_ids+=",${GPU_VENDOR_ID}:${GPU_AUDIO_DEVICE_ID}"
         add_grub_param "vfio-pci.ids=${gpu_ids}"

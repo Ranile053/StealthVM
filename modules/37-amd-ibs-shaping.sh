@@ -148,6 +148,24 @@ if ! modprobe msr 2>/dev/null; then
     log_warn "${MODULE_NAME}: modprobe msr returned non-zero; proceeding on the assumption msr is already present or built-in"
 fi
 
+# ── AR-40: host-suitability gate (0 writes when unverified) ────
+# This module is already a strict no-op by default (AMD-profile + vendor_rewrite
+# + STEALTHVM_AMD_IBS_SHADOW_RESET=1 triple opt-in). Before issuing ANY
+# host-wide MSR write, additionally VERIFY the host is actually an AuthenticAMD
+# part that advertises IBS. On a non-AMD host, or one without the IBS CPUID
+# feature, make ZERO writes (fail closed) rather than sweeping wrmsr -a across
+# every CPU and disturbing unrelated host state. Behaviour on a verified AMD+IBS
+# host is unchanged (the intentional all-CPU symmetry is preserved).
+_host_vendor="$(grep -m1 '^vendor_id' /proc/cpuinfo 2>/dev/null | awk '{print $3}')"
+if [[ "${_host_vendor}" != "AuthenticAMD" ]]; then
+    log_err "${MODULE_NAME}: host CPU vendor='${_host_vendor:-unknown}' != AuthenticAMD — refusing host-wide IBS writes (0 writes)"
+    exit 66
+fi
+if ! grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | grep -qw ibs; then
+    log_err "${MODULE_NAME}: host CPU does not advertise the IBS feature (no 'ibs' flag) — refusing MSR writes (0 writes)"
+    exit 66
+fi
+
 # ── Shape the MSRs ─────────────────────────────────────────────
 # IBS MSR set per AMD PPR for Family 19h; same layout on Zen5 Family 1Ah.
 # Order of writes is irrelevant (each MSR is independent), but the fetch-
@@ -169,6 +187,17 @@ AMD_IBS_MSRS=(
 # CPU's /dev/cpu/N/msr node. Any failure is fatal: a partial write would
 # leave an asymmetric IBS state across CPUs, which is itself a fingerprint
 # stronger than the one this module exists to clear.
+# AR-40: honor STEALTHVM_DRY_RUN=1 to enumerate the intended writes and make
+# ZERO host changes (lets an operator / CI verify the write count without
+# touching MSRs).
+if [[ "${STEALTHVM_DRY_RUN:-0}" == "1" ]]; then
+    for msr in "${AMD_IBS_MSRS[@]}"; do
+        log_info "${MODULE_NAME}: [dry-run] would wrmsr -a ${msr} 0x0 (no write performed)"
+    done
+    log_info "${MODULE_NAME}: [dry-run] 0 writes performed (would target ${#AMD_IBS_MSRS[@]} IBS MSRs on all host CPUs)"
+    exit 0
+fi
+
 msr_written=0
 for msr in "${AMD_IBS_MSRS[@]}"; do
     if wrmsr -a "${msr}" 0x0 2>/dev/null; then

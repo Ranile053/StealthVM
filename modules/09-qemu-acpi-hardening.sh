@@ -183,6 +183,12 @@ apply_stealthvm_acpi() {
     #   .amd-acpi-apply         : modules/35-amd-acpi-deep.sh:232 (ad_sentinel)
     #   .amd-platform-apply     : modules/36-amd-platform.sh:193 (ap_sentinel)
     declare -A gate_for=(
+        # AR-61: autovirt-base.patch is applied by apply_autovirt_base() BEFORE
+        # this loop. It is in the qemu-acpi/ glob, so it must be mapped -- but to
+        # the sentinel "@base", which tells the loop to SKIP it (re-applying the
+        # base here would double-apply / reject). Previously it fell through to
+        # the warn-and-try "unknown patch" path.
+        ["autovirt-base.patch"]="@base"
         # qemu-acpi: v3-delta sits on top of the shipped autovirt-base.patch
         # (R22 F1: v2-cumulative.patch was removed from the tree -- every
         # hunk it carried is now a strict subset of autovirt-base.patch
@@ -205,6 +211,13 @@ apply_stealthvm_acpi() {
         ["v10-oem-uniformity.patch"]="$prefix/acpi-deep-env"
         ["v11-dmar-cap-mask.patch"]="$prefix/acpi-deep-env"
         ["v12-bert-pptt.patch"]="$prefix/acpi-deep-env"
+        # AR-61 / AR-37: v12a supplies the shared env + ACPI helper TU
+        # (hw/acpi/stealthvm.{c,h}) that the v13/v14/v15/v17 AMD patches
+        # reference. It was in the glob but UNMAPPED, so it hit the old
+        # warn-and-try path. Gate it with the SAME m35 sentinel as its
+        # dependents; its filename sorts before v13 (R24 F1 rename) so it
+        # always lands first when the AMD-ACPI set is selected.
+        ["v12a-env-helpers.patch"]="$prefix/.amd-acpi-apply"
         # v13..v17: m35 AMD ACPI deep (SRAT-CCD, HMAT-CCD, PPTT,
         # IVRS cap-mask, AMD MCFG+IVRS)
         ["v13-amd-srat-ccd.patch"]="$prefix/.amd-acpi-apply"
@@ -239,15 +252,27 @@ apply_stealthvm_acpi() {
             base="$(basename "$p")"
             gate="${gate_for[$base]:-}"
 
+            # AR-61: a patch handled OUTSIDE this loop (the autovirt base) is
+            # skipped here -- it is already applied by apply_autovirt_base().
+            if [[ "$gate" == "@base" ]]; then
+                log_info "  base:   $d/$base (applied by apply_autovirt_base; skip in loop)"
+                continue
+            fi
+            # AR-61: reject UNREGISTERED inputs (fail closed). The curated
+            # gate_for map IS the approved patch set; a .patch present in the
+            # tree but absent from the map is an unapproved/stale input and must
+            # NOT be silently attempted. The pre-R23 code warned once and applied
+            # it anyway ("future patch?"), so an unvetted or dropped-in patch (and
+            # the then-unmapped v12a/base) landed without an approval entry. To
+            # approve a new patch, add it to gate_for with its gating sentinel.
+            if [[ -z "$gate" ]]; then
+                die "미등록 패치 $d/$base — gate_for 매핑에 없음(승인되지 않은 입력). patches/$d 에서 제거하거나 gate_for 에 센티넬과 함께 등록하십시오."
+            fi
             # Gate check: a non-"-" sentinel path must exist on disk.
-            if [[ -n "$gate" && "$gate" != "-" && ! -e "$gate" ]]; then
+            if [[ "$gate" != "-" && ! -e "$gate" ]]; then
                 log_info "  gated:  $d/$base (sentinel absent: $gate)"
                 gated+=("$d/$base")
                 continue
-            fi
-            # Unknown patch (not in gate_for): still attempt, warn once.
-            if [[ -z "$gate" ]]; then
-                log_warn "  gate_for[$base] 미정의 — 시도 (future patch?)"
             fi
 
             log_info "  적용: $d/$base"
@@ -287,21 +312,37 @@ apply_stealthvm_acpi() {
         done
     done
 
+    # AR-33: judge failures BEFORE emitting any completion marker or staging
+    # post-process artifacts. Previously `.autovirt-applied` was touched (and the
+    # DSL templates copied) ABOVE this hard-fail check, so a run with failed
+    # patches still left a "complete" sentinel that a later run -- and
+    # fetch_qemu_source's `-e .autovirt-applied` reuse short-circuit -- then
+    # accepted as success. The marker is now the LAST thing written, only on a
+    # fully-verified apply.
+    log_ok "QEMU applied=${#applied[@]} idempotent=${#idempotent[@]} gated=${#gated[@]} skipped=${#skipped[@]}"
+    local s
+    for s in "${skipped[@]}"; do log_warn "  skipped: $s"; done
+    # Hard-fail when a known/un-gated patch failed to apply — a gated skip is
+    # legitimate (operator chose not to run that orchestrator).
+    if (( ${#skipped[@]} > 0 )); then
+        die "QEMU 패치 ${#skipped[@]}개 적용 실패 — 위 로그 확인 (완료 표식 미발행)"
+    fi
+
+    # AR-38: the ACPI post-process (run_spoof_acpi) consumes these DSL templates
+    # from $qemu_src/patches/QEMU. Verify the required inputs exist BEFORE making
+    # any change, and abort unchanged if one is missing, instead of letting a
+    # bare `cp` fail mid-way with a cryptic error.
+    local tmpl
+    for tmpl in fake_battery.dsl.tmpl spoofed_devices.dsl.tmpl; do
+        [[ -r "$PATCH_DIR/$tmpl" ]] || die "필수 DSL 템플릿 없음: $PATCH_DIR/$tmpl — 중단(무변경)"
+    done
     # DSL 템플릿 배치 (spoof_acpi가 host-OEM 센티넬을 치환함)
     sudo mkdir -p "$qemu_src/patches/QEMU"
     cp "$PATCH_DIR/fake_battery.dsl.tmpl"    "$qemu_src/patches/QEMU/fake_battery.dsl.tmpl"
     cp "$PATCH_DIR/spoofed_devices.dsl.tmpl" "$qemu_src/patches/QEMU/spoofed_devices.dsl.tmpl"
 
+    # Completion marker LAST — only after a fully-verified apply + staged inputs.
     touch "$qemu_src/.autovirt-applied"
-
-    log_ok "QEMU applied=${#applied[@]} idempotent=${#idempotent[@]} gated=${#gated[@]} skipped=${#skipped[@]}"
-    local s
-    for s in "${skipped[@]}"; do log_warn "  skipped: $s"; done
-    # Hard-fail only when a known/un-gated patch failed to apply — a gated
-    # skip is legitimate (operator chose not to run that orchestrator).
-    if (( ${#skipped[@]} > 0 )); then
-        die "QEMU 패치 ${#skipped[@]}개 적용 실패 — 위 로그 확인"
-    fi
 }
 
 run_spoof_acpi() {
@@ -330,6 +371,19 @@ build_qemu() {
     cd "$QEMU_DIR"
 
     local build_type="${QEMU_BUILD_TYPE:-release}"
+    # AR-36: QEMU 11.0.3 `configure` has --enable-debug but NO --enable-release
+    # (release is the default, selected by the ABSENCE of --enable-debug;
+    # verified against the pinned upstream tree: `grep -c release configure` = 0).
+    # The pre-R23 code emitted --enable-"${build_type}" => "--enable-release",
+    # which the pinned-version option parser rejects, aborting the build. Map the
+    # supported types to the real option contract and reject any type whose
+    # contract we have NOT verified against QEMU ${QEMU_VERSION}.
+    local -a build_type_args=()
+    case "${build_type}" in
+        release) ;;                               # default optimization; no flag
+        debug)   build_type_args+=(--enable-debug) ;;
+        *) die "지원하지 않는 QEMU_BUILD_TYPE='${build_type}' — QEMU ${QEMU_VERSION} configure 는 release(기본)/debug 만 지원하며 --enable-${build_type} 옵션은 존재하지 않습니다";;
+    esac
     mkdir -p build
     cd build
 
@@ -344,7 +398,7 @@ build_qemu() {
         --enable-tools \
         --disable-docs \
         --disable-werror \
-        --enable-"${build_type}" \
+        ${build_type_args[@]+"${build_type_args[@]}"} \
         2>&1 | tee "$BUILD_DIR/configure.log"
 
     make -j"$(nproc)" 2>&1 | tee "$BUILD_DIR/build.log"
@@ -352,8 +406,26 @@ build_qemu() {
     sudo mkdir -p "$OUTPUT_DIR"
     sudo make install
 
-    log_ok "QEMU 빌드 완료: $OUTPUT_DIR/bin/qemu-system-x86_64"
-    log_info "verify:  $OUTPUT_DIR/bin/qemu-system-x86_64 --version"
+    # AR-39: generate/check/deploy must agree on ONE binary. Confirm `make
+    # install` actually produced the expected executable (fail closed if not),
+    # then record its absolute path + sha256 as the authoritative verification
+    # record. A deploy step (module 06) can compare the emulator it wires into
+    # the domain XML against this manifest and refuse a path/hash mismatch.
+    local qemu_bin="$OUTPUT_DIR/bin/qemu-system-x86_64"
+    [[ -x "$qemu_bin" ]] || die "QEMU 빌드 산출물 없음/비실행: $qemu_bin — 설치 실패로 간주(배포 금지)"
+    local qemu_hash
+    qemu_hash=$(sha256sum "$qemu_bin" | awk '{print $1}')
+    {
+        printf 'qemu_acpi_binary=%s\n'  "$qemu_bin"
+        printf 'qemu_acpi_sha256=%s\n'  "$qemu_hash"
+        printf 'qemu_acpi_version=%s\n' "$QEMU_VERSION"
+        printf 'recorded_at=%s\n'       "$(date -Iseconds)"
+    } | sudo tee "$OUTPUT_DIR/.qemu-acpi-manifest" >/dev/null
+    sudo chmod 0644 "$OUTPUT_DIR/.qemu-acpi-manifest" 2>/dev/null || true
+
+    log_ok "QEMU 빌드 완료: $qemu_bin (sha256=${qemu_hash:0:16}…)"
+    log_info "verify:  $qemu_bin --version"
+    log_info "manifest: $OUTPUT_DIR/.qemu-acpi-manifest (06 배포 시 경로·해시 대조)"
 }
 
 main() {

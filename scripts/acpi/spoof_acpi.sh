@@ -301,7 +301,13 @@ spoof_acpi() {
     # Per-build seed persisted in .spoof_acpi.state/aml_seed so rebuilds
     # with the same seed are byte-identical.  Rotate by deleting that
     # file or exporting SPOOF_ACPI_AML_SEED=<8 hex>.
-    mkdir -p "$state_dir"
+    # AR-59: the state dir is a PERMANENT artifact, so create it only on the
+    # real path -- a dry-run must make zero permanent changes.  It is needed
+    # just before the seed is persisted below (itself dry-run-gated); reads
+    # of $aml_seed_file tolerate a missing dir (the -r test simply fails).
+    if (( ! DRY_RUN )); then
+      mkdir -p "$state_dir"
+    fi
     local aml_seed_file="${state_dir}/aml_seed"
     local aml_seed=''
     if [[ -n "${SPOOF_ACPI_AML_SEED:-}" ]]; then
@@ -481,17 +487,35 @@ spoof_acpi() {
       local f=$1 ssdt_rev=$2
       local tmpl="${f}.tmpl"
 
+      # AR-59: SEPARATE plan-computation from execution so a dry-run makes
+      # ZERO permanent changes.  The legacy/older-input migration (a v2 tree
+      # that has .dsl but no .dsl.tmpl) promotes the .dsl to .dsl.tmpl once;
+      # that promotion is a permanent write, so in dry-run we only DESCRIBE
+      # it -- no cp is performed on the plan path.
+      local promote=0
       if [[ ! -f "$tmpl" && -f "$f" ]]; then
+        promote=1
+      fi
+
+      if (( DRY_RUN )); then
+        if (( promote )); then
+          fmtr::info "[dry-run] promote legacy '$f' -> '$tmpl' (one-time), then apply sentinels (ssdt_rev=${ssdt_rev}) to $f"
+        elif [[ -f "$tmpl" ]]; then
+          fmtr::info "[dry-run] apply sentinels (ssdt_rev=${ssdt_rev}) to $f from $tmpl"
+        else
+          fmtr::warn "spoof_acpi: DSL template '${tmpl}' missing -- would skip"
+        fi
+        return 0
+      fi
+
+      # ---- execution (real path only below this point) ----
+      if (( promote )); then
         cp "$f" "$tmpl"
       fi
       [[ -f "$tmpl" ]] || {
         fmtr::warn "spoof_acpi: DSL template '${tmpl}' missing -- skipping"
         return 0
       }
-      if (( DRY_RUN )); then
-        fmtr::info "[dry-run] apply sentinels (ssdt_rev=${ssdt_rev}) to $f from $tmpl"
-        return 0
-      fi
       cp "$tmpl" "$f"
 
       local E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 E11 E12 E13 E14 E15 E16

@@ -50,7 +50,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${PCI_TOPO_SNIPPET:=${XML_SNIPPETS_DIR}/20-pci-topology.xml}"
 : "${STEALTHVM_PCI_TOPO_ENABLE:=1}"
 : "${GPU_PASSTHROUGH_MODE:=}"
-: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set by module 01}"
+: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 mkdir -p "${STEALTHVM_RUN_DIR}"

@@ -50,58 +50,115 @@ define_vm() {
         die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 먼저 실행"
     fi
 
-    # 기존 정의 제거 (있으면)
+    # AR-01: validate the candidate XML and protect any existing domain BEFORE
+    # touching it. The pre-R23 path force-`destroy`+`undefine --nvram`'d a
+    # same-named domain (DELETING its NVRAM/vTPM firmware identity) ignoring all
+    # errors, then defined the new XML — so a rejected new definition left the
+    # old VM destroyed with its identity gone, and a *different* owner's
+    # same-named VM was clobbered too. We now (a) refuse a name collision whose
+    # UUID differs from ours, (b) back up the current definition + NVRAM, and
+    # (c) redefine in place WITHOUT undefining, so NVRAM/vTPM/UUID persist and a
+    # bad XML leaves the original domain intact.
+    local xml_uuid
+    xml_uuid="$(grep -oE '<uuid>[0-9a-fA-F-]+</uuid>' "$DOMAIN_XML" | head -1 | sed -E 's|</?uuid>||g')"
+
     if sudo virsh dominfo "$VM_NAME" &>/dev/null; then
-        log_info "기존 VM 정의 갱신"
-        sudo virsh destroy "$VM_NAME" 2>/dev/null || true
-        sudo virsh undefine "$VM_NAME" --nvram 2>/dev/null || true
+        local cur_uuid
+        cur_uuid="$(sudo virsh domuuid "$VM_NAME" 2>/dev/null | tr -d '[:space:]')"
+        if [[ -n "$cur_uuid" && -n "$xml_uuid" && "${cur_uuid,,}" != "${xml_uuid,,}" ]]; then
+            if [[ "${STEALTHVM_ALLOW_VM_REPLACE:-0}" != "1" ]]; then
+                die "동명 도메인 '$VM_NAME' 의 UUID($cur_uuid)가 새 정의($xml_uuid)와 다릅니다 — 다른 VM 일 수 있어 중단합니다. 의도한 교체면 STEALTHVM_ALLOW_VM_REPLACE=1 로 재실행하세요."
+            fi
+            log_warn "동명 도메인 UUID 불일치 — STEALTHVM_ALLOW_VM_REPLACE=1 로 교체 진행"
+        fi
+
+        local bdir="/opt/stealthvm/backups/${VM_NAME}-$(date +%Y%m%d-%H%M%S)-$$"
+        sudo mkdir -p "$bdir"
+        if sudo virsh dumpxml --inactive "$VM_NAME" 2>/dev/null | sudo tee "$bdir/domain.xml" >/dev/null; then
+            log_info "기존 정의 백업: $bdir/domain.xml"
+        fi
+        local vars_fd="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
+        [[ -f "$vars_fd" ]] && sudo cp -p "$vars_fd" "$bdir/$(basename "$vars_fd")" 2>/dev/null \
+            && log_info "기존 NVRAM 백업: $bdir/$(basename "$vars_fd")" || true
+
+        if sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -qi 'running'; then
+            log_warn "VM 실행 중 — 정의는 갱신되지만 변경 적용에는 재시작이 필요합니다 (강제 종료하지 않음)"
+        fi
     fi
 
-    sudo virsh define "$DOMAIN_XML"
-    log_ok "VM 정의 완료: $VM_NAME"
+    # --validate fails on a bad XML WITHOUT removing the existing domain, so the
+    # original definition survives a rejected redefine.
+    if ! sudo virsh define --validate "$DOMAIN_XML"; then
+        die "VM 정의 실패 (XML 검증) — 기존 정의는 유지됩니다: $VM_NAME. 백업에서 복구 가능."
+    fi
+    log_ok "VM 정의 완료: $VM_NAME (NVRAM/vTPM/UUID 보존)"
 }
 
 setup_hook() {
     log_step "libvirt QEMU 훅 설정"
 
     local hook_dir="/etc/libvirt/hooks"
+    local hook="$hook_dir/qemu"
+    local preserved="$hook_dir/qemu.stealthvm-preserved"
     sudo mkdir -p "$hook_dir"
 
-    cat <<'HOOKSCRIPT' | sudo tee "$hook_dir/qemu" >/dev/null
+    # AR-05: the pre-R23 code `tee`'d a monolithic hook over $hook_dir/qemu,
+    # TRUNCATING any administrator hook already there, and the body ran its
+    # host-wide actions (CPU governor) for EVERY guest, not just ours. We now
+    # (a) preserve a pre-existing non-StealthVM hook once and chain-invoke it so
+    # admin automation keeps running for all guests exactly as before, and
+    # (b) gate the StealthVM actions on GUEST_NAME == our VM_NAME so neighbour
+    # VMs are unaffected. Re-running replaces only our own hook (idempotent).
+    if [[ -f "$hook" ]] && ! grep -q 'StealthVM libvirt QEMU 훅' "$hook" 2>/dev/null; then
+        if [[ ! -e "$preserved" ]]; then
+            sudo cp -p "$hook" "$preserved"
+            sudo chmod +x "$preserved" 2>/dev/null || true
+            log_warn "기존 관리자 훅 보존: $preserved (새 훅이 그대로 체인 호출)"
+        fi
+    fi
+
+    cat <<HOOKSCRIPT | sudo tee "$hook" >/dev/null
 #!/usr/bin/env bash
 # StealthVM libvirt QEMU 훅
-# VM 시작/종료 시 CPU 격리, hugepages, swtpm 관리
+# AR-05: 기존 관리자 훅을 체인 호출하고, StealthVM 동작은 대상 VM 에만 적용.
 
-GUEST_NAME="$1"
-ACTION="$2"
+GUEST_NAME="\$1"
+ACTION="\$2"
 
-# 설정 로드 (존재하면)
 CONF="/opt/stealthvm/stealthvm.conf"
-[[ -f "$CONF" ]] && source "$CONF"
+[[ -f "\$CONF" ]] && source "\$CONF"
 
-case "$ACTION" in
+# 보존된 기존 관리자 훅을 먼저, 모든 게스트 대상으로 원래대로 호출.
+PRESERVED="${preserved}"
+if [[ -x "\$PRESERVED" ]]; then
+    "\$PRESERVED" "\$@" || exit \$?
+fi
+
+# StealthVM 동작은 이 도구가 관리하는 VM 에 한정 (이웃 VM 부작용 방지).
+if [[ -n "\${VM_NAME:-}" && "\$GUEST_NAME" != "\$VM_NAME" ]]; then
+    exit 0
+fi
+
+case "\$ACTION" in
     prepare)
-        # VM 시작 전: swtpm 시작
         [[ -x /opt/stealthvm/start-swtpm.sh ]] && /opt/stealthvm/start-swtpm.sh
         ;;
     started)
-        # VM 시작 후: CPU 거버너 performance
         if command -v cpupower &>/dev/null; then
             cpupower frequency-set -g performance 2>/dev/null || true
         fi
         ;;
     stopped)
-        # VM 종료 후: swtpm 정리
-        pkill -f "swtpm.*${GUEST_NAME}" 2>/dev/null || true
+        pkill -f "swtpm.*\${GUEST_NAME}" 2>/dev/null || true
         ;;
 esac
 
 exit 0
 HOOKSCRIPT
 
-    sudo chmod +x "$hook_dir/qemu"
+    sudo chmod +x "$hook"
     sudo systemctl restart libvirtd
-    log_ok "QEMU 훅 설치 완료"
+    log_ok "QEMU 훅 설치 완료 (대상 VM 한정, 기존 훅 보존·체인)"
 }
 
 attach_windows_iso() {
@@ -132,6 +189,7 @@ start_vm() {
         log_info "Looking Glass 사용 시: looking-glass-client"
     else
         log_err "VM 시작 실패 — 로그 확인: sudo virsh domblkerror $VM_NAME"
+        return 1   # AR-51: propagate failure instead of returning 0 (false success)
     fi
 }
 
@@ -141,6 +199,10 @@ main() {
 
     case "$action" in
         all)
+            # AR-01/AR-03: confirm the domain XML exists up front, so a missing
+            # or identity-mismatched XML fails before we create disk/TPM state
+            # (which would otherwise be orphaned under the wrong name).
+            [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 먼저 실행"
             create_disk
             start_tpm
             define_vm

@@ -76,62 +76,156 @@ pe_preflight() {
 # Canonicalise STEALTHVM_PROFILE via the corpus resolver so the writer
 # and all downstreams agree on the row key.
 pe_resolve_profile() {
-    local canon
-    canon=$(bash "${CORPUS}" resolve "${STEALTHVM_PROFILE}") \
-        || die_m "cannot resolve STEALTHVM_PROFILE='${STEALTHVM_PROFILE}'"
+    local canon raw="${STEALTHVM_PROFILE}"
+    # AR-11: 'auto' is not resolvable at the profile-env stage. modules/00
+    # runs before CPU detection (modules/11), so host-CPUID-derived auto
+    # selection is unavailable here; the corpus has no 'auto' row either.
+    # Reject it with actionable guidance BEFORE any host change (this runs
+    # before pe_write_env) instead of dying with an opaque "cannot resolve".
+    case "${raw,,}" in
+        auto)
+            die_m "STEALTHVM_PROFILE='auto' 는 profile-env 단계(modules/00)에서 지원하지 않습니다. \
+00 이 CPU 감지(modules/11)보다 먼저 실행되므로 host-CPUID 기반 자동 선택을 할 수 없습니다. \
+stealthvm.conf 에서 구체 프로필을 지정하세요: off | adl-p | rpl-s | skx-sp | clx-sp | icx-sp | spr-sp \
+(AMD: genoa | bergamo | siena | turin)."
+            ;;
+    esac
+    canon=$(bash "${CORPUS}" resolve "${raw}") \
+        || die_m "cannot resolve STEALTHVM_PROFILE='${raw}'"
     printf '%s' "${canon}"
 }
 
+# pe_profile_is_amd <canonical-name>
+#   Return 0 for the AMD canonical submodel names the corpus `env`
+#   subcommand dispatches through profile_export_env_amd (which emits
+#   NAME/INT/BASE + the SMBIOS envelope, NOT the Intel VMX/ARCH_CAP set).
+#   Kept in lockstep with the AMD case arms in templates/profile-corpus.sh.
+pe_profile_is_amd() {
+    case "$1" in
+        genoa-9654|genoa-9354|bergamo-9754|siena-8534pn|turin-9755) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 pe_write_env() {
-    local canon="$1" tmp body
+    local canon="$1" tmp body lock
     install -d -m 0755 -o root -g root "$(dirname "${STEALTHVM_PROFILE_ENV_FILE}")"
     # Generate body via the corpus formatter so this writer stays
-    # single-purpose (no variable-name duplication across files).
-    body=$(bash "${CORPUS}" env "${canon}") \
+    # single-purpose (no variable-name duplication across files). The
+    # corpus `env` subcommand dispatches Intel vs AMD personas internally.
+    #
+    # AR-13: install.sh exports the operator's entire STEALTHVM_* config via
+    # `set -a`, so a plain child would inherit all of it -- and the AMD
+    # emitter's `compgen -v | grep '^STEALTHVM_'` dump would freeze unrelated
+    # config knobs into profile-env (a cross-generation leak: downstreams then
+    # source a stale snapshot that can diverge from a later config edit). The
+    # corpus takes the profile as an ARGUMENT and needs none of those vars as
+    # input, so strip every inherited exported STEALTHVM_* from the child
+    # except the corpus overlay-path knobs. Only the persona the corpus itself
+    # derives then lands in profile-env.
+    local -a __strip=()
+    local __v
+    while IFS= read -r __v; do
+        case "${__v}" in
+            STEALTHVM_PROFILE_CORPUS_INTEL|STEALTHVM_PROFILE_CORPUS_AMD) continue ;;
+            STEALTHVM_*) __strip+=( -u "${__v}" ) ;;
+        esac
+    done < <(compgen -e | grep '^STEALTHVM_' || true)
+    body=$(env ${__strip[@]+"${__strip[@]}"} bash "${CORPUS}" env "${canon}") \
         || die_m "corpus env emit failed for ${canon}"
-    tmp=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX")
+
+    # AR-12: render to an ISOLATED temp file in the target directory, verify
+    # it against the SELECTED profile's vendor schema, and only THEN replace
+    # the live file. Previously the body was installed first and verified
+    # afterwards, so an AMD profile (whose body intentionally omits the Intel
+    # VMX/ARCH_CAP fields) failed the hardcoded 8-var Intel check *after* the
+    # bad file was already live -- and a later run then mistook that invalid
+    # file for a valid cache. A failed render/verify is now removed and never
+    # activated; the previous good profile-env is left untouched.
+    tmp=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX") \
+        || die_m "cannot create temp next to ${STEALTHVM_PROFILE_ENV_FILE}"
     chmod 0600 "${tmp}"
     chown root:root "${tmp}" 2>/dev/null || true
     printf '%s\n' "${body}" > "${tmp}"
-    # Atomic install with explicit mode/owner so a lingering umask or
-    # ACL can't widen permissions. 0600 is load-bearing: a world-
-    # readable persona file is itself an operator-detection surface
-    # (any guest-visible side-channel that leaks /proc/<qemu>/root
-    # would then disclose the profile).
-    install -m 0600 -o root -g root "${tmp}" "${STEALTHVM_PROFILE_ENV_FILE}"
-    rm -f "${tmp}"
-    log "wrote ${STEALTHVM_PROFILE_ENV_FILE} (0600 root:root) profile=${canon}"
+
+    if ! pe_verify_body "${tmp}" "${canon}"; then
+        rm -f "${tmp}"
+        die_m "rendered profile-env for '${canon}' failed schema verification; \
+live file left unchanged (see stderr)"
+    fi
+
+    # Serialise the atomic replace so two concurrent module-00 runs cannot
+    # interleave a half-written file. flock on a sibling lockfile; degrade to
+    # an unlocked rename if flock is unavailable (still atomic per-op). 0600
+    # is load-bearing: a world-readable persona file is itself an operator-
+    # detection surface, so the temp is pre-chmodded and rename preserves it.
+    lock="${STEALTHVM_PROFILE_ENV_FILE}.lock"
+    if have flock; then
+        exec 9>"${lock}" || die_m "cannot open lock ${lock}"
+        flock 9          || die_m "cannot acquire lock ${lock}"
+    fi
+    # Atomic replace: rename within the same directory (mode/owner already
+    # set on the temp). mv -f is a single rename(2), unlike install's copy.
+    if ! mv -f "${tmp}" "${STEALTHVM_PROFILE_ENV_FILE}"; then
+        rm -f "${tmp}"
+        die_m "atomic replace of ${STEALTHVM_PROFILE_ENV_FILE} failed"
+    fi
+    if have flock; then
+        exec 9>&- 2>/dev/null || true
+    fi
+    log "wrote ${STEALTHVM_PROFILE_ENV_FILE} (0600 root:root) profile=${canon} (verified)"
 }
 
-# Verify the file we just wrote sources cleanly and all eight required
-# variables are set. Catches the case where a future corpus edit
-# forgets a field; downstream modules will have been written assuming
-# every field is present.
-pe_verify_env() {
-    local f="${STEALTHVM_PROFILE_ENV_FILE}" v
-    local -a required=(
-        STEALTHVM_PROFILE_NAME
-        STEALTHVM_PROFILE_INT
-        STEALTHVM_PROFILE_CPUID_SIGNATURE
-        STEALTHVM_PROFILE_ARCH_CAP
-        STEALTHVM_PROFILE_TSX_CTRL
-        STEALTHVM_PROFILE_VMX_MISC_RATE
-        STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK
-        STEALTHVM_PROFILE_SIDECHAN
-    )
+# pe_verify_body <file> <canon>
+#   Verify a CANDIDATE profile-env body (sources cleanly, carries every
+#   required variable for the selected profile's vendor schema, and its
+#   STEALTHVM_PROFILE_NAME matches the resolved canonical name so a stale or
+#   foreign body can't masquerade as the requested profile). Returns 0 on
+#   success, 1 on any failure (diagnostic to stderr). AR-12: the required
+#   set is vendor-aware -- Intel/off rows carry the VMX/ARCH_CAP octet; AMD
+#   rows (profile_export_env_amd) carry NAME/INT/BASE + the SMBIOS envelope
+#   and intentionally omit the Intel-only fields, so applying the Intel
+#   schema to them (as the old code did) was a guaranteed false failure.
+pe_verify_body() {
+    local f="$1" canon="$2" v
+    local -a required
+    if pe_profile_is_amd "${canon}"; then
+        required=(
+            STEALTHVM_PROFILE_NAME
+            STEALTHVM_PROFILE_INT
+            STEALTHVM_PROFILE_BASE
+        )
+    else
+        required=(
+            STEALTHVM_PROFILE_NAME
+            STEALTHVM_PROFILE_INT
+            STEALTHVM_PROFILE_CPUID_SIGNATURE
+            STEALTHVM_PROFILE_ARCH_CAP
+            STEALTHVM_PROFILE_TSX_CTRL
+            STEALTHVM_PROFILE_VMX_MISC_RATE
+            STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK
+            STEALTHVM_PROFILE_SIDECHAN
+        )
+    fi
     # Source in a subshell to protect this script's own env.
     (
         set +u
         # shellcheck disable=SC1090
         . "${f}"
+        if [[ "${STEALTHVM_PROFILE_NAME:-}" != "${canon}" ]]; then
+            printf 'profile-env NAME=%s does not match requested %s\n' \
+                "${STEALTHVM_PROFILE_NAME:-<unset>}" "${canon}" >&2
+            exit 1
+        fi
         for v in "${required[@]}"; do
             if [[ -z "${!v+x}" ]]; then
                 printf 'missing %s in %s\n' "${v}" "${f}" >&2
                 exit 1
             fi
         done
-    ) || die_m "profile-env missing required var; see stderr"
-    log "verified: all 8 STEALTHVM_PROFILE_* vars present"
+    ) || return 1
+    log "verified candidate for '${canon}' (${#required[@]} required vars present)"
+    return 0
 }
 
 # Run the corpus validator across modules/*.sh. Fails install on any
@@ -170,8 +264,11 @@ main() {
     pe_preflight
     local canon
     canon=$(pe_resolve_profile)
+    # AR-12: pe_write_env now verifies the candidate body against the
+    # profile's vendor schema BEFORE atomically activating it, so a separate
+    # post-install pe_verify_env step is gone (it used to run after the bad
+    # file was already live).
     pe_write_env "${canon}"
-    pe_verify_env
     pe_validate_modules "${canon}"
     pe_summary "${canon}"
     log "done"

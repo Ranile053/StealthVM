@@ -64,6 +64,30 @@ fp_preflight() {
     log "HOST_TSC_HZ=${host_hz} (sanity gate only; nested masks are persona-stable)"
 
     PROFILE_INT=$(fp_profile_to_int "${STEALTHVM_NESTED_VMX_MASK_PROFILE}")
+
+    # AR-14: this module takes its mask profile from the standalone
+    # STEALTHVM_NESTED_VMX_MASK_PROFILE, while modules/28 and the coherence
+    # gate (modules/29) read /opt/stealthvm/profile-env. stealthvm.conf
+    # documents the two MUST stay in lockstep ("Mismatch is itself a
+    # fingerprint ... MUST match STEALTHVM_PROFILE_INT"). Rather than silently
+    # emit a mask that disagrees with the active persona, REPORT the conflict
+    # and fail closed when this module is actually shaping (PROFILE_INT != 0)
+    # and a readable profile-env carries a different base-family int. We do
+    # NOT auto-rewrite this module's input from profile-env (that is a source-
+    # unification change, out of scope here); we only refuse incoherent input.
+    # If profile-env is absent (24 run before 00/11), the check is skipped and
+    # prior behaviour is preserved.
+    if [[ "${PROFILE_INT}" -ne 0 ]]; then
+        local pe pe_int
+        pe="${STEALTHVM_PROFILE_ENV_FILE:-${STEALTHVM_PREFIX}/profile-env}"
+        if [[ -r "${pe}" ]]; then
+            pe_int=$( set +u; . "${pe}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_PROFILE_INT:-}" )
+            if [[ "${pe_int}" =~ ^[0-9]+$ && "${pe_int}" != "${PROFILE_INT}" ]]; then
+                die_m "STEALTHVM_NESTED_VMX_MASK_PROFILE='${STEALTHVM_NESTED_VMX_MASK_PROFILE}' (int ${PROFILE_INT}) 가 활성 ${pe} 의 STEALTHVM_PROFILE_INT=${pe_int} 와 충돌합니다. 두 값을 lockstep 로 맞추거나(STEALTHVM_PROFILE 에 일치) 이 오버라이드를 제거하세요."
+            fi
+        fi
+    fi
+
     case "${STEALTHVM_FASTPATH_SHAPE_ENABLED}" in
         0|1) ;;
         *)   die_m "STEALTHVM_FASTPATH_SHAPE_ENABLED must be 0 or 1" ;;
@@ -79,22 +103,58 @@ fp_preflight() {
     fi
 }
 
+# AR-30: patches THIS run applied, so a later failure can roll them back and
+# leave the kernel source tree as we found it (transaction semantics). Reversed
+# in LIFO order.
+FP_APPLIED_PATCHES=()
+fp_rollback_applied() {
+    local tree="${KVM_SRC_DIR}" idx rp
+    for (( idx=${#FP_APPLIED_PATCHES[@]}-1; idx>=0; idx-- )); do
+        rp="${FP_APPLIED_PATCHES[idx]}"
+        if ( cd "${tree}" && patch -p1 -R --forward < "${PATCH_DIR}/${rp}" ); then
+            log "rolled back: ${rp}"
+        else
+            warn "ROLLBACK INCOMPLETE for ${rp} — tree may be dirty; inspect ${tree}"
+        fi
+    done
+    FP_APPLIED_PATCHES=()
+}
+
 fp_apply_patches() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; skip"; return 0; }
     local tree="${KVM_SRC_DIR}" p pf applied=0
+    FP_APPLIED_PATCHES=()
     for p in "${PATCHES[@]}"; do
         pf="${PATCH_DIR}/${p}"
         if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-            ( cd "${tree}" && patch -p1 < "${pf}" ) && applied=$(( applied + 1 ))
-            log "applied: ${p}"
+            # AR-30: a REAL-apply failure after a passing dry-run must STOP the
+            # transaction. Previously it was swallowed by `&& applied=...` (the
+            # left side of an && list is exempt from set -e), so the loop went on
+            # to build+install a partially-patched tree. Now: on real failure,
+            # roll back everything this run applied and die with the tree intact.
+            if ( cd "${tree}" && patch -p1 < "${pf}" ); then
+                FP_APPLIED_PATCHES+=("${p}")
+                applied=$(( applied + 1 ))
+                log "applied: ${p}"
+            else
+                warn "real apply failed though dry-run passed: ${p} — rolling back"
+                fp_rollback_applied
+                die_m "patch apply failed: ${p} (rolled back; original tree preserved)"
+            fi
         elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
             log "already applied: ${p}"
         else
-            die_m "patch dry-run failed: ${p}"
+            fp_rollback_applied
+            die_m "patch dry-run failed: ${p} (rolled back; original tree preserved)"
         fi
     done
     (( applied > 0 )) || return 0
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
+    # AR-30: a build failure must also abort BEFORE install so a half-built or
+    # stale module set is never copied into /lib/modules; roll back first.
+    if ! ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" ); then
+        fp_rollback_applied
+        die_m "kvm module build failed — rolled back; not installing"
+    fi
     install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
     [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && \
         install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"

@@ -130,18 +130,58 @@ check_config() {
 
 run_module() {
     local module="$1"
-    local script="$SCRIPT_DIR/modules/${module}"
     shift
 
-    if [[ -f "$script" ]]; then
-        log_step "모듈 실행: $module"
-        bash "$script" "$@"
-    else
+    # AR-21: the module identifier is turned straight into a path and executed
+    # with bash. Reject anything that is not a bare "<name>.sh" basename so a
+    # crafted value (path separator, "..", absolute path) cannot pull in code
+    # from outside modules/. The menu and bundles always pass plain basenames,
+    # so normal use is unchanged.
+    if [[ "$module" != *.sh || "$module" == */* || "$module" == *'\'* || "$module" == *..* ]]; then
+        log_err "잘못된 모듈 이름: '$module' (modules/ 아래의 <이름>.sh basename 만 허용)"
+        return 1
+    fi
+
+    local script="$SCRIPT_DIR/modules/${module}"
+    if [[ ! -f "$script" ]]; then
+        # AR-51: a missing module is a real error, not a no-op success. The
+        # pre-R23 branch only logged and returned 0, so a packaging gap or a
+        # typo in a bundle was silently counted as a completed step.
         log_err "모듈 없음: $script"
+        return 1
+    fi
+
+    # Confirm the resolved target is a regular file physically inside modules/.
+    local modroot resolved
+    modroot="$(cd "$SCRIPT_DIR/modules" && pwd -P)"
+    resolved="$(cd "$(dirname "$script")" && pwd -P)/$(basename "$script")"
+    case "$resolved" in
+        "$modroot"/*) : ;;
+        *) log_err "모듈 경로가 modules/ 밖을 가리킴: $resolved"; return 1 ;;
+    esac
+
+    log_step "모듈 실행: $module"
+    bash "$script" "$@"
+}
+
+# AR-71: single preflight gate shared by every full-install entry point.
+# Before R23 only `--full` ran self_check; the interactive "1) 전체 자동 설치"
+# menu item and the same install reached by other paths ran NO static gate, so
+# an identical install had different pre-checks depending on how it was started.
+# full_install() now calls this unconditionally, so all paths gate identically.
+# (`--module <one>` stays an explicit single-step escape hatch and is exempt.)
+run_preflight_gate() {
+    local _rc=0
+    self_check || _rc=$?
+    if (( _rc == 1 )); then
+        die "self-check failed — 전체 설치를 중단합니다 (위 게이트 오류 확인)"
+    elif (( _rc == 2 )); then
+        log_warn "self-check INCOMPLETE (패치 게이트 skip, QEMU 트리 없음) — 기본 VM(모듈 01-07)은 QEMU 패치 트리를 요구하지 않으므로 계속합니다. 패치 적용(08/09) 전 STEALTHVM_PRISTINE_QEMU 설정 후 재실행 권장."
     fi
 }
 
 full_install() {
+    run_preflight_gate   # AR-71: same gate for interactive and --full
     log_step "전체 자동 설치 시작"
     echo ""
     echo -e "  ${YELLOW}실행 순서:${NC}"
@@ -228,6 +268,16 @@ self_check() {
     local r23_anchor_checker="$SCRIPT_DIR/tests/check-anchor-migration-cohesion.sh"
     local r23_kvm_wiring_checker="$SCRIPT_DIR/tests/check-kvm-r23-wiring.sh"
     local r23_qemu_acpi_checker="$SCRIPT_DIR/tests/check-qemu-acpi-r23-fixes.sh"
+    # AR-64: generic shell-safety gate -- pure-static (never self-skips); now
+    # part of self_check so regressions in post-install-only shell inputs
+    # (scripts/, the extensionless apply helpers/hooks, conf.example) are
+    # tallied instead of being silently outside the self-check corpus.
+    local r23_shell_safety_checker="$SCRIPT_DIR/tests/check-shell-safety.sh"
+    # AR-34/35/37: fail-closed deploy gate for the build-dependent kernel/QEMU
+    # artifacts that cannot be compile/ASL/boot-verified in this environment.
+    # Pure-static; PASSES on a default install (KVM_PATCH/QEMU_ACPI_BUILD=false)
+    # and FAILS CLOSED only when the operator opts into deploying them.
+    local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -240,13 +290,15 @@ self_check() {
     local r23_anchor_rc=0
     local r23_kvm_wiring_rc=0
     local r23_qemu_acpi_rc=0
+    local r23_shell_safety_rc=0
+    local r23_build_unverified_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
         log_info "running: tests/check-kvm-symbol-collisions.sh"
         bash "$kvm_checker" || kvm_rc=$?
     else
-        log_warn "missing: $kvm_checker (skipping S1..S6)"
+        log_err "missing: $kvm_checker (NOT_RUN)"; kvm_rc=200   # AR-52
     fi
 
     if [[ -f "$qemu_checker" ]]; then
@@ -254,7 +306,7 @@ self_check() {
         log_info "running: tests/check-qemu-patch-counts.sh"
         bash "$qemu_checker" || qemu_rc=$?
     else
-        log_warn "missing: $qemu_checker (skipping hunk-count gate)"
+        log_err "missing: $qemu_checker (NOT_RUN)"; qemu_rc=200   # AR-52
     fi
 
     # R23 F6: pristine-symbol gate. Self-skips if the pristine QEMU
@@ -264,7 +316,7 @@ self_check() {
         log_info "running: tests/check-qemu-patch-pristine-symbols.sh"
         bash "$pristine_checker" || pristine_rc=$?
     else
-        log_warn "missing: $pristine_checker (skipping R23 F6 pristine-symbol gate)"
+        log_err "missing: $pristine_checker (NOT_RUN)"; pristine_rc=200   # AR-52
     fi
 
     # R24 F3: STEALTHVM_* env-var collision + undoc gate.
@@ -274,7 +326,7 @@ self_check() {
         log_info "running: tests/check-stealthvm-env-collisions.sh"
         bash "$env_coll_checker" || env_coll_rc=$?
     else
-        log_warn "missing: $env_coll_checker (skipping R24 F3 env-collisions gate)"
+        log_err "missing: $env_coll_checker (NOT_RUN)"; env_coll_rc=200   # AR-52
     fi
 
     # R24 F4: qemu-acpi apply-order (sort vs sort -V) gate.
@@ -285,7 +337,7 @@ self_check() {
         log_info "running: tests/check-qemu-apply-order.sh"
         bash "$apply_order_checker" || apply_order_rc=$?
     else
-        log_warn "missing: $apply_order_checker (skipping R24 F4 apply-order gate)"
+        log_err "missing: $apply_order_checker (NOT_RUN)"; apply_order_rc=200   # AR-52
     fi
 
     # SV-048: KVM struct kvm_hv anchor git-apply gate. Verifies the
@@ -298,7 +350,7 @@ self_check() {
         log_info "running: tests/check-kvm-struct-anchor-apply.sh"
         bash "$struct_anchor_checker" || struct_anchor_rc=$?
     else
-        log_warn "missing: $struct_anchor_checker (skipping SV-048 struct-anchor gate)"
+        log_err "missing: $struct_anchor_checker (NOT_RUN)"; struct_anchor_rc=200   # AR-52
     fi
 
     # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
@@ -308,7 +360,9 @@ self_check() {
         "check-amd-persona-coverage.sh=$r23_amd_persona_checker" \
         "check-anchor-migration-cohesion.sh=$r23_anchor_checker" \
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
-        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker"; do
+        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
+        "check-shell-safety.sh=$r23_shell_safety_checker" \
+        "check-build-unverified-artifacts.sh=$r23_build_unverified_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -323,9 +377,20 @@ self_check() {
                 check-anchor-migration-cohesion.sh) r23_anchor_rc=$grc ;;
                 check-kvm-r23-wiring.sh)          r23_kvm_wiring_rc=$grc ;;
                 check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
+                check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
+                check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
             esac
         else
-            log_warn "missing: $gpath (skipping R23 regression gate $gname)"
+            log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
+            case "$gname" in
+                check-profile-tsx-ctrl.sh)          r23_profile_tsx_rc=200 ;;
+                check-amd-persona-coverage.sh)      r23_amd_persona_rc=200 ;;
+                check-anchor-migration-cohesion.sh) r23_anchor_rc=200 ;;
+                check-kvm-r23-wiring.sh)            r23_kvm_wiring_rc=200 ;;
+                check-qemu-acpi-r23-fixes.sh)       r23_qemu_acpi_rc=200 ;;
+                check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
+                check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
+            esac
         fi
     done
 
@@ -340,11 +405,13 @@ self_check() {
             log_info "running: tests/check-qemu-acpi-chain.sh (tree: $QEMU_ACPI_VERIFY_TREE)"
             bash "$chain_checker" "$QEMU_ACPI_VERIFY_TREE" || chain_rc=$?
         else
-            log_warn "missing: $chain_checker (skipping chain-apply smoke)"
+            # AR-52: requested (tree set) but the gate file is missing → NOT_RUN.
+            log_err "missing: $chain_checker (NOT_RUN, but chain smoke was requested)"; chain_rc=200
         fi
     else
         echo ""
         log_info "skip: QEMU chain-apply smoke — set QEMU_ACPI_VERIFY_TREE=<qemu src> to enable"
+        chain_rc=201   # AR-52: NOT_REQUESTED — excluded from the pass tally
     fi
 
     echo ""
@@ -355,7 +422,14 @@ self_check() {
     # but on its own does not block a base-VM --full that legitimately has no
     # QEMU source tree. Return codes: 0 = all gates ran & passed, 1 = a gate
     # failed, 2 = no failure but one or more gates could not verify (skipped).
-    local fails=0 skips=0 entry gname grc
+    # AR-52: classify each gate HONESTLY. 0=PASS, 77=SKIP (ran but verified
+    # nothing), 200=NOT_RUN (a required gate file was missing — we CANNOT claim
+    # it passed), 201=NOT_REQUESTED (an optional gate the operator did not
+    # enable). The pre-R23 code left both missing and not-requested gates at
+    # their rc 0 init and counted them as passes, so "all gates ran" could print
+    # when gates had in fact never run. NOT_RUN now fails closed; NOT_REQUESTED
+    # is excluded from the ran/expected tally instead of masquerading as a pass.
+    local fails=0 skips=0 notrun=0 ran=0 expected=0 entry gname grc
     for entry in \
         "check-kvm-symbol-collisions.sh=$kvm_rc" \
         "check-qemu-patch-counts.sh=$qemu_rc" \
@@ -368,26 +442,35 @@ self_check() {
         "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_rc" \
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
+        "check-shell-safety.sh=$r23_shell_safety_rc" \
+        "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in
-            0)  ;;
-            77) log_warn "SKIP (NOT verified): $gname — prerequisite unavailable"; skips=$((skips+1)) ;;
-            *)  log_err  "FAIL: $gname exited $grc"; fails=$((fails+1)) ;;
+            0)   ran=$((ran+1));  expected=$((expected+1)) ;;
+            77)  ran=$((ran+1));  expected=$((expected+1))
+                 log_warn "SKIP (NOT verified): $gname — prerequisite unavailable"; skips=$((skips+1)) ;;
+            200) expected=$((expected+1))
+                 log_err  "NOT_RUN: $gname — required gate file missing"; notrun=$((notrun+1)) ;;
+            201) log_info "not requested (optional, excluded from tally): $gname" ;;
+            *)   ran=$((ran+1));  expected=$((expected+1))
+                 log_err  "FAIL: $gname exited $grc"; fails=$((fails+1)) ;;
         esac
     done
 
-    if (( fails > 0 )); then
-        log_err "self-check FAIL — ${fails} gate(s) failed; fix the patch invariants above before re-running install"
+    if (( fails > 0 || notrun > 0 )); then
+        (( fails  > 0 )) && log_err "self-check FAIL — ${fails} gate(s) failed"
+        (( notrun > 0 )) && log_err "self-check FAIL — ${notrun} required gate(s) did NOT run (missing file)"
+        log_err "  ${ran}/${expected} gate(s) ran; fix the above before re-running install"
         return 1
     fi
     if (( skips > 0 )); then
-        log_warn "self-check INCOMPLETE — ${skips} gate(s) SKIPPED (no pristine QEMU tree): patch apply/compile was NOT verified"
+        log_warn "self-check INCOMPLETE — ${skips}/${ran} gate(s) SKIPPED (no pristine QEMU tree): patch apply/compile was NOT verified"
         log_warn "  verify with: STEALTHVM_PRISTINE_QEMU=/path/to/qemu-11.0.3 (and QEMU_ACPI_VERIFY_TREE=<same> for the chain smoke)"
         log_warn "  static gates passed, but this is NOT a full pass"
         return 2
     fi
-    log_ok "self-check PASS — every patch invariant holds (all gates ran)"
+    log_ok "self-check PASS — ${ran}/${expected} gate(s) ran & passed"
     return 0
 }
 
@@ -535,7 +618,7 @@ main() {
                 run_module "00-profile-env.sh"
                 run_module "11-cpuid-hardening.sh"
                 # Phase 2: ABI preflight BEFORE any helper build
-                if [[ "${STEALTHVM_ABI_PREFLIGHT:-1}" == "1" ]] && [[ -x "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" ]]; then
+                if [[ "${STEALTHVM_ABI_PREFLIGHT:-1}" == "1" ]] && [[ -f "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" ]]; then   # AR-56: -f not -x (100644 checkout)
                     log_info "R10 D1 ABI preflight: tests/anchor-helper-abi-test.sh"
                     bash "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" --no-root --source-only \
                         || log_warn "anchor-helper ABI preflight failed — continuing (tests advisory)"
@@ -622,22 +705,13 @@ main() {
 if [[ $# -gt 0 ]]; then
     case "$1" in
         --full)
-            # R20 F6: gate the full install on the static patch
-            # invariants. If any invariant check HARD-FAILS, do not even
-            # start the install -- the broken patches would land
-            # inside the kernel/QEMU trees and produce confusing build
-            # errors a long way downstream.
-            # SV-010/SV-042: self_check returns 2 when a patch gate could not
-            # verify (no QEMU tree). That must NOT be conflated with a pass,
-            # but it also must not block a base-VM install (modules 01-07 do
-            # not touch the QEMU patch tree); warn and continue in that case.
-            _sc_rc=0
-            self_check || _sc_rc=$?
-            if (( _sc_rc == 1 )); then
-                die "self-check failed — aborting --full install"
-            elif (( _sc_rc == 2 )); then
-                log_warn "self-check INCOMPLETE (patch gates skipped, no QEMU tree) — continuing --full; base VM (modules 01-07) does not require the QEMU patch tree. Re-run with STEALTHVM_PRISTINE_QEMU set before applying patches (modules 08/09)."
-            fi
+            # AR-71: the static patch-invariant gate now lives in
+            # run_preflight_gate(), called at the top of full_install(), so the
+            # CLI --full and the interactive "1) 전체 자동 설치" path run the
+            # exact same preflight. (R20 F6 rationale unchanged: a hard-failing
+            # invariant must stop the install before broken patches land in the
+            # kernel/QEMU trees; a could-not-verify (rc 2) warns and continues
+            # for a base-VM install that needs no QEMU patch tree.)
             check_config; full_install
             ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;

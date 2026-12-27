@@ -31,9 +31,13 @@
 # the R15/R16 textual-arithmetic suites.)
 #
 # Exit:
-#   0 - every hunk's declared counts match the body
-#   1 - at least one mismatch (diagnostics on stderr)
-#   2 - setup error (no patches dirs, no *.patch files, etc.)
+#   0 - every inspected hunk's declared counts match the body AND every patch
+#       cleared a minimum parse scope (parser reached END and found >=1 hunk)
+#   1 - at least one count mismatch / malformed @@ header (diagnostics on stderr)
+#   2 - could-not-verify: setup error (no patches dirs, no *.patch files) OR
+#       AR-55 parse failure -- a tool/parser error, or an empty/unparseable
+#       patch that produced zero hunks, so its counts were never validated.
+#       A patch we could not parse is NEVER reported as a 0-violation pass.
 #
 # Intended wiring: CI pre-build gate, same tier as
 # tests/check-kvm-symbol-collisions.sh and tests/conf-example-lint.sh.
@@ -57,9 +61,16 @@ SUBDIRS="${QEMU_SUBDIRS:-qemu-acpi qemu-memory qemu-smbios qemu-amd-pci}"
 fail_count=0
 total_patches=0
 total_hunks=0
+# AR-55: track parser/tool failures and empty-or-unparseable patches as their
+# OWN category, separate from count MISMATCHes, so "did the parser succeed" is
+# never conflated with "how many violations were found". A patch we could not
+# actually parse must not read as "0 violations = pass".
+parser_err_count=0        # AR-55: tool/parser errors (awk crash, no summary, junk output)
+parse_scope_fail_count=0  # AR-55: patch produced no hunks (empty/unparseable)
 
-info() { printf 'ok  : %s\n' "$*"; }
-err()  { printf 'FAIL: %s\n' "$*" >&2; fail_count=$((fail_count+1)); }
+info()  { printf 'ok  : %s\n' "$*"; }
+err()   { printf 'FAIL: %s\n' "$*" >&2; fail_count=$((fail_count+1)); }
+pfail() { printf 'PARSEFAIL: %s\n' "$*" >&2; }   # AR-55: parse/tool failure; does NOT bump fail_count
 
 # ---------------------------------------------------------------------
 # Parse a single patch, emit "MISMATCH\t<reason>" lines on stderr
@@ -228,7 +239,23 @@ for subdir in $SUBDIRS; do
         [[ -f "$patch" ]] || continue
         total_patches=$((total_patches + 1))
         rel="${patch#${REPO_ROOT}/}"
-        # Collect every output line; MISMATCH -> err, HUNKCOUNT -> tally.
+
+        # AR-55: capture the parser's output AND its exit status. Previously the
+        # parser was consumed through a process substitution whose exit status
+        # nothing checked, so a tool error (awk crash, unreadable file) produced
+        # no MISMATCH lines and the patch read as "0 violations = pass". Now a
+        # non-zero parser status is its own failure category.
+        parser_out=""; parser_rc=0
+        parser_out="$(parse_patch_counts "$rel" "$patch")" || parser_rc=$?
+        if (( parser_rc != 0 )); then
+            pfail "$rel: parser error (awk exited $parser_rc) -- patch NOT validated"
+            parser_err_count=$((parser_err_count + 1))
+            continue
+        fi
+
+        # Tally THIS patch on its own so a minimum parse scope can be validated.
+        # patch_hunks stays -1 if the parser never emitted a HUNKCOUNT summary.
+        patch_hunks=-1
         while IFS=$'\t' read -r kind field2 field3 rest; do
             case "$kind" in
                 MISMATCH)
@@ -238,14 +265,32 @@ for subdir in $SUBDIRS; do
                     err "$field2: ${field3} ${rest}"
                     ;;
                 HUNKCOUNT)
+                    patch_hunks="$field2"
                     total_hunks=$((total_hunks + field2))
                     ;;
                 *)
                     [[ -z "$kind" ]] && continue
-                    err "$rel: unexpected parser output: $kind $field2 $field3 $rest"
+                    # AR-55: junk on the parser channel is a tool error, not a
+                    # "no violations" result.
+                    pfail "$rel: unexpected parser output: $kind $field2 $field3 $rest"
+                    parser_err_count=$((parser_err_count + 1))
                     ;;
             esac
-        done < <(parse_patch_counts "$rel" "$patch")
+        done <<< "$parser_out"
+
+        # AR-55: validate a minimum parse scope for this patch. The awk END block
+        # always prints a HUNKCOUNT, so a missing summary means the parser never
+        # reached END (truncated / tool error); a zero count means the file held
+        # no recognizable diff hunk (empty or unparseable). In either case the
+        # patch's counts were never actually checked -- flag it instead of
+        # letting "0 mismatches" masquerade as a pass.
+        if (( patch_hunks < 0 )); then
+            pfail "$rel: parser produced no HUNKCOUNT summary -- patch NOT validated"
+            parser_err_count=$((parser_err_count + 1))
+        elif (( patch_hunks == 0 )); then
+            pfail "$rel: no diff hunks found (empty or unparseable patch) -- nothing validated"
+            parse_scope_fail_count=$((parse_scope_fail_count + 1))
+        fi
     done
 done
 
@@ -260,11 +305,27 @@ fi
 
 printf '\ninfo: scanned %d patch(es), %d hunk(s) under %s/{%s}\n' \
     "$total_patches" "$total_hunks" "$PATCH_ROOT" "$(echo "$SUBDIRS" | tr ' ' ',')"
-if [[ $fail_count -eq 0 ]]; then
+
+# AR-55: report the three outcomes separately so "did the parser succeed" is
+# never collapsed into "how many violations were found". A count MISMATCH is a
+# hard fail (exit 1). A parser/parse-scope problem with no mismatch is
+# could-not-verify (exit 2) -- never a silent pass. Only a clean, fully-parsed
+# run exits 0.
+parse_problems=$(( parser_err_count + parse_scope_fail_count ))
+if (( fail_count > 0 )); then
+    printf 'FAIL: %d hunk count mismatch(es) across %d patch(es)' \
+        "$fail_count" "$total_patches" >&2
+    (( parse_problems > 0 )) && \
+        printf ' (+%d patch(es) could not be parsed/validated -- see PARSEFAIL above)' "$parse_problems" >&2
+    printf '\n' >&2
+    exit 1
+elif (( parse_problems > 0 )); then
+    printf 'INCOMPLETE: %d patch(es) could not be parsed/validated across %d scanned ' \
+        "$parse_problems" "$total_patches" >&2
+    printf '(%d tool/parser error(s), %d empty/unparseable) -- their counts were NOT verified; not a pass\n' \
+        "$parser_err_count" "$parse_scope_fail_count" >&2
+    exit 2
+else
     info "every hunk's declared @@ -A,B +C,D @@ counts match its body"
     exit 0
-else
-    printf 'FAIL: %d hunk count mismatch(es) across %d patch(es)\n' \
-        "$fail_count" "$total_patches" >&2
-    exit 1
 fi

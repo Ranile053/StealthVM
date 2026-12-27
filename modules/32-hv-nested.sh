@@ -78,6 +78,18 @@ SYSFS_PARAM_NAMES=(
     hv_amd_nested_tlb
 )
 
+# AR-48: install manifest. Uninstall removes only files THIS module recorded
+# creating (plus the fixed set of module-owned legacy paths), never an admin
+# file the module does not own. DEFAULT_ENVFILE (/etc/default/kvm-hv-nested) is
+# deliberately NOT in the owned set: the install path never writes it, so it is
+# operator/admin content and must survive uninstall.
+MANIFEST="${STEALTHVM_PREFIX}/.hv-nested.manifest"
+hvn_manifest_reset() {
+    install -d -m 0755 "${STEALTHVM_PREFIX}"
+    : > "${MANIFEST}"; chmod 0600 "${MANIFEST}"
+}
+hvn_manifest_add() { printf '%s\n' "$1" >> "${MANIFEST}"; }
+
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
 hvn_validate_knobs() {
@@ -100,21 +112,48 @@ hvn_validate_knobs() {
 }
 
 hvn_uninstall() {
-    log "uninstall: clearing sysfs + removing env/unit"
-    local p v
+    log "uninstall: clearing sysfs + removing module-owned files"
+    local p v removed=0 missing=0 failed=0 f
+    # 1) Clear sysfs params back to 0 (report each).
     for p in "${SYSFS_PARAM_NAMES[@]}"; do
         v="${SYSFS_BASE}/${p}"
-        [[ -w "${v}" ]] && { echo 0 > "${v}" 2>/dev/null || warn "could not clear ${p}"; }
+        if [[ -w "${v}" ]]; then
+            if echo 0 > "${v}" 2>/dev/null; then log "  cleared ${p}=0"
+            else warn "  could not clear ${p}"; failed=$((failed+1)); fi
+        fi
     done
+    # 2) Disable the systemd units we own (current + legacy names).
     systemctl disable --now kvm-hv-nested.service >/dev/null 2>&1 || true
     systemctl disable --now stealthvm-hv-nested.service >/dev/null 2>&1 || true
-    rm -f "${UNIT_DST}" "${APPLY_DST}" "${ENV_FILE}" "${SUMMARY_FILE}"
-    rm -f /etc/systemd/system/stealthvm-hv-nested.service \
-          /usr/local/sbin/stealthvm-hv-nested-apply \
-          /etc/default/stealthvm-hv-nested 2>/dev/null || true
-    rm -f "${DEFAULT_ENVFILE}" 2>/dev/null || true
+    # 3) AR-48: remove ONLY module-owned files -- the install manifest entries
+    # (this install) plus the fixed set of paths this module (current and
+    # pre-R12.1) is known to create. The admin default file /etc/default/* is
+    # NOT in this set: the module never writes it, so deleting it would destroy
+    # operator content it never owned.
+    local -a owned=()
+    if [[ -r "${MANIFEST}" ]]; then
+        while IFS= read -r f; do [[ -n "$f" ]] && owned+=("$f"); done < "${MANIFEST}"
+    fi
+    owned+=("${ENV_FILE}" "${APPLY_DST}" "${UNIT_DST}" "${SUMMARY_FILE}"
+            "/etc/systemd/system/stealthvm-hv-nested.service"
+            "/usr/local/sbin/stealthvm-hv-nested-apply")
+    local -a uniq=(); declare -A seen=()
+    for f in "${owned[@]}"; do [[ -n "${seen[$f]:-}" ]] && continue; seen[$f]=1; uniq+=("$f"); done
+    for f in "${uniq[@]}"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+            if rm -f "$f"; then log "  removed ${f}"; removed=$((removed+1))
+            else warn "  FAILED to remove ${f}"; failed=$((failed+1)); fi
+        else
+            missing=$((missing+1))
+        fi
+    done
+    rm -f "${MANIFEST}" 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
-    log "uninstall complete"
+    # AR-48: explicit, verified removal result (reported even on the disabled
+    # path -- main() runs hvn_uninstall before the enable gate). A residual
+    # file the module owns is a hard failure, not a silent "complete".
+    log "uninstall result: removed=${removed} already-absent=${missing} failed=${failed}"
+    (( failed == 0 )) || die_m "uninstall incomplete: ${failed} module-owned path(s) could not be removed"
 }
 
 hvn_preflight() {
@@ -154,6 +193,9 @@ STEALTHVM_HV_AMD_NESTED_TLB=${STEALTHVM_HV_AMD_NESTED_TLB}
 EOF
     install -m 0600 -o root -g root "${tmp}" "${ENV_FILE}"
     rm -f "${tmp}"
+    # AR-48: start a fresh install manifest and record this file as owned.
+    hvn_manifest_reset
+    hvn_manifest_add "${ENV_FILE}"
     log "wrote ${ENV_FILE} (0600 root:root)"
 }
 
@@ -221,6 +263,9 @@ WantedBy=multi-user.target
 EOT
     systemctl daemon-reload
     systemctl enable kvm-hv-nested.service >/dev/null 2>&1 || warn "enable failed"
+    # AR-48: record the two files this step installs as module-owned.
+    hvn_manifest_add "${APPLY_DST}"
+    hvn_manifest_add "${UNIT_DST}"
     log "installed ${UNIT_DST}"
 }
 

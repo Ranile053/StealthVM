@@ -67,6 +67,11 @@ aa_target_profile() {
     die_m "no libvirt-qemu AppArmor profile found"
 }
 
+# AR-42: remember which profile this run modified and where its pre-change
+# backup lives, so a failed reload can restore the original and propagate.
+AA_INJECTED_TARGET=""
+AA_INJECTED_BACKUP=""
+
 aa_inject_include() {
     local target tmp
     target=$(aa_target_profile)
@@ -74,6 +79,10 @@ aa_inject_include() {
         log "include already present in ${target}"
         return 0
     fi
+    # AR-42: back up the original BEFORE modifying it so aa_reload can restore
+    # it verbatim if the parser rejects the new policy.
+    local bak="${target}.stealthvm.bak"
+    cp -p "${target}" "${bak}" 2>/dev/null || true
     tmp=$(mktemp "${target}.XXXXXX")
     cat "${target}" > "${tmp}"
     {
@@ -84,9 +93,18 @@ aa_inject_include() {
     chmod 0644 "${tmp}"
     chown root:root "${tmp}" 2>/dev/null || true
     mv -f "${tmp}" "${target}"
-    log "injected include into ${target}"
+    AA_INJECTED_TARGET="${target}"
+    AA_INJECTED_BACKUP="${bak}"
+    log "injected include into ${target} (backup: ${bak})"
 }
 
+# AR-42: a reload FAILURE is not success. Returns 0 only when the profile was
+# reloaded cleanly (or there is no profile to reload); on apparmor_parser
+# failure it restores the original injected profile, attempts to reload that,
+# and returns non-zero so the caller can propagate. (A standalone syntax check
+# of the candidate is intentionally not used: with STEALTHVM_APPARMOR_USE_LOCAL=1
+# the injected file is an include FRAGMENT that does not parse on its own; the
+# vendor-profile reload below is the real gate for both layouts.)
 aa_reload() {
     local profile="${VENDOR_PROFILE}"
     [[ -r "${profile}" ]] || profile="${VENDOR_PROFILE_ALT}"
@@ -94,10 +112,23 @@ aa_reload() {
         if apparmor_parser -r "${profile}" 2>/dev/null; then
             log "reloaded ${profile}"
         else
-            warn "apparmor_parser -r failed; try: systemctl reload apparmor"
+            warn "apparmor_parser -r failed on ${profile}"
+            if [[ -n "${AA_INJECTED_TARGET}" && -r "${AA_INJECTED_BACKUP:-}" ]]; then
+                if cp -p "${AA_INJECTED_BACKUP}" "${AA_INJECTED_TARGET}"; then
+                    log "restored original ${AA_INJECTED_TARGET}"
+                    apparmor_parser -r "${profile}" 2>/dev/null \
+                        && log "reloaded original ${profile} after restore" \
+                        || warn "reload of restored ${profile} also failed — inspect manually"
+                else
+                    warn "restore of ${AA_INJECTED_TARGET} FAILED — inspect manually"
+                fi
+            fi
+            systemctl reload apparmor 2>/dev/null || true
+            return 1
         fi
     fi
     systemctl reload apparmor 2>/dev/null || true
+    return 0
 }
 
 aa_uninstall() {
@@ -116,7 +147,9 @@ aa_uninstall() {
         log "removed include from ${target}"
     done
     rm -f "${DST_ABSTRACTION}"
-    aa_reload
+    # Uninstall already removed the include; tolerate a reload failure here
+    # (don't abort the uninstall) but surface it.
+    aa_reload || warn "uninstall 후 AppArmor 재로드 실패 — 수동 확인 필요"
     exit 0
 }
 
@@ -137,7 +170,8 @@ main() {
     aa_preflight
     aa_install_abstraction
     aa_inject_include
-    aa_reload
+    # AR-42: propagate a reload failure instead of reporting completion.
+    aa_reload || die "AppArmor 재로드 실패 — include 변경을 가능한 한 롤백함(원본 보존); 실패 전파"
     aa_summary
     log "done"
 }

@@ -54,7 +54,13 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_AMD_MICROCODE_REVISION:=}"
 : "${STEALTHVM_AMD_ROOT_COMPLEX:=1}"
 : "${STEALTHVM_AMD_PSP:=1}"
-: "${STEALTHVM_AMD_PSP_BDF:=00:60.5}"
+# AR-49: do NOT ship a hardcoded PSP BDF default. The old default 00:60.5 has
+# slot 0x60, which exceeds the PCI 5-bit device-number maximum 0x1f, so the
+# SV-038 range check in ap_validate_invariants correctly rejected it -- merely
+# enabling this optional module aborted on its own bundled default. The valid
+# slot is a per-persona impersonation choice, so the operator supplies it when
+# PSP is enabled (validated below); a PSP-disabled run does not need it.
+: "${STEALTHVM_AMD_PSP_BDF:=}"
 : "${STEALTHVM_AMD_RAPL:=0}"
 : "${STEALTHVM_AMD_RAPL_TASKSPEC:=0}"
 : "${STEALTHVM_AMD_RAPL_CANONICAL:=1}"
@@ -71,9 +77,21 @@ SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
 ap_uninstall() {
-    rm -f "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
-          "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"
-    log "uninstalled"
+    # AR-48: remove only the files this module creates, and report an explicit,
+    # verified result (even on the disabled path -- main() runs this before the
+    # enable gate). A residual module-owned file is a hard failure.
+    local f removed=0 missing=0 failed=0
+    for f in "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
+             "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+            if rm -f "$f"; then log "  removed ${f}"; removed=$((removed+1))
+            else warn "  FAILED to remove ${f}"; failed=$((failed+1)); fi
+        else
+            missing=$((missing+1))
+        fi
+    done
+    log "uninstall result: removed=${removed} already-absent=${missing} failed=${failed}"
+    (( failed == 0 )) || die_m "uninstall incomplete: ${failed} module-owned path(s) could not be removed"
     exit 0
 }
 
@@ -122,21 +140,24 @@ ap_validate_invariants() {
     # name the persona instead of silently emitting a Genoa row.
     amd_topology_resolve "${STEALTHVM_AMD_TOPOLOGY_PROFILE}" >/dev/null \
         || die_m "amd-pci-topology: no row for resolved persona '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'"
-    # PSP BDF sanity.
-    [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
-        || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF"
-    # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
-    # above accepts two hex digits (00-ff), so an out-of-range slot (e.g. the
-    # 0x60 in a mistyped BDF) passes validation but reaches QEMU as
-    # 'addr=<slot>.<fn>', where QEMU aborts the guest with 'PCI slot ... out
-    # of range'. Range-check the slot here so an invalid value is a clear,
-    # early config error rather than a cryptic launch failure. Gated on
-    # STEALTHVM_AMD_PSP=1 (the only path that emits the device), so PSP-
-    # disabled runs are unaffected. The valid slot value itself is a
-    # platform-impersonation choice left to the operator, not defaulted here.
+    # PSP BDF sanity -- only when the PSP device is actually emitted. PSP-
+    # disabled runs never use the BDF, so they are not validated.
     if [[ "${STEALTHVM_AMD_PSP:-0}" == "1" ]]; then
-        local _psp_sf="${STEALTHVM_AMD_PSP_BDF#*:}"   # slot.function, e.g. 60.5
-        local _psp_slot=$(( 0x${_psp_sf%%.*} ))       # 0x60 -> 96
+        # AR-49: the BDF is operator-supplied (no bundled default). Require it
+        # explicitly here with an actionable message instead of validating a
+        # shipped value that could never pass the range check below.
+        [[ -n "${STEALTHVM_AMD_PSP_BDF}" ]] \
+            || die_m "STEALTHVM_AMD_PSP=1 but STEALTHVM_AMD_PSP_BDF is unset; set it to a valid in-range BDF (bus:slot.func, slot <= 0x1f) for your AMD persona, or set STEALTHVM_AMD_PSP=0"
+        [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
+            || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF (expected bus:slot.func, hex)"
+        # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
+        # above accepts two hex digits (00-ff), so an out-of-range slot passes
+        # the pattern but reaches QEMU as 'addr=<slot>.<fn>', where QEMU aborts
+        # the guest with 'PCI slot ... out of range'. Range-check the slot here
+        # so an invalid value is a clear, early config error rather than a
+        # cryptic launch failure.
+        local _psp_sf="${STEALTHVM_AMD_PSP_BDF#*:}"   # slot.function, e.g. 06.5
+        local _psp_slot=$(( 0x${_psp_sf%%.*} ))
         (( _psp_slot <= 0x1f )) \
             || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' slot 0x${_psp_sf%%.*} exceeds the PCI maximum 0x1f; set STEALTHVM_AMD_PSP_BDF to a slot <= 0x1f, or STEALTHVM_AMD_PSP=0"
     fi
@@ -291,9 +312,13 @@ ap_summary() {
 
 main() {
     log "begin"
-    [[ "${STEALTHVM_AMD_PLATFORM_ENABLE}" == "1" ]] || { log "disabled (STEALTHVM_AMD_PLATFORM_ENABLE=0)"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
+    # AR-48: honor uninstall BEFORE the enable gate so "disable + remove"
+    # (STEALTHVM_AMD_PLATFORM_ENABLE=0 + STEALTHVM_AMD_PLATFORM_UNINSTALL=1)
+    # actually removes the artifacts and reports a verified result, instead of
+    # exiting success at the disable check with apply markers left behind.
     [[ "${STEALTHVM_AMD_PLATFORM_UNINSTALL}" == "1" ]] && ap_uninstall
+    [[ "${STEALTHVM_AMD_PLATFORM_ENABLE}" == "1" ]] || { log "disabled (STEALTHVM_AMD_PLATFORM_ENABLE=0)"; exit 0; }
     have install mktemp || die_m "need install/mktemp"
 
     ap_load_profile

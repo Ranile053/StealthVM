@@ -30,7 +30,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_RDTSC_ENABLE:=1}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
-: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set by module 01}"
+: "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-r7.conf"
 PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
