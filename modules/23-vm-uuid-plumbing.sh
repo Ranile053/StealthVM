@@ -111,17 +111,33 @@ vu_preserve_existing_top_hook() {
     grep -Fq "${HOOK_MARKER}" "${HOOK_TOP}" 2>/dev/null && { log "already our dispatcher"; return 0; }
     [[ -e "${HOOK_TOP_BACKUP}" ]] && die_m "${HOOK_TOP_BACKUP} already exists; resolve manually"
     mv -f "${HOOK_TOP}" "${HOOK_TOP_BACKUP}"
-    chmod 0755 "${HOOK_TOP_BACKUP}"
-    log "preserved ${HOOK_TOP} -> ${HOOK_TOP_BACKUP}"
+    # AR-43: do NOT chmod the preserved third-party file. The old `chmod 0755`
+    # forced it executable, so an admin hook that was intentionally INACTIVE
+    # (non-executable) got reactivated -- the chain dispatcher runs qemu.backup
+    # only when it is `-x`, so a disabled hook would start firing again. `mv -f`
+    # already preserves the original mode/owner: an inactive hook stays inactive
+    # (dispatcher skips it), an active one keeps running. Operator intent intact.
+    log "preserved ${HOOK_TOP} -> ${HOOK_TOP_BACKUP} (original mode/owner kept)"
 }
 
 vu_install_hook() {
-    local ver uses_qemu_d=0
+    local ver
     ver=$(vu_detect_libvirt_version)
-    vu_has_qemu_d "${ver}" && uses_qemu_d=1
-    log "libvirt=${ver} native-qemu.d=$([[ ${uses_qemu_d} == 1 ]] && echo yes || echo no)"
     vu_install_qemu_d_script
-    if (( uses_qemu_d == 0 )); then
+    # AR-66: keep a SINGLE hook owner per platform. Only install the top-level
+    # chain-dispatcher when we KNOW libvirt is < 7.0. On an UNKNOWN version
+    # (detection returned 0.0.0) do NOT guess "< 7.0": if the host is actually
+    # >= 7.0 it also iterates qemu.d/ natively, so our script would fire TWICE
+    # (duplicate event delivery), and we would have displaced a third-party top
+    # hook on a guess. Unknown => rely on native qemu.d only and leave any
+    # existing /etc/libvirt/hooks/qemu untouched.
+    if [[ "${ver}" == "0.0.0" ]]; then
+        log "libvirt=unknown — native qemu.d only (single owner); top hook untouched"
+        warn "libvirt version undetectable — not installing a top-level dispatcher (would risk double delivery on >= 7.0). If this host is libvirt < 7.0, wire /etc/libvirt/hooks/qemu manually."
+    elif vu_has_qemu_d "${ver}"; then
+        log "libvirt=${ver} native-qemu.d=yes (single owner)"
+    else
+        log "libvirt=${ver} native-qemu.d=no — installing chain-dispatcher"
         vu_preserve_existing_top_hook
         vu_write_chain_dispatcher
     fi

@@ -85,6 +85,20 @@ uuid_tag() {
     printf '%s' "$1" | sha256sum 2>/dev/null | cut -c1-16
 }
 
+redact_cookie() {
+    # AR-47: cookie filenames embed the raw guest UUID (<uuid>-<ts>.cookie).
+    # The hook previously logged the full cookie PATH, defeating the tag-only
+    # log policy. Rewrite the UUID prefix to its opaque tag so log lines keep a
+    # correlatable-but-non-identifying reference (<recvdir>/<tag>-<ts>.cookie).
+    local p="${1:-}" dir base u rest
+    [[ -n "${p}" ]] || { printf '<none>'; return 0; }
+    dir="$(basename "$(dirname "${p}")")"
+    base="$(basename "${p}")"
+    u="${base%%-*}"
+    rest="${base#*-}"
+    printf '%s/%s-%s' "${dir}" "$(uuid_tag "${u}")" "${rest}"
+}
+
 # --- Fail-fast preconditions (all soft) ------------------------------------
 [[ "${HOOK_ENABLED}" == "1" ]] || exit 0
 [[ -n "${VM_NAME}" ]]          || exit 0
@@ -126,10 +140,13 @@ get_vm_uuid() {
             u=$(extract_uuid "$(cat "${candidate}" 2>/dev/null)" 2>/dev/null || true)
         fi
     fi
-    if [[ -z "${u}" ]] && command -v virsh >/dev/null 2>&1; then
-        u=$(virsh domuuid -- "${VM_NAME}" 2>/dev/null | tr -d '[:space:]' || true)
-        [[ "${u}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || u=""
-    fi
+    # AR-65: do NOT fall back to `virsh domuuid` here. This hook runs
+    # SYNCHRONOUSLY inside libvirtd's qemu-hook call; invoking virsh re-enters
+    # libvirtd -- which is blocked waiting for this hook to return -- and can
+    # deadlock the daemon. Resolve the UUID only from the piped stdin XML and
+    # the on-disk domain XML cache above (no libvirt re-invocation). If both are
+    # unavailable the caller records the state as unverified and preserves it
+    # (no anchor action), rather than risking a daemon hang.
     [[ -n "${u}" ]] || return 1
     printf '%s' "${u}"
 }
@@ -197,7 +214,7 @@ do_get() {
     # Helper returns 0 on success; any non-zero is a soft failure.
     if "${HELPER}" --get "${pid}" "${path}" >>"${LOG}" 2>&1; then
         chmod 0600 "${path}" 2>/dev/null || true
-        log "--get ok pid=${pid} tag=${tag} cookie=${path}"
+        log "--get ok pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}")"
         run_transport "${uuid}" "${VM_NAME}" "${path}"
     else
         local rc=$?
@@ -229,14 +246,20 @@ do_set() {
     # Helper exit 42 = UUID mismatch (hard fail, cookie belongs to a different
     # guest); 4 = ioctl failed; 5 = cookie I/O. All are soft at the hook level.
     if "${HELPER}" --set "${pid}" "${path}" >>"${LOG}" 2>&1; then
-        log "--set ok pid=${pid} tag=${tag} cookie=${path}"
+        log "--set ok pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}")"
+        # AR-44: consume (delete) the cookie ONLY on verified success. The
+        # helper unlinks on success; belt-and-suspenders if it survived.
+        [[ -e "${path}" ]] && rm -f "${path}" 2>/dev/null || true
     else
         rc=$?
-        log "--set FAILED rc=${rc} pid=${pid} tag=${tag} cookie=${path}"
+        # AR-44: a FAILED --set must NOT delete the recv cookie -- it is the only
+        # copy of the anchor state a retry (next reconnect/migrate/begin) needs.
+        # The previous unconditional rm here destroyed that retry source on any
+        # transient helper failure (and on duplicate calls). Preserve it in the
+        # restricted (0700) recv dir; the cookie-gc timer still sweeps genuinely
+        # stale cookies by TTL, and the helper enforces a UUID match on re-apply.
+        log "--set FAILED rc=${rc} pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}") (preserved for retry)"
     fi
-    # Helper unlinks on success; if it didn't (any non-zero), nuke the cookie
-    # so a stale recv doesn't get re-applied on the next reconnect.
-    [[ -e "${path}" ]] && rm -f "${path}" 2>/dev/null || true
     return 0
 }
 

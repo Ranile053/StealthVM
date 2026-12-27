@@ -70,23 +70,34 @@ read_vm_uuid() {
     printf '%s' "${uuid}"
 }
 
-# PID-based lock: one hook invocation per process. Prevents parallel
-# libvirt starts in the same session from racing the pending queue.
-# No UUID in lockfile name -- uses $$ (hook's own PID).
+# AR-46: the lock must be keyed by the RESOURCE it protects (this VM's
+# pending-queue / state), NOT the hook's own PID. The old hook-$$.lock gave
+# every invocation its own distinct file, so two hooks for the SAME VM flock'd
+# different files and never excluded each other. Key the lockfile by the opaque
+# tag (SHA256-16) so concurrent calls for the same VM serialize, while different
+# VMs stay independent -- and no raw UUID lands in a filename (preserving the
+# filename-scrape protection). The lockfile is NOT unlinked on exit: removing a
+# file another hook is about to flock() reintroduces the race, so we only
+# release our fd and leave the small per-VM rendezvous file in place.
 acquire_lock() {
-    local lockfile="${LOCK_DIR}/hook-$$.lock"
+    local key="${1:?acquire_lock needs a resource key}"
+    local lockfile="${LOCK_DIR}/hook-${key}.lock"
     exec 9>"${lockfile}" 2>/dev/null || return 1
-    flock -w 2 9 2>/dev/null || { log "flock timeout"; return 1; }
+    if ! flock -w 5 9 2>/dev/null; then
+        log "flock timeout on ${lockfile} (another hook holds this VM's lock)"
+        return 1
+    fi
     chmod 0600 "${lockfile}" 2>/dev/null || true
-    # Auto-cleanup on exit via trap
-    trap "rm -f \"${lockfile}\" 2>/dev/null; exec 9>&- 2>/dev/null || true" EXIT
+    trap "exec 9>&- 2>/dev/null || true" EXIT
     return 0
 }
 
 seed_anchor() {
     local vm_uuid="$1" attempt tag state_file tmp
     tag=$(uuid_opaque_tag "${vm_uuid}")
-    acquire_lock || return 0
+    # AR-46: lock on the per-VM opaque tag so parallel hooks for THIS VM
+    # actually serialize (a timeout means another hook is handling it -> skip).
+    acquire_lock "${tag}" || return 0
 
     # State file keyed by opaque tag (SHA256-16), not raw UUID.
     # Mode 0600, root-only. Contains raw UUID only inside the file content
