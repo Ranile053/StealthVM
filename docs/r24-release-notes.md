@@ -218,7 +218,7 @@ reports RC=0 on the shipped tree.
 ### Gates actually wired into `self_check()`
 
 `self_check()` invokes the gates below in this tally order (the `for entry in
-...` list in `install.sh`). Twelve are always invoked; the thirteenth
+...` list in `install.sh`). Thirteen are always invoked; the fourteenth
 (chain-apply) is an opt-in dynamic smoke:
 
 | # | gate (`tests/`) | kind | self-skip behaviour |
@@ -235,7 +235,8 @@ reports RC=0 on the shipped tree.
 | 10 | `check-kvm-r23-wiring.sh` | static | never |
 | 11 | `check-qemu-acpi-r23-fixes.sh` | static | never |
 | 12 | `check-shell-safety.sh` (AR-64) | static | never (pure static; scans every tracked `*.sh` + extensionless shell helpers + `conf.example`) |
-| 13 | `check-qemu-acpi-chain.sh` | dynamic, opt-in | runs only when `QEMU_ACPI_VERIFY_TREE` is exported; otherwise recorded NOT_REQUESTED (rc 201) and excluded from the tally |
+| 13 | `check-build-unverified-artifacts.sh` (AR-34/35/37) | static, config-aware | never self-skips; PASSES (rc 0) on a default install (`KVM_PATCH`/`QEMU_ACPI_BUILD`=false) and FAILS CLOSED (rc 1) only when the operator opts into deploying the build-unverifiable KVM/QEMU artifacts |
+| 14 | `check-qemu-acpi-chain.sh` | dynamic, opt-in | runs only when `QEMU_ACPI_VERIFY_TREE` is exported; otherwise recorded NOT_REQUESTED (rc 201) and excluded from the tally |
 
 AR-64: `check-shell-safety.sh` is wired into `self_check()` (row 12 above) so a
 shell-safety regression in a post-install-only input (e.g. `scripts/acpi/*.sh`,
@@ -244,6 +245,21 @@ the extensionless apply helpers/hooks under `templates/`, or the shell-sourced
 `tests/` also ships `conf-example-lint.sh` and the `anchor-helper-abi-test.sh`
 ABI harness; these are **not** part of `--self-check` (the ABI preflight runs
 separately inside the R10 bundle).
+
+AR-34/35/37: `check-build-unverified-artifacts.sh` is wired into `self_check()`
+(row 13 above) as a fail-closed deploy gate for the build-dependent KVM/QEMU
+artifacts the Astra2 audit flagged as unverifiable in this toolkit's environment
+(no WSL/compiler/iasl): the `stealthvm-uuid-ioctl.patch` hunk that defines
+functions inside `kvm_vm_ioctl()` (AR-34), the cross-mm anchor-helper VM-ioctl
+path the kernel rejects with `-EIO` (AR-35), and the QEMU patches whose
+`#include` paths QEMU 11.0.3 relocated (AR-37). The gate is config-aware: with
+`KVM_PATCH`/`QEMU_ACPI_BUILD` at their shipped `false` defaults none of these
+artifacts is deployed, so it prints the detected defects for visibility and
+**passes** (does not block a default install); it **fails closed** only when the
+operator opts into deploying them. The underlying artifact fixes are deferred —
+they require an approved isolated build (preprocess/type/link, kernel build +
+scope check, boot) that this environment cannot produce, and the artifacts are
+part of the guest-identity surface the maintenance scope must not complete.
 
 ### Exit codes
 
@@ -351,7 +367,7 @@ through F6's rename.
   filenames (`git mv`).
 - `install.sh --self-check` gate inventory: see the
   "Current `--self-check` contract (present state)" section above for the
-  authoritative present-day list (eleven always-invoked gates plus the
+  authoritative present-day list (thirteen always-invoked gates plus the
   opt-in chain-apply smoke) and the exit-code table. *(AR-63: the earlier
   "6 static gates ... all report RC=0" wording was an R24-release snapshot --
   it undercounted the gates `self_check()` now runs and omitted that a

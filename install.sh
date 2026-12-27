@@ -273,6 +273,11 @@ self_check() {
     # (scripts/, the extensionless apply helpers/hooks, conf.example) are
     # tallied instead of being silently outside the self-check corpus.
     local r23_shell_safety_checker="$SCRIPT_DIR/tests/check-shell-safety.sh"
+    # AR-34/35/37: fail-closed deploy gate for the build-dependent kernel/QEMU
+    # artifacts that cannot be compile/ASL/boot-verified in this environment.
+    # Pure-static; PASSES on a default install (KVM_PATCH/QEMU_ACPI_BUILD=false)
+    # and FAILS CLOSED only when the operator opts into deploying them.
+    local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -286,6 +291,7 @@ self_check() {
     local r23_kvm_wiring_rc=0
     local r23_qemu_acpi_rc=0
     local r23_shell_safety_rc=0
+    local r23_build_unverified_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -355,7 +361,8 @@ self_check() {
         "check-anchor-migration-cohesion.sh=$r23_anchor_checker" \
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
-        "check-shell-safety.sh=$r23_shell_safety_checker"; do
+        "check-shell-safety.sh=$r23_shell_safety_checker" \
+        "check-build-unverified-artifacts.sh=$r23_build_unverified_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -371,6 +378,7 @@ self_check() {
                 check-kvm-r23-wiring.sh)          r23_kvm_wiring_rc=$grc ;;
                 check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
                 check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
+                check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
             esac
         else
             log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
@@ -381,6 +389,7 @@ self_check() {
                 check-kvm-r23-wiring.sh)            r23_kvm_wiring_rc=200 ;;
                 check-qemu-acpi-r23-fixes.sh)       r23_qemu_acpi_rc=200 ;;
                 check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
+                check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
             esac
         fi
     done
@@ -434,6 +443,7 @@ self_check() {
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_rc" \
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
         "check-shell-safety.sh=$r23_shell_safety_rc" \
+        "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in
