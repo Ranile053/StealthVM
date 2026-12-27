@@ -163,6 +163,13 @@ GUEST_CPUS="4-19"            # 16 vCPU — HOST_CPUS 와 겹치지 않도록
 HOST_CPUS="0-3"
 ISOLATE_CPUS="true"
 
+# ── 전역 호스트 성능 튜닝 (05-performance.sh) ───────────────
+# AR-68: true 로 설정하면 05-performance.sh 가 "모든" CPU 거버너를 performance
+# 로, "모든" IRQ 어피니티를 HOST_CPUS 로 바꾼다 — 호스트 전역 변경이다.
+# 기본값 false 에서는 이 전역 변경을 수행하지 않는다(안전). true 로 켜면
+# 변경 전 이전 값을 ${STEALTHVM_PREFIX}/perf-restore/ 아래에 백업한다.
+STEALTHVM_PERF_HOST_TUNING="false"
+
 # ── Hugepages ───────────────────────────────────────────────
 HUGEPAGE_SIZE="1G"
 HUGEPAGE_COUNT="16"

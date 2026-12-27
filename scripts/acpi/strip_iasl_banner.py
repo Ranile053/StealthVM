@@ -33,7 +33,9 @@
 import argparse
 import os
 import re
+import stat        # AR-58: re-apply a replaced target's permission bits
 import sys
+import tempfile    # AR-58: unique, exclusively-created temp file
 
 ACPI_HEADER_LEN     = 36
 SIG_OFFSET          = 0
@@ -213,20 +215,51 @@ def strip_banner(aml_path, creator_id, creator_rev, verbose=False):
               file=sys.stderr)
         return 1
 
-    # Atomic write: tmp + fsync + replace.
-    tmp = aml_path + ".iaslstrip.tmp"
+    # Atomic write: unique exclusive temp in the target's dir + fsync + replace.
+    # AR-58: create the temp via tempfile.mkstemp (O_CREAT|O_EXCL, mode 0o600)
+    # in the SAME directory as the target so os.replace() is an atomic same-
+    # filesystem rename and no predictable/world-readable temp artifact is
+    # exposed (the old fixed "<path>.iaslstrip.tmp" used O_TRUNC WITHOUT
+    # O_EXCL at mode 0o644 -- it would follow/clobber a planted symlink and
+    # leave a world-readable temp).  Preserve the target's existing
+    # permissions/ownership across the replace, and remove ONLY the temp file
+    # this process created.
+    out_dir = os.path.dirname(aml_path) or os.curdir
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        prev_stat = os.stat(aml_path)   # file was read above, so normally set
+    except OSError:
+        prev_stat = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".strip_iasl_banner.",
+                                   suffix=".tmp", dir=out_dir)
+    except OSError as e:
+        print(f"strip_iasl_banner: cannot create temp near {aml_path!r}: {e}",
+              file=sys.stderr)
+        return 1
+    try:
         with os.fdopen(fd, "wb", closefd=True) as f:
             f.write(bytes(buf))
             f.flush()
             os.fsync(f.fileno())
+        if prev_stat is not None:
+            # Re-apply the replaced file's mode (and best-effort its owner)
+            # so the rename does not strip them down to mkstemp's 0o600.
+            os.chmod(tmp, stat.S_IMODE(prev_stat.st_mode))
+            if hasattr(os, "chown"):
+                try:
+                    os.chown(tmp, prev_stat.st_uid, prev_stat.st_gid)
+                except OSError:
+                    pass  # not privileged to restore owner; keep our perms
+        else:
+            # Target vanished between read and write: fall back to the legacy
+            # 0o644 default rather than leaving mkstemp's 0o600.
+            os.chmod(tmp, 0o644)
         os.replace(tmp, aml_path)
     except OSError as e:
         print(f"strip_iasl_banner: cannot write {aml_path!r}: {e}",
               file=sys.stderr)
         try:
-            os.unlink(tmp)
+            os.unlink(tmp)   # remove ONLY the file we created
         except OSError:
             pass
         return 1

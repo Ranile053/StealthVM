@@ -78,16 +78,35 @@ pg_preflight() {
 }
 
 pg_assert_no_running_vms() {
-    local vms=0
-    if have virsh; then
-        vms=$(virsh list --name --state-running 2>/dev/null | grep -cv '^$' || true)
-        if [[ "${vms}" -gt 0 ]]; then
-            case "${STEALTHVM_PERF_MSR_GP_RELOAD}" in
-                0) warn "${vms} VM(s) running; skipping live kvm reload (sysfs push still applied)" ;;
-                1) die_m "${vms} VM(s) running; stop them before STEALTHVM_PERF_MSR_GP_RELOAD=1" ;;
-            esac
-            return 1
+    # AR-41: a FAILED or unavailable guest-list query must NOT be read as "zero
+    # VMs running". Previously `virsh ... 2>/dev/null | grep -cv '^$' || true`
+    # collapsed a virsh error (and virsh-absent) to vms=0, so the caller then
+    # unloaded/reloaded kvm while guests might be live. Treat any unknown host
+    # state as unsafe: never reload on it, and refuse loudly if a live reload
+    # was explicitly requested.
+    if ! have virsh; then
+        if [[ "${STEALTHVM_PERF_MSR_GP_RELOAD}" == "1" ]]; then
+            die_m "virsh 없음 — 실행 중 VM 유무를 확인할 수 없어 live kvm reload(RELOAD=1)를 거부합니다."
         fi
+        warn "virsh 없음 — VM 상태 확인 불가, live reload 생략"
+        return 1
+    fi
+    local out rc=0 vms
+    out=$(virsh list --name --state-running 2>/dev/null) || rc=$?
+    if (( rc != 0 )); then
+        if [[ "${STEALTHVM_PERF_MSR_GP_RELOAD}" == "1" ]]; then
+            die_m "게스트 목록 조회 실패(virsh rc=${rc}) — 상태 불명으로 live kvm reload 를 거부합니다(무변경)."
+        fi
+        warn "게스트 목록 조회 실패(virsh rc=${rc}) — 상태 불명, live reload 생략"
+        return 1
+    fi
+    vms=$(printf '%s\n' "${out}" | grep -cv '^$' || true)
+    if (( vms > 0 )); then
+        case "${STEALTHVM_PERF_MSR_GP_RELOAD}" in
+            0) warn "${vms} VM(s) running; skipping live kvm reload (sysfs push still applied)" ;;
+            1) die_m "${vms} VM(s) running; stop them before STEALTHVM_PERF_MSR_GP_RELOAD=1" ;;
+        esac
+        return 1
     fi
     return 0
 }

@@ -103,22 +103,58 @@ fp_preflight() {
     fi
 }
 
+# AR-30: patches THIS run applied, so a later failure can roll them back and
+# leave the kernel source tree as we found it (transaction semantics). Reversed
+# in LIFO order.
+FP_APPLIED_PATCHES=()
+fp_rollback_applied() {
+    local tree="${KVM_SRC_DIR}" idx rp
+    for (( idx=${#FP_APPLIED_PATCHES[@]}-1; idx>=0; idx-- )); do
+        rp="${FP_APPLIED_PATCHES[idx]}"
+        if ( cd "${tree}" && patch -p1 -R --forward < "${PATCH_DIR}/${rp}" ); then
+            log "rolled back: ${rp}"
+        else
+            warn "ROLLBACK INCOMPLETE for ${rp} — tree may be dirty; inspect ${tree}"
+        fi
+    done
+    FP_APPLIED_PATCHES=()
+}
+
 fp_apply_patches() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; skip"; return 0; }
     local tree="${KVM_SRC_DIR}" p pf applied=0
+    FP_APPLIED_PATCHES=()
     for p in "${PATCHES[@]}"; do
         pf="${PATCH_DIR}/${p}"
         if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-            ( cd "${tree}" && patch -p1 < "${pf}" ) && applied=$(( applied + 1 ))
-            log "applied: ${p}"
+            # AR-30: a REAL-apply failure after a passing dry-run must STOP the
+            # transaction. Previously it was swallowed by `&& applied=...` (the
+            # left side of an && list is exempt from set -e), so the loop went on
+            # to build+install a partially-patched tree. Now: on real failure,
+            # roll back everything this run applied and die with the tree intact.
+            if ( cd "${tree}" && patch -p1 < "${pf}" ); then
+                FP_APPLIED_PATCHES+=("${p}")
+                applied=$(( applied + 1 ))
+                log "applied: ${p}"
+            else
+                warn "real apply failed though dry-run passed: ${p} — rolling back"
+                fp_rollback_applied
+                die_m "patch apply failed: ${p} (rolled back; original tree preserved)"
+            fi
         elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
             log "already applied: ${p}"
         else
-            die_m "patch dry-run failed: ${p}"
+            fp_rollback_applied
+            die_m "patch dry-run failed: ${p} (rolled back; original tree preserved)"
         fi
     done
     (( applied > 0 )) || return 0
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
+    # AR-30: a build failure must also abort BEFORE install so a half-built or
+    # stale module set is never copied into /lib/modules; roll back first.
+    if ! ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" ); then
+        fp_rollback_applied
+        die_m "kvm module build failed — rolled back; not installing"
+    fi
     install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
     [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && \
         install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
