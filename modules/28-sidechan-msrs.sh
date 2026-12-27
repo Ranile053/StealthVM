@@ -52,6 +52,33 @@ STEALTHVM_PROFILE_TSX_CTRL=""
 
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
+# AR-70: a privileged path must verify a config file's PROVENANCE before it
+# sources it -- not merely chmod it. The previous code chmod'd the file to 0600
+# and sourced it, which neither changes ownership nor detects that an
+# attacker-writable file (wrong owner, loose perms, symlink, or a
+# group/world-writable parent directory) had already placed content there. We
+# refuse such a file and tell the operator to regenerate it from the trusted
+# producer (modules/00-profile-env.sh) instead of laundering it.
+sc_assert_trusted_file() {
+    local f="$1" dir owner mode downer dmode
+    have stat || die_m "need 'stat' to validate ${f} provenance"
+    [[ -L "${f}" ]] && die_m "refusing to source ${f}: it is a symlink (possible redirect); re-run modules/00-profile-env.sh"
+    [[ -f "${f}" ]] || die_m "refusing to source ${f}: not a regular file"
+    dir=$(cd "$(dirname "${f}")" 2>/dev/null && pwd -P) || die_m "cannot resolve parent directory of ${f}"
+    owner=$(stat -c '%u' "${f}") || die_m "cannot stat ${f}"
+    mode=$(stat -c '%a' "${f}")  || die_m "cannot stat ${f}"
+    [[ "${owner}" == "0" ]] \
+        || die_m "refusing to source ${f}: owner uid=${owner}, expected root(0); re-run modules/00-profile-env.sh"
+    (( (8#${mode} & 022) == 0 )) \
+        || die_m "refusing to source ${f}: mode ${mode} is group/world-writable; re-run modules/00-profile-env.sh"
+    downer=$(stat -c '%u' "${dir}") || die_m "cannot stat ${dir}"
+    dmode=$(stat -c '%a' "${dir}")  || die_m "cannot stat ${dir}"
+    [[ "${downer}" == "0" ]] \
+        || die_m "refusing to source ${f}: parent ${dir} is not root-owned (uid=${downer})"
+    (( (8#${dmode} & 022) == 0 )) \
+        || die_m "refusing to source ${f}: parent ${dir} is group/world-writable (${dmode})"
+}
+
 sc_load_profile_env() {
     if [[ ! -r "${PROFILE_ENV_FILE}" ]]; then
         # SV-002: the producer of profile-env is modules/00-profile-env.sh
@@ -59,6 +86,10 @@ sc_load_profile_env() {
         # module 00 ahead of this module in the option-j flow.
         die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     fi
+    # AR-70: validate provenance BEFORE sourcing; reject anything suspicious.
+    sc_assert_trusted_file "${PROFILE_ENV_FILE}"
+    # Provenance verified (root-owned, not other-writable, safe parent); tighten
+    # perms to 0600 for secrecy as defence in depth, then read it.
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
@@ -122,12 +153,27 @@ ENV_FILE="${SIDECHAN_ENV_FILE:-/opt/stealthvm/sidechan-env}"
 SYSFS_ENABLE="/sys/module/kvm/parameters/stealthvm_sidechan_msrs_enable"
 SYSFS_PROFILE="/sys/module/kvm/parameters/stealthvm_sidechan_msrs_profile"
 
-[[ -r "${ENV_FILE}" ]] || {
-    echo "[sidechan-apply] FATAL cannot read ${ENV_FILE}" >&2
+# AR-70: verify provenance before sourcing at boot; NEVER chown/chmod an
+# untrusted file into looking trusted. The old helper ran `chown root:root`
+# then sourced -- laundering content an attacker could have pre-created into a
+# root-owned file executed with CAP_SYS_MODULE. Refuse a symlink, a
+# non-root-owned file, a group/world-writable file, or an unsafe parent dir.
+if [[ -L "${ENV_FILE}" || ! -f "${ENV_FILE}" ]]; then
+    echo "[sidechan-apply] FATAL ${ENV_FILE} missing, not a regular file, or a symlink" >&2
+    exit 1
+fi
+_env_dir=$(cd "$(dirname "${ENV_FILE}")" 2>/dev/null && pwd -P) || {
+    echo "[sidechan-apply] FATAL cannot resolve parent of ${ENV_FILE}" >&2
     exit 1
 }
-chmod 0600 "${ENV_FILE}" 2>/dev/null || true
-chown root:root "${ENV_FILE}" 2>/dev/null || true
+if [[ "$(stat -c '%u' "${ENV_FILE}")" != "0" ]] || (( (8#$(stat -c '%a' "${ENV_FILE}") & 022) != 0 )); then
+    echo "[sidechan-apply] FATAL ${ENV_FILE} is not root-owned or is writable by non-root; refusing to source" >&2
+    exit 1
+fi
+if [[ "$(stat -c '%u' "${_env_dir}")" != "0" ]] || (( (8#$(stat -c '%a' "${_env_dir}") & 022) != 0 )); then
+    echo "[sidechan-apply] FATAL parent ${_env_dir} is not root-owned or is writable by non-root; refusing" >&2
+    exit 1
+fi
 
 # shellcheck disable=SC1090
 source "${ENV_FILE}"

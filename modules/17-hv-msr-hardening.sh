@@ -133,6 +133,18 @@ hv_preflight() {
         die "STEALTHVM_HV_TSC_FREQ_HZ=${tsc_hz} disagrees with HOST_TSC_HZ=${host_tsc_hz} (diff=${diff} Hz, tol=${tol}); unset STEALTHVM_HV_TSC_FREQ_HZ or rerun module 16"
     fi
 
+    # AR-20: validate EVERY deployment input this module installs BEFORE the
+    # first host write. These checks previously lived in
+    # hv_install_systemd_oneshot (step 4 of main), by which point
+    # hv_write_salt_secret and hv_write_modprobe_conf had already replaced the
+    # secret files and the shared modprobe conf; a bundle that omitted these
+    # sources left a half-applied install on the host. Fail here, before any
+    # mutation, so a missing input aborts with the host untouched.
+    [[ -f "${SYSTEMD_UNIT_SRC}" && -r "${SYSTEMD_UNIT_SRC}" ]] \
+        || die "required bundle file missing/unreadable (install aborted before any write): ${SYSTEMD_UNIT_SRC}"
+    [[ -f "${APPLY_SCRIPT_SRC}" && -r "${APPLY_SCRIPT_SRC}" ]] \
+        || die "required bundle file missing/unreadable (install aborted before any write): ${APPLY_SCRIPT_SRC}"
+
     if [[ "${KVM_PATCH}" == "true" ]]; then
         [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] \
             || die "KVM_PATCH=true but ${KVM_SRC_DIR} is not a kernel source tree"
@@ -338,12 +350,86 @@ if [[ "${STEALTHVM_LIB:-0}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# ---------------------------------------------------------------------------
+# AR-20: atomic backup/restore for the reversible host writes. The three files
+# this module replaces (secret salt, secret seed, shared modprobe conf) plus
+# the two install targets are snapshotted before the first write; if any write
+# through hv_install_systemd_oneshot fails the previous contents are restored
+# (or a newly-created file is removed) so no half-applied state survives. The
+# transaction is committed before hv_apply_patch, which is forward-only (a
+# kernel rebuild cannot be auto-reverted and the module never auto-reboots).
+# ---------------------------------------------------------------------------
+HV_BACKUP_DIR=""
+HV_COMMITTED=0
+HV_TXN_FILES=()
+
+hv_txn_begin() {
+    HV_BACKUP_DIR=$(mktemp -d "${STEALTHVM_RUN_DIR}/${MODULE_NAME}.txn.XXXXXX")
+    HV_COMMITTED=0
+    HV_TXN_FILES=()
+}
+
+hv_txn_track() {
+    local path="$1" b
+    HV_TXN_FILES+=("${path}")
+    b="${HV_BACKUP_DIR}/$(printf '%s' "${path}" | tr '/' '_')"
+    if [[ -e "${path}" ]]; then
+        cp -a "${path}" "${b}"
+    else
+        : >"${b}.ABSENT"
+    fi
+}
+
+hv_txn_rollback() {
+    [[ -n "${HV_BACKUP_DIR}" && -d "${HV_BACKUP_DIR}" ]] || return 0
+    local path b
+    warn "install failed before commit; restoring previous host state"
+    for path in ${HV_TXN_FILES[@]+"${HV_TXN_FILES[@]}"}; do
+        b="${HV_BACKUP_DIR}/$(printf '%s' "${path}" | tr '/' '_')"
+        if [[ -e "${b}.ABSENT" ]]; then
+            rm -f "${path}"
+        elif [[ -e "${b}" ]]; then
+            cp -a "${b}" "${path}"
+        fi
+    done
+}
+
+hv_txn_commit() {
+    HV_COMMITTED=1
+}
+
+hv_on_exit() {
+    local rc=$?
+    if (( HV_COMMITTED == 0 )); then
+        hv_txn_rollback || true
+    fi
+    [[ -n "${HV_BACKUP_DIR}" && -d "${HV_BACKUP_DIR}" ]] && rm -rf "${HV_BACKUP_DIR}"
+    return "${rc}"
+}
+
 main() {
     log "begin"
     hv_preflight
+
+    # AR-20: all inputs validated above; now snapshot every file we replace and
+    # arm the rollback before the first write.
+    hv_txn_begin
+    trap hv_on_exit EXIT
+    hv_txn_track "${SALT_FILE}"
+    hv_txn_track "${SEED_FILE}"
+    hv_txn_track "${MODPROBE_CONF}"
+    hv_txn_track "${APPLY_SCRIPT_DST}"
+    hv_txn_track "${SYSTEMD_UNIT_DST}"
+
     hv_write_salt_secret
     hv_write_modprobe_conf
     hv_install_systemd_oneshot
+
+    # AR-20: reversible writes all succeeded -- commit before the forward-only
+    # kernel patch step so a later patch/build failure does not revert a valid
+    # modprobe/secret install.
+    hv_txn_commit
+
     hv_apply_patch
     hv_postflight_summary
     log "done"
