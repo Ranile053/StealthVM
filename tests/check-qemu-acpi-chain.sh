@@ -7,8 +7,9 @@
 # that each hunk header's "@@ -A,B +C,D @@" counts match its body; it never
 # touches a source tree. This script is the complementary dynamic gate: it
 # copies a real QEMU 11.0.3 source tree and actually runs `patch -F3` for
-# the whole v2..v17 chain in module-09 order, then reports how many of the
-# 16 scored ACPI patches apply cleanly.
+# every ACPI v*.patch in glob order. The current set has 15 scored
+# patches (including v12b) and one separately reported helper (v12a).
+# The smoke does not model module 09's per-file selection rules.
 #
 # It is deliberately CI-safe: with no QEMU tree available it prints a skip
 # line and exits 0, so it can sit in the same pre-build tier as the static
@@ -24,70 +25,15 @@
 #   2. $QEMU_ACPI_TREE     environment
 #   (neither set -> skip, exit 0)
 #
-# AutoVirt base (applied FIRST, uncounted; see patches/qemu-acpi/README.md
-# and autovirt-requirements.md). Discovery mirrors module 09:
-#   1. $ACPI_AUTOVIRT_BASE_PATCH          environment (path to a patch)
-#   2. patches/qemu-acpi/autovirt-base.patch   repo-local drop-in
-#   (neither present -> skipped with a note; after R22 F1 the AutoVirt-
-#    dependent remnant is v3/v4/v7/v8/v12/v15 and is then expected to FAIL
-#    -- v2 was deleted in R22 F1 and is no longer part of this set.  See
-#    patches/qemu-acpi/autovirt-requirements.md's Fail-Mode table for the
-#    per-patch rationale.)
+# A readable AutoVirt base is tried first and is unscored. An explicit
+# ACPI_AUTOVIRT_BASE_PATCH takes precedence over the local base. If the
+# override is unreadable, the script warns and does not try the local file.
 #
-# ---------------------------------------------------------------------
-# Apply order
-#   == module 09's order == bash glob of v*.patch (alphanumeric filename
-#   order).  After R22 F1 removed v2-cumulative.patch and R24 F1 renamed
-#   v12.5-env-helpers.patch to v12a-env-helpers.patch the glob expands to:
-#     v10 v11 v12 v12a v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
-#   (15 scored patches + 1 helper, down from 16 + 1 pre-R22).  This
-#   mirrors modules/09-qemu-acpi-hardening.sh (which iterates
-#   "$pdir"/*.patch) and patches/qemu-acpi/README.md's manual repro block.
-#
-#   The order is load-bearing: v12a-env-helpers.patch CREATES
-#   hw/acpi/stealthvm.c, and it sorts BEFORE v9/v17 (which patch that new
-#   file) in both alphanumeric and `sort -V` order after the R24 F1 rename
-#   (pre-R24 the v12.5 spelling sorted correctly only under glob and would
-#   place v9 before the helper under `sort -V`).  The rename neutralized
-#   the collation hazard; the glob order below is still what the script
-#   uses so that it mirrors module 09 exactly.
-#
-# R22 F2/F3 note (v9-mcfg-base + v17-amd-mcfg-ivrs chain-order fix):
-#   The R22 scope review considered three remediation options:
-#     (A) keep the harness in glob order so the helper sorts before v9/v17
-#         (zero patch-body edits).
-#     (B) rename the helper to a name that sorts earlier in every collation
-#         (e.g. v12a-env-helpers.patch) -- chosen in R24 F1.
-#     (C) inline the helper's stealthvm.c creation into v9's body -- rejected.
-#   R22 F2/F3 initially settled on option (A).  R24 F1 additionally applied
-#   option (B) by renaming v12.5-env-helpers.patch to v12a-env-helpers.patch,
-#   so both the glob order and `sort -V` now place the helper before v9/v17
-#   and the hw/acpi/stealthvm.c-touching hunks of v9/v17 always anchor
-#   against the file the helper has already created.
-#
-# Scored set (the "/15" after R22 F1)
-#   The integer-numbered table-shaping patches v3..v17 (15 of them after
-#   v2's deletion).  Interstitial helper patches -- the v12a-env-helpers
-#   patch (pre-R24 F1 it was v12.5-env-helpers), or any *env-helpers*
-#   patch -- are applied in-sequence but are NOT part of the /15: they
-#   add new translation units, not spoofed ACPI tables, and are tallied
-#   on a separate "helper" line.  This matches module 09's gate_for map,
-#   which lists exactly 15 qemu-acpi entries post-R22 (v12a is not among
-#   them).
-#
-# ---------------------------------------------------------------------
 # Exit
-#   0 - no tree configured (CI-safe skip), OR all REQUIRED steps succeeded AND
-#       scored_pass >= threshold
-#   1 - a required step FAILED: scored_pass < threshold (QEMU_ACPI_MIN_PASS,
-#       default 15), a scored patch rejected (including a mixed idem+reject --
-#       see AR-53 in apply_one), or a PRESENT AutoVirt base patch failed to
-#       apply (AR-53: a failed required base is no longer a warn-and-continue)
-#   2 - could-not-verify / incomplete: setup error (tree arg is not a dir,
-#       patch(1) missing, patches/qemu-acpi/ missing, or no v*.patch files), OR
-#       the required scored set is incomplete -- the threshold exceeds the
-#       number of scored patches present (e.g. some v*.patch files are missing),
-#       so the full required set was never evaluated (AR-53)
+#   0 - no tree configured (skip), or score meets the threshold and
+#       the base did not fail. Helper results are reported separately.
+#   1 - a present base failed, or the score fell below a reachable threshold
+#   2 - setup error or threshold above the number of scored patches present
 #
 # Overrides
 #   QEMU_ACPI_MIN_PASS=N              scored passes required (default 15 --
@@ -338,9 +284,7 @@ if (( scored_pass >= MIN_PASS )); then
 else
     err "chain smoke: only $scored_pass/$scored_total scored patches applied (threshold $MIN_PASS)"
     if [[ "$BASE_STATUS" == "absent" ]]; then
-        warn "no AutoVirt base applied -- v3/v4/v7/v8/v12/v15 are AutoVirt-dependent and expected to fail (R22 F1: v2 was deleted from the tree)."
-        warn "set ACPI_AUTOVIRT_BASE_PATCH=<path> (or drop patches/qemu-acpi/autovirt-base.patch) to raise coverage,"
-        warn "or lower the bar with QEMU_ACPI_MIN_PASS=<n> for a pristine-only (no-base) smoke."
+        warn "no AutoVirt base applied -- see the per-patch results for this tree."
     fi
     exit 1
 fi
