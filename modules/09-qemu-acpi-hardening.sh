@@ -183,6 +183,12 @@ apply_stealthvm_acpi() {
     #   .amd-acpi-apply         : modules/35-amd-acpi-deep.sh:232 (ad_sentinel)
     #   .amd-platform-apply     : modules/36-amd-platform.sh:193 (ap_sentinel)
     declare -A gate_for=(
+        # AR-61: autovirt-base.patch is applied by apply_autovirt_base() BEFORE
+        # this loop. It is in the qemu-acpi/ glob, so it must be mapped -- but to
+        # the sentinel "@base", which tells the loop to SKIP it (re-applying the
+        # base here would double-apply / reject). Previously it fell through to
+        # the warn-and-try "unknown patch" path.
+        ["autovirt-base.patch"]="@base"
         # qemu-acpi: v3-delta sits on top of the shipped autovirt-base.patch
         # (R22 F1: v2-cumulative.patch was removed from the tree -- every
         # hunk it carried is now a strict subset of autovirt-base.patch
@@ -205,6 +211,13 @@ apply_stealthvm_acpi() {
         ["v10-oem-uniformity.patch"]="$prefix/acpi-deep-env"
         ["v11-dmar-cap-mask.patch"]="$prefix/acpi-deep-env"
         ["v12-bert-pptt.patch"]="$prefix/acpi-deep-env"
+        # AR-61 / AR-37: v12a supplies the shared env + ACPI helper TU
+        # (hw/acpi/stealthvm.{c,h}) that the v13/v14/v15/v17 AMD patches
+        # reference. It was in the glob but UNMAPPED, so it hit the old
+        # warn-and-try path. Gate it with the SAME m35 sentinel as its
+        # dependents; its filename sorts before v13 (R24 F1 rename) so it
+        # always lands first when the AMD-ACPI set is selected.
+        ["v12a-env-helpers.patch"]="$prefix/.amd-acpi-apply"
         # v13..v17: m35 AMD ACPI deep (SRAT-CCD, HMAT-CCD, PPTT,
         # IVRS cap-mask, AMD MCFG+IVRS)
         ["v13-amd-srat-ccd.patch"]="$prefix/.amd-acpi-apply"
@@ -239,15 +252,27 @@ apply_stealthvm_acpi() {
             base="$(basename "$p")"
             gate="${gate_for[$base]:-}"
 
+            # AR-61: a patch handled OUTSIDE this loop (the autovirt base) is
+            # skipped here -- it is already applied by apply_autovirt_base().
+            if [[ "$gate" == "@base" ]]; then
+                log_info "  base:   $d/$base (applied by apply_autovirt_base; skip in loop)"
+                continue
+            fi
+            # AR-61: reject UNREGISTERED inputs (fail closed). The curated
+            # gate_for map IS the approved patch set; a .patch present in the
+            # tree but absent from the map is an unapproved/stale input and must
+            # NOT be silently attempted. The pre-R23 code warned once and applied
+            # it anyway ("future patch?"), so an unvetted or dropped-in patch (and
+            # the then-unmapped v12a/base) landed without an approval entry. To
+            # approve a new patch, add it to gate_for with its gating sentinel.
+            if [[ -z "$gate" ]]; then
+                die "미등록 패치 $d/$base — gate_for 매핑에 없음(승인되지 않은 입력). patches/$d 에서 제거하거나 gate_for 에 센티넬과 함께 등록하십시오."
+            fi
             # Gate check: a non-"-" sentinel path must exist on disk.
-            if [[ -n "$gate" && "$gate" != "-" && ! -e "$gate" ]]; then
+            if [[ "$gate" != "-" && ! -e "$gate" ]]; then
                 log_info "  gated:  $d/$base (sentinel absent: $gate)"
                 gated+=("$d/$base")
                 continue
-            fi
-            # Unknown patch (not in gate_for): still attempt, warn once.
-            if [[ -z "$gate" ]]; then
-                log_warn "  gate_for[$base] 미정의 — 시도 (future patch?)"
             fi
 
             log_info "  적용: $d/$base"
