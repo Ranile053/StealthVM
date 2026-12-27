@@ -144,8 +144,32 @@ _parse_pci_bdf() {
     printf '0x%04x 0x%02x 0x%02x 0x%x' "$((16#$dom))" "$((16#$bus))" "$((16#$slot))" "$((16#$func))"
 }
 
+# Print the effective HV_POLICY, or report an error and fail.
+# Unset/empty means "features" for backward compatibility.
+resolve_hv_policy() {
+    local policy="${HV_POLICY:-}"
+    policy="${policy:-features}"
+    case "$policy" in
+        features | hidden) printf '%s\n' "$policy" ;;
+        *)
+            printf "오류: 지원하지 않는 HV_POLICY 값입니다: '%s' (사용 가능한 값: features, hidden)\n" "$policy" >&2
+            return 1
+            ;;
+    esac
+}
+
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
+
+    # HV_POLICY is resolved before any output or preflight side effect so an
+    # unknown value cannot leave partly written XML behind.
+    local hv_policy hypervclock_present="yes"
+    hv_policy="$(resolve_hv_policy)" || return 1
+    if [[ "$hv_policy" == "hidden" ]]; then
+        hypervclock_present="no"
+    fi
+    # hidden: <hyperv>를 생략하고 hypervclock도 꺼야 한다. 활성 hypervclock은
+    # <hyperv> 블록이 없어도 libvirt가 hv-time=on을 만들기 때문이다.
 
     # ── R4 D2: CPUID preflight (벤더/토폴로지/brand 교차검증) ─
     # AR-56: gate on EXISTENCE (-f), not the execute bit. A pristine git
@@ -513,6 +537,8 @@ ${vendor_feature_frag}
   <features>
     <acpi/>
     <apic/>
+$( if [[ "$hv_policy" == "features" ]]; then
+cat <<HYPERV
     <hyperv mode='custom'>
       <relaxed state='${HV_RELAXED:-on}'/>
       <vapic state='${HV_VAPIC:-on}'/>
@@ -532,6 +558,8 @@ ${vendor_feature_frag}
       <evmcs state='${HV_EVMCS:-on}'/>
       <no-nonarch-coresharing state='${HV_NO_NONARCH_CORESHARING:-on}'/>
     </hyperv>
+HYPERV
+fi )
     <kvm>
       <hidden state='on'/>
       <hint-dedicated state='on'/>
@@ -554,7 +582,7 @@ fi )
     <timer name='rtc' tickpolicy='catchup'/>
     <timer name='pit' tickpolicy='delay'/>
     <timer name='hpet' present='${HPET_PRESENT:-no}'/>
-    <timer name='hypervclock' present='yes'/>
+    <timer name='hypervclock' present='${hypervclock_present}'/>
     <timer name='tsc' present='yes' mode='native' frequency='${HOST_TSC_HZ}'/>
     <timer name='kvmclock' present='no'/>
   </clock>

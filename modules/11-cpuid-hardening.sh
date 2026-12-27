@@ -126,8 +126,30 @@ EOF
     fi
 }
 
+# ── HV_POLICY 해석 ─────────────────────────────────────────
+# 해석한 정책(features|hidden)을 이름이 $1 인 변수에 넣는다.
+# 미설정·빈 값은 features. $(...) 안에서 die를 호출하면 서브셸만 끝나므로
+# 직접 변수에 대입한다.
+_resolve_hv_policy() {
+    case "${HV_POLICY:-features}" in
+        features|hidden)
+            printf -v "$1" '%s' "${HV_POLICY:-features}"
+            ;;
+        *)
+            die "HV_POLICY 는 features 또는 hidden 이어야 합니다 (현재: '${HV_POLICY}')."
+            ;;
+    esac
+}
+
 # ── HV vendor_id 검증 ──────────────────────────────────────
 validate_hv_vendor_id() {
+    local policy=""
+    _resolve_hv_policy policy
+    if [[ "$policy" == "hidden" ]]; then
+        log_info "HV_POLICY=hidden — <hyperv> 그룹을 생략하므로 HV_VENDOR_ID 검증 건너뜀"
+        return 0
+    fi
+
     local hv="${HV_VENDOR_ID:-GenuineIntel}"
     if (( ${#hv} > 12 )); then
         die "HV_VENDOR_ID 는 12바이트 이하 (현재: '${hv}', ${#hv}B)."
@@ -143,21 +165,33 @@ validate_hv_vendor_id() {
 }
 
 show_summary() {
+    local policy="" hv_vendor_summary hv_mode_summary hv_feature_summary
+    _resolve_hv_policy policy
+    if [[ "$policy" == "hidden" ]]; then
+        hv_vendor_summary="not used (HV_VENDOR_ID ignored)"
+        hv_mode_summary="omitted (HV_POLICY=hidden)"
+        hv_feature_summary="   [-] CPUID 0x40000001..6         KVM/HV feature leaf  — omitted with <hyperv> (HV_POLICY=hidden)"
+    else
+        hv_vendor_summary="${HV_VENDOR_ID:-GenuineIntel}"
+        hv_mode_summary="custom (full enlightenment set)"
+        hv_feature_summary="   [v] CPUID 0x40000001..6         KVM/HV feature leaf  — custom HV enlightenment"
+    fi
+
     log_step "R4 D2-cpuid-deep 설정 요약"
     echo
     echo "  CPUID Vendor      : ${CPUID_VENDOR:-GenuineIntel}"
     echo "  CPUID Brand       : ${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
     echo "  TSC Frequency     : ${CPUID_TSC_FREQ:-2304000000} Hz"
     echo "  Topology          : ${VM_SOCKETS:-1}s × ${VM_CORES:-8}c × ${VM_THREADS:-2}t = ${VM_VCPUS:-16} vCPU"
-    echo "  Hyper-V vendor_id : ${HV_VENDOR_ID:-GenuineIntel}"
-    echo "  Hyper-V mode      : custom (full enlightenment set)"
+    echo "  Hyper-V vendor_id : ${hv_vendor_summary}"
+    echo "  Hyper-V mode      : ${hv_mode_summary}"
     echo "  KVM signature     : hidden (kvm=off via <kvm><hidden state='on'/>)"
     echo "  KVM PV MSRs       : disabled + enforce (#GP on unadvertised access)"
     echo
     echo "  차단되는 탐지 벡터:"
     echo "   [v] CPUID 0x1 ECX[31]           hypervisor-present   — <feature disable>"
     echo "   [v] CPUID 0x40000000            KVMKVMKVM            — -cpu kvm=off"
-    echo "   [v] CPUID 0x40000001..6         KVM/HV feature leaf  — custom HV enlightenment"
+    echo "${hv_feature_summary}"
     echo "   [v] CPUID 0x80000002..4         brand string         — -cpu model-id=..."
     echo "   [v] CPUID 0xB / 0x1F            topology             — sockets*cores*threads 검증"
     echo "   [v] CPUID 0x15 / 0x16           TSC freq             — tsc-frequency=${CPUID_TSC_FREQ:-2304000000}"
