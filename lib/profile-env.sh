@@ -3,9 +3,13 @@
 #
 # PURPOSE
 #   Single source of truth for the (STEALTHVM_PROFILE_NAME <-> STEALTHVM_PROFILE_INT)
-#   encoding. Module 11 (writer of /opt/stealthvm/profile-env) and modules
+#   encoding. Module 00 (writer of /opt/stealthvm/profile-env) and modules
 #   24/27/28/29/30/31 (readers) all agree on exactly one mapping by sourcing
 #   this file via lib/common.sh.
+#
+#   SV-002: this previously named module 11 as the profile-env writer, which
+#   was never true -- module 11 writes only the /opt/stealthvm/cpuid/ TOPOEXT
+#   fragment. The sole profile-env producer is modules/00-profile-env.sh.
 #
 # BACKGROUND
 #   Module 28 (R9 D4) hard-coded `adl:1|skx:2|icx:3|spr:4` as the only legal

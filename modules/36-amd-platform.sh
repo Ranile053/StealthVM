@@ -35,7 +35,7 @@ MODULE_TAG="[amd-platform]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have()  { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
@@ -48,7 +48,10 @@ have()  { command -v "$1" >/dev/null 2>&1; }
 : "${STEALTHVM_AMD_PLATFORM_ENABLE:=0}"
 : "${STEALTHVM_AMD_PLATFORM_UNINSTALL:=0}"
 : "${STEALTHVM_AMD_MICROCODE:=1}"
-: "${STEALTHVM_AMD_MICROCODE_REVISION:=0x0A605112F}"
+# R23 SV-073: empty means "derive from the resolved persona's
+# STEALTHVM_PROFILE_UCODE_REV in profile-env" (corpus: templates/
+# profile-corpus.sh).  An explicit operator override still wins.
+: "${STEALTHVM_AMD_MICROCODE_REVISION:=}"
 : "${STEALTHVM_AMD_ROOT_COMPLEX:=1}"
 : "${STEALTHVM_AMD_PSP:=1}"
 : "${STEALTHVM_AMD_PSP_BDF:=00:60.5}"
@@ -59,7 +62,9 @@ have()  { command -v "$1" >/dev/null 2>&1; }
 : "${STEALTHVM_AMD_CPPC_LOWEST:=0x18}"
 : "${STEALTHVM_AMD_CPPC_NOMINAL:=0x5A}"
 : "${STEALTHVM_AMD_CPPC_HIGHEST:=0xA0}"
-: "${STEALTHVM_AMD_TOPOLOGY_PROFILE:=genoa-9654}"
+# R23 SV-073: derived in ap_load_profile() from the resolved AMD persona;
+# never a hardcoded Genoa default.
+: "${STEALTHVM_AMD_TOPOLOGY_PROFILE:=}"
 : "${MACHINE_TYPE:=q35}"
 
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
@@ -77,6 +82,14 @@ ap_load_profile() {
         || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/11 first"
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
+    # R23 SV-073: the topology selector and the MSR 0x8B revision both
+    # follow the persona that profile-env resolved (modules/00 ->
+    # templates/profile-corpus.sh).  The old Genoa-only constants applied
+    # Genoa topology/microcode values to every AMD SKU.
+    STEALTHVM_AMD_TOPOLOGY_PROFILE="${STEALTHVM_AMD_PROFILE:-${STEALTHVM_PROFILE_NAME:-}}"
+    if [[ -z "${STEALTHVM_AMD_MICROCODE_REVISION}" ]]; then
+        STEALTHVM_AMD_MICROCODE_REVISION="${STEALTHVM_PROFILE_UCODE_REV:-}"
+    fi
     log "profile=${STEALTHVM_PROFILE_NAME:-<unset>} amd_profile=${STEALTHVM_AMD_PROFILE:-<unset>}"
 }
 
@@ -103,11 +116,30 @@ ap_validate_invariants() {
                 && die_m "cross-vendor mutex: both STEALTHVM_PROFILE_NAME='${STEALTHVM_PROFILE_NAME}' and STEALTHVM_AMD_PROFILE='${STEALTHVM_AMD_PROFILE}' set" ;;
     esac
     # Microcode revision sanity.
-    [[ "${STEALTHVM_AMD_MICROCODE_REVISION}" =~ ^0x[0-9A-Fa-f]{1,9}$ ]] \
-        || die_m "STEALTHVM_AMD_MICROCODE_REVISION='${STEALTHVM_AMD_MICROCODE_REVISION}' not a valid 36-bit hex"
+    [[ "${STEALTHVM_AMD_MICROCODE_REVISION}" =~ ^0x[0-9A-Fa-f]{1,8}$ ]] \
+        || die_m "STEALTHVM_AMD_MICROCODE_REVISION='${STEALTHVM_AMD_MICROCODE_REVISION}' not a valid 32-bit hex (profile-env STEALTHVM_PROFILE_UCODE_REV missing?)"
+    # Topology must be a row of templates/amd-pci-topology.sh; fail early and
+    # name the persona instead of silently emitting a Genoa row.
+    amd_topology_resolve "${STEALTHVM_AMD_TOPOLOGY_PROFILE}" >/dev/null \
+        || die_m "amd-pci-topology: no row for resolved persona '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'"
     # PSP BDF sanity.
     [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
         || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF"
+    # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
+    # above accepts two hex digits (00-ff), so an out-of-range slot (e.g. the
+    # 0x60 in a mistyped BDF) passes validation but reaches QEMU as
+    # 'addr=<slot>.<fn>', where QEMU aborts the guest with 'PCI slot ... out
+    # of range'. Range-check the slot here so an invalid value is a clear,
+    # early config error rather than a cryptic launch failure. Gated on
+    # STEALTHVM_AMD_PSP=1 (the only path that emits the device), so PSP-
+    # disabled runs are unaffected. The valid slot value itself is a
+    # platform-impersonation choice left to the operator, not defaulted here.
+    if [[ "${STEALTHVM_AMD_PSP:-0}" == "1" ]]; then
+        local _psp_sf="${STEALTHVM_AMD_PSP_BDF#*:}"   # slot.function, e.g. 60.5
+        local _psp_slot=$(( 0x${_psp_sf%%.*} ))       # 0x60 -> 96
+        (( _psp_slot <= 0x1f )) \
+            || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' slot 0x${_psp_sf%%.*} exceeds the PCI maximum 0x1f; set STEALTHVM_AMD_PSP_BDF to a slot <= 0x1f, or STEALTHVM_AMD_PSP=0"
+    fi
     # CPPC perf triple ordering.
     local lo=$(( STEALTHVM_AMD_CPPC_LOWEST ))
     local nom=$(( STEALTHVM_AMD_CPPC_NOMINAL ))

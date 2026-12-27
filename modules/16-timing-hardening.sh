@@ -15,6 +15,27 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/common.sh
 source "${SCRIPT_DIR}/../lib/common.sh"
 
+# SV-007: lib/common.sh exposes log_info/log_warn (not bare log/warn), but
+# this module calls log()/warn() in its always-executed main path (e.g. the
+# host_tsc banner at the top of main()). Without these aliases the module
+# aborts on EVERY run with "log: command not found" before /opt/stealthvm/
+# tsc-env is written, which then cascades into module 17 and the option-g/l
+# stacks. Define the same local aliases that modules/00-profile-env.sh and
+# modules/18-iommu-acpi.sh already use.
+log()  { log_info "$*"; }
+warn() { log_warn "$*"; }
+
+# SV-007: honor operator CPUID_BRAND / STEALTHVM_SEED / timing knobs from
+# stealthvm.conf when run standalone (install.sh exports the conf for the
+# menu path; a direct `bash modules/16-*.sh` must load it itself). Absence
+# is tolerated so a fresh checkout still parses/dry-runs.
+STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+STEALTHVM_CONF="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
+if [[ -r "${STEALTHVM_CONF}" ]]; then
+    # shellcheck disable=SC1090
+    . "${STEALTHVM_CONF}"
+fi
+
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${TSC_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-env}"
 : "${TSC_ADJUST_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-adjust.env}"

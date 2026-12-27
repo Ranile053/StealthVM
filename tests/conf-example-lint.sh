@@ -22,23 +22,21 @@ pass() { printf 'ok  : %s\n' "$*"; }
 [[ -f "${CONF}" ]] || fail "missing ${CONF}"
 
 # (a) Syntax must be parseable by bash.
-if ! bash -n -- "${CONF}" 2>/tmp/conf-example-lint.$$.bashn.err; then
-    cat /tmp/conf-example-lint.$$.bashn.err >&2
-    rm -f /tmp/conf-example-lint.$$.bashn.err
+#     SV-074: capture stderr into a variable instead of a predictable
+#     /tmp/...$$ file (a symlink/clobber target when a test runs as root).
+if ! bashn_err="$(bash -n -- "${CONF}" 2>&1)"; then
+    printf '%s\n' "${bashn_err}" >&2
     fail "bash -n failed on stealthvm.conf.example"
 fi
-rm -f /tmp/conf-example-lint.$$.bashn.err
 pass "bash -n stealthvm.conf.example"
 
 # (b) No unified-diff scaffolding at the start of any line.
 #     Anchored, PCRE-literal (to allow escaped plus in the alternation).
-if grep -Pn '^(---|\+\+\+|@@)' -- "${CONF}" >/tmp/conf-example-lint.$$.diffleak 2>/dev/null; then
+if diffleak="$(grep -Pn '^(---|\+\+\+|@@)' -- "${CONF}" 2>/dev/null)"; then
     printf 'diff-frame scaffolding found in %s:\n' "${CONF}" >&2
-    cat /tmp/conf-example-lint.$$.diffleak >&2
-    rm -f /tmp/conf-example-lint.$$.diffleak
+    printf '%s\n' "${diffleak}" >&2
     fail "diff-frame scaffolding leaked into stealthvm.conf.example"
 fi
-rm -f /tmp/conf-example-lint.$$.diffleak
 pass "no diff-frame scaffolding"
 
 # (c) shellcheck is optional — only exercised when the tool is on PATH.

@@ -16,7 +16,11 @@ MODULE_TAG="[preempt-pt]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have()  { command -v "$1" >/dev/null 2>&1; }
+# SV-063: have() was non-variadic (checked only $1) but is called with a list
+# of tools ("have install mktemp systemctl rdmsr"), so a missing mktemp/
+# systemctl/rdmsr slipped past preflight and failed later with a vague error.
+# Verify every argument.
+have()  { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
@@ -58,7 +62,14 @@ pt_verify_support() {
     msr=$(rdmsr -c -u 0x481 2>/dev/null || true)
     msr="${msr#0x}"
     if [[ "${msr}" =~ ^[0-9a-fA-F]+$ && -n "${msr}" ]]; then
-        hi=$(awk -v v="${msr}" 'BEGIN{printf "%d", (strtonum("0x" v) / 2^54) % 2}')
+        # SV-033: IA32_VMX_PINBASED_CTLS (0x481) holds allowed-0 settings in
+        # bits 31:0 and allowed-1 settings in bits 63:32. "Activate VMX-
+        # preemption timer" is pin-based control bit 6, so its allowed-1 copy
+        # is bit 6+32 = 38 -- NOT bit 54 (which is the allowed-1 copy of the
+        # undefined control bit 22 and reads 0 on real hardware). The old
+        # 2^54 test was a false-negative on fully-supported CPUs, which under
+        # STEALTHVM_PREEMPT_TIMER_REQUIRE=strict killed the module.
+        hi=$(awk -v v="${msr}" 'BEGIN{printf "%d", (strtonum("0x" v) / 2^38) % 2}')
     else
         hi="?"
     fi
@@ -66,7 +77,7 @@ pt_verify_support() {
                 /sys/module/kvm/parameters/enable_vmx_preemption_timer; do
         [[ -r "${cand}" ]] && kern=$(cat "${cand}" 2>/dev/null) && break
     done
-    log "VMX bit54=${hi} kern=${kern}"
+    log "VMX bit38=${hi} kern=${kern}"
     if [[ "${hi}" != "1" || ( "${kern}" != "Y" && "${kern}" != "y" && "${kern}" != "1" ) ]]; then
         case "${STEALTHVM_PREEMPT_TIMER_REQUIRE}" in
             strict) die_m "VMX preempt-timer unavailable" ;;

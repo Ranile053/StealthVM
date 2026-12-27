@@ -2,8 +2,9 @@
 # modules/27-anchor-migration.sh -- StealthVM R9 D3
 #
 # Builds + installs /usr/local/sbin/stealthvm-anchor-helper and the
-# live-migration-aware extension of the libvirt qemu.d hook. Optionally
-# applies patches/kvm/anchor-migration.patch when KVM_PATCH=true.
+# live-migration-aware libvirt qemu.d hook (85-stealthvm-anchor.sh) plus
+# its tmpfiles/GC units. Optionally applies patches/kvm/anchor-migration.patch
+# when KVM_PATCH=true.
 #
 # Dependencies:
 #   - modules/23-vm-uuid-plumbing.sh (R8.1 D3 state tree + helper)
@@ -23,7 +24,7 @@ MODULE_TAG="[anchor-mig]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have()  { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
@@ -39,7 +40,19 @@ HELPER_SRC="${STEALTHVM_ROOT}/templates/stealthvm-anchor-helper.c"
 HELPER_DST="/usr/local/sbin/stealthvm-anchor-helper"
 ENV_FILE="${STEALTHVM_PREFIX}/anchor-migration-env"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
-COOKIE_DIR="/var/lib/stealthvm/anchor-cookies"
+HOOK_SRC="${STEALTHVM_ROOT}/templates/libvirt-hooks/qemu.d/85-stealthvm-anchor.sh"
+HOOK_DIR="/etc/libvirt/hooks/qemu.d"
+HOOK_FILE_NAME="85-stealthvm-anchor.sh"
+TMPFILES_SRC="${STEALTHVM_ROOT}/templates/systemd/tmpfiles.d/stealthvm-anchor.conf"
+TMPFILES_DST="/etc/tmpfiles.d/stealthvm-anchor.conf"
+GC_SERVICE_SRC="${STEALTHVM_ROOT}/templates/systemd/stealthvm-anchor-cookie-gc.service"
+GC_SERVICE_DST="/etc/systemd/system/stealthvm-anchor-cookie-gc.service"
+GC_TIMER_SRC="${STEALTHVM_ROOT}/templates/systemd/stealthvm-anchor-cookie-gc.timer"
+GC_TIMER_DST="/etc/systemd/system/stealthvm-anchor-cookie-gc.timer"
+# R23 SV-037: one cookie directory everywhere (helper, 85-hook, tmpfiles,
+# GC unit, stealthvm.conf.example and README).  It lives on tmpfs so anchor
+# cookies never survive a reboot.
+COOKIE_DIR="/run/stealthvm/anchor-cookies"
 PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
 PATCH_FILE="anchor-migration.patch"
 
@@ -50,6 +63,10 @@ am_preflight() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     have gcc install mktemp || die_m "need gcc/install/mktemp"
     [[ -r "${HELPER_SRC}" ]] || die_m "missing ${HELPER_SRC}"
+    [[ -r "${HOOK_SRC}" ]] || die_m "missing ${HOOK_SRC}"
+    [[ -r "${TMPFILES_SRC}" ]] || die_m "missing ${TMPFILES_SRC}"
+    [[ -r "${GC_SERVICE_SRC}" ]] || die_m "missing ${GC_SERVICE_SRC}"
+    [[ -r "${GC_TIMER_SRC}" ]] || die_m "missing ${GC_TIMER_SRC}"
     case "${STEALTHVM_ANCHOR_SET_POLICY}" in
         strict|force|lazy) ;;
         *) die_m "STEALTHVM_ANCHOR_SET_POLICY must be strict|force|lazy" ;;
@@ -62,7 +79,9 @@ am_preflight() {
 }
 
 am_uninstall() {
-    rm -f "${HELPER_DST}" "${ENV_FILE}"
+    rm -f "${HELPER_DST}" "${ENV_FILE}" "${HOOK_DIR}/${HOOK_FILE_NAME}"
+    rm -f "${TMPFILES_DST}" "${GC_SERVICE_DST}" "${GC_TIMER_DST}"
+    have systemctl && systemctl disable --now stealthvm-anchor-cookie-gc.timer >/dev/null 2>&1 || true
     rm -rf "${COOKIE_DIR}/send" "${COOKIE_DIR}/recv" 2>/dev/null || true
     log "uninstalled"
     exit 0
@@ -83,6 +102,33 @@ am_cookie_dirs() {
     install -d -m 0700 -o root -g root "${COOKIE_DIR}/send"  2>/dev/null || true
     install -d -m 0700 -o root -g root "${COOKIE_DIR}/recv"  2>/dev/null || true
     log "cookie dirs at ${COOKIE_DIR}"
+}
+
+am_install_hook() {
+    # SV-037: previously the 85-hook was only mentioned in a comment and
+    # never copied, so the live-migration anchor handoff never ran.  Install
+    # it exactly like modules/23 installs the 80-hook.
+    install -d -m 0755 -o root -g root "${HOOK_DIR}"
+    install -m 0755 -o root -g root "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}"
+    log "installed ${HOOK_DIR}/${HOOK_FILE_NAME}"
+
+    # Cookie lifecycle: /run is tmpfs, so recreate the dirs via tmpfiles and
+    # enforce STEALTHVM_ANCHOR_COOKIE_TTL_SEC with the GC timer.
+    install -d -m 0755 -o root -g root "$(dirname "${TMPFILES_DST}")"
+    install -m 0644 -o root -g root "${TMPFILES_SRC}" "${TMPFILES_DST}"
+    install -d -m 0755 -o root -g root "$(dirname "${GC_SERVICE_DST}")"
+    install -m 0644 -o root -g root "${GC_SERVICE_SRC}" "${GC_SERVICE_DST}"
+    install -m 0644 -o root -g root "${GC_TIMER_SRC}" "${GC_TIMER_DST}"
+    if have systemd-tmpfiles; then
+        systemd-tmpfiles --create "${TMPFILES_DST}" >/dev/null 2>&1 || true
+    fi
+    if have systemctl; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now stealthvm-anchor-cookie-gc.timer >/dev/null 2>&1 \
+            || warn "enable failed for stealthvm-anchor-cookie-gc.timer"
+        systemctl reload libvirtd >/dev/null 2>&1 || true
+    fi
+    log "installed ${TMPFILES_DST} + stealthvm-anchor-cookie-gc.{service,timer}"
 }
 
 am_apply_patch() {
@@ -128,6 +174,7 @@ am_summary() {
         printf 'module: %s\n' "${MODULE_NAME}"
         printf 'timestamp: %s\n' "$(date -Iseconds)"
         printf 'helper=%s\n' "${HELPER_DST}"
+        printf 'hook=%s/%s\n' "${HOOK_DIR}" "${HOOK_FILE_NAME}"
         printf 'env=%s\n' "${ENV_FILE}"
         printf 'cookie_dir=%s\n' "${COOKIE_DIR}"
         printf 'policy=%s\n' "${STEALTHVM_ANCHOR_SET_POLICY}"
@@ -142,6 +189,7 @@ main() {
     am_preflight
     am_build_helper
     am_cookie_dirs
+    am_install_hook
     am_apply_patch
     am_write_env
     am_summary

@@ -98,7 +98,13 @@ main "$@"
 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
     # Probe if the patched kvm.ko supports the param
     if [[ -r /sys/module/kvm/parameters/stealthvm_msr_gp_shaping ]] || grep -q stealthvm_msr_gp_shaping /lib/modules/$(uname -r)/kernel/arch/x86/kvm/kvm.ko 2>/dev/null; then
-        echo "options kvm stealthvm_msr_gp_shaping=1" >> /etc/modprobe.d/stealthvm-kvm.conf
+        # SV-064: /etc/modprobe.d needs root (the old bare '>>' failed without
+        # sudo) and must not accumulate duplicate lines across re-runs.
+        _kvmconf="/etc/modprobe.d/stealthvm-kvm.conf"
+        _kvmline="options kvm stealthvm_msr_gp_shaping=1"
+        if ! grep -qxF "$_kvmline" "$_kvmconf" 2>/dev/null; then
+            echo "$_kvmline" | sudo tee -a "$_kvmconf" >/dev/null
+        fi
         log_info "stealthvm_msr_gp_shaping=1 설정 (KVM_PATCH=true)"
     else
         log_warn "stealthvm_msr_gp_shaping 미지원 — 모듈 08 KVM 재빌드 필요"

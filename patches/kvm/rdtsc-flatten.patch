@@ -44,13 +44,13 @@
 #   rdtsc-flatten.patch -> tsc-deadline-latency.patch
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
-index f74a81c..a1c2d3e 100644
+index 70d1394..983c13e 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -791,6 +791,33 @@
- 	 * QEMU userspace and the guest each have their own FPU state.
- 	 * In vcpu_run, we switch between the user and guest FPU contexts.
- 	 * While running a VCPU, the VCPU thread will have the guest FPU
+@@ -800,6 +800,33 @@ struct kvm_vcpu_arch {
+ 	 */
+ 	struct fpu_guest guest_fpu;
+ 
 +	/* ── StealthVM R7 D1 state (all zero-initialised with kvm_vcpu_arch) ──
 +	 *
 +	 * stealthvm_rdtsc_entry_tsc:
@@ -78,9 +78,9 @@ index f74a81c..a1c2d3e 100644
 +	u64  stealthvm_rdtsc_last_tsc_msr_exit;
 +	bool stealthvm_rdtsc_tsc_msr_pending;
 +
- 	 * context.
- 	 *
- 	 * Note that while the PKRU state lives inside the fpu registers,
+ 	u64 xcr0;
+ 	u64 guest_supported_xcr0;
+ 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 8a7f3ca..b4e9a21 100644
 --- a/arch/x86/kvm/x86.c

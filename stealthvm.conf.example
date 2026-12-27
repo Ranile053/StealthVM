@@ -4,16 +4,29 @@
 #  이 파일을 stealthvm.conf 로 복사한 뒤 환경에 맞게 수정
 #  cp stealthvm.conf.example stealthvm.conf
 #
-#  ── 오버라이드 레이아웃 (R11+) ────────────────────────────
-#  릴리스-전용 또는 플랫폼-전용 키는 이 파일을 건드리지 말고
-#  `conf/stealthvm.conf.d/*.conf` 아래 조각 파일로 분리하세요.
-#  install.sh 와 모듈들은 stealthvm.conf 를 로드한 뒤 conf.d/
-#  조각을 **lexical 순서**로 (파일명 글로브 정렬) 덮어씌워 읽습니다.
-#  권장 네이밍: `NN-<topic>.conf` (예: 00-base, 30-r11-amd,
-#  32-hv-nested). 낮은 NN 이 먼저 로드되고, 뒤 조각이 앞 값을
-#  덮어씁니다. 현재 공급되는 조각:
-#    conf/stealthvm.conf.d/30-r11-amd.conf    — R11 AMD EPYC 번들
-#    conf/stealthvm.conf.d/32-hv-nested.conf  — R12 Hyper-V TLFS v9
+#  ── 설정 로딩 실제 동작 (SV-041 교정) ─────────────────────
+#  이 파일(stealthvm.conf)이 유일한 1차 설정 소스입니다.
+#    • install.sh 는 stealthvm.conf 를 `set -a` 로 소싱하여 모든
+#      STEALTHVM_*/VM_*/SMBIOS_* 키를 export 하므로, 자식 프로세스로
+#      실행되는 모듈들이 이를 그대로 상속합니다 (SV-005).
+#    • 모듈을 단독 실행할 때는 load_config(lib/common.sh) 가
+#      stealthvm.conf 를 소싱합니다.
+#
+#  ⚠ conf.d 자동 오버레이는 **구현되어 있지 않습니다.**
+#    과거 주석은 "install.sh 와 모듈들이 conf/stealthvm.conf.d/*.conf 를
+#    lexical 글로브 순서로 자동 오버레이한다"고 적었으나, 그런 글로브
+#    루프는 존재하지 않습니다. 실제로 conf.d 조각은 특정 경로에서만
+#    읽힙니다:
+#      conf/stealthvm.conf.d/32-hv-nested.conf — R12(Hyper-V nested) 메뉴
+#        경로에서 modules/32-hv-nested.sh 실행 직전에 1회 소싱됨
+#        (install.sh, "R12" 분기). 그 외 경로에서는 로드되지 않음.
+#      conf/stealthvm.conf.d/30-r11-amd.conf  — R11 AMD 번들 knob의
+#        **참고 문서**. modules/34/37/38 주석이 이 파일의 의미를 인용하나
+#        자동 소싱되지는 않습니다. 적용하려면 해당 knob 을 이 파일
+#        (stealthvm.conf) 에 직접 설정하거나, 조각을 수동으로 소싱하세요.
+#
+#  릴리스/플랫폼 전용 키를 조각 파일로 분리하고 싶다면, 위 두 경로처럼
+#  해당 조각을 소싱하는 코드를 명시적으로 추가해야 합니다(자동 아님).
 # ═══════════════════════════════════════════════════════════════
 
 # ── VM 기본 설정 ────────────────────────────────────────────
@@ -231,6 +244,19 @@ LG_SHMEM_SIZE="128M"
 # ── KVM 소스 패치 ──────────────────────────────────────────
 KVM_PATCH="false"
 
+# ── 다운로드 소스 무결성 + 패치 적용 안전 (SV-031 / SV-062) ─
+# 모듈 08(커널)·09(QEMU)는 wget 로 받은 소스 tarball 을 압축 해제 전에
+# pinned SHA-256 으로 검증합니다(공급망 변조 대비 fail-closed). pin 은
+# patches/pinned-sources.sha256 또는 아래 per-source env 로 지정:
+#STEALTHVM_KERNEL_SHA256=""   # linux-<ver>.tar.xz 기대 SHA-256 (모듈 08)
+#STEALTHVM_QEMU_SHA256=""     # qemu-<ver>.tar.xz 기대 SHA-256 (모듈 09)
+# pin 이 없을 때(불일치가 아니라 부재)만 허용되는 명시적 우회
+# (프로젝트 STEALTHVM_ALLOW_* 규약). 불일치는 항상 하드 실패로 우회 불가.
+#STEALTHVM_ALLOW_UNVERIFIED_SRC="0"
+# 모듈 08 은 패치를 커널 트리에 in-place 적용하되, 적용 전 대상 파일을
+# 백업하고 하나라도 실패하면 롤백 후 중단합니다(fail-closed). 백업 위치:
+#STEALTHVM_KVM_BACKUP_DIR=""  # 기본 /opt/stealthvm/build/kvm-patched/kvm-src-backup
+
 # ── R4 D4-tpm-timing-deep: 커널 커맨드라인 (tsc + isolcpus + hugepages) ─
 # true 시 05-performance.sh 가 /etc/default/grub 을 anchor-block 으로 수정.
 # 재부팅 필요 — 비활성화 상태에서는 수동 적용 안내만 출력.
@@ -306,8 +332,11 @@ STEALTHVM_MTRR_PROBE="false"
 
 # ── R5 D4-smm-pmu-lbr: SMM / PMU / LBR / PERF_CAPS ─────────
 # SMI 진입/복귀 지연 (usleep_range 범위, 마이크로초). 0/0 = 비활성 (비권장).
-STEALTHVM_SMM_JITTER_MIN_US="20"
-STEALTHVM_SMM_JITTER_MAX_US="50"
+# (SV-041 중복 제거) STEALTHVM_SMM_JITTER_MIN_US/MAX_US 의 **유일한** 정의는
+# 아래 R5.1 D4 heavy-tail mixture 블록(5 / 2000)에 있습니다. 과거 이 위치의
+# 중복 정의(20 / 50)는 파일을 top-down 소싱할 때 R5.1 값에 의해 조용히
+# 덮여써져(shadowed) 아무 효과가 없었으므로 삭제했습니다. 값을 바꾸려면
+# 아래 R5.1 블록의 두 줄을 수정하세요.
 
 # MSR_IA32_PERF_CAPABILITIES (0x345) 상수.
 # 0x6C7FA83 = SKL+ 기본 (LBR_FMT=3, PEBS_TRAP/SAVE_ARCH_REGS, SMM_FREEZE,
@@ -367,6 +396,8 @@ GUEST_OS_PROFILE="windows"
 #STEALTHVM_PERF_CAPS="0x6870517"
 
 # SMI 지연 (R5.1 D4 heavy-tail mixture 와 정합).
+# ★ STEALTHVM_SMM_JITTER_MIN_US / MAX_US 의 **단일(권위) 정의 위치** ★
+# (SV-041: 위 R5 블록의 과거 중복 정의 20/50 은 삭제됨 — 이 값이 유일.)
 # 과거 R5 기본값 20/50 은 mixture 의 fast bucket (5-15us) 과 slow bucket
 # (500-2000us) 을 clamp 로 뭉개므로 반드시 갱신. 0/0 로 두면 clamp 비활성.
 STEALTHVM_SMM_JITTER_MIN_US=5
@@ -649,6 +680,15 @@ STEALTHVM_ANCHOR_COOKIE_GC_ENABLE="1"
 # --- R10 D1 - Cross-stack coherence (install-time preflight) ---
 STEALTHVM_ABI_PREFLIGHT="1"
 
+# SV-058: modules/29-profile-coherence.sh verdict strictness.
+#   0 (default) — a check that cannot verify its input (e.g. the SMBIOS
+#     chipset check when /opt/stealthvm/smbios-env is absent/empty, which is
+#     the normal case since no module writes it) is recorded as INCOMPLETE
+#     (coherence-env: STEALTHVM_COHERENCE_OK=0 + _INCOMPLETE=...) and logged
+#     loudly, but the install continues. The verdict is never a silent "ok".
+#   1 — fail closed: any unverifiable check hard-dies the coherence gate.
+STEALTHVM_COHERENCE_STRICT="0"
+
 # ===============================================================
 # R10 D2 - SPR nested-VMX + TSX/MCU write-shadow + preempt-disable
 # ===============================================================
@@ -737,11 +777,11 @@ STEALTHVM_ACPI_DEEP_BERT_PPTT="1"
 #                 to 1 so there is no risk of writing IBS MSRs on a CPU
 #                 that does not advertise them.
 #
-# CONF.D OVERRIDE
-#   The AMD bundle at conf/stealthvm.conf.d/30-r11-amd.conf sets this
-#   to 1 (that's the live default for R11+ AMD builds). Leave the value
-#   below at 0 for Intel builds, or set it to 1 here to force the
-#   zero-write pass on every install.
+# CONF.D (참고용 — 자동 로드 아님; SV-041)
+#   conf/stealthvm.conf.d/30-r11-amd.conf 는 이 knob 을 1 로 두는 R11+ AMD
+#   번들의 **참고 값**입니다. 단, 그 조각 파일은 자동으로 소싱되지 않으므로
+#   (파일 상단 "설정 로딩 실제 동작" 주석 참조), 1 을 원하면 아래 값을 직접
+#   1 로 설정하거나 해당 조각을 수동으로 소싱하세요. Intel 빌드는 0 유지.
 STEALTHVM_AMD_IBS_SHADOW_RESET="0"
 
 # ===============================================================

@@ -78,7 +78,7 @@ index a2d3c1b..d4f6a98 100644
  #include <asm/processor.h>
  #include <asm/mce.h>
  #include <asm/msr.h>
-@@ -50,6 +52,108 @@
+@@ -50,6 +52,116 @@
  #include "hyperv.h"
  #include "smm.h"
  
@@ -142,7 +142,15 @@ index a2d3c1b..d4f6a98 100644
 + * kvm_vmx_preemption_timer_rate so we do not need an rdmsr on every
 + * hardirq (which would re-introduce the pacing fingerprint).
 + */
-+extern u8 kvm_vmx_preemption_timer_rate;	/* defined in vmx/vmx.c */
++/*
++ * SV-012: core (kvm.ko) OWNS this cached rate. vmx.c (kvm-intel.ko) merely
++ * writes it at hardware_setup(); defining it here keeps core free of any
++ * link-time dependency on a vendor-module symbol. __read_mostly (NOT
++ * __ro_after_init): the writer lives in a module loaded AFTER kvm.ko init,
++ * so the storage must stay writable past core init.
++ */
++u8 kvm_vmx_preemption_timer_rate __read_mostly = 5;
++EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
 +
 +static inline u32 stealthvm_fire_ns_to_pt_ticks(u32 ns)
 +{
@@ -225,18 +233,17 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 index 9cd1a2f..7b4e32a 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -217,6 +217,15 @@ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
+@@ -217,6 +217,14 @@ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
  
  RCU_LEAKCHECK_DEFINE;
  
 +/*
-+ * StealthVM R7 D1: VMX preemption-timer rate shift.
-+ * Populated from IA32_VMX_MISC[4:0] in hardware_setup(); lapic.c reads
-+ * it to convert fire-slack ns -> preemption-timer ticks without an
-+ * rdmsr on every hardirq (which would itself add host-pacing jitter).
++ * StealthVM R7 D1 / SV-012: the cached VMX preemption-timer rate shift is
++ * DEFINED in core (arch/x86/kvm/lapic.c) and only WRITTEN here, at
++ * hardware_setup(), from IA32_VMX_MISC[4:0]. Core must not import a
++ * vendor-module symbol, so kvm-intel.ko references the core-owned one.
 + */
-+u8 kvm_vmx_preemption_timer_rate __ro_after_init = 5;
-+EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
++extern u8 kvm_vmx_preemption_timer_rate;
 +
  /* Default doubles per-vcpu window every exit. */
  static unsigned int ple_window = KVM_VMX_DEFAULT_PLE_WINDOW;

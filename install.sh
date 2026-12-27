@@ -112,6 +112,20 @@ check_config() {
                 ;;
         esac
     fi
+
+    # SV-005: actually source the operator's config. Previously install.sh only
+    # copied the example and never loaded it, so every gate below
+    # (${KVM_PATCH:-false}, ${QEMU_PATCH:-false}, ${HV_MSR_HARDENING:-false}, ...)
+    # always saw its default and operator edits had no effect. `set -a` exports
+    # the knobs so run_module's child `bash "$script"` inherits them too (the
+    # modules run in fresh processes with no other propagation path).
+    if [[ -f "$SCRIPT_DIR/stealthvm.conf" ]]; then
+        set -a
+        # shellcheck disable=SC1091
+        . "$SCRIPT_DIR/stealthvm.conf"
+        set +a
+        log_ok "설정 로드: $SCRIPT_DIR/stealthvm.conf"
+    fi
 }
 
 run_module() {
@@ -206,12 +220,26 @@ self_check() {
     # R24 F3 + F4 static gates (both self-skip when preconditions absent).
     local env_coll_checker="$SCRIPT_DIR/tests/check-stealthvm-env-collisions.sh"
     local apply_order_checker="$SCRIPT_DIR/tests/check-qemu-apply-order.sh"
+    # SV-048: KVM struct kvm_hv anchor git-apply gate (self-skips, needs Linux tree).
+    local struct_anchor_checker="$SCRIPT_DIR/tests/check-kvm-struct-anchor-apply.sh"
+    # R23 remaining-11 regression gates (pure static, never self-skip).
+    local r23_profile_tsx_checker="$SCRIPT_DIR/tests/check-profile-tsx-ctrl.sh"
+    local r23_amd_persona_checker="$SCRIPT_DIR/tests/check-amd-persona-coverage.sh"
+    local r23_anchor_checker="$SCRIPT_DIR/tests/check-anchor-migration-cohesion.sh"
+    local r23_kvm_wiring_checker="$SCRIPT_DIR/tests/check-kvm-r23-wiring.sh"
+    local r23_qemu_acpi_checker="$SCRIPT_DIR/tests/check-qemu-acpi-r23-fixes.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
     local pristine_rc=0
     local env_coll_rc=0
     local apply_order_rc=0
+    local struct_anchor_rc=0
+    local r23_profile_tsx_rc=0
+    local r23_amd_persona_rc=0
+    local r23_anchor_rc=0
+    local r23_kvm_wiring_rc=0
+    local r23_qemu_acpi_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -260,6 +288,47 @@ self_check() {
         log_warn "missing: $apply_order_checker (skipping R24 F4 apply-order gate)"
     fi
 
+    # SV-048: KVM struct kvm_hv anchor git-apply gate. Verifies the
+    # hv-persona-full / hv-reference-tsc struct additions apply IN ORDER at
+    # zero fuzz under `git apply` (distinct anchors, no silent collision).
+    # Self-skips (77) when no pristine Linux 6.6 tree is reachable; when it
+    # runs it needs git(1). Point it at a tree via STEALTHVM_PRISTINE_LINUX.
+    if [[ -f "$struct_anchor_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-kvm-struct-anchor-apply.sh"
+        bash "$struct_anchor_checker" || struct_anchor_rc=$?
+    else
+        log_warn "missing: $struct_anchor_checker (skipping SV-048 struct-anchor gate)"
+    fi
+
+    # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
+    # SV-037, SV-044, SV-052/053/054/069/070.  All pure-static.
+    for g in \
+        "check-profile-tsx-ctrl.sh=$r23_profile_tsx_checker" \
+        "check-amd-persona-coverage.sh=$r23_amd_persona_checker" \
+        "check-anchor-migration-cohesion.sh=$r23_anchor_checker" \
+        "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
+        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker"; do
+        gname="${g%%=*}"; gpath="${g#*=}"
+        if [[ -f "$gpath" ]]; then
+            echo ""
+            log_info "running: tests/$gname"
+            set +e
+            bash "$gpath"
+            grc=$?
+            set -e
+            case "$gname" in
+                check-profile-tsx-ctrl.sh)        r23_profile_tsx_rc=$grc ;;
+                check-amd-persona-coverage.sh)    r23_amd_persona_rc=$grc ;;
+                check-anchor-migration-cohesion.sh) r23_anchor_rc=$grc ;;
+                check-kvm-r23-wiring.sh)          r23_kvm_wiring_rc=$grc ;;
+                check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
+            esac
+        else
+            log_warn "missing: $gpath (skipping R23 regression gate $gname)"
+        fi
+    done
+
     # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
     # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
     # (the static gates above need no tree, so default --self-check stays
@@ -279,20 +348,47 @@ self_check() {
     fi
 
     echo ""
-    if [[ $kvm_rc -eq 0 && $qemu_rc -eq 0 && $pristine_rc -eq 0 \
-          && $env_coll_rc -eq 0 && $apply_order_rc -eq 0 && $chain_rc -eq 0 ]]; then
-        log_ok "self-check PASS — every patch invariant holds"
-        return 0
-    fi
+    # SV-010/SV-042: classify each gate as pass (rc 0), SKIP (rc 77 =
+    # prerequisite such as a pristine QEMU tree unavailable, so the gate
+    # verified NOTHING), or hard-fail (any other non-zero). A skip is never
+    # conflated with a pass ("every invariant holds") and is surfaced loudly,
+    # but on its own does not block a base-VM --full that legitimately has no
+    # QEMU source tree. Return codes: 0 = all gates ran & passed, 1 = a gate
+    # failed, 2 = no failure but one or more gates could not verify (skipped).
+    local fails=0 skips=0 entry gname grc
+    for entry in \
+        "check-kvm-symbol-collisions.sh=$kvm_rc" \
+        "check-qemu-patch-counts.sh=$qemu_rc" \
+        "check-qemu-patch-pristine-symbols.sh=$pristine_rc" \
+        "check-stealthvm-env-collisions.sh=$env_coll_rc" \
+        "check-qemu-apply-order.sh=$apply_order_rc" \
+        "check-kvm-struct-anchor-apply.sh=$struct_anchor_rc" \
+        "check-profile-tsx-ctrl.sh=$r23_profile_tsx_rc" \
+        "check-amd-persona-coverage.sh=$r23_amd_persona_rc" \
+        "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \
+        "check-kvm-r23-wiring.sh=$r23_kvm_wiring_rc" \
+        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
+        "check-qemu-acpi-chain.sh=$chain_rc"; do
+        gname="${entry%=*}"; grc="${entry##*=}"
+        case "$grc" in
+            0)  ;;
+            77) log_warn "SKIP (NOT verified): $gname — prerequisite unavailable"; skips=$((skips+1)) ;;
+            *)  log_err  "FAIL: $gname exited $grc"; fails=$((fails+1)) ;;
+        esac
+    done
 
-    [[ $kvm_rc         -ne 0 ]] && log_err "check-kvm-symbol-collisions.sh exited $kvm_rc"
-    [[ $qemu_rc        -ne 0 ]] && log_err "check-qemu-patch-counts.sh exited $qemu_rc"
-    [[ $pristine_rc    -ne 0 ]] && log_err "check-qemu-patch-pristine-symbols.sh exited $pristine_rc"
-    [[ $env_coll_rc    -ne 0 ]] && log_err "check-stealthvm-env-collisions.sh exited $env_coll_rc"
-    [[ $apply_order_rc -ne 0 ]] && log_err "check-qemu-apply-order.sh exited $apply_order_rc"
-    [[ $chain_rc       -ne 0 ]] && log_err "check-qemu-acpi-chain.sh exited $chain_rc"
-    log_err "self-check FAIL — fix the patch invariants above before re-running install"
-    return 1
+    if (( fails > 0 )); then
+        log_err "self-check FAIL — ${fails} gate(s) failed; fix the patch invariants above before re-running install"
+        return 1
+    fi
+    if (( skips > 0 )); then
+        log_warn "self-check INCOMPLETE — ${skips} gate(s) SKIPPED (no pristine QEMU tree): patch apply/compile was NOT verified"
+        log_warn "  verify with: STEALTHVM_PRISTINE_QEMU=/path/to/qemu-11.0.3 (and QEMU_ACPI_VERIFY_TREE=<same> for the chain smoke)"
+        log_warn "  static gates passed, but this is NOT a full pass"
+        return 2
+    fi
+    log_ok "self-check PASS — every patch invariant holds (all gates ran)"
+    return 0
 }
 
 dump_smbios() {
@@ -413,7 +509,11 @@ main() {
                 ;;
             j|J)
                 log_info "R9.1 — fastpath + nested VMX + perf-MSR #GP + AppArmor + anchor migration + sidechan MSR 하드닝 시작"
-                # env prereq: profile-env (m11) is the cross-stack source of truth
+                # SV-002: profile-env is the cross-stack source of truth and is
+                # written by module 00 (NOT module 11, which only writes the
+                # CPUID/TOPOEXT fragment). m28 below sources profile-env, so the
+                # producer must run first.
+                run_module "00-profile-env.sh"
                 run_module "11-cpuid-hardening.sh"
                 run_module "24-fastpath-nested.sh"
                 run_module "25-perf-msrs-gp.sh"
@@ -428,7 +528,11 @@ main() {
                 ;;
             k|K)
                 log_info "R10.1 — anchor ABI + SPR + TSX/MCU + HV v9 + ACPI v7-v12 하드닝 시작"
-                # Phase 1: source-of-truth (writes /opt/stealthvm/profile-env)
+                # Phase 1: source-of-truth. SV-002: module 00 writes
+                # /opt/stealthvm/profile-env (module 11 only writes the CPUID/
+                # TOPOEXT fragment, so it can never satisfy the profile-env
+                # guards the coherence gate and HV/AMD modules depend on).
+                run_module "00-profile-env.sh"
                 run_module "11-cpuid-hardening.sh"
                 # Phase 2: ABI preflight BEFORE any helper build
                 if [[ "${STEALTHVM_ABI_PREFLIGHT:-1}" == "1" ]] && [[ -x "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" ]]; then
@@ -436,8 +540,10 @@ main() {
                     bash "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" --no-root --source-only \
                         || log_warn "anchor-helper ABI preflight failed — continuing (tests advisory)"
                 fi
-                # Phase 3: R9.1 shaping (coherence gate below checks all agree)
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                # Phase 3: R9.1 shaping (coherence gate below checks all agree).
+                # SV-002: re-produce profile-env via module 00 if it is still
+                # absent (module 11 cannot write it).
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
                 # Phase 4: R10 D2 cross-module coherence gate
                 run_module "29-profile-coherence.sh"
                 # Phase 5: R10 D3 Hyper-V v9 persona
@@ -455,8 +561,9 @@ main() {
                 ;;
             l|L)
                 log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보, IBS shadow-reset 은 R17 에서 추가)"
-                # env prereq: profile-env (m11) is the cross-stack source of truth for vendor_rewrite gate
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                # SV-002: profile-env (the vendor_rewrite-gate source of truth)
+                # is written by module 00, not module 11.
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
                 run_module "33-amd-smbios.sh"
                 run_module "34-amd-msr-shaping.sh"
                 run_module "35-amd-acpi-deep.sh"
@@ -483,8 +590,9 @@ main() {
                 ;;
             m|M)
                 log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
-                # env prereq: profile-env (m11) is the cross-stack source of truth for vendor_rewrite gate
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "11-cpuid-hardening.sh"
+                # SV-002: profile-env (the vendor_rewrite-gate source of truth)
+                # is written by module 00, not module 11.
+                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
                 # Read R12 conf.d first so STEALTHVM_HV_* defaults are available
                 if [[ -r "${SCRIPT_DIR}/conf/stealthvm.conf.d/32-hv-nested.conf" ]]; then
                     # shellcheck disable=SC1091
@@ -515,12 +623,20 @@ if [[ $# -gt 0 ]]; then
     case "$1" in
         --full)
             # R20 F6: gate the full install on the static patch
-            # invariants. If any invariant check fails, do not even
+            # invariants. If any invariant check HARD-FAILS, do not even
             # start the install -- the broken patches would land
             # inside the kernel/QEMU trees and produce confusing build
             # errors a long way downstream.
-            if ! self_check; then
+            # SV-010/SV-042: self_check returns 2 when a patch gate could not
+            # verify (no QEMU tree). That must NOT be conflated with a pass,
+            # but it also must not block a base-VM install (modules 01-07 do
+            # not touch the QEMU patch tree); warn and continue in that case.
+            _sc_rc=0
+            self_check || _sc_rc=$?
+            if (( _sc_rc == 1 )); then
                 die "self-check failed — aborting --full install"
+            elif (( _sc_rc == 2 )); then
+                log_warn "self-check INCOMPLETE (patch gates skipped, no QEMU tree) — continuing --full; base VM (modules 01-07) does not require the QEMU patch tree. Re-run with STEALTHVM_PRISTINE_QEMU set before applying patches (modules 08/09)."
             fi
             check_config; full_install
             ;;
@@ -529,9 +645,18 @@ if [[ $# -gt 0 ]]; then
         --self-check)
             # Run the static patch-invariant checkers (and, when
             # QEMU_ACPI_VERIFY_TREE is set, the R21 chain-apply smoke) and
-            # exit with the combined result (0 = all clean, 1 = any issue).
-            self_check
-            exit $?
+            # exit with the combined result.
+            # SV-010/SV-042: three-way verdict so CI can tell a genuine pass
+            # from a could-not-verify skip:
+            #   0 = all gates clean
+            #   1 = at least one gate HARD-FAILED (broken patch/invariant)
+            #   2 = at least one gate could not verify (prereq tree absent)
+            # self_check returns non-zero for 1 and 2, which under
+            # `set -e` would abort before we can propagate the real code, so
+            # capture it explicitly.
+            _sc_rc=0
+            self_check || _sc_rc=$?
+            exit "$_sc_rc"
             ;;
         --version)  echo "StealthVM v${VERSION}" ;;
         --help|-h)

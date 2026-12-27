@@ -1,64 +1,42 @@
-# StealthVM R10 D4 - v10-oem-uniformity
+# StealthVM R10 D4 - v10-oem-uniformity  (SV-025 realign)
 #
-# acpi_table_begin() in hw/acpi/aml-build.c writes the standard 36-byte
-# ACPI System Description Table header.  When the caller passes
-# .oem_id = NULL (or the empty string) it falls back to
-# ACPI_BUILD_APPNAME6 == "BOCHS ".  Seven out of nine tables QEMU emits
-# use the fallback (RSDT, XSDT, FADT, DSDT, DMAR, SRAT, MADT), one
-# (SSDT) sometimes uses the caller-supplied value, and MCFG always uses
-# the caller value.  Real BIOSes write the same OEM-ID into every table
-# AND the same OEM-TABLE-ID (slot-dependent, but uniform within one
-# boot).  Mixed OEM-IDs are a very clean KVM tell.
+# autovirt-base.patch rewrites acpi_table_begin() in hw/acpi/aml-build.c to
+# emit ACPI_BUILD_APPNAME6 / ACPI_BUILD_APPNAME8 directly for EVERY table,
+# so the 14-byte OEM slug is already byte-uniform at compile time.  The
+# original v10 instead assumed local oem_id/oem_table_id variables (a form
+# of acpi_table_begin() that exists in neither pristine 11.0.3 nor the
+# post-autovirt-base tree); with -F3 it force-applied and left two
+# assignments to UNDECLARED locals -> the file could not compile (SV-025).
 #
-# This patch:
-#   1. Adds stealthvm_acpi_oem_id() and stealthvm_acpi_oem_table_id()
-#      which read STEALTHVM_ACPI_OEM_ID / STEALTHVM_ACPI_OEM_TABLE_ID
-#      from the environment (seeded by modules/10-smbios-hardening).
-#   2. Modifies acpi_table_begin() so that when
-#      STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1, the caller's .oem_id
-#      and .oem_table_id are IGNORED and replaced with the env-sourced
-#      strings, giving every table a byte-identical header prefix.
-#   3. Keeps the .rev / .asl_compiler_id fields untouched so
-#      -acpitable user= still works for one-off overrides.
+# This realign composes with autovirt-base instead of fighting it:
+#   1. Adds stealthvm_acpi_oem_id() / stealthvm_acpi_oem_table_id() /
+#      stealthvm_acpi_oem_uniformity_enabled() just above acpi_table_begin().
+#   2. Wraps the base's ACPI_BUILD_APPNAME6 / ACPI_BUILD_APPNAME8 arguments
+#      so STEALTHVM_ACPI_OEM_ID / STEALTHVM_ACPI_OEM_TABLE_ID (seeded by
+#      modules/10-smbios-hardening) override the uniform default at runtime
+#      when STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1; otherwise the base default
+#      is returned unchanged (no behavioural change when the flag is off).
 #
-# Common persona values (from modules/10-smbios-hardening.sh):
-#   ALASKA  / A M I     (Alder Lake / Raptor Lake consumer)
-#   INTEL   / INTL_RVP  (Intel reference boards)
-#   _ASUS_  / Notebook  (ASUS laptop SKUs)
-#   DELL    / Dell Inc. (Dell OEM)
-#
-# Gated: STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY unset or "0" -> upstream
-# output.  Default in stealthvm.conf.example is 1.
-#
-# Integrator note: aligned to QEMU v11.0.3 (hw/acpi/aml-build.c
-# acpi_table_begin around L2300-L2360).  Dry-run before enabling
-# QEMU_PATCH=true.
+# Depends on autovirt-base.patch (applied first by modules/09 and the QEMU
+# apply harness).  Gated: STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY unset/"0"
+# reproduces the base ACPI_BUILD_APPNAME* output byte-for-byte.
 
 diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
-index b2c3d4e..c3d4e5f 100644
 --- a/hw/acpi/aml-build.c
 +++ b/hw/acpi/aml-build.c
-@@ -31,6 +31,7 @@
- #include "hw/pci/pci_bridge.h"
- #include "qemu/cutils.h"
-
-+
- static GArray *build_alloc_array(void)
- {
-     return g_array_new(false, true /* clear */, 1);
-@@ -2290,6 +2292,46 @@ void acpi_table_end(BIOSLinker *linker, AcpiTable *table)
-     g_array_set_size(table->array, 0);
+@@ -1706,6 +1706,46 @@
+     return var;
  }
  
 +/*
-+ * StealthVM R10 D4 v10: unified OEM header lookup.
++ * StealthVM R10 D4 v10 (SV-025 realign): unified OEM header lookup.
 + *
-+ * When STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1 the helpers below return
-+ * strings that acpi_table_begin() substitutes for the caller's values;
-+ * this guarantees that every ACPI table emitted during one boot shares
-+ * the same 14-byte OEM slug.  Any field left unset falls through to the
-+ * historic "BOCHS " / "BXPC    " pair, which is also what the rest of
-+ * the hardening stack scrubs out via spoof_acpi on a build-level pass.
++ * autovirt-base.patch makes acpi_table_begin() emit ACPI_BUILD_APPNAME6 /
++ * ACPI_BUILD_APPNAME8 for every table, so the OEM slug is already uniform
++ * at compile time.  These helpers let STEALTHVM_ACPI_OEM_ID /
++ * STEALTHVM_ACPI_OEM_TABLE_ID override that default at runtime (per
++ * persona) when STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1.  When the flag is
++ * unset or the env value is empty they return the base default unchanged.
 + */
 +static bool stealthvm_acpi_oem_uniformity_enabled(void)
 +{
@@ -93,19 +71,24 @@ index b2c3d4e..c3d4e5f 100644
  void acpi_table_begin(AcpiTable *desc, GArray *array)
  {
  
-@@ -2300,5 +2342,15 @@ void acpi_table_begin(AcpiTable *desc, GArray *array)
-     const char *oem_table_id = desc->oem_table_id ? desc->oem_table_id :
-                                                     ACPI_BUILD_APPNAME8;
- 
+@@ -1725,8 +1765,18 @@
+     build_append_int_noprefix(array, 0, 4);                       /* Length */
+     build_append_int_noprefix(array, desc->rev, 1);               /* Revision */
+     build_append_int_noprefix(array, 0, 1);                       /* Checksum */
+-    build_append_padded_str(array, ACPI_BUILD_APPNAME6, 6, '\0'); /* OEMID */
+-    build_append_padded_str(array, ACPI_BUILD_APPNAME8, 8, '\0'); /* OEM Table ID */
 +    /*
-+     * StealthVM R10 D4 v10: when the uniformity flag is set, force every
-+     * table in this boot to share the same OEM-ID / OEM-TABLE-ID.  This
-+     * removes the mixed-OEM fingerprint that identifies QEMU-built ACPI
-+     * tables regardless of OVMF-level scrubbing.  No-op by default so
-+     * existing -acpitable user= overrides keep working.
++     * SV-025: env-overridable OEM-ID / OEM-TABLE-ID.  Falls back to the
++     * autovirt-base ACPI_BUILD_APPNAME* default when
++     * STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY is off or the env value is empty,
++     * so the uniform compile-time slug is preserved by default.
 +     */
-+    oem_id       = stealthvm_acpi_oem_id(oem_id);
-+    oem_table_id = stealthvm_acpi_oem_table_id(oem_table_id);
-+
-     desc->array = array;
-     g_assert(bswap32(desc->sig) == __bswap_32_constant(bswap32(desc->sig)));
++    build_append_padded_str(array,
++                            stealthvm_acpi_oem_id(ACPI_BUILD_APPNAME6),
++                            6, '\0');
++    build_append_padded_str(array,
++                            stealthvm_acpi_oem_table_id(ACPI_BUILD_APPNAME8),
++                            8, '\0');
+     build_append_int_noprefix(array, 1, 4);                       /* OEM Revision */
+     g_array_append_vals(array, "ACPI", 4);                        /* Creator ID */
+     build_append_int_noprefix(array, 1, 4);                       /* Creator Revision */

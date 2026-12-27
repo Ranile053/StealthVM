@@ -105,7 +105,11 @@ list_iommu_groups() {
             local pci_addr=$(basename "$d")
             local desc=$(lspci -nns "$pci_addr" 2>/dev/null || echo "unknown")
             echo "IOMMU Group $gnum: $pci_addr — $desc"
-            ((count++))
+            # SV-027: '((count++))' evaluates to the pre-increment value, so
+            # when count==0 the arithmetic command returns exit status 1 and
+            # `set -e` aborts enumeration after the first device. Use an
+            # assignment form that always returns success.
+            count=$((count + 1))
         done
     done
     log_ok "IOMMU 그룹 총 디바이스: $count"
@@ -133,6 +137,74 @@ load_config() {
     # shellcheck source=/dev/null
     source "$conf"
     log_ok "설정 로드: $conf"
+}
+
+# ── 다운로드 소스 무결성 검증 (SV-031 / SV-062) ─────────────
+# wget 로 받은 커널/QEMU 소스 tarball 을 **압축 해제/사용 전에** pinned
+# SHA-256 으로 검증한다. 공급망(MITM/미러 변조) 대비 fail-closed.
+#
+# Pin 해석 우선순위:
+#   1) 호출자가 넘긴 env 오버라이드 (예: STEALTHVM_KERNEL_SHA256,
+#      STEALTHVM_QEMU_SHA256) — resolve_pinned_sha256 가 먼저 확인.
+#   2) 리포지토리 매니페스트 patches/pinned-sources.sha256
+#      (표준 `sha256sum` 포맷: "<64-hex>  <basename>", '#' 주석 허용).
+#
+# 동작:
+#   * pin 있음 + 일치      → log_ok, return 0
+#   * pin 있음 + 불일치    → die (하드 실패; **오버라이드로 우회 불가** —
+#                            불일치는 진짜 무결성/변조 실패이므로 항상 중단)
+#   * pin 없음             → die, 단 STEALTHVM_ALLOW_UNVERIFIED_SRC=1
+#                            (프로젝트의 기존 STEALTHVM_ALLOW_* 규약) 이면
+#                            log_warn 후 진행
+#   * sha256sum 미설치     → die, 단 STEALTHVM_ALLOW_UNVERIFIED_SRC=1 이면 skip
+#
+# 인자: <file> <expected-hex-or-empty> [label]
+verify_source_sha256() {
+    local file="$1" expected="${2:-}" label="${3:-$(basename -- "$file")}"
+    [[ -f "$file" ]] || die "무결성: 파일 없음: $file"
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        if [[ "${STEALTHVM_ALLOW_UNVERIFIED_SRC:-0}" == "1" ]]; then
+            log_warn "무결성: sha256sum 미설치 — STEALTHVM_ALLOW_UNVERIFIED_SRC=1 로 ${label} 검증 생략"
+            return 0
+        fi
+        die "무결성: sha256sum 미설치 — ${label} 검증 불가 (우회: STEALTHVM_ALLOW_UNVERIFIED_SRC=1)"
+    fi
+    local actual
+    actual=$(sha256sum -- "$file" | awk '{print $1}')
+    if [[ -z "$expected" ]]; then
+        if [[ "${STEALTHVM_ALLOW_UNVERIFIED_SRC:-0}" == "1" ]]; then
+            log_warn "무결성: ${label} 에 pinned SHA-256 없음 (actual=${actual}); STEALTHVM_ALLOW_UNVERIFIED_SRC=1 — 검증 없이 진행"
+            return 0
+        fi
+        die "무결성: ${label} 에 pinned SHA-256 없음. patches/pinned-sources.sha256 에 '${actual}  ${label}' 를 추가하거나 env(예: STEALTHVM_*_SHA256) 로 지정, 또는 STEALTHVM_ALLOW_UNVERIFIED_SRC=1 로 우회"
+    fi
+    # 대소문자 무시 비교.
+    if [[ "${actual,,}" != "${expected,,}" ]]; then
+        die "무결성: ${label} SHA-256 불일치 — expected ${expected}, got ${actual} (사용 거부; MITM/미러 변조 의심)"
+    fi
+    log_ok "무결성: ${label} SHA-256 검증 통과 (${actual})"
+}
+
+# basename 에 대한 pinned SHA-256 을 env 오버라이드 또는 리포 매니페스트에서
+# 해석한다. hex 를 stdout 으로 출력 (없으면 빈 문자열).
+# 인자: <basename> [env-var-name]
+resolve_pinned_sha256() {
+    local base="$1" envvar="${2:-}" manifest val
+    if [[ -n "$envvar" ]]; then
+        val="${!envvar:-}"
+        [[ -n "$val" ]] && { printf '%s' "$val"; return 0; }
+    fi
+    # 매니페스트 경로: env 오버라이드 > STEALTHVM_ROOT > common.sh 기준 리포 루트.
+    local repo_root
+    repo_root="${STEALTHVM_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
+    manifest="${STEALTHVM_PINNED_SHA256_FILE:-${repo_root}/patches/pinned-sources.sha256}"
+    [[ -r "$manifest" ]] || return 0
+    # 표준 "sha256  name" 라인; 주석/빈 줄 무시. '*' prefix(바이너리 모드) 제거.
+    val=$(awk -v b="$base" '
+        /^[[:space:]]*#/ { next }
+        NF >= 2 { f=$2; sub(/^\*/,"",f); if (f==b) { print $1; exit } }
+    ' "$manifest")
+    printf '%s' "$val"
 }
 
 # ── 의존성 확인 ─────────────────────────────────────────────

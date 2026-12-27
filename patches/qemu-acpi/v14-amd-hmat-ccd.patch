@@ -12,7 +12,7 @@
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -270,5 +270,10 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
+@@ -270,5 +270,17 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
      return found;
  }
  
@@ -20,6 +20,13 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +#define STEALTHVM_AMD_SLIT_XCCD   17
 +#define STEALTHVM_AMD_SLIT_XSOCK  28
 +#define STEALTHVM_AMD_SLIT_XBOTH  32
++
++/* SV-004: HMAT sub-structure byte lengths, defined equal to the bytes the
++ * builder below actually emits so each structure's Length field stays self-
++ * consistent: MPDA = 2+2+4+2+2+4+4+8+8+8 = 44; SLLBI header before the
++ * initiator/target lists and the NxN matrix = 2+2+4+1+1+2+4+4+4+8 = 32. */
++#define STEALTHVM_HMAT_MPDA_LEN   44
++#define STEALTHVM_HMAT_SLLBI_HDR  32
 +
  static void acpi_align_size(GArray *blob, unsigned align)
  {

@@ -79,6 +79,26 @@ fi
 
 OUTPUT_XML="/opt/stealthvm/${VM_NAME}.xml"
 
+# SV-030: escape the five XML predefined entities so operator-controlled
+# free-text values (VM name, SMBIOS manufacturer/product/serial strings that
+# can legitimately contain '&', e.g. "AT&T") cannot break the document or
+# inject elements. Applied ONLY to leaf text values below — never to the
+# pre-assembled XML fragments (cpupin_xml / devices_xml / smbios_extra /
+# vendor_feature_frag / the iommu heredoc), which are already markup.
+xml_escape() {
+    # NOTE: a pure-bash ${s//&/&amp;} chain is NOT safe here -- bash 5.2+
+    # enables patsub_replacement, so an unescaped '&' in the replacement
+    # expands to the matched text ("<" -> "<lt;" instead of "&lt;"), which
+    # would emit invalid XML. sed has deterministic semantics across bash
+    # versions (& escaped as \& in the replacement; '&' rule applied first
+    # so the entities it introduces are not re-escaped).
+    printf '%s' "${1-}" | sed -e 's/&/\&amp;/g' \
+                              -e 's/</\&lt;/g'  \
+                              -e 's/>/\&gt;/g'  \
+                              -e 's/"/\&quot;/g' \
+                              -e "s/'/\\&apos;/g"
+}
+
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
 
@@ -92,24 +112,30 @@ generate_xml() {
 
     local ovmf_code="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE.fd}"
     local ovmf_vars="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
+    # SV-029: the per-VM varstore (ovmf_vars) is *initialized from* the
+    # pristine OVMF_VARS template, so <nvram template=...> must point at VARS,
+    # not CODE. Discover the VARS template once (operator override wins).
+    local ovmf_vars_template="${OVMF_VARS_TEMPLATE:-}"
+    if [[ -z "$ovmf_vars_template" ]]; then
+        local _vt
+        for _vt in /opt/stealthvm/ovmf/OVMF_VARS.fd \
+                   /usr/share/OVMF/OVMF_VARS.fd \
+                   /usr/share/edk2/ovmf/OVMF_VARS.fd; do
+            [[ -f "$_vt" ]] && { ovmf_vars_template="$_vt"; break; }
+        done
+    fi
     local tpm_dir="${TPM_DIR:-/var/lib/swtpm/$VM_NAME}"
     local vm_uuid
     vm_uuid="${SMBIOS_SYS_UUID:-$(gen_uuid)}"
 
     # OVMF VARS 복사 (존재하지 않으면)
     if [[ ! -f "$ovmf_vars" ]]; then
-        local vars_template
-        if [[ -f "/opt/stealthvm/ovmf/OVMF_VARS.fd" ]]; then
-            vars_template="/opt/stealthvm/ovmf/OVMF_VARS.fd"
-        elif [[ -f "/usr/share/OVMF/OVMF_VARS.fd" ]]; then
-            vars_template="/usr/share/OVMF/OVMF_VARS.fd"
-        elif [[ -f "/usr/share/edk2/ovmf/OVMF_VARS.fd" ]]; then
-            vars_template="/usr/share/edk2/ovmf/OVMF_VARS.fd"
-        fi
-        if [[ -n "${vars_template:-}" ]]; then
+        if [[ -n "$ovmf_vars_template" ]]; then
             sudo mkdir -p "$(dirname "$ovmf_vars")"
-            sudo cp "$vars_template" "$ovmf_vars"
-            log_ok "OVMF VARS 복사: $vars_template -> $ovmf_vars"
+            sudo cp "$ovmf_vars_template" "$ovmf_vars"
+            log_ok "OVMF VARS 복사: $ovmf_vars_template -> $ovmf_vars"
+        else
+            log_warn "OVMF_VARS 템플릿을 찾을 수 없음 — nvram 초기화 실패 가능 (OVMF_VARS_TEMPLATE 로 지정)"
         fi
     fi
 
@@ -122,7 +148,11 @@ generate_xml() {
         local vcpu_idx=0
         for ((core=start; core<=end; core++)); do
             cpupin_xml+="    <vcpupin vcpu='${vcpu_idx}' cpuset='${core}'/>"$'\n'
-            ((vcpu_idx++))
+            # SV-006: '((vcpu_idx++))' returns the pre-increment value, so the
+            # first iteration (vcpu_idx==0) yields exit status 1 and `set -e`
+            # aborts generate_xml before any domain XML is produced -> module
+            # 07 deploy has nothing to define. Use the assignment form.
+            vcpu_idx=$((vcpu_idx + 1))
         done
         if [[ -n "${HOST_CPUS:-}" ]]; then
             cpupin_xml+="    <emulatorpin cpuset='${HOST_CPUS}'/>"$'\n'
@@ -269,12 +299,39 @@ generate_xml() {
     </shmem>"
     fi
 
+    # SV-028: libvirt's <page> wants a numeric size plus a KiB/MiB/GiB unit.
+    # The old form emitted size='1G' unit='G' (both invalid) and the unit's
+    # `${HUGEPAGE_SIZE: -1}` substring had no default, so it aborted under
+    # set -u when HUGEPAGE_SIZE was unset. Parse number + suffix robustly.
+    local hp_raw hp_num hp_letter hp_unit
+    hp_raw="${HUGEPAGE_SIZE:-1G}"
+    hp_num="${hp_raw//[^0-9]/}"      # digits only
+    hp_letter="${hp_raw//[0-9]/}"    # non-digits only
+    case "${hp_letter^^}" in
+        GI*|G*) hp_unit="GiB" ;;
+        MI*|M*) hp_unit="MiB" ;;
+        KI*|K*) hp_unit="KiB" ;;
+        "")     hp_unit="KiB" ;;     # bare number -> KiB (libvirt default)
+        *)      hp_unit="GiB" ;;
+    esac
+    hp_num="${hp_num:-1}"
+
+    # SV-029: emit <nvram template=VARS> only when a template was found;
+    # otherwise emit a bare <nvram> so libvirt (firmware='efi') can resolve it
+    # instead of being pointed at a non-existent / wrong (CODE) template.
+    local nvram_xml
+    if [[ -n "$ovmf_vars_template" ]]; then
+        nvram_xml="<nvram template='$(xml_escape "$ovmf_vars_template")'>$(xml_escape "$ovmf_vars")</nvram>"
+    else
+        nvram_xml="<nvram>$(xml_escape "$ovmf_vars")</nvram>"
+    fi
+
     # ── 최종 XML 조립 ───────────────────────────────────────
     sudo mkdir -p /opt/stealthvm
 
     cat <<XMLEOF | sudo tee "$OUTPUT_XML" >/dev/null
 <domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
-  <name>${VM_NAME}</name>
+  <name>$(xml_escape "${VM_NAME}")</name>
   <uuid>${vm_uuid}</uuid>
   <metadata>
     <stealthvm:config xmlns:stealthvm="http://stealthvm.local/">
@@ -288,7 +345,7 @@ generate_xml() {
 
   <memoryBacking>
     <hugepages>
-      <page size='${HUGEPAGE_SIZE:-1G}' unit='${HUGEPAGE_SIZE: -1}'/>
+      <page size='${hp_num}' unit='${hp_unit}'/>
     </hugepages>
     <locked/>
     <nosharepages/>
@@ -307,7 +364,7 @@ ${cpupin_xml}  </cputune>
       <feature enabled='yes' name='enrolled-keys'/>
     </firmware>
     <loader readonly='yes' secure='yes' type='pflash'>${ovmf_code}</loader>
-    <nvram template='${ovmf_code}'>${ovmf_vars}</nvram>
+    ${nvram_xml}
     <boot dev='hd'/>
     <smbios mode='sysinfo'/>
   </os>
@@ -315,33 +372,33 @@ ${cpupin_xml}  </cputune>
   <!-- ═══ SMBIOS 위조 (R4 D1: libvirt sysinfo + qemu:arg 보완) ═══ -->
   <sysinfo type='smbios'>
     <bios>
-      <entry name='vendor'>${SMBIOS_BIOS_VENDOR:-Dell Inc.}</entry>
-      <entry name='version'>${SMBIOS_BIOS_VERSION:-1.26.0}</entry>
-      <entry name='date'>${SMBIOS_BIOS_DATE:-09/14/2024}</entry>
+      <entry name='vendor'>$(xml_escape "${SMBIOS_BIOS_VENDOR:-Dell Inc.}")</entry>
+      <entry name='version'>$(xml_escape "${SMBIOS_BIOS_VERSION:-1.26.0}")</entry>
+      <entry name='date'>$(xml_escape "${SMBIOS_BIOS_DATE:-09/14/2024}")</entry>
     </bios>
     <system>
-      <entry name='manufacturer'>${SMBIOS_SYS_MANUFACTURER:-Dell Inc.}</entry>
-      <entry name='product'>${SMBIOS_SYS_PRODUCT:-XPS 15 9510}</entry>
-      <entry name='version'>${SMBIOS_SYS_VERSION:-1.0.0}</entry>
-      <entry name='serial'>${SMBIOS_SYS_SERIAL:-UNKNOWN}</entry>
+      <entry name='manufacturer'>$(xml_escape "${SMBIOS_SYS_MANUFACTURER:-Dell Inc.}")</entry>
+      <entry name='product'>$(xml_escape "${SMBIOS_SYS_PRODUCT:-XPS 15 9510}")</entry>
+      <entry name='version'>$(xml_escape "${SMBIOS_SYS_VERSION:-1.0.0}")</entry>
+      <entry name='serial'>$(xml_escape "${SMBIOS_SYS_SERIAL:-UNKNOWN}")</entry>
       <entry name='uuid'>${vm_uuid}</entry>
-      <entry name='family'>${SMBIOS_SYS_FAMILY:-XPS}</entry>
-      <entry name='sku'>${SMBIOS_SYS_SKU:-0A62}</entry>
+      <entry name='family'>$(xml_escape "${SMBIOS_SYS_FAMILY:-XPS}")</entry>
+      <entry name='sku'>$(xml_escape "${SMBIOS_SYS_SKU:-0A62}")</entry>
     </system>
     <baseBoard>
-      <entry name='manufacturer'>${SMBIOS_BOARD_MANUFACTURER:-Dell Inc.}</entry>
-      <entry name='product'>${SMBIOS_BOARD_PRODUCT:-0DXP1F}</entry>
-      <entry name='version'>${SMBIOS_BOARD_VERSION:-A00}</entry>
-      <entry name='serial'>${SMBIOS_BOARD_SERIAL:-UNKNOWN}</entry>
-      <entry name='asset'>${SMBIOS_BOARD_ASSET:-Not Specified}</entry>
-      <entry name='location'>${SMBIOS_BOARD_LOCATION:-Part Component}</entry>
+      <entry name='manufacturer'>$(xml_escape "${SMBIOS_BOARD_MANUFACTURER:-Dell Inc.}")</entry>
+      <entry name='product'>$(xml_escape "${SMBIOS_BOARD_PRODUCT:-0DXP1F}")</entry>
+      <entry name='version'>$(xml_escape "${SMBIOS_BOARD_VERSION:-A00}")</entry>
+      <entry name='serial'>$(xml_escape "${SMBIOS_BOARD_SERIAL:-UNKNOWN}")</entry>
+      <entry name='asset'>$(xml_escape "${SMBIOS_BOARD_ASSET:-Not Specified}")</entry>
+      <entry name='location'>$(xml_escape "${SMBIOS_BOARD_LOCATION:-Part Component}")</entry>
     </baseBoard>
     <chassis>
-      <entry name='manufacturer'>${SMBIOS_CHASSIS_MANUFACTURER:-Dell Inc.}</entry>
-      <entry name='version'>${SMBIOS_CHASSIS_VERSION:-Not Specified}</entry>
-      <entry name='serial'>${SMBIOS_CHASSIS_SERIAL:-UNKNOWN}</entry>
-      <entry name='asset'>${SMBIOS_CHASSIS_ASSET:-Not Specified}</entry>
-      <entry name='sku'>${SMBIOS_SYS_SKU:-0A62}</entry>
+      <entry name='manufacturer'>$(xml_escape "${SMBIOS_CHASSIS_MANUFACTURER:-Dell Inc.}")</entry>
+      <entry name='version'>$(xml_escape "${SMBIOS_CHASSIS_VERSION:-Not Specified}")</entry>
+      <entry name='serial'>$(xml_escape "${SMBIOS_CHASSIS_SERIAL:-UNKNOWN}")</entry>
+      <entry name='asset'>$(xml_escape "${SMBIOS_CHASSIS_ASSET:-Not Specified}")</entry>
+      <entry name='sku'>$(xml_escape "${SMBIOS_SYS_SKU:-0A62}")</entry>
     </chassis>
   </sysinfo>
 
@@ -530,6 +587,12 @@ ${smbios_extra}
 
 </domain>
 XMLEOF
+
+    # SV-006: fail loudly if generation produced nothing usable instead of
+    # letting module 07 try to `virsh define` an empty/garbage file.
+    if [[ ! -s "$OUTPUT_XML" ]] || ! grep -q '<domain' "$OUTPUT_XML"; then
+        die "XML 생성 실패: $OUTPUT_XML 가 비었거나 <domain> 루트가 없음"
+    fi
 
     log_ok "XML 생성 완료: $OUTPUT_XML"
     log_info "XML 크기: $(wc -c < "$OUTPUT_XML") bytes"

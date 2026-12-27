@@ -44,7 +44,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		if (stealthvm_hv_is_active() &&
 +		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
 +		    (data & STEALTHVM_HV_SYNIC_SIEFP_ENABLE)) {
-+			(void)stealthvm_hv_synic_wipe_page(vcpu_from_synic(synic), data);
++			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
 +		}
  		if (data & HV_SYNIC_SIEFP_ENABLE)
  			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
@@ -56,7 +56,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		if (stealthvm_hv_is_active() &&
 +		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
 +		    (data & STEALTHVM_HV_SYNIC_SIMP_ENABLE)) {
-+			(void)stealthvm_hv_synic_wipe_page(vcpu_from_synic(synic), data);
++			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
 +		}
  		if (data & HV_SYNIC_SIMP_ENABLE)
  			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,

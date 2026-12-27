@@ -48,6 +48,13 @@ OP="${2:-}"
 SUB_OP="${3:-}"
 EXTRA_ARG="${4:-}"
 
+# SV-071: VM_NAME is interpolated into filesystem paths below
+# (e.g. /var/lib/libvirt/qemu/${VM_NAME}.xml, ${VM_NAME}.pid). Refuse any
+# name containing a path separator or parent-dir token before it can traverse.
+case "${VM_NAME}" in
+    */*|*..*) exit 0 ;;
+esac
+
 # --- Config -----------------------------------------------------------------
 HELPER="${STEALTHVM_ANCHOR_HELPER:-/usr/local/sbin/stealthvm-anchor-helper}"
 COOKIE_DIR="${STEALTHVM_ANCHOR_COOKIE_DIR:-/run/stealthvm/anchor-cookies}"

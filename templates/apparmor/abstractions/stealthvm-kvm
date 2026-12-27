@@ -37,9 +37,27 @@
   /var/log/stealthvm/** w,
 
   # ---------------------------------------------------------------
-  # Capabilities for KVM ioctls that touch host pins / anchor hooks
+  # Capabilities
   # ---------------------------------------------------------------
-  capability sys_admin,
-  capability sys_ptrace,
+  # SV-040 (least privilege): no added capability is required here.
+  #
+  # The StealthVM ioctls (KVM_QUEUE_STEALTHVM_VM_UUID,
+  # KVM_GET/SET_STEALTHVM_ANCHOR_STATE) are ordinary KVM dev/VM-fd ioctls
+  # dispatched through kvm_dev_ioctl / kvm_arch_vm_ioctl. KVM gates them on
+  # ownership of the already-open /dev/kvm fd (granted by `/dev/kvm rwk,`
+  # above), NOT on a process capability: none of the StealthVM handlers call
+  # capable()/ns_capable(CAP_SYS_ADMIN|CAP_SYS_PTRACE) (verified across
+  # patches/kvm/{stealthvm-uuid-ioctl,anchor-migration,hv-persona-full}.patch).
+  #
+  # The previous revision granted `capability sys_admin,` and
+  # `capability sys_ptrace,` to EVERY QEMU domain that includes this shared
+  # abstraction. sys_admin is near-root-equivalent and sys_ptrace permits
+  # cross-process inspection, so both materially weakened the QEMU sandbox for
+  # all guests while buying nothing the ioctls actually need. They are removed.
+  #
+  # If a FUTURE ioctl genuinely requires a capability, grant the single
+  # narrowest capability in only the specific profile/domain that needs it
+  # (e.g. a per-guest `#include <abstractions/...>` or an inline rule in that
+  # one profile) — never re-add a broad grant to this shared abstraction.
 
 # end STEALTHVM_APPARMOR_ABSTRACTION_MARKER_V1

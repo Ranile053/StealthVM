@@ -9,10 +9,10 @@
 # locked-RW MSRs #GP.
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 3cde017..7b9eff2 100644
+index 41cce50..3881a14 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -151,6 +151,22 @@
+@@ -151,6 +151,31 @@ bool __read_mostly report_ignored_msrs = true;
  module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
  EXPORT_SYMBOL_GPL(report_ignored_msrs);
  
@@ -32,10 +32,29 @@ index 3cde017..7b9eff2 100644
 +MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
 +	"R8.1 D4: energy counter rate in mJ/s for synthesised RAPL MSR 0x611/0x619/0x639/0x641 (~15 J/s idle; clamped 0..300000).");
 +
++/* R8.1 D4: forward declarations -- kvm_set_msr_common() precedes the
++ * handler definitions below; both are also wired in the
++ * kvm_{get,set}_msr_common default path (amd-rapl.patch layers its RAPL
++ * handler above these). */
++static int stealthvm_handle_unknown_msr_read(struct kvm_vcpu *vcpu,
++					     u32 index, u64 *data);
++static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
++					      u32 index, u64 data);
++
  unsigned int min_timer_period_us = 200;
  module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
  
-@@ -4046,6 +4062,155 @@
+@@ -3981,6 +4006,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
++		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
++						       msr_info->data) == 0)
++			return 0;
+ 
+ 		/*
+ 		 * Userspace is allowed to write '0' to MSRs that KVM reports
+@@ -4046,6 +4074,155 @@ static int get_msr_mce(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata, bool host)
  	return 0;
  }
  
@@ -191,23 +210,13 @@ index 3cde017..7b9eff2 100644
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
  	switch (msr_info->index) {
-@@ -4382,6 +4547,9 @@
- 		  int (*do_msr)(struct kvm_vcpu *vcpu,
- 				unsigned index, u64 *data),
- 		  int writeback)
+@@ -4337,6 +4514,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);
 +		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
 +						      &msr_info->data) == 0)
 +			return 0;
- {
- 	struct kvm_msrs msrs;
- 	struct kvm_msr_entry *entries;
-@@ -4621,6 +4789,9 @@
- 		if (r < sizeof(struct kvm_xsave))
- 			r = sizeof(struct kvm_xsave);
- 		break;
-+		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
-+						       msr_info->data) == 0)
-+			return 0;
- 	}
- 	case KVM_CAP_PMU_CAPABILITY:
- 		r = enable_pmu ? KVM_CAP_PMU_VALID_MASK : 0;
+ 
+ 		/*
+ 		 * Userspace is allowed to read MSRs that KVM reports as

@@ -76,8 +76,8 @@ index 7b9eff2..3dea9f1 100644
 +MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
 +	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
 +
- static bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, 0644);
+ bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
  
 @@ -1944,6 +1957,195 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
  	return r;

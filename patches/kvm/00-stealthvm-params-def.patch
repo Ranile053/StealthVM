@@ -46,15 +46,15 @@ stealthvm_hv_vp_assist_nested_ctrl, stealthvm_hv_evmcs_v2) are defined
 with zero initializer so any surviving reader links cleanly; the
 phantoms are retained in the header until the R12 cleanup sweep.
 ----
- arch/x86/kvm/stealthvm_params.c | 255 ++++++++++++++++++++++++++++++++
- 1 file changed, 255 insertions(+)
+ arch/x86/kvm/stealthvm_params.c | 294 ++++++++++++++++++++++++++++++++
+ 1 file changed, 294 insertions(+)
  create mode 100644 arch/x86/kvm/stealthvm_params.c
 
 diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/x86/kvm/stealthvm_params.c
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,294 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * arch/x86/kvm/stealthvm_params.c -- sole owner of every StealthVM
@@ -77,7 +77,46 @@ new file mode 100644
 +#include <linux/kernel.h>
 +#include <linux/module.h>
 +#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/random.h>
++#include <linux/uuid.h>
 +#include <linux/stealthvm-params.h>
++
++/* -----------------------------------------------------------------
++ * R23 (SV-014 / SV-015): KVM-owned boot entropy.
++ *
++ * stealthvm_kvm_seed[] + stealthvm_boot_id replace the pre-R23
++ * stealthvm_kvm_seed/STEALTHVM_SEED_LEN references (declared by no TU)
++ * and drivers/char/random.c's static, un-exported sysctl_bootid (which
++ * x86.c used as a raw buffer and hyperv.c as a uuid_t). Both are
++ * populated exactly once by stealthvm_boot_entropy_ensure() so the x86.c
++ * salt derivation and the hyperv.c partition anchor observe identical
++ * per-boot values. Sleepable callers only (both call sites already
++ * allocate a crypto_shash, which may sleep).
++ * ----------------------------------------------------------------- */
++u8 stealthvm_kvm_seed[STEALTHVM_SEED_LEN] __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_kvm_seed);
++
++uuid_t stealthvm_boot_id __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_boot_id);
++
++void stealthvm_boot_entropy_ensure(void)
++{
++	static DEFINE_MUTEX(once_lock);
++	static bool done;
++
++	if (READ_ONCE(done))
++		return;
++	mutex_lock(&once_lock);
++	if (!done) {
++		get_random_bytes(stealthvm_kvm_seed, STEALTHVM_SEED_LEN);
++		generate_random_uuid(stealthvm_boot_id.b);
++		smp_wmb();
++		WRITE_ONCE(done, true);
++	}
++	mutex_unlock(&once_lock);
++}
++EXPORT_SYMBOL_GPL(stealthvm_boot_entropy_ensure);
 +
 +/* -----------------------------------------------------------------
 + * R11 D1: Hyper-V nested enlightenments (phantoms retained for link

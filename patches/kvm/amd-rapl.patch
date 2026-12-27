@@ -42,11 +42,12 @@
 # Intel equivalent lives in msr-gp-shaping.patch (MSR 0x611/0x619).
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 7b9eff2..9ad31c4 100644
+index 3881a14..8712f5f 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -218,4 +218,32 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
- 	"R8.1 D4: Intel RAPL mJ/s drift rate for 0x611/0x619.");
+@@ -176,6 +176,42 @@ static int stealthvm_handle_unknown_msr_read(struct kvm_vcpu *vcpu,
+ static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
+ 					      u32 index, u64 data);
  
 +/*
 + * R11 N6: AMD RAPL MSR emulation (MSR_AMD_RAPL_POWER_UNIT /
@@ -76,9 +77,30 @@ index 7b9eff2..9ad31c4 100644
 + */
 +#define STEALTHVM_PROFILE_ENERGY_UNIT_UJ	65536000000ULL
 +
++/* R11 N6: forward declarations -- the AMD RAPL handlers are defined just
++ * before kvm_get_msr_common(), but kvm_set_msr_common() precedes that and
++ * wires stealthvm_amd_rapl_set_msr() in its default path. */
++static int stealthvm_amd_rapl_get_msr(struct kvm_vcpu *vcpu, u32 index,
++				      u64 *data);
++static int stealthvm_amd_rapl_set_msr(struct kvm_vcpu *vcpu, u32 index,
++				      u64 data);
++
  unsigned int min_timer_period_us = 200;
+ module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
  
-@@ -1835,3 +1863,142 @@ EXPORT_SYMBOL_GPL(kvm_emulate_wrmsr);
+@@ -4006,6 +4042,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
++		if (stealthvm_amd_rapl_set_msr(vcpu, msr_info->index,
++					       msr_info->data) == 0)
++			return 0;
+ 		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
+ 						       msr_info->data) == 0)
+ 			return 0;
+@@ -4223,6 +4262,145 @@ static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
+ 	return KVM_MSR_RET_INVALID;
+ }
  
 +/*
 + * ---------------------------------------------------------------------
@@ -221,7 +243,8 @@ index 7b9eff2..9ad31c4 100644
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
-@@ -2338,6 +2505,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	switch (msr_info->index) {
+@@ -4514,6 +4692,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
  			return kvm_pmu_get_msr(vcpu, msr_info);
@@ -230,14 +253,4 @@ index 7b9eff2..9ad31c4 100644
 +			return 0;
  		if (stealthvm_handle_unknown_msr_read(vcpu, msr_info->index,
  						      &msr_info->data) == 0)
- 			return 0;
-@@ -2581,6 +2751,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 	default:
- 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
- 			return kvm_pmu_set_msr(vcpu, msr_info);
-+		if (stealthvm_amd_rapl_set_msr(vcpu, msr_info->index,
-+					       msr_info->data) == 0)
-+			return 0;
- 		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
- 						       msr_info->data) == 0)
  			return 0;

@@ -72,10 +72,9 @@ PATCH_DIR="${PATCH_DIR_OVERRIDE:-${REPO_ROOT}/patches/qemu-acpi}"
 # Snapshot path lookup.
 SNAPSHOT="${1:-${STEALTHVM_PRISTINE_QEMU:-}}"
 if [[ -z "$SNAPSHOT" ]]; then
-    for cand in \
-        "C:/Users/ER/AppData/Local/Temp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot" \
-        "/tmp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot" \
-        "${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot" ; do
+    # SV-042: no hardcoded developer Temp path (environment leak). Honor
+    # overrides and a repo-relative .cache snapshot only.
+    for cand in "${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot" ; do
         if [[ -d "$cand" ]]; then
             SNAPSHOT="$cand"
             break
@@ -84,10 +83,13 @@ if [[ -z "$SNAPSHOT" ]]; then
 fi
 
 if [[ -z "$SNAPSHOT" || ! -d "$SNAPSHOT" ]]; then
-    echo "info: R23 F6 symbol-existence gate: pristine snapshot not found" \
+    # SV-042/SV-010: with no pristine snapshot this gate verifies NOTHING.
+    # Exit 77 ("prerequisite unavailable / could not verify"), never 0, so an
+    # un-run gate is never counted as a pass. 77 is distinct from hard-fail 2.
+    echo "SKIP: R23 F6 symbol-existence gate could NOT verify -- pristine snapshot not found" \
          "(set STEALTHVM_PRISTINE_QEMU=<path to r19-qemu-11.0.3-tree-wide.snapshot>" \
-         "or pass it as \$1 to enable) -- skipping"
-    exit 0
+         "or pass it as \$1). exit 77 = prerequisite unavailable, NOT a pass." >&2
+    exit 77
 fi
 
 if [[ ! -d "$PATCH_DIR" ]]; then
@@ -643,8 +645,13 @@ for patch in "${patches[@]}"; do
 
     if [[ $rc -ne 0 ]]; then
         # Count violations found by this patch.
-        v=$(grep -cE "^STALE_SYMBOL[[:space:]]${label//\//\\/}:" "$TMP/violations.log" 2>/dev/null || echo 0)
-        total_violations=$(( total_violations + v ))
+        # grep -c prints "0" AND exits 1 on no-match; the old "|| echo 0"
+        # then appended a second "0", yielding the multi-line string
+        # "0\n0" that aborts the $(( )) below under set -e (SV-035 class).
+        # Use "|| true" and strip to digits so v is always a single integer.
+        v=$(grep -cE "^STALE_SYMBOL[[:space:]]${label//\//\\/}:" "$TMP/violations.log" 2>/dev/null || true)
+        v=${v//[^0-9]/}
+        total_violations=$(( total_violations + ${v:-0} ))
     fi
 done
 

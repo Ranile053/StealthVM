@@ -76,10 +76,11 @@ err()  { printf 'FAIL: %s\n' "$*" >&2; }
 # ---------------------------------------------------------------------
 TREE="${1:-${STEALTHVM_PRISTINE_QEMU:-${QEMU_ACPI_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in \
-        "C:/Users/ER/AppData/Local/Temp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot" \
-        "/tmp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot" \
-        "${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot" ; do
+    # SV-042: do not embed a specific developer's Temp snapshot path (an
+    # environment leak that only ever existed on the author's box). Honor
+    # explicit overrides ($1 / STEALTHVM_PRISTINE_QEMU / QEMU_ACPI_TREE) and a
+    # repo-relative .cache snapshot only.
+    for cand in "${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot" ; do
         if [[ -d "$cand" ]]; then
             TREE="$cand"
             break
@@ -88,13 +89,17 @@ if [[ -z "$TREE" ]]; then
 fi
 
 if [[ -z "$TREE" || ! -d "$TREE" ]]; then
-    cat <<'EOF'
-info: R24 F4 apply-order gate: no QEMU source tree reachable
-      (set STEALTHVM_PRISTINE_QEMU=/path/to/qemu-11.0.3, QEMU_ACPI_TREE=/path,
-       pass the path as $1, or drop the r19 tree-wide snapshot under
-       .cache/ to enable) -- skipping (CI-safe).
+    # SV-042/SV-010: a missing pristine QEMU tree means this gate verified
+    # NOTHING. Exit 77 ("prerequisite unavailable / could not verify") rather
+    # than 0, so neither a CI runner nor install.sh --self-check can mistake an
+    # un-run gate for a passing one. 77 is distinct from the hard-fail code 2.
+    cat >&2 <<'EOF'
+SKIP: R24 F4 apply-order gate could NOT verify -- no pristine QEMU 11.0.3 tree.
+      Provide one via: $1, STEALTHVM_PRISTINE_QEMU=/path, QEMU_ACPI_TREE=/path,
+      or drop the r19 tree-wide snapshot under .cache/.
+      (exit 77 = prerequisite unavailable, this is NOT a pass.)
 EOF
-    exit 0
+    exit 77
 fi
 
 if [[ ! -d "$PATCH_DIR" ]]; then

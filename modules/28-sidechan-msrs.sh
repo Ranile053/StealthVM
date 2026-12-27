@@ -26,7 +26,7 @@ MODULE_TAG="[sidechan]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }
 warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; }
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
-have()  { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
@@ -54,7 +54,10 @@ mkdir -p "${STEALTHVM_RUN_DIR}"
 
 sc_load_profile_env() {
     if [[ ! -r "${PROFILE_ENV_FILE}" ]]; then
-        die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/11-cpuid-hardening.sh first"
+        # SV-002: the producer of profile-env is modules/00-profile-env.sh
+        # (module 11 only writes the CPUID/TOPOEXT fragment). install.sh wires
+        # module 00 ahead of this module in the option-j flow.
+        die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     fi
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
     # shellcheck disable=SC1090

@@ -30,11 +30,41 @@ tree; stealthvm_msr_gp.c and stealthvm_sysfs.c hunks were dropped because
 neither TU is created by any prior patch in this series (the sysfs knobs
 remain as module_param_named entries in stealthvm_params.c via R13.1 A2).
 ----
- arch/x86/kvm/svm/svm.h |  17 ++++
- arch/x86/kvm/svm/svm.c | 122 +++++++++++++++++++++++++++
- arch/x86/kvm/x86.c     |  29 +++++++
- 3 files changed, 168 insertions(+)
+ arch/x86/include/asm/kvm-x86-ops.h |   1 +
+ arch/x86/include/asm/kvm_host.h    |   7 +++++++
+ arch/x86/kvm/svm/svm.h             |  17 +++++++++++++++++
+ arch/x86/kvm/svm/svm.c             | 124 ++++++++++++++++++++++++++++++
+ arch/x86/kvm/x86.c                 |  27 +++++++++++++++++++++++++++
+ 5 files changed, 176 insertions(+)
 
+diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -134,6 +134,7 @@
+ KVM_X86_OP(complete_emulated_msr)
+ KVM_X86_OP(vcpu_deliver_sipi_vector)
+ KVM_X86_OP_OPTIONAL_RET0(vcpu_get_apicv_inhibit_reasons);
++KVM_X86_OP_OPTIONAL_RET0(stealthvm_shape_msr)
+ 
+ #undef KVM_X86_OP
+ #undef KVM_X86_OP_OPTIONAL
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1749,6 +1749,13 @@
+ 	 * Returns vCPU specific APICv inhibit reasons
+ 	 */
+ 	unsigned long (*vcpu_get_apicv_inhibit_reasons)(struct kvm_vcpu *vcpu);
++
++	/* SV-012: AMD-vendor MSR shaping shim (registered by kvm-amd.ko).
++	 * OPTIONAL_RET0 => resolves to a stub returning 0 ("not handled")
++	 * when no vendor module provides it (e.g. Intel), so core needs no
++	 * link-time dependency on a vendor-module symbol. */
++	int (*stealthvm_shape_msr)(struct kvm_vcpu *vcpu, bool write,
++				   u32 index, u64 *data);
+ };
+ 
+ struct kvm_x86_nested_ops {
 diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 --- a/arch/x86/kvm/svm/svm.h
 +++ b/arch/x86/kvm/svm/svm.h
@@ -74,7 +104,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  #ifdef MODULE
  static const struct x86_cpu_id svm_cpu_id[] = {
  	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
-@@ -2018,6 +2020,125 @@
+@@ -2018,6 +2020,124 @@
  	}
  }
  
@@ -114,7 +144,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +	return (index >= 0xC0010000 && index <= 0xC001FFFF);
 +}
 +
-+int stealthvm_svm_shape_msr(struct kvm_vcpu *vcpu, bool write,
++static int stealthvm_svm_shape_msr(struct kvm_vcpu *vcpu, bool write,
 +			    u32 index, u64 *data)
 +{
 +	struct vcpu_svm *svm = to_svm(vcpu);
@@ -195,21 +225,35 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +		return -1;
 +	}
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_svm_shape_msr);
 +
  static void svm_sync_dirty_debug_regs(struct kvm_vcpu *vcpu)
  {
  	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -5036,7 +5156,11 @@
+ 	.complete_emulated_msr = svm_complete_emulated_msr,
+ 
+ 	.vcpu_deliver_sipi_vector = svm_vcpu_deliver_sipi_vector,
+ 	.vcpu_get_apicv_inhibit_reasons = avic_vcpu_get_apicv_inhibit_reasons,
++
++	/* SV-012: AMD-vendor MSR shaping shim, invoked by core via the
++	 * kvm_x86 static-call op instead of a direct cross-module symbol. */
++	.stealthvm_shape_msr = stealthvm_svm_shape_msr,
+ };
+ 
+ /*
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -4144,6 +4144,17 @@
+@@ -4144,6 +4144,20 @@
  	if (stealthvm_perf_msr_write_gp(vcpu, msr_info))
  		return 1;
  
-+	if (IS_ENABLED(CONFIG_KVM_AMD)) {
-+		extern int stealthvm_svm_shape_msr(struct kvm_vcpu *, bool, u32, u64 *);
-+		int rc = stealthvm_svm_shape_msr(vcpu, true, msr, &data);
++	{
++		/* SV-012: AMD-vendor MSR shaping via the kvm_x86 op
++		 * (OPTIONAL_RET0 -> stub returns 0 on non-AMD), so core
++		 * imports no kvm-amd.ko symbol. */
++		int rc = static_call(kvm_x86_stealthvm_shape_msr)(vcpu, true,
++								  msr, &data);
 +		if (rc == 1)
 +			return 0;
 +		if (rc < 0) {
@@ -221,21 +265,22 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	if (msr && msr == vcpu->kvm->arch.xen_hvm_config.msr)
  		return kvm_xen_write_hypercall_page(vcpu, data);
  
-@@ -4956,6 +4967,18 @@
+@@ -4956,6 +4970,19 @@
  		return 1;
  
  	switch (msr_info->index) {
 +	case 0xC001029C:
 +	case 0xC001029D:
-+	case 0xC001029E:
-+		if (IS_ENABLED(CONFIG_KVM_AMD)) {
-+			extern int stealthvm_svm_shape_msr(struct kvm_vcpu *, bool, u32, u64 *);
-+			u64 d = 0;
-+			int rc = stealthvm_svm_shape_msr(vcpu, false, msr_info->index, &d);
-+			if (rc == 1) { msr_info->data = d; return 0; }
-+			if (rc < 0)  return 1;
-+		}
++	case 0xC001029E: {
++		/* SV-012: see kvm_set_msr_common; op returns 0 on non-AMD. */
++		u64 d = 0;
++		int rc = static_call(kvm_x86_stealthvm_shape_msr)(vcpu, false,
++							msr_info->index, &d);
++		if (rc == 1) { msr_info->data = d; return 0; }
++		if (rc < 0)
++			return 1;
 +		break;
++	}
 +
  	case MSR_IA32_PLATFORM_ID:
  	case MSR_IA32_EBL_CR_POWERON:

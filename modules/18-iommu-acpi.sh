@@ -28,7 +28,7 @@ warn() { printf '%s %s WARN %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; 
 # local redefinition shadowed common.sh's die() and diverged on error format +
 # exit-code semantics. Callers below no longer pass a trailing integer exit
 # code; common die() always exits 1, which is correct for these fatal paths.
-have() { command -v "$1" >/dev/null 2>&1; }
+have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return 1; done; }
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${IOMMU_ENV_FILE:=${STEALTHVM_PREFIX}/iommu-env}"

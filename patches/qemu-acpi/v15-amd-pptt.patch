@@ -25,6 +25,11 @@
 #   Siena   (1 CCX/CCD, 16 cores/CCX,  4 CCDs,  L3 = 32 MiB/CCX)
 #   Turin   (1 CCX/CCD, 8 cores/CCX Zen5,   16 CCDs, L3 = 32 MiB/CCX)
 #
+# R23 SV-052: each Cache Type Structure is 28 bytes: the 4-byte ACPI 6.4
+# Cache ID is emitted at offset 24 and flags bit 7 (Cache ID valid) is set,
+# matching STEALTHVM_PPTT_CACHE_LEN/rev 3 in the table header.  Processor
+# node lengths already include their private-resource refs (20+4*count).
+#
 # R23 rewrite note: this patch originally depended on v12/v12.5/v13
 # scaffold symbols (STEALTHVM_PPTT_NODE_PROCESSOR, stealthvm_env_u32,
 # stealthvm_pptt_emit_cache with an 8-arg signature, stealthvm_env_flag,
@@ -50,10 +55,10 @@
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1918,6 +1918,148 @@
+@@ -2233,6 +2233,150 @@
      return true;
  }
-
+ 
 +static uint32_t stealthvm_v15_env_u32(const char *name, uint32_t def)
 +{
 +    const char *val = getenv(name);
@@ -84,13 +89,15 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    build_append_int_noprefix(table_data, 1, 1);
 +    build_append_int_noprefix(table_data, 28, 1);
 +    build_append_int_noprefix(table_data, 0, 2);
-+    build_append_int_noprefix(table_data, 0x7F, 4);
++    build_append_int_noprefix(table_data, 0xFF, 4);
 +    build_append_int_noprefix(table_data, next_offset, 4);
 +    build_append_int_noprefix(table_data, size, 4);
 +    build_append_int_noprefix(table_data, sets, 4);
 +    build_append_int_noprefix(table_data, associativity, 1);
 +    build_append_int_noprefix(table_data, 0x0A, 1);
 +    build_append_int_noprefix(table_data, line_size, 2);
++    /* ACPI 6.4 / PPTT rev 3 Cache ID (flags bit 7 = Cache ID valid). */
++    build_append_int_noprefix(table_data, off, 4);
 +    return off;
 +}
 +
@@ -199,17 +206,17 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
  static
  void acpi_build(AcpiBuildTables *tables, MachineState *machine)
  {
-@@ -2074,6 +2216,13 @@
+@@ -2403,6 +2547,13 @@
+     if (pcms->cxl_devices_state.is_enabled) {
          cxl_build_cedt(table_offsets, tables_blob, tables->linker,
                         x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
-     }
++    }
 +
 +    if (getenv("STEALTHVM_AMD_PPTT_ENABLE") != NULL &&
 +        getenv("STEALTHVM_AMD_PROFILE") != NULL) {
 +        acpi_add_table(table_offsets, tables_blob);
 +        stealthvm_build_amd_pptt(tables_blob, tables->linker, machine,
 +                                  x86ms->oem_id, x86ms->oem_table_id);
-+    }
-
+     }
+ 
      acpi_add_table(table_offsets, tables_blob);
-     build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);

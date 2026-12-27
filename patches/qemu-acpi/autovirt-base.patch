@@ -1,3 +1,8 @@
+# R23 SV-069: get_mimic_pci_name() is now called by the PCI bus walk
+# (build_append_pci_bus_devices) and by every name-producing sibling
+# (hotplug slots/notify entries, bridge notification scopes/PCNT calls),
+# so the generated DSDT really names 00:00.0 "MCHC" (and GFX0/GLAN/...)
+# instead of QEMU's "S00" placeholder.  Empty hotplug slots keep Sxx.
 diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 --- a/include/hw/nvram/fw_cfg.h
 +++ b/include/hw/nvram/fw_cfg.h
@@ -26,10 +31,11 @@ diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 --- a/hw/nvram/fw_cfg.c
 +++ b/hw/nvram/fw_cfg.c
-@@ -56,6 +56,35 @@
+@@ -55,6 +55,35 @@
+ #define FW_CFG_DMA_CTL_SKIP    0x04
  #define FW_CFG_DMA_CTL_SELECT  0x08
  #define FW_CFG_DMA_CTL_WRITE   0x10
- 
++
 +/*
 + * PIO-path vendor signature.  Compile-time default is "QEMU" so a
 + * guest whose host FACP was unreadable (SecureBoot, permissions)
@@ -58,10 +64,9 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 +    }
 +    memcpy(fw_cfg_pio_signature, sig, sizeof(fw_cfg_pio_signature));
 +}
-+
+ 
  #define FW_CFG_DMA_SIGNATURE 0x51454d5520434647ULL /* "QEMU CFG" */
  
- struct FWCfgEntry {
 @@ -441,8 +470,18 @@
  static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
                                      unsigned size)
@@ -264,42 +269,42 @@ diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
 +
 +    switch (slot) {
 +        case 0:
-+            if (func == 0) sprintf(name, "MCHC");
-+            else sprintf(name, "H%X", func);
++            if (func == 0) g_snprintf(name, 8, "MCHC");
++            else g_snprintf(name, 8, "H%X", func);
 +            break;
 +        case 2:
-+            if (func == 0) sprintf(name, "GFX0");
-+            else if (func == 1) sprintf(name, "HDAU");
-+            else sprintf(name, "GFX%X", func);
++            if (func == 0) g_snprintf(name, 8, "GFX0");
++            else if (func == 1) g_snprintf(name, 8, "HDAU");
++            else g_snprintf(name, 8, "GFX%X", func);
 +            break;
 +        case 3:
-+            if (func == 0) sprintf(name, "GLAN");
-+            else sprintf(name, "NET%X", func);
++            if (func == 0) g_snprintf(name, 8, "GLAN");
++            else g_snprintf(name, 8, "NET%X", func);
 +            break;
 +        case 4:
-+            if (func == 0) sprintf(name, "HDEF");
-+            else sprintf(name, "MM%02X", func);
++            if (func == 0) g_snprintf(name, 8, "HDEF");
++            else g_snprintf(name, 8, "MM%02X", func);
 +            break;
 +        case 5:
-+            if (func == 0) sprintf(name, "XHC1");
-+            else sprintf(name, "XHC%X", func);
++            if (func == 0) g_snprintf(name, 8, "XHC1");
++            else g_snprintf(name, 8, "XHC%X", func);
 +            break;
 +        case 6:
-+            if (func == 0) sprintf(name, "SAT0");
-+            else sprintf(name, "SAT%X", func);
++            if (func == 0) g_snprintf(name, 8, "SAT0");
++            else g_snprintf(name, 8, "SAT%X", func);
 +            break;
 +        case 29:
-+            if (func == 0) sprintf(name, "EHC1");
-+            else sprintf(name, "EHC%X", func);
++            if (func == 0) g_snprintf(name, 8, "EHC1");
++            else g_snprintf(name, 8, "EHC%X", func);
 +            break;
 +        case 31:
-+            if (func == 0) sprintf(name, "LPCB");
-+            else if (func == 2) sprintf(name, "SAT1");
-+            else if (func == 3) sprintf(name, "SBUS");
-+            else sprintf(name, "S31%X", func);
++            if (func == 0) g_snprintf(name, 8, "LPCB");
++            else if (func == 2) g_snprintf(name, 8, "SAT1");
++            else if (func == 3) g_snprintf(name, 8, "SBUS");
++            else g_snprintf(name, 8, "S31%X", func);
 +            break;
 +        default:
-+            sprintf(name, "RP%02X", devfn);
++            g_snprintf(name, 8, "RP%02X", devfn);
 +            break;
 +    }
 +}
@@ -307,3 +312,94 @@ diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
  bool build_append_notification_callback(Aml *parent_scope, const PCIBus *bus)
  {
      Aml *method;
+@@ -708,10 +759,14 @@
+     GQueue *pcnt_bus_list = g_queue_new();
+ 
+     QLIST_FOREACH(sec, &bus->child, sibling) {
+-        Aml *br_scope = aml_scope("S%.02X", sec->parent_dev->devfn);
++        char name[8];
++        Aml *br_scope;
+         if (pci_bus_is_root(sec)) {
+             continue;
+         }
++        /* R23 SV-069: bridge scope must match the mimic-named device. */
++        get_mimic_pci_name(name, sec->parent_dev->devfn);
++        br_scope = aml_scope("%s", name);
+         nr_notifiers = nr_notifiers +
+                        build_append_notification_callback(br_scope, sec);
+         /*
+@@ -747,7 +802,9 @@
+ 
+     /* Notify about child bus events in any case */
+     while ((sec = g_queue_pop_head(pcnt_bus_list))) {
+-        aml_append(method, aml_name("^S%.02X.PCNT", sec->parent_dev->devfn));
++        char name[8];
++        get_mimic_pci_name(name, sec->parent_dev->devfn);
++        aml_append(method, aml_name("^%s.PCNT", name));
+     }
+ 
+     aml_append(parent_scope, method);
+@@ -798,13 +855,21 @@
+     return method;
+ }
+ 
+-static void build_append_pcihp_notify_entry(Aml *method, int slot)
++static void build_append_pcihp_notify_entry(Aml *method, const PCIBus *bus,
++                                             int slot)
+ {
+     Aml *if_ctx;
+     int32_t devfn = PCI_DEVFN(slot, 0);
++    char name[8];
++
++    if (bus->devices[devfn]) {
++        get_mimic_pci_name(name, devfn);
++    } else {
++        g_snprintf(name, sizeof(name), "S%.02X", devfn);
++    }
+ 
+     if_ctx = aml_if(aml_and(aml_arg(0), aml_int(0x1U << slot), NULL));
+-    aml_append(if_ctx, aml_notify(aml_name("S%.02X", devfn), aml_arg(1)));
++    aml_append(if_ctx, aml_notify(aml_name("%s", name), aml_arg(1)));
+     aml_append(method, if_ctx);
+ }
+ 
+@@ -868,7 +933,9 @@
+         }
+ 
+         if (bus->devices[devfn]) {
+-            dev = aml_scope("S%.02X", devfn);
++            char name[8];
++            get_mimic_pci_name(name, devfn);
++            dev = aml_scope("%s", name);
+         } else {
+             dev = aml_device("S%.02X", devfn);
+             aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+@@ -889,7 +956,7 @@
+         );
+         aml_append(dev, method);
+ 
+-        build_append_pcihp_notify_entry(notify_method, slot);
++        build_append_pcihp_notify_entry(notify_method, bus, slot);
+ 
+         /* device descriptor has been composed, add it into parent context */
+         aml_append(parent_scope, dev);
+@@ -901,6 +968,7 @@
+ {
+     int devfn;
+     Aml *dev;
++    char name[8];
+ 
+     for (devfn = 0; devfn < ARRAY_SIZE(bus->devices); devfn++) {
+         /* ACPI spec: 1.0b: Table 6-2 _ADR Object Bus Types, PCI type */
+@@ -911,8 +979,9 @@
+             continue;
+         }
+ 
+-        /* start to compose PCI device descriptor */
+-        dev = aml_device("S%.02X", devfn);
++        /* start to compose PCI device descriptor (R23 SV-069: MCHC etc.) */
++        get_mimic_pci_name(name, devfn);
++        dev = aml_device("%s", name);
+         aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
+ 
+         call_dev_aml_func(DEVICE(bus->devices[devfn]), dev);

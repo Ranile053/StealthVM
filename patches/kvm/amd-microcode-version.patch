@@ -55,8 +55,8 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 + * for 2024-2025 Genoa production; override via module param when a
 + * specific dump is available. */
 +
- static bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, 0644);
+ bool __read_mostly report_ignored_msrs = true;
+ module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
  
 @@ -3700,4 +3713,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  	case MSR_IA32_UCODE_REV:

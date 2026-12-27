@@ -28,6 +28,22 @@ KERNEL_VERSION="$(uname -r)"
 # layout (Arch linux-headers, kernel-devel).
 : "${STEALTHVM_KERNEL_SRC:=${KVM_SRC_DIR:-/usr/src/linux-${KERNEL_VERSION}}}"
 
+# SV-031 helper: emit the post `-p1` target paths of a unified-diff patch, one
+# per line, skipping /dev/null (new-file add / delete sentinels). Used by
+# apply_r1_r12_patches() to snapshot exactly the files the bundle can touch so
+# a failed apply can be rolled back. Target = the non-/dev/null side of each
+# file pair; the leading `a/`|`b/` component is stripped to match `patch -p1`.
+_kvm_patch_targets() {
+    awk '
+        /^--- / { a=$2 }
+        /^\+\+\+ / {
+            b=$2
+            t = (b == "/dev/null") ? a : b
+            if (t != "/dev/null") { sub(/^[^/]+\//, "", t); print t }
+        }
+    ' "$1"
+}
+
 check_prerequisites() {
     log_step "빌드 환경 확인"
     detect_distro
@@ -74,6 +90,13 @@ extract_kvm_source() {
         local kern_tar="linux-${KERNEL_VERSION%%-*}.tar.xz"
         wget -q "https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/${kern_tar}" -O "${BUILD_DIR}/${kern_tar}" 2>/dev/null || \
             die "커널 소스 다운로드 실패"
+        # SV-062/SV-031: verify the downloaded kernel tarball against a pinned
+        # SHA-256 BEFORE unpacking. fail-closed on mismatch; when unpinned the
+        # operator must pin it (patches/pinned-sources.sha256 or
+        # STEALTHVM_KERNEL_SHA256) or set STEALTHVM_ALLOW_UNVERIFIED_SRC=1.
+        local kern_pin
+        kern_pin=$(resolve_pinned_sha256 "$kern_tar" STEALTHVM_KERNEL_SHA256)
+        verify_source_sha256 "${BUILD_DIR}/${kern_tar}" "$kern_pin" "$kern_tar"
         tar xf "${BUILD_DIR}/${kern_tar}" -C "$BUILD_DIR" --strip-components=1
         arch_kvm_dir="${BUILD_DIR}/arch/x86/kvm"
     fi
@@ -100,15 +123,29 @@ extract_kvm_source() {
 #                       hv-directhypercall-toggle,
 #                       hv-enlighten-vmentry-mode,
 #                       hv-amd-nested-enlightened-tlb)
-#     4. Everything else in patches/kvm/*.patch, in shell-glob (sorted)
-#        order, best-effort. A patch that fails to apply is logged and
-#        skipped; it does NOT abort the whole bundle, because earlier
-#        R-rounds (R1..R11) target upstream line ranges that may drift
-#        between v6.6 point releases.
+#     4. Every remaining shipped patch, in the explicit dependency order
+#        documented in patches/kvm/README.md ("Apply order") and in each
+#        patch's own "Apply AFTER"/"Depends on" header. R23 tree-repair
+#        replaced the pre-R23 bare alphabetical shell-glob here, which
+#        violated those headers and hard-failed hv-crash-ctl.patch and
+#        nested-vmx-msr-mask-spr.patch against a pristine linux-6.6 tree
+#        (see the long comment on the `priority` array below). The full
+#        order lives in that array; this list is applied first, then a
+#        trailing glob pass catches any future unlisted patch best-effort.
+#
+#   SV-031 (fail-closed): a patch that neither applies forward nor is
+#   already applied is a GENUINE failure. The bundle now snapshots every
+#   target file first, and on any such failure restores the snapshot
+#   (rolling the tree back to its exact pre-apply state) and dies — rather
+#   than the pre-R23 fail-OPEN behaviour that logged+skipped and left a
+#   silently half-patched tree reported as success. This mirrors module
+#   09's hard-fail contract. (If a v6.6 point-release legitimately drifts,
+#   that is a real integration break to resolve, not something to paper
+#   over with a partial kvm.ko.)
 #
 #   Patches already applied (per `patch -p1 -R --dry-run`) are reported
 #   as "already applied" rather than an error, so the function is
-#   idempotent across re-runs.
+#   idempotent across re-runs (and such a re-run does not trigger rollback).
 # -----------------------------------------------------------------------------
 apply_r1_r12_patches() {
     log_step "KVM 패치 적용 (patches/kvm/*.patch → $STEALTHVM_KERNEL_SRC)"
@@ -120,8 +157,63 @@ apply_r1_r12_patches() {
     local patch_dir="$SCRIPT_DIR/patches/kvm"
     [[ -d "$patch_dir" ]] || die "patches/kvm 디렉토리 없음: $patch_dir"
 
-    # Priority list: Kconfig gate + params-def FIRST, then R12 D1 five,
-    # then (implicit) every other *.patch best-effort.
+    # ── SV-011: install the shared header into the kernel tree ──────────
+    # Four KVM-series patches '#include <linux/stealthvm-params.h>' and
+    # arch/x86/kvm/stealthvm_params.c (added by 00-stealthvm-params-def.patch)
+    # define the storage declared there, but NO .patch creates the header
+    # itself -- it ships in this repo as include/linux/stealthvm-params.h,
+    # the designed single source of truth. Without it every including TU
+    # fails with "fatal error: linux/stealthvm-params.h: No such file or
+    # directory" and kvm.ko never builds. Install it before the patches that
+    # include it are compiled. The patches below write into $kernel_src with
+    # plain patch(1) (no sudo), so the tree is user-writable and a plain
+    # install(1) is consistent. Idempotent: re-copy only when absent/stale.
+    local hdr_src="$SCRIPT_DIR/include/linux/stealthvm-params.h"
+    local hdr_dst="$kernel_src/include/linux/stealthvm-params.h"
+    local hdr_installed_by_us=0   # SV-031: remove on rollback only if WE create it
+    [[ -f "$hdr_src" ]] \
+        || die "리포지토리 헤더 부재: $hdr_src — kvm.ko 빌드에 필요 (SV-011)"
+    if [[ ! -f "$hdr_dst" ]]; then
+        install -D -m 0644 "$hdr_src" "$hdr_dst" \
+            || die "헤더 설치 실패: $hdr_dst (경로/권한 확인). kvm.ko 는 <linux/stealthvm-params.h> 를 요구함 (SV-011)"
+        hdr_installed_by_us=1
+        log_ok "  header installed: include/linux/stealthvm-params.h → $kernel_src/include/linux/"
+    elif ! cmp -s "$hdr_src" "$hdr_dst"; then
+        install -D -m 0644 "$hdr_src" "$hdr_dst" \
+            || die "헤더 설치 실패: $hdr_dst (경로/권한 확인). kvm.ko 는 <linux/stealthvm-params.h> 를 요구함 (SV-011)"
+        log_ok "  header refreshed: include/linux/stealthvm-params.h → $kernel_src/include/linux/"
+    else
+        log_info "  header already current: include/linux/stealthvm-params.h"
+    fi
+
+    # Explicit dependency-ordered series (R23 tree-repair, apply-order fix).
+    #
+    # The pre-R23 code applied only the Kconfig/params-def + R12 D1 five in an
+    # explicit "priority" list and left EVERYTHING ELSE to a bare alphabetical
+    # shell-glob best-effort pass. That alphabetical order violated several of
+    # the patches' own documented "Apply AFTER" headers (and patches/kvm/
+    # README.md's "Apply order" section) and HARD-FAILED two patches against a
+    # pristine linux-6.6 tree:
+    #   * hv-crash-ctl.patch  -- sorts before hv-persona-full.patch ('c'<'p'),
+    #     but hunk #2 rewrites the HV_X64_MSR_CRASH_CTL block that
+    #     hv-persona-full.patch *adds*; with persona-full not yet applied the
+    #     hunk had no context to anchor on -> reject.
+    #   * nested-vmx-msr-mask-spr.patch -- sorts before its own base
+    #     nested-vmx-msr-mask.patch (the '-spr' suffix collates before '.patch'
+    #     because '-' < '.'), so the SPR table extension landed before the
+    #     base table it extends existed -> reject.
+    # Both were verified reproduced/fixed by applying `patch -p1 -F3` against
+    # reduced copies of pristine linux-6.6 arch/x86/kvm.
+    #
+    # The full series below is the dependency-respecting order derived from the
+    # README "Apply order" line plus every patch's "Apply AFTER"/"Depends on"
+    # header. Applying it as the priority list (the existing priority-pass loop
+    # already does dry-run + forward + idempotent detection, in order) honours
+    # those constraints. The trailing best-effort glob pass is retained ONLY as
+    # a catch-all for any *future* patch dropped into patches/kvm/ that is not
+    # listed here; every shipped patch is listed, so that pass is now a no-op
+    # on the current tree. Behaviour is otherwise unchanged (same patches, same
+    # per-feature default-off gating; only the apply sequence is corrected).
     local -a priority=(
         patches/kvm/kconfig-hv-stealth.patch
         patches/kvm/00-stealthvm-params-def.patch
@@ -130,10 +222,112 @@ apply_r1_r12_patches() {
         patches/kvm/hv-directhypercall-toggle.patch
         patches/kvm/hv-enlighten-vmentry-mode.patch
         patches/kvm/hv-amd-nested-enlightened-tlb.patch
+        patches/kvm/mtrr-shaping.patch
+        patches/kvm/smm-latency.patch
+        patches/kvm/pmu-lbr.patch
+        patches/kvm/hv-msr-shape.patch
+        patches/kvm/rdtsc-flatten.patch
+        patches/kvm/tsc-deadline-latency.patch
+        patches/kvm/hv-persona-full.patch
+        patches/kvm/hv-reference-tsc.patch
+        patches/kvm/hv-cpuid-40000005-6.patch
+        patches/kvm/hv-crash-ctl.patch
+        patches/kvm/hv-stimer-defaults.patch
+        patches/kvm/hv-synic-simp-siefp.patch
+        patches/kvm/preempt-timer-latency.patch
+        patches/kvm/tsc-adjust-multisocket.patch
+        patches/kvm/stealthvm-uuid-ioctl.patch
+        patches/kvm/msr-gp-shaping.patch
+        patches/kvm/amd-rapl.patch
+        patches/kvm/amd-cppc.patch
+        patches/kvm/amd-microcode-version.patch
+        patches/kvm/amd-cpuid-persona.patch
+        patches/kvm/amd-msr-corpus.patch
+        patches/kvm/anchor-migration.patch
+        patches/kvm/fastpath-preempt-timer.patch
+        patches/kvm/nested-vmx-msr-mask.patch
+        patches/kvm/nested-vmx-msr-mask-spr.patch
+        patches/kvm/nested-vmx-preempt-disable.patch
+        patches/kvm/perf-msrs-gp-shaping.patch
+        patches/kvm/sidechan-msrs.patch
+        patches/kvm/tsx-ctrl-write-shadow.patch
+        patches/kvm/mcu-opt-ctrl-shadow.patch
     )
 
     local -a applied=() already=() skipped=()
     local rel p base
+
+    # ── SV-031: fail-closed apply with a recoverable pre-apply backup ──────
+    # patch(1) edits $kernel_src IN PLACE. The pre-R23 loop logged+skipped on
+    # failure (fail-OPEN) and never died, so a genuine reject left a silently
+    # half-patched tree that still reported success and later (STEALTHVM_KVM_BUILD=1)
+    # built a partially-hardened kvm.ko. We now snapshot every file the bundle
+    # can touch into a recoverable backup, and on ANY genuine apply failure
+    # restore it (and drop files we newly created) before dying. When the tree
+    # is legitimately writable and every patch applies, behaviour is unchanged
+    # except a pristine pre-apply backup is retained.
+    [[ -w "$kernel_src" ]] \
+        || die "커널 소스 트리 쓰기 불가: $kernel_src — plain patch(1) 적용 불가 (쓰기 권한/소유권 확인)"
+
+    local backup_dir="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}"
+    rm -rf "$backup_dir" 2>/dev/null || true
+    mkdir -p "$backup_dir" || die "백업 디렉토리 생성 실패: $backup_dir"
+
+    # Unique target paths (post -p1) across every shipped patch (superset of
+    # both apply passes below).
+    local -a all_targets=() new_targets=()
+    local -A seen_target=()
+    local pf t
+    for pf in "$SCRIPT_DIR/patches/kvm"/*.patch; do
+        [[ -e "$pf" ]] || continue
+        while IFS= read -r t; do
+            [[ -n "$t" ]] || continue
+            [[ -n "${seen_target[$t]:-}" ]] && continue
+            seen_target["$t"]=1
+            all_targets+=("$t")
+        done < <(_kvm_patch_targets "$pf")
+    done
+
+    # Snapshot existing targets; record not-yet-existing targets so rollback
+    # can delete any file a patch newly creates.
+    for t in "${all_targets[@]}"; do
+        if [[ -f "$kernel_src/$t" ]]; then
+            install -D -m 0644 "$kernel_src/$t" "$backup_dir/$t" \
+                || die "백업 실패: $t (→ $backup_dir)"
+        else
+            new_targets+=("$t")
+        fi
+    done
+    log_info "  pre-apply backup: ${#all_targets[@]} target(s) snapshotted → $backup_dir"
+
+    # Rollback: restore every snapshotted file, remove files created this run,
+    # and remove the header if WE installed it — returning $kernel_src to its
+    # exact pre-apply state. Invoked only on a genuine apply failure.
+    _kvm_rollback() {
+        local rt
+        log_warn "  fail-closed 롤백 수행 (트리를 적용 전 상태로 복원)"
+        for rt in "${all_targets[@]}"; do
+            [[ -f "$backup_dir/$rt" ]] || continue
+            if install -D -m 0644 "$backup_dir/$rt" "$kernel_src/$rt" 2>/dev/null; then
+                log_info "    restored: $rt"
+            else
+                log_warn "    restore FAILED (manual review): $rt"
+            fi
+        done
+        for rt in "${new_targets[@]}"; do
+            [[ -n "$rt" && -f "$kernel_src/$rt" ]] || continue
+            # ${var:?} guards: refuse to rm if either expands empty (would
+            # otherwise become a top-level path).
+            if rm -f "${kernel_src:?}/${rt:?}" 2>/dev/null; then
+                log_info "    removed new file: $rt"
+            else
+                log_warn "    remove FAILED (manual review): $rt"
+            fi
+        done
+        if (( hdr_installed_by_us == 1 )) && [[ -n "$hdr_dst" && -f "$hdr_dst" ]]; then
+            rm -f "${hdr_dst:?}" 2>/dev/null && log_info "    removed header: $hdr_dst" || true
+        fi
+    }
 
     pushd "$kernel_src" >/dev/null
 
@@ -169,7 +363,11 @@ apply_r1_r12_patches() {
         priority_set["$(basename "$rel")"]=1
     done
 
-    # ── best-effort pass: everything else, sorted (shell glob is sorted) ──
+    # ── catch-all pass: any *future* patch not in the ordered list above.
+    #    After R23 every shipped patch is listed in `priority`, so this loop
+    #    is a no-op on the current tree; it exists only so a newly-dropped-in
+    #    patches/kvm/*.patch still gets applied (best-effort, sorted glob)
+    #    without a module edit. ──
     for p in "$SCRIPT_DIR/patches/kvm"/*.patch; do
         [[ -e "$p" ]] || continue
         base="$(basename "$p")"
@@ -193,9 +391,21 @@ apply_r1_r12_patches() {
 
     popd >/dev/null
 
-    log_ok "KVM 패치 요약: applied=${#applied[@]}, already=${#already[@]}, skipped=${#skipped[@]}"
-    local s
-    for s in "${skipped[@]}"; do log_warn "  skipped: $s"; done
+    # ── SV-031: fail CLOSED on any genuine apply failure ──────────────────
+    # A non-empty `skipped` means at least one patch neither applied forward
+    # nor was already applied (a real reject / partial apply). Mirror module
+    # 09's hard-fail contract: roll back to the pre-apply snapshot and die,
+    # instead of leaving a silently half-patched tree reported as success.
+    if (( ${#skipped[@]} > 0 )); then
+        local s
+        log_warn "KVM 패치 ${#skipped[@]}개 적용 실패:"
+        for s in "${skipped[@]}"; do log_warn "    - $s"; done
+        _kvm_rollback
+        die "KVM 패치 적용 실패 (fail-closed) — 트리를 적용 전 상태로 롤백함. 백업: $backup_dir. 위 skipped 패치를 수동 검토하세요."
+    fi
+
+    log_ok "KVM 패치 요약: applied=${#applied[@]}, already=${#already[@]}, skipped=0 (fail-closed OK)"
+    log_info "  pre-apply backup retained (복구용): $backup_dir"
 }
 
 # -----------------------------------------------------------------------------
@@ -339,21 +549,15 @@ generate_patch_manifest() {
         echo "# KERNEL_VERSION=${KERNEL_VERSION}"
         echo "# STEALTHVM_KERNEL_SRC=${STEALTHVM_KERNEL_SRC}"
         echo
-        echo "# Priority (R13 G4 Kconfig+params-def → R12 D1a..D1e):"
-        local rel
-        for rel in \
-            patches/kvm/kconfig-hv-stealth.patch \
-            patches/kvm/00-stealthvm-params-def.patch \
-            patches/kvm/hv-nested-fastpath-xmm.patch \
-            patches/kvm/hv-evmcs-trace-counter.patch \
-            patches/kvm/hv-directhypercall-toggle.patch \
-            patches/kvm/hv-enlighten-vmentry-mode.patch \
-            patches/kvm/hv-amd-nested-enlightened-tlb.patch
-        do
-            printf '  %s\n' "$rel"
-        done
+        # The authoritative apply order is the explicit dependency-ordered
+        # `priority` array in apply_r1_r12_patches() (and patches/kvm/README.md
+        # "Apply order"), NOT filename order -- R23 tree-repair corrected an
+        # alpha-glob order that hard-failed hv-crash-ctl / nested-vmx-msr-mask-spr.
+        echo "# Apply order: dependency order (see apply_r1_r12_patches / patches/kvm/README.md)."
+        echo "# The list below is a filename-sorted INVENTORY of shipped patches,"
+        echo "# not the apply sequence."
         echo
-        echo "# Best-effort (sorted):"
+        echo "# Inventory (filename order):"
         local p
         for p in "$SCRIPT_DIR/patches/kvm"/*.patch; do
             [[ -e "$p" ]] || continue

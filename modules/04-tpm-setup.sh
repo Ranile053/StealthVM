@@ -52,8 +52,26 @@ setup_swtpm() {
     local fw_ver="${TPM_FIRMWARE_VERSION:-7.85}"
     local vendor_id; vendor_id="$(compute_tpm_vendor_id "$manufacturer")"
 
-    # 기존 TPM 상태 제거 (클린 초기화)
-    sudo rm -f "$tpm_dir"/tpm2-00.permall "$tpm_dir"/*.lock 2>/dev/null
+    # SV-034: tpm2-00.permall is the vTPM's persistent state — its EK/SRK and
+    # any guest-sealed secrets (e.g. BitLocker recovery keys). Deleting it (and
+    # re-running swtpm_setup --overwrite) on every run destroys those secrets
+    # irrecoverably. Initialize only when state is absent; preserve an existing
+    # vTPM unless the operator explicitly opts into a destructive re-init via
+    # STEALTHVM_TPM_REINIT=1. On the preserve path the idempotent launcher is
+    # still regenerated and the manufacturer re-verified so re-runs keep working.
+    local reinit="${STEALTHVM_TPM_REINIT:-0}"
+    if [[ -e "$tpm_dir/tpm2-00.permall" && "$reinit" != "1" ]]; then
+        log_ok "기존 vTPM 상태 보존: $tpm_dir/tpm2-00.permall (강제 재초기화: STEALTHVM_TPM_REINIT=1)"
+        create_swtpm_launch_script "$tpm_dir"
+        verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" \
+            || log_warn "기존 vTPM 제조사 검증 실패 — 재초기화하려면 STEALTHVM_TPM_REINIT=1 로 재실행"
+        log_ok "TPM 설정 완료 (기존 상태 유지)"
+        return 0
+    fi
+    if [[ -e "$tpm_dir/tpm2-00.permall" ]]; then
+        log_warn "STEALTHVM_TPM_REINIT=1 — 기존 vTPM 상태 삭제 후 재초기화 (EK/SRK/봉인 비밀 소실)"
+    fi
+    sudo rm -f "$tpm_dir"/tpm2-00.permall "$tpm_dir"/*.lock 2>/dev/null || true
 
     # swtpm_setup — R4: --tpm-manufacturer 지원 시 바로 전달
     local mfr_args=()

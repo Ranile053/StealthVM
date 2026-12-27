@@ -68,18 +68,22 @@ index 2d917a3..a1b2c3d 100644
  #define KVM_VM_CR0_ALWAYS_OFF (X86_CR0_NW | X86_CR0_CD)
  #define KVM_VM_CR0_ALWAYS_ON_UNRESTRICTED_GUEST X86_CR0_NE
  #define KVM_VM_CR0_ALWAYS_ON				\
-@@ -5994,6 +6026,13 @@
+@@ -5994,6 +6026,17 @@
  
  static fastpath_t handle_fastpath_preemption_timer(struct kvm_vcpu *vcpu)
  {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
 +	/*
 +	 * R9 D1: punt to slow path so R8.1 fire-side shim runs
 +	 * (stealthvm_tsc_deadline_fire_delay in handle_preemption_timer).
 +	 * Helper is __always_inline - no new symbol in kallsyms.
++	 * SV-047: inserted AFTER the vmx declaration (not before it) so no
++	 * statement precedes a declaration -- kernel builds with
++	 * -Werror=declaration-after-statement. to_vmx() is a side-effect-free
++	 * container_of, so evaluating it before the early return is harmless.
 +	 */
 +	if (stealthvm_fastpath_shape_active())
 +		return EXIT_FASTPATH_NONE;
- 	struct vcpu_vmx *vmx = to_vmx(vcpu);
  
  	if (!vmx->req_immediate_exit &&
 @@ -7217,2 +7256,10 @@

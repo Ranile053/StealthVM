@@ -52,7 +52,10 @@ fetch_qemu_source() {
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
 
-    if [[ -d "$QEMU_DIR/.autovirt-applied" ]]; then
+    # SV-061: the sentinel is created with `touch` (a regular file, see the
+    # `touch "$qemu_src/.autovirt-applied"` below), so the old `-d` test never
+    # matched and this reuse short-circuit was dead code. Use `-e`.
+    if [[ -e "$QEMU_DIR/.autovirt-applied" ]]; then
         log_info "기존 소스 재사용: $QEMU_DIR"
         return 0
     fi
@@ -65,6 +68,16 @@ fetch_qemu_source() {
         log_info "다운로드: $url"
         wget -q "$url" -O "$tarball" || die "QEMU ${QEMU_VERSION} 다운로드 실패"
     fi
+
+    # SV-062: verify the downloaded archive against a pinned SHA-256 BEFORE
+    # unpacking. fail-closed on mismatch (no bypass); when no pin is available
+    # the operator must pin it (patches/pinned-sources.sha256 or
+    # STEALTHVM_QEMU_SHA256) or set STEALTHVM_ALLOW_UNVERIFIED_SRC=1. This runs
+    # on a freshly-downloaded OR pre-existing tarball, so a tampered cached
+    # tarball is caught on re-run too.
+    local qemu_pin
+    qemu_pin=$(resolve_pinned_sha256 "$tarball" STEALTHVM_QEMU_SHA256)
+    verify_source_sha256 "$BUILD_DIR/$tarball" "$qemu_pin" "$tarball"
 
     if [[ ! -d "$QEMU_DIR" ]]; then
         tar xf "$tarball" || die "압축 해제 실패"
@@ -243,7 +256,21 @@ apply_stealthvm_acpi() {
 
             if (( patch_rc == 0 )); then
                 applied+=("$d/$base")
-            elif grep -qiE 'Reversed \(or previously applied\)|already applied|Skipping patch' \
+            elif grep -qiE "can't find file to patch|No file to patch" <<<"$patch_out"; then
+                # SV-032: a MISSING target file (renamed/dropped upstream or a
+                # truncated tree) makes patch(1) emit "... Skipping patch." with
+                # rc!=0 — the hardening silently did nothing. That is a failure,
+                # not idempotency. The old regex matched bare "Skipping patch",
+                # which patch also prints on the legitimate already-applied path,
+                # so a dropped target was reported as success. Classify the
+                # missing-file case as skipped so the hard-fail below fires.
+                skipped+=("$d/$base")
+                log_warn "    실패 (대상 파일 없음, rc=$patch_rc): $d/$base"
+                local miss_err
+                miss_err=$(printf '%s\n' "$patch_out" \
+                           | grep -m1 -iE "can't find file to patch|No file to patch" || true)
+                [[ -n "$miss_err" ]] && log_warn "    → $miss_err"
+            elif grep -qiE 'Reversed \(or previously applied\)|already applied' \
                     <<<"$patch_out"; then
                 idempotent+=("$d/$base")
                 log_info "    (이미 적용됨 — idempotent)"

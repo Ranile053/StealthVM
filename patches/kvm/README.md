@@ -75,10 +75,50 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                                      stealthvm_msr_gp_shaping=0 (default).
 
 ## Apply order
-mtrr-shaping -> smm-latency -> pmu-lbr -> hv-msr-shape ->
-rdtsc-flatten -> tsc-deadline-latency -> hv-persona-full ->
-preempt-timer-latency -> tsc-adjust-multisocket -> stealthvm-uuid-ioctl ->
-msr-gp-shaping.
+`modules/08-kvm-patch.sh` applies the full series in this explicit
+dependency order (the `priority` array in `apply_r1_r12_patches()`). It is
+NOT filename/alphabetical order: R23 tree-repair corrected an alpha-glob
+pass that hard-failed `hv-crash-ctl` (sorts before its base
+`hv-persona-full`) and `nested-vmx-msr-mask-spr` (the `-spr` suffix sorts
+before its base `-mask.patch`) against pristine linux-6.6.
+
+1.  kconfig-hv-stealth            (Kconfig gate + Makefile wiring)
+2.  00-stealthvm-params-def       (single-source-of-truth extern TU + header)
+3.  hv-nested-fastpath-xmm        (R12 D1a)
+4.  hv-evmcs-trace-counter        (R12 D1b)
+5.  hv-directhypercall-toggle     (R12 D1c)
+6.  hv-enlighten-vmentry-mode     (R12 D1d)
+7.  hv-amd-nested-enlightened-tlb (R12 D1e)
+8.  mtrr-shaping
+9.  smm-latency
+10. pmu-lbr
+11. hv-msr-shape
+12. rdtsc-flatten
+13. tsc-deadline-latency
+14. hv-persona-full               (after hv-msr-shape)
+15. hv-reference-tsc              (adds kvm_hv ref-tsc fields; before crash-ctl)
+16. hv-cpuid-40000005-6           (after hv-persona-full)
+17. hv-crash-ctl                  (after hv-persona-full + hv-reference-tsc)
+18. hv-stimer-defaults            (after hv-msr-shape)
+19. hv-synic-simp-siefp           (after hv-persona-full)
+20. preempt-timer-latency
+21. tsc-adjust-multisocket
+22. stealthvm-uuid-ioctl
+23. msr-gp-shaping
+24. amd-rapl                      (depends on msr-gp-shaping)
+25. amd-cppc                      (after amd-rapl)
+26. amd-microcode-version         (after hv-persona-full)
+27. amd-cpuid-persona
+28. amd-msr-corpus
+29. anchor-migration
+30. fastpath-preempt-timer
+31. nested-vmx-msr-mask           (R9 D1 base)
+32. nested-vmx-msr-mask-spr       (after nested-vmx-msr-mask)
+33. nested-vmx-preempt-disable    (after nested-vmx-msr-mask)
+34. perf-msrs-gp-shaping
+35. sidechan-msrs
+36. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
+37. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
 
 ## Build
 ```

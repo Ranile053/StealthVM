@@ -16,6 +16,14 @@ ACTION="${2:-}"
 SUB_ACTION="${3:-}"
 EXTRA_ARG="${4:-}"
 
+# SV-071: the guest name is interpolated into filesystem paths below
+# (e.g. /var/lib/libvirt/qemu/${GUEST_NAME}.xml). libvirt normally constrains
+# domain names, but do not trust $1 blindly: refuse any name containing a
+# path separator or a parent-dir token before it can traverse.
+case "${GUEST_NAME}" in
+    */*|*..*) exit 0 ;;
+esac
+
 # Log at 0600 (root-only). Never log raw UUID -- only the opaque tag.
 LOG="/var/log/stealthvm/vm-uuid-hook.log"
 HELPER=/usr/local/sbin/stealthvm-set-vm-uuid

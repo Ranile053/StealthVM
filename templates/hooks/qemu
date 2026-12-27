@@ -48,7 +48,9 @@ case "$ACTION/$SUB_ACTION" in
 
         # IRQ 어피니티 조정 — 호스트 코어로 집중
         if [[ -n "${HOST_CPUS:-}" ]]; then
-            local start end mask
+            # SV-071: this hook runs as a top-level script, not a function, so
+            # `local` here errors ("can only be used in a function"). Plain
+            # assignments suffice for a hook.
             start="${HOST_CPUS%%-*}"
             end="${HOST_CPUS##*-}"
             mask=0
@@ -65,7 +67,7 @@ case "$ACTION/$SUB_ACTION" in
 
         # QEMU 프로세스를 stealthvm cgroup 슬라이스에 배치
         if systemctl is-active stealthvm.slice &>/dev/null; then
-            local qemu_pid
+            # SV-071: no `local` at script scope (see above).
             qemu_pid=$(pgrep -f "qemu.*${GUEST_NAME}" | head -1)
             if [[ -n "$qemu_pid" ]]; then
                 systemd-run --slice=stealthvm.slice --scope --pid="$qemu_pid" true 2>/dev/null || true

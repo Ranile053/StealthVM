@@ -314,7 +314,7 @@ index 0000000..b2d5e0a
 +    DEFINE_PROP_END_OF_LIST(),
 +};
 +
-+static void amd_psp_class_init(ObjectClass *klass, void *data)
++static void amd_psp_class_init(ObjectClass *klass, const void *data)
 +{
 +    DeviceClass *dc   = DEVICE_CLASS(klass);
 +    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
@@ -327,7 +327,7 @@ index 0000000..b2d5e0a
 +    k->class_id      = AMD_PSP_CLASS;
 +
 +    dc->desc         = "AMD Genoa PSP/CCP crypto (StealthVM R11 B5)";
-+    dc->reset        = amd_psp_reset;
++    device_class_set_legacy_reset(dc, amd_psp_reset);
 +    dc->vmsd         = &vmstate_amd_psp;
 +    device_class_set_props(dc, amd_psp_properties);
 +    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
