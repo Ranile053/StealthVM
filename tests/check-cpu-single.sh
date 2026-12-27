@@ -26,6 +26,9 @@
 #   (d) HV_POLICY selects between the full <hyperv> feature group plus active
 #       hypervclock timer ("features", default) and omitting both ("hidden").
 #       Invalid values fail closed before emitting XML.
+#   (e) The raw-only CPU properties removed with the second -cpu are restored
+#       on the same CPU object through QEMU -global: kvm-pv-enforce-cpuid=on,
+#       enforce=on, and model-id=<CPUID_BRAND>.
 #
 # This gate is pure-static + a self-contained render (bash/awk only); it never
 # self-skips: it either verifies the tree or fails loudly. It does NOT and
@@ -108,6 +111,18 @@ need "$MOD" "^[[:space:]]*<hyperv mode='custom'>"                       "B[hyper
 need "$MOD" "^[[:space:]]*<vendor_id state='on'"                         "B[hv-vendor-id]"
 # guard against the false belief that caused the bug ever returning verbatim
 forbid "$MOD" "merge_lists=true 이므로 추가 -cpu" "A[stale merge_lists claim]"
+# (e) properties that used to live only in the discarded raw -cpu string.
+for prop in \
+    "<qemu:arg value='host-x86_64-cpu.kvm-pv-enforce-cpuid=on'/>" \
+    "<qemu:arg value='host-x86_64-cpu.enforce=on'/>" \
+    "<qemu:arg value='host-x86_64-cpu.model-id=\$(xml_escape \"\${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}\")'/>"
+do
+    if grep -qF -- "$prop" "$MOD"; then
+        ok "E[cpu-global-property] $prop"
+    else
+        fail "E[cpu-global-property] missing: $prop"
+    fi
+done
 
 echo ""
 echo "── (2) render the XMLEOF heredoc & re-check across branches ────────"
@@ -120,7 +135,13 @@ trap 'rm -f "$RENDER"' EXIT
 {
     printf '%s\n' '#!/usr/bin/env bash'
     printf '%s\n' 'set +u'
-    printf '%s\n' 'xml_escape(){ printf "%s" "${1-}"; }'
+    printf '%s\n' 'xml_escape() {'
+    awk '
+        $0 ~ /^xml_escape\(\) \{/ { grab=1; next }
+        grab && $0 == "}" { exit }
+        grab { print }
+    ' "$MOD"
+    printf '%s\n' '}'
     # Minimal environment so the CPU region renders with realistic values.
     printf '%s\n' 'VM_NAME=testvm'
     printf '%s\n' 'vm_uuid=00000000-0000-0000-0000-000000000000'
@@ -283,6 +304,69 @@ else
         fail "invalid HV_POLICY error contract mismatch (rc=$invalid_rc)"
     fi
 fi
+
+echo ""
+echo "── (4) -global CPU properties restored on the single CPU object ──────"
+
+cat >"$ERROR_LOG.cmdline-expected" <<'EXPECTED'
+  <qemu:commandline>
+    <qemu:arg value='-nodefaults'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.kvm-pv-enforce-cpuid=on'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.enforce=on'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.model-id=Intel(R) Core(TM) i7-11800H @ 2.30GHz'/>
+    <qemu:arg value='-overcommit'/>
+    <qemu:arg value='cpu-pm=on'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='kvm.halt-poll-ns=200000'/>
+    <qemu:arg value='-rtc'/>
+    <qemu:arg value='base=localtime,clock=host,driftfix=slew'/>
+    <qemu:arg value='-no-hpet'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
+  </qemu:commandline>
+EXPECTED
+
+check_cmdline() {
+    local label="$1" file="$2" actual
+    actual="$ERROR_LOG.cmdline-$label"
+    sed -n '/<qemu:commandline>/,/<\/qemu:commandline>/p' "$file" |
+        awk '
+            /^[[:space:]]*<!--/ { in_comment=1 }
+            in_comment { if ($0 ~ /-->/) in_comment=0; next }
+            /^[[:space:]]*$/ { next }
+            { print }
+        ' >"$actual"
+    if cmp -s "$ERROR_LOG.cmdline-expected" "$actual"; then
+        ok "[$label] commandline preserves exact order; 3 -global CPU properties applied once"
+    else
+        fail "[$label] commandline differs from expected (- expected, + actual)"
+        diff -u "$ERROR_LOG.cmdline-expected" "$actual" | head -50 >&2 || true
+    fi
+    rm -f "$actual"
+}
+
+check_cmdline "default" "$DEFAULT_XML"
+check_cmdline "features" "$FEATURES_XML"
+check_cmdline "hidden" "$HIDDEN_XML"
+
+# A brand containing XML metacharacters and a comma must survive XML escaping
+# as one complete attribute value. The short -global form treats everything
+# after its first '=' as the value, so that comma remains in model-id.
+CUSTOM_BRAND="QA & Test 'Brand', Rev <A> @ 3GHz"
+if HV_POLICY=hidden CPUID_BRAND="$CUSTOM_BRAND" NVME_PCI="" TPM_TYPE="swtpm" \
+        bash "$RENDER" >"$ERROR_LOG.custom" 2>"$ERROR_LOG"; then
+    if grep -qF "<qemu:arg value='host-x86_64-cpu.model-id=QA &amp; Test &apos;Brand&apos;, Rev &lt;A&gt; @ 3GHz'/>" "$ERROR_LOG.custom"; then
+        ok "custom model-id is XML-escaped as one -global value (ampersand, quotes, angle brackets, comma)"
+    else
+        fail "custom model-id escaping/one-value form mismatch"
+    fi
+else
+    fail "custom CPUID_BRAND render failed"
+fi
+rm -f "$ERROR_LOG.custom" "$ERROR_LOG.cmdline-expected"
 
 echo ""
 if (( violations == 0 )); then

@@ -645,6 +645,13 @@ ${devices_xml}
   <qemu:commandline>
     <!-- 에뮬레이션 디바이스 최소화 -->
     <qemu:arg value='-nodefaults'/>
+    <!-- R4 D2: raw -cpu 속성을 단일 libvirt CPU 객체에 -global로 적용 -->
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.kvm-pv-enforce-cpuid=on'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.enforce=on'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.model-id=$(xml_escape "${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}")'/>
 
     <!-- R4 D2+D4: CPU power management passthrough.
          KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE 를 한 번에 활성화.
