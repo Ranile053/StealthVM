@@ -99,6 +99,14 @@ extract_kvm_source() {
         verify_source_sha256 "${BUILD_DIR}/${kern_tar}" "$kern_pin" "$kern_tar"
         tar xf "${BUILD_DIR}/${kern_tar}" -C "$BUILD_DIR" --strip-components=1
         arch_kvm_dir="${BUILD_DIR}/arch/x86/kvm"
+        # AR-32: the tree we just SHA-256-verified must be the one that is
+        # patched AND built. apply_r1_r12_patches() / build_kvm_module() read
+        # $STEALTHVM_KERNEL_SRC; the pre-R23 code left it at the (missing or
+        # unverified) default, so the integrity check covered an archive that
+        # was never actually used. Pin every downstream stage to this verified
+        # tree so "verified archive" == "built tree".
+        STEALTHVM_KERNEL_SRC="$BUILD_DIR"
+        log_ok "  검증된 소스 트리 사용: STEALTHVM_KERNEL_SRC=$BUILD_DIR (AR-32)"
     fi
 
     # KVM 소스 복사 (legacy out-of-tree build 용)
@@ -157,6 +165,34 @@ apply_r1_r12_patches() {
     local patch_dir="$SCRIPT_DIR/patches/kvm"
     [[ -d "$patch_dir" ]] || die "patches/kvm 디렉토리 없음: $patch_dir"
 
+    # ── AR-02 / AR-28: per-run, exclusive backup dir under the configured
+    #    PARENT path. The pre-R23 code did `rm -rf "$backup_dir"` on the value
+    #    of STEALTHVM_KVM_BACKUP_DIR *before* writing the new backup, so a
+    #    re-run (same default) or an operator pointing it at an existing backup
+    #    collection destroyed the previous generation BEFORE the new snapshot
+    #    existed — the very "retained backup" the prior run advertised. We now
+    #    treat the configured value strictly as a parent directory, NEVER delete
+    #    it, and create a fresh empty per-run subdir (mktemp -d). The backup is
+    #    created here (not after the header install) so the header's pre-existing
+    #    content is snapshotted too (AR-28). ──
+    [[ -w "$kernel_src" ]] \
+        || die "커널 소스 트리 쓰기 불가: $kernel_src — plain patch(1) 적용 불가 (쓰기 권한/소유권 확인)"
+
+    local backup_parent="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}"
+    mkdir -p "$backup_parent" || die "백업 상위 디렉토리 생성 실패: $backup_parent"
+    # Refuse a backup location that overlaps the source tree (would snapshot into
+    # itself / be clobbered by patching). Compare resolved absolute prefixes.
+    local _ks_abs _bp_abs
+    _ks_abs="$(cd "$kernel_src" 2>/dev/null && pwd -P)" || _ks_abs="$kernel_src"
+    _bp_abs="$(cd "$backup_parent" 2>/dev/null && pwd -P)" || _bp_abs="$backup_parent"
+    if [[ "$_bp_abs" == "$_ks_abs" || "$_bp_abs" == "$_ks_abs"/* || "$_ks_abs" == "$_bp_abs"/* ]]; then
+        die "백업 경로가 커널 소스와 중첩됩니다 (backup=$_bp_abs, src=$_ks_abs) — 다른 STEALTHVM_KVM_BACKUP_DIR 지정"
+    fi
+    local backup_dir
+    backup_dir="$(mktemp -d "$backup_parent/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")" \
+        || die "백업 디렉토리 생성 실패 ($backup_parent 하위)"
+    log_info "  per-run backup dir: $backup_dir (이전 세대는 보존)"
+
     # ── SV-011: install the shared header into the kernel tree ──────────
     # Four KVM-series patches '#include <linux/stealthvm-params.h>' and
     # arch/x86/kvm/stealthvm_params.c (added by 00-stealthvm-params-def.patch)
@@ -171,6 +207,8 @@ apply_r1_r12_patches() {
     local hdr_src="$SCRIPT_DIR/include/linux/stealthvm-params.h"
     local hdr_dst="$kernel_src/include/linux/stealthvm-params.h"
     local hdr_installed_by_us=0   # SV-031: remove on rollback only if WE create it
+    local hdr_backed_up=0         # AR-28: restore original on rollback if we overwrote a different one
+    local hdr_backup="$backup_dir/__hdr__/stealthvm-params.h"
     [[ -f "$hdr_src" ]] \
         || die "리포지토리 헤더 부재: $hdr_src — kvm.ko 빌드에 필요 (SV-011)"
     if [[ ! -f "$hdr_dst" ]]; then
@@ -179,9 +217,17 @@ apply_r1_r12_patches() {
         hdr_installed_by_us=1
         log_ok "  header installed: include/linux/stealthvm-params.h → $kernel_src/include/linux/"
     elif ! cmp -s "$hdr_src" "$hdr_dst"; then
+        # AR-28: a DIFFERENT header already exists at $hdr_dst. The pre-R23 code
+        # overwrote it and only rolled back when it had *created* the file, so an
+        # operator's pre-existing (different) header was lost with no restore.
+        # Preserve content + mode/owner BEFORE overwriting; rollback restores it.
+        mkdir -p "$(dirname "$hdr_backup")" \
+            && cp -p "$hdr_dst" "$hdr_backup" \
+            || die "기존 헤더 백업 실패: $hdr_dst → $hdr_backup (AR-28)"
+        hdr_backed_up=1
         install -D -m 0644 "$hdr_src" "$hdr_dst" \
             || die "헤더 설치 실패: $hdr_dst (경로/권한 확인). kvm.ko 는 <linux/stealthvm-params.h> 를 요구함 (SV-011)"
-        log_ok "  header refreshed: include/linux/stealthvm-params.h → $kernel_src/include/linux/"
+        log_ok "  header refreshed (원본 백업: $hdr_backup): include/linux/stealthvm-params.h"
     else
         log_info "  header already current: include/linux/stealthvm-params.h"
     fi
@@ -254,7 +300,7 @@ apply_r1_r12_patches() {
         patches/kvm/mcu-opt-ctrl-shadow.patch
     )
 
-    local -a applied=() already=() skipped=()
+    local -a applied=() already=() skipped=() missing=()
     local rel p base
 
     # ── SV-031: fail-closed apply with a recoverable pre-apply backup ──────
@@ -266,12 +312,10 @@ apply_r1_r12_patches() {
     # restore it (and drop files we newly created) before dying. When the tree
     # is legitimately writable and every patch applies, behaviour is unchanged
     # except a pristine pre-apply backup is retained.
-    [[ -w "$kernel_src" ]] \
-        || die "커널 소스 트리 쓰기 불가: $kernel_src — plain patch(1) 적용 불가 (쓰기 권한/소유권 확인)"
-
-    local backup_dir="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}"
-    rm -rf "$backup_dir" 2>/dev/null || true
-    mkdir -p "$backup_dir" || die "백업 디렉토리 생성 실패: $backup_dir"
+    # (AR-02/AR-28) The writability check and the per-run backup dir
+    # ($backup_dir) are created at the top of this function now — before the
+    # header is installed — so the configured path is never deleted and the
+    # header's pre-existing content is captured in the same snapshot.
 
     # Unique target paths (post -p1) across every shipped patch (superset of
     # both apply passes below).
@@ -292,7 +336,10 @@ apply_r1_r12_patches() {
     # can delete any file a patch newly creates.
     for t in "${all_targets[@]}"; do
         if [[ -f "$kernel_src/$t" ]]; then
-            install -D -m 0644 "$kernel_src/$t" "$backup_dir/$t" \
+            # AR-28: preserve mode/owner/timestamps (cp -p) so rollback restores
+            # the operator's original metadata, not a normalized 0644 copy.
+            mkdir -p "$backup_dir/$(dirname "$t")" \
+                && cp -p "$kernel_src/$t" "$backup_dir/$t" \
                 || die "백업 실패: $t (→ $backup_dir)"
         else
             new_targets+=("$t")
@@ -303,15 +350,18 @@ apply_r1_r12_patches() {
     # Rollback: restore every snapshotted file, remove files created this run,
     # and remove the header if WE installed it — returning $kernel_src to its
     # exact pre-apply state. Invoked only on a genuine apply failure.
+    local rollback_incomplete=0   # AR-28: track whether the tree is truly restored
     _kvm_rollback() {
         local rt
         log_warn "  fail-closed 롤백 수행 (트리를 적용 전 상태로 복원)"
         for rt in "${all_targets[@]}"; do
             [[ -f "$backup_dir/$rt" ]] || continue
-            if install -D -m 0644 "$backup_dir/$rt" "$kernel_src/$rt" 2>/dev/null; then
+            if mkdir -p "$kernel_src/$(dirname "$rt")" \
+                 && cp -p "$backup_dir/$rt" "$kernel_src/$rt" 2>/dev/null; then
                 log_info "    restored: $rt"
             else
                 log_warn "    restore FAILED (manual review): $rt"
+                rollback_incomplete=1
             fi
         done
         for rt in "${new_targets[@]}"; do
@@ -322,10 +372,24 @@ apply_r1_r12_patches() {
                 log_info "    removed new file: $rt"
             else
                 log_warn "    remove FAILED (manual review): $rt"
+                rollback_incomplete=1
             fi
         done
-        if (( hdr_installed_by_us == 1 )) && [[ -n "$hdr_dst" && -f "$hdr_dst" ]]; then
-            rm -f "${hdr_dst:?}" 2>/dev/null && log_info "    removed header: $hdr_dst" || true
+        # AR-28: restore the shared header to its exact pre-apply state.
+        if (( hdr_backed_up == 1 )) && [[ -f "$hdr_backup" ]]; then
+            if cp -p "$hdr_backup" "$hdr_dst" 2>/dev/null; then
+                log_info "    restored header (원본): $hdr_dst"
+            else
+                log_warn "    header restore FAILED (manual review): $hdr_dst"
+                rollback_incomplete=1
+            fi
+        elif (( hdr_installed_by_us == 1 )) && [[ -n "$hdr_dst" && -f "$hdr_dst" ]]; then
+            if rm -f "${hdr_dst:?}" 2>/dev/null; then
+                log_info "    removed header: $hdr_dst"
+            else
+                log_warn "    header remove FAILED (manual review): $hdr_dst"
+                rollback_incomplete=1
+            fi
         fi
     }
 
@@ -336,7 +400,12 @@ apply_r1_r12_patches() {
         p="$SCRIPT_DIR/$rel"
         base="$(basename "$p")"
         if [[ ! -e "$p" ]]; then
-            log_warn "  priority missing: $rel"
+            # AR-29: a required (priority) patch that is absent is a GENUINE
+            # failure — the shipped bundle is incomplete, so record it and
+            # fail-closed below rather than silently continuing and later
+            # reporting success with a partially-hardened kvm.ko.
+            log_err "  priority MISSING (required): $rel"
+            missing+=("$base")
             continue
         fi
         if patch -p1 -F3 -N --silent --dry-run <"$p" >/dev/null 2>&1; then
@@ -396,15 +465,25 @@ apply_r1_r12_patches() {
     # nor was already applied (a real reject / partial apply). Mirror module
     # 09's hard-fail contract: roll back to the pre-apply snapshot and die,
     # instead of leaving a silently half-patched tree reported as success.
-    if (( ${#skipped[@]} > 0 )); then
+    # AR-29: a missing required patch OR a genuine reject both fail-closed.
+    if (( ${#skipped[@]} > 0 || ${#missing[@]} > 0 )); then
         local s
-        log_warn "KVM 패치 ${#skipped[@]}개 적용 실패:"
-        for s in "${skipped[@]}"; do log_warn "    - $s"; done
+        if (( ${#missing[@]} > 0 )); then
+            log_err "KVM 필수 패치 ${#missing[@]}개 누락 (번들 불완전):"
+            for s in "${missing[@]}"; do log_err "    - $s"; done
+        fi
+        if (( ${#skipped[@]} > 0 )); then
+            log_warn "KVM 패치 ${#skipped[@]}개 적용 실패:"
+            for s in "${skipped[@]}"; do log_warn "    - $s"; done
+        fi
         _kvm_rollback
-        die "KVM 패치 적용 실패 (fail-closed) — 트리를 적용 전 상태로 롤백함. 백업: $backup_dir. 위 skipped 패치를 수동 검토하세요."
+        if (( rollback_incomplete == 1 )); then
+            die "KVM 패치 실패 + 롤백 불완전 — 트리가 적용 전 상태와 다를 수 있습니다. 백업 $backup_dir 로 수동 복구 후 재시도하세요."
+        fi
+        die "KVM 패치 적용 실패 (fail-closed) — 트리를 적용 전 상태로 롤백함. 백업: $backup_dir. 위 패치를 수동 검토하세요."
     fi
 
-    log_ok "KVM 패치 요약: applied=${#applied[@]}, already=${#already[@]}, skipped=0 (fail-closed OK)"
+    log_ok "KVM 패치 요약: applied=${#applied[@]}, already=${#already[@]}, skipped=0, missing=0 (fail-closed OK)"
     log_info "  pre-apply backup retained (복구용): $backup_dir"
 }
 
@@ -488,17 +567,71 @@ install_and_reload() {
 
     local kernel_src="$STEALTHVM_KERNEL_SRC"
     local dst="/lib/modules/${KERNEL_VERSION}/updates"
+
+    # AR-31: gather built modules first. The pre-R23 loop `continue`d past every
+    # missing .ko and still ran depmod + reported success even with ZERO modules
+    # installed. Refuse to touch the running release path on an empty build.
+    local ko src
+    local -a built=()
+    for ko in kvm.ko kvm-intel.ko kvm-amd.ko; do
+        src="${kernel_src}/arch/x86/kvm/${ko}"
+        [[ -r "$src" ]] && built+=("$ko")
+    done
+    (( ${#built[@]} > 0 )) \
+        || die "설치할 kvm 모듈이 없습니다 ($kernel_src/arch/x86/kvm) — 빌드 산출물 없음. 설치/depmod 중단 (AR-31)"
+
+    # AR-31: verify each built module targets the RUNNING kernel release before
+    # copying it into that release's updates/ dir. A module from a different
+    # tree/version is rejected at load and could shadow the distro module.
+    # fail-closed on a confirmed mismatch; skip only when modinfo is absent.
+    if command -v modinfo >/dev/null 2>&1; then
+        local vm
+        for ko in "${built[@]}"; do
+            vm="$(modinfo -F vermagic "${kernel_src}/arch/x86/kvm/${ko}" 2>/dev/null | awk '{print $1}')"
+            if [[ -n "$vm" && "$vm" != "$KERNEL_VERSION" ]]; then
+                die "모듈 vermagic 불일치: ${ko} 는 '${vm}' 용, 실행 커널은 '${KERNEL_VERSION}' — 릴리스 경로 덮어쓰기 거부 (AR-31)"
+            fi
+        done
+        log_ok "  vermagic 확인: 모든 모듈이 ${KERNEL_VERSION} 대상"
+    else
+        log_warn "  modinfo 미설치 — vermagic 검증 생략 (설치 모듈이 실행 커널과 일치하는지 수동 확인 필요)"
+    fi
+
     sudo install -d -m 0755 "$dst"
 
-    local ko
-    for ko in kvm.ko kvm-intel.ko kvm-amd.ko; do
-        local src="${kernel_src}/arch/x86/kvm/${ko}"
-        [[ -r "$src" ]] || continue
-        sudo install -D -m 0644 "$src" "${dst}/${ko}"
-        log_ok "  installed ${dst}/${ko}"
+    # AR-31: back up any module we are about to overwrite so a mid-install
+    # failure can be rolled back (don't leave a mixed-generation module set).
+    local mod_backup="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}/modules-$(date +%Y%m%d-%H%M%S)-$$"
+    sudo mkdir -p "$mod_backup"
+    for ko in "${built[@]}"; do
+        if [[ -f "${dst}/${ko}" ]]; then
+            sudo cp -p "${dst}/${ko}" "${mod_backup}/${ko}" \
+                || die "기존 모듈 백업 실패: ${dst}/${ko} → ${mod_backup} (AR-31)"
+        fi
+    done
+
+    local -a installed=()
+    for ko in "${built[@]}"; do
+        src="${kernel_src}/arch/x86/kvm/${ko}"
+        if sudo install -D -m 0644 "$src" "${dst}/${ko}"; then
+            installed+=("$ko")
+            log_ok "  installed ${dst}/${ko}"
+        else
+            log_err "  설치 실패: ${ko} — 이미 설치한 모듈 롤백 수행"
+            local r
+            for r in "${installed[@]}"; do
+                if [[ -f "${mod_backup}/${r}" ]]; then
+                    sudo cp -p "${mod_backup}/${r}" "${dst}/${r}" 2>/dev/null || log_warn "    복원 실패: ${r}"
+                else
+                    sudo rm -f "${dst}/${r}" 2>/dev/null || true   # we created it this run
+                fi
+            done
+            die "KVM 모듈 설치 중단 (fail-closed) — 백업 $mod_backup 에서 복원 시도함 (AR-31)"
+        fi
     done
 
     sudo depmod -a "$KERNEL_VERSION"
+    log_info "  module backup (복구용): $mod_backup"
     log_warn "modprobe -r kvm_amd / kvm_intel / kvm 후 재장전 또는 재부팅 필요"
 }
 
@@ -590,7 +723,11 @@ main() {
     # application first. Set STEALTHVM_KVM_BUILD=1 to run the full
     # build/install/depmod chain.
     if [[ "${STEALTHVM_KVM_BUILD:-0}" == "1" ]]; then
-        build_kvm_module && install_and_reload
+        # AR-29: propagate build failure. The pre-R23 `build && install` made a
+        # failed build short-circuit silently; main then fell through to the
+        # completion banner and returned 0, reporting success on a broken build.
+        build_kvm_module || die "KVM 모듈 빌드 실패 — 설치/완료 보고 중단 (위 make 오류 확인)"
+        install_and_reload
     else
         log_info "STEALTHVM_KVM_BUILD=0 (default) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
     fi

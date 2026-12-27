@@ -62,19 +62,38 @@ fi
 # ── R4 D1: SMBIOS overrides (모듈 10 산출물) ────────────────
 SMBIOS_ENV="/opt/stealthvm/smbios-overrides.env"
 SMBIOS_EXTRA_ARGS="/opt/stealthvm/smbios-extra-args.xml"
+# AR-69: the overrides file is a single GLOBAL path with no VM in its name.
+# Before sourcing it (which would overwrite SMBIOS_SYS_UUID/serials/profile),
+# confirm it was generated for THIS VM. A file stamped for a different VM is
+# REFUSED (we keep the config's own persisted identity, preventing UUID reuse
+# across VMs); an unstamped legacy file is used with a warning (no regression).
 if [[ -r "$SMBIOS_ENV" ]]; then
-    # shellcheck disable=SC1090
-    source "$SMBIOS_ENV"
-    log_info "SMBIOS overrides 로드: ${SMBIOS_PROFILE_ACTIVE:-?}"
+    _ov_vm="$(sed -n 's/^STEALTHVM_OVERRIDES_VM=//p' "$SMBIOS_ENV" | head -1 | tr -d '"')"
+    if [[ -n "$_ov_vm" && "$_ov_vm" != "${VM_NAME:-}" ]]; then
+        log_warn "SMBIOS overrides 가 다른 VM('$_ov_vm')용 — 현재 VM('${VM_NAME:-?}')에 적용하지 않음 (AR-69). 현재 VM 으로 10-smbios-hardening.sh 재실행 필요"
+    else
+        # shellcheck disable=SC1090
+        source "$SMBIOS_ENV"
+        [[ -z "$_ov_vm" ]] && log_warn "SMBIOS overrides 에 VM 스탬프 없음(legacy) — 현재 VM 용으로 간주 (정확성 위해 10-smbios-hardening.sh 재실행 권장, AR-69)"
+        log_info "SMBIOS overrides 로드: ${SMBIOS_PROFILE_ACTIVE:-?}"
+    fi
 else
     log_warn "SMBIOS overrides 없음 — 10-smbios-hardening.sh 를 먼저 실행하세요"
 fi
 
 # ── R4 D3: NIC hardening overrides (모듈 12 산출물) ─────────
 NIC_HARDENING_CONF="/opt/stealthvm/nic-hardening.conf"
+# AR-69: same VM-ownership guard as the SMBIOS overrides — don't apply another
+# VM's MAC / interface mode through this shared global file.
 if [[ -f "$NIC_HARDENING_CONF" ]]; then
-    # shellcheck disable=SC1090
-    source "$NIC_HARDENING_CONF"
+    _nic_vm="$(sed -n 's/^STEALTHVM_NIC_VM=//p' "$NIC_HARDENING_CONF" | head -1 | tr -d '"')"
+    if [[ -n "$_nic_vm" && "$_nic_vm" != "${VM_NAME:-}" ]]; then
+        log_warn "NIC 하드닝 설정이 다른 VM('$_nic_vm')용 — 현재 VM 에 적용하지 않음 (AR-69). 12-nic-hardening.sh 재실행 필요"
+    else
+        # shellcheck disable=SC1090
+        source "$NIC_HARDENING_CONF"
+        [[ -z "$_nic_vm" ]] && log_warn "NIC 설정에 VM 스탬프 없음(legacy) — 현재 VM 용으로 간주 (12-nic-hardening.sh 재실행 권장, AR-69)"
+    fi
 fi
 
 OUTPUT_XML="/opt/stealthvm/${VM_NAME}.xml"
@@ -99,11 +118,42 @@ xml_escape() {
                               -e "s/'/\\&apos;/g"
 }
 
+# AR-24: parse a PCI address into domain/bus/slot/func, validating each field.
+# The pre-R23 code did `IFS=':.' read -r bus slot func <<<"$ADDR"`, which (a)
+# silently mis-binds a full "DDDD:BB:SS.F" address (domain lands in bus, the
+# leftover ".F" is appended to func) and (b) hard-codes domain='0x0000' in the
+# emitted <address>, so a non-zero PCI domain could not be represented. This
+# helper accepts short "BB:SS.F" and full "DDDD:BB:SS.F" forms, range-checks the
+# slot (0x00-0x1f) and function (0-7), and prints "0xDDDD 0xBB 0xSS 0xF". It
+# returns non-zero on a malformed address so the caller rejects it rather than
+# emitting a bogus device.
+_parse_pci_bdf() {
+    local in="$1" dom bus slot func
+    if [[ "$in" =~ ^([0-9a-fA-F]{1,4}):([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7])$ ]]; then
+        dom="${BASH_REMATCH[1]}"; bus="${BASH_REMATCH[2]}"; slot="${BASH_REMATCH[3]}"; func="${BASH_REMATCH[4]}"
+    elif [[ "$in" =~ ^([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7])$ ]]; then
+        dom="0000"; bus="${BASH_REMATCH[1]}"; slot="${BASH_REMATCH[2]}"; func="${BASH_REMATCH[3]}"
+    else
+        log_err "잘못된 PCI 주소 형식: '$in' (기대: [DDDD:]BB:SS.F, hex, func 0-7)"
+        return 1
+    fi
+    if (( 16#$slot > 31 )); then
+        log_err "PCI slot 범위 초과 (0x00-0x1f): '$in'"
+        return 1
+    fi
+    printf '0x%04x 0x%02x 0x%02x 0x%x' "$((16#$dom))" "$((16#$bus))" "$((16#$slot))" "$((16#$func))"
+}
+
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
 
     # ── R4 D2: CPUID preflight (벤더/토폴로지/brand 교차검증) ─
-    if [[ -x "$SCRIPT_DIR/modules/11-cpuid-hardening.sh" ]]; then
+    # AR-56: gate on EXISTENCE (-f), not the execute bit. A pristine git
+    # checkout ships modules at mode 100644 (no +x), so the pre-R23 `-x` test
+    # silently fell through to the warn branch and skipped the vendor/topology
+    # cross-check — even though the module is invoked via `bash` and never needs
+    # +x. Use -f so the preflight runs on a clean checkout too.
+    if [[ -f "$SCRIPT_DIR/modules/11-cpuid-hardening.sh" ]]; then
         bash "$SCRIPT_DIR/modules/11-cpuid-hardening.sh" || die "11-cpuid-hardening preflight 실패"
     else
         log_warn "11-cpuid-hardening.sh 없음 — vendor/topology 교차검증 생략 (권장 X)"
@@ -177,24 +227,27 @@ generate_xml() {
 
     # GPU
     if [[ -n "${GPU_PCI:-}" ]]; then
-        local gpu_bus gpu_slot gpu_func
-        IFS=':.' read -r gpu_bus gpu_slot gpu_func <<< "${GPU_PCI}"
+        local gpu_dom gpu_bus gpu_slot gpu_func _bdf
+        _bdf="$(_parse_pci_bdf "$GPU_PCI")" || die "GPU_PCI 주소 오류: $GPU_PCI"
+        read -r gpu_dom gpu_bus gpu_slot gpu_func <<< "$_bdf"
         devices_xml+="
     <!-- GPU Passthrough -->
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x${gpu_bus}' slot='0x${gpu_slot}' function='0x${gpu_func}'/>
+        <address domain='${gpu_dom}' bus='${gpu_bus}' slot='${gpu_slot}' function='${gpu_func}'/>
       </source>
-      <rom ${GPU_VBIOS:+file=\'$GPU_VBIOS\' }bar='on'/>
+      <rom ${GPU_VBIOS:+file=\'$(xml_escape "$GPU_VBIOS")\' }bar='on'/>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x0'/>
     </hostdev>"
 
         if [[ -n "${GPU_AUDIO_PCI:-}" ]]; then
-            IFS=':.' read -r gpu_bus gpu_slot gpu_func <<< "${GPU_AUDIO_PCI}"
+            local gpua_dom gpua_bus gpua_slot gpua_func
+            _bdf="$(_parse_pci_bdf "$GPU_AUDIO_PCI")" || die "GPU_AUDIO_PCI 주소 오류: $GPU_AUDIO_PCI"
+            read -r gpua_dom gpua_bus gpua_slot gpua_func <<< "$_bdf"
             devices_xml+="
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x${gpu_bus}' slot='0x${gpu_slot}' function='0x${gpu_func}'/>
+        <address domain='${gpua_dom}' bus='${gpua_bus}' slot='${gpua_slot}' function='${gpua_func}'/>
       </source>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x1'/>
     </hostdev>"
@@ -203,26 +256,28 @@ generate_xml() {
 
     # NVMe
     if [[ -n "${NVME_PCI:-}" ]]; then
-        local nvme_bus nvme_slot nvme_func
-        IFS=':.' read -r nvme_bus nvme_slot nvme_func <<< "${NVME_PCI}"
+        local nvme_dom nvme_bus nvme_slot nvme_func _bdf
+        _bdf="$(_parse_pci_bdf "$NVME_PCI")" || die "NVME_PCI 주소 오류: $NVME_PCI"
+        read -r nvme_dom nvme_bus nvme_slot nvme_func <<< "$_bdf"
         devices_xml+="
     <!-- NVMe Passthrough -->
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x${nvme_bus}' slot='0x${nvme_slot}' function='0x${nvme_func}'/>
+        <address domain='${nvme_dom}' bus='${nvme_bus}' slot='${nvme_slot}' function='${nvme_func}'/>
       </source>
     </hostdev>"
     fi
 
     # NIC — R4 D3: OUI 풀 MAC + macvtap passthrough / e1000e 폴백
     if [[ -n "${NIC_PCI:-}" ]]; then
-        local nic_bus nic_slot nic_func
-        IFS=':.' read -r nic_bus nic_slot nic_func <<< "${NIC_PCI}"
+        local nic_dom nic_bus nic_slot nic_func _bdf
+        _bdf="$(_parse_pci_bdf "$NIC_PCI")" || die "NIC_PCI 주소 오류: $NIC_PCI"
+        read -r nic_dom nic_bus nic_slot nic_func <<< "$_bdf"
         devices_xml+="
     <!-- NIC Passthrough -->
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x${nic_bus}' slot='0x${nic_slot}' function='0x${nic_func}'/>
+        <address domain='${nic_dom}' bus='${nic_bus}' slot='${nic_slot}' function='${nic_func}'/>
       </source>
     </hostdev>"
     else
@@ -263,13 +318,14 @@ generate_xml() {
 
     # USB 컨트롤러
     if [[ -n "${USB_PCI:-}" ]]; then
-        local usb_bus usb_slot usb_func
-        IFS=':.' read -r usb_bus usb_slot usb_func <<< "${USB_PCI}"
+        local usb_dom usb_bus usb_slot usb_func _bdf
+        _bdf="$(_parse_pci_bdf "$USB_PCI")" || die "USB_PCI 주소 오류: $USB_PCI"
+        read -r usb_dom usb_bus usb_slot usb_func <<< "$_bdf"
         devices_xml+="
     <!-- USB Controller Passthrough -->
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
-        <address domain='0x0000' bus='0x${usb_bus}' slot='0x${usb_slot}' function='0x${usb_func}'/>
+        <address domain='${usb_dom}' bus='${usb_bus}' slot='${usb_slot}' function='${usb_func}'/>
       </source>
     </hostdev>"
     else
@@ -326,10 +382,50 @@ generate_xml() {
         nvram_xml="<nvram>$(xml_escape "$ovmf_vars")</nvram>"
     fi
 
-    # ── 최종 XML 조립 ───────────────────────────────────────
-    sudo mkdir -p /opt/stealthvm
+    # ── AR-06: make the vTPM lifecycle OWNER explicit ──────────────────────
+    # The pre-R23 XML always emitted a libvirt-managed `emulator` backend, so
+    # the custom state dir / EK / PCR that module 04 set up under $tpm_dir were
+    # silently ignored (libvirt picks its own state). `tpm_dir` was even a dead
+    # local here. We keep emulator as the DEFAULT (guest starts reliably; the
+    # manufacturer spoof still reaches the guest via the system patched
+    # libtpms), but log the ownership plainly, and offer an opt-in `external`
+    # backend that points the guest at the swtpm module 04 launched (same state
+    # dir + EK/PCR + latency injector), so deploy and 04 reference ONE vTPM.
+    local tpm_sock="$tpm_dir/swtpm-sock"
+    local tpm_backend_block=""
+    if [[ "${TPM_TYPE:-swtpm}" == "swtpm" ]]; then
+        if [[ "${STEALTHVM_TPM_EXTERNAL:-0}" == "1" ]]; then
+            log_info "TPM 백엔드=external — 04 가 준비한 상태/소켓 사용: $tpm_sock (deploy·04 가 동일 vTPM 참조)"
+            tpm_backend_block="    <tpm model='tpm-tis'>
+      <backend type='external' version='2.0'>
+        <source type='unix' mode='connect' path='$(xml_escape "$tpm_sock")'/>
+      </backend>
+    </tpm>"
+        else
+            log_info "TPM 백엔드=emulator — libvirt 가 vTPM 상태 관리(04 의 커스텀 상태 디렉터리는 게스트에 직접 연결 안 됨). 제조사 위조는 patched libtpms(전역)로 적용. 04 상태를 직접 쓰려면 STEALTHVM_TPM_EXTERNAL=1"
+            tpm_backend_block="    <tpm model='tpm-tis'>
+      <backend type='emulator' version='2.0'>
+        <active_pcr_banks>
+          <sha1/>
+          <sha256/>
+          <sha384/>
+        </active_pcr_banks>
+      </backend>
+    </tpm>"
+        fi
+    elif [[ "${TPM_TYPE:-}" == "passthrough" ]]; then
+        tpm_backend_block="    <tpm model='tpm-tis'>
+      <backend type='passthrough'>
+        <device path='/dev/tpm0'/>
+      </backend>
+    </tpm>"
+    fi
 
-    cat <<XMLEOF | sudo tee "$OUTPUT_XML" >/dev/null
+    # ── 최종 XML 조립 (AR-23: temp → validate → atomic replace) ──
+    local tmp_xml
+    tmp_xml="$(mktemp "${TMPDIR:-/tmp}/stealthvm-xml.XXXXXX")" || die "임시 XML 생성 실패"
+
+    cat <<XMLEOF > "$tmp_xml"
 <domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>$(xml_escape "${VM_NAME}")</name>
   <uuid>${vm_uuid}</uuid>
@@ -363,7 +459,7 @@ ${cpupin_xml}  </cputune>
       <feature enabled='yes' name='secure-boot'/>
       <feature enabled='yes' name='enrolled-keys'/>
     </firmware>
-    <loader readonly='yes' secure='yes' type='pflash'>${ovmf_code}</loader>
+    <loader readonly='yes' secure='yes' type='pflash'>$(xml_escape "$ovmf_code")</loader>
     ${nvram_xml}
     <boot dev='hd'/>
     <smbios mode='sysinfo'/>
@@ -480,34 +576,14 @@ $(if [[ -z "${NVME_PCI:-}" ]]; then
 cat <<DISK
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2' cache='writeback' io='threads' discard='unmap' iothread='1'/>
-      <source file='/var/lib/libvirt/images/${VM_NAME}.qcow2'/>
+      <source file='$(xml_escape "/var/lib/libvirt/images/${VM_NAME}.qcow2")'/>
       <target dev='sda' bus='sata'/>
     </disk>
 DISK
 fi)
 
-    <!-- ═══ TPM 2.0 (R4 D4: SHA1+SHA256+SHA384 뱅크) ═══ -->
-$(if [[ "${TPM_TYPE:-swtpm}" == "swtpm" ]]; then
-cat <<TPM
-    <tpm model='tpm-tis'>
-      <backend type='emulator' version='2.0'>
-        <active_pcr_banks>
-          <sha1/>
-          <sha256/>
-          <sha384/>
-        </active_pcr_banks>
-      </backend>
-    </tpm>
-TPM
-elif [[ "${TPM_TYPE:-}" == "passthrough" ]]; then
-cat <<TPM
-    <tpm model='tpm-tis'>
-      <backend type='passthrough'>
-        <device path='/dev/tpm0'/>
-      </backend>
-    </tpm>
-TPM
-fi)
+    <!-- ═══ TPM 2.0 (R4 D4: SHA1+SHA256+SHA384 뱅크) / AR-06: owner explicit ═══ -->
+${tpm_backend_block}
 
     <!-- ═══ Passthrough 디바이스 ═══ -->
 ${devices_xml}
@@ -588,11 +664,44 @@ ${smbios_extra}
 </domain>
 XMLEOF
 
-    # SV-006: fail loudly if generation produced nothing usable instead of
-    # letting module 07 try to `virsh define` an empty/garbage file.
-    if [[ ! -s "$OUTPUT_XML" ]] || ! grep -q '<domain' "$OUTPUT_XML"; then
-        die "XML 생성 실패: $OUTPUT_XML 가 비었거나 <domain> 루트가 없음"
+    # SV-006: fail loudly if generation produced nothing usable (now on the TEMP
+    # candidate, before it can replace the live file).
+    if [[ ! -s "$tmp_xml" ]] || ! grep -q '<domain' "$tmp_xml"; then
+        rm -f "$tmp_xml"
+        die "XML 생성 실패: 후보가 비었거나 <domain> 루트 없음 — 기존 $OUTPUT_XML 유지"
     fi
+
+    # AR-23: well-formedness is the HARD gate (catches unescaped '&' and other
+    # assembly breakage). Schema validity stays advisory (validate_xml) because
+    # the qemu:commandline namespace legitimately trips the RNG schema.
+    if command -v xmllint >/dev/null 2>&1; then
+        local xmlerr
+        if ! xmlerr="$(xmllint --noout "$tmp_xml" 2>&1)"; then
+            log_err "XML well-formedness 실패 — 기존 $OUTPUT_XML 유지:"
+            printf '%s\n' "$xmlerr" >&2
+            rm -f "$tmp_xml"
+            die "생성된 XML 이 well-formed 하지 않음 (이스케이프/조립 오류). 배포 차단."
+        fi
+        log_ok "XML well-formedness 통과 (xmllint)"
+    else
+        log_warn "xmllint 미설치 — well-formedness 완전 검증 생략 (설치 권장: libxml2-utils)"
+    fi
+
+    # AR-23: virtio blacklist on the CANDIDATE. The pre-R23 validate_xml ran this
+    # on the already-live file and `rm`'d it on a hit; doing it here means a
+    # violation discards only the temp and never deletes the previous good file.
+    local virtio_hits
+    virtio_hits="$(grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$tmp_xml" || true)"
+    if [[ -n "$virtio_hits" ]]; then
+        log_err "virtio 디바이스 감지 — 후보 폐기, 기존 $OUTPUT_XML 유지. 매치: ${virtio_hits//$'\n'/ | }"
+        rm -f "$tmp_xml"
+        die "virtio 블랙리스트 위반 — 배포 차단"
+    fi
+
+    # Atomic replace of the live definition only after all hard gates pass.
+    sudo mkdir -p /opt/stealthvm
+    sudo install -D -m 0644 "$tmp_xml" "$OUTPUT_XML" || { rm -f "$tmp_xml"; die "XML 설치 실패: $OUTPUT_XML"; }
+    rm -f "$tmp_xml"
 
     log_ok "XML 생성 완료: $OUTPUT_XML"
     log_info "XML 크기: $(wc -c < "$OUTPUT_XML") bytes"
@@ -611,13 +720,16 @@ validate_xml() {
     fi
 
     # ── R4 D3: virtio-* 디바이스 블랙리스트 (XML 전수 검사) ─
+    # AR-23: generate_xml already blocks virtio on the candidate BEFORE replacing
+    # the live file. This is a defensive re-check on the installed file; on a
+    # (should-be-impossible) hit it blocks deployment via die WITHOUT deleting
+    # the file — the pre-R23 `rm -f "$OUTPUT_XML"` destroyed the operator's only
+    # on-disk definition.
     local virtio_hits
     virtio_hits=$(grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$OUTPUT_XML" || true)
     if [[ -n "$virtio_hits" ]]; then
-        log_warn "virtio 디바이스 감지 — 매치: ${virtio_hits//$'\n'/ | }"
-        echo "[FAIL] virtio 블랙리스트 위반 — $OUTPUT_XML 폐기" >&2
-        sudo rm -f "$OUTPUT_XML"
-        exit 1
+        log_err "virtio 디바이스 감지 (설치본) — 매치: ${virtio_hits//$'\n'/ | }"
+        die "virtio 블랙리스트 위반 — 배포 차단 ($OUTPUT_XML 은 삭제하지 않음, 수동 검토)"
     fi
     log_ok "virtio 블랙리스트 통과 (e1000e / ich9-ahci / qemu-xhci / nvme-passthrough 만 사용)"
 }

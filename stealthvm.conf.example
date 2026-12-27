@@ -30,7 +30,14 @@
 # ═══════════════════════════════════════════════════════════════
 
 # ── VM 기본 설정 ────────────────────────────────────────────
-VM_NAME="DESKTOP-$(head -c4 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]')"
+# AR-03: VM_NAME/UUID/serials below are each generated ONCE and persisted
+# (lib/identity.sh, 0600 store). Every module re-sources this file in its own
+# process; without persistence each one re-randomized these values, so the TPM
+# state, domain XML and deploy step disagreed on the VM's identity. The values
+# are still realistic-random — only pinned after first generation. To rotate,
+# delete the store ($STEALTHVM_IDENTITY_FILE, default <repo>/.stealthvm-identity.env)
+# or set a field to a fixed value here.
+VM_NAME="$(sv_persist_id VM_NAME sv_gen_vmname)"
 VM_RAM="16"          # GiB
 VM_VCPUS="16"        # vCPU 수 — R4 D2: VM_SOCKETS*VM_CORES*VM_THREADS 와 일치해야 함
 VM_SOCKETS="1"
@@ -49,19 +56,19 @@ SMBIOS_BIOS_DATE="09/14/2024"
 SMBIOS_SYS_MANUFACTURER="Dell Inc."
 SMBIOS_SYS_PRODUCT="XPS 15 9510"
 SMBIOS_SYS_VERSION="1.0.0"
-SMBIOS_SYS_SERIAL="$(head -c8 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]')"
-SMBIOS_SYS_UUID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen)"
+SMBIOS_SYS_SERIAL="$(sv_persist_id SMBIOS_SYS_SERIAL sv_gen_hex 8)"
+SMBIOS_SYS_UUID="$(sv_persist_id SMBIOS_SYS_UUID sv_gen_uuid)"
 SMBIOS_SYS_FAMILY="XPS"
 SMBIOS_SYS_SKU="0A62"
 SMBIOS_BOARD_MANUFACTURER="Dell Inc."
 SMBIOS_BOARD_PRODUCT="0DXP1F"
 SMBIOS_BOARD_VERSION="A00"
-SMBIOS_BOARD_SERIAL="$(head -c8 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]')"
+SMBIOS_BOARD_SERIAL="$(sv_persist_id SMBIOS_BOARD_SERIAL sv_gen_hex 8)"
 SMBIOS_BOARD_ASSET="Not Specified"
 SMBIOS_BOARD_LOCATION="Part Component"
 SMBIOS_CHASSIS_MANUFACTURER="Dell Inc."
 SMBIOS_CHASSIS_VERSION="Not Specified"
-SMBIOS_CHASSIS_SERIAL="$(head -c6 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]')"
+SMBIOS_CHASSIS_SERIAL="$(sv_persist_id SMBIOS_CHASSIS_SERIAL sv_gen_hex 6)"
 SMBIOS_CHASSIS_TYPE="10"   # 10=Notebook, 9=Laptop, 14=Sub-Notebook, 3=Desktop
 SMBIOS_CHASSIS_ASSET="Not Specified"
 SMBIOS_CPU_MANUFACTURER="Intel(R) Corporation"
@@ -69,7 +76,7 @@ SMBIOS_CPU_VERSION="Intel(R) Core(TM) i7-11800H CPU @ 2.30GHz"
 SMBIOS_RAM_MANUFACTURER="Samsung"
 SMBIOS_RAM_SPEED="3200"
 SMBIOS_RAM_PART="M471A2K43EB1-CWE"
-SMBIOS_RAM_SERIAL="$(head -c4 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]')"
+SMBIOS_RAM_SERIAL="$(sv_persist_id SMBIOS_RAM_SERIAL sv_gen_hex 4)"
 
 # ── R4 D1-smbios-full (모듈 10) ─────────────────────────────
 # 월별 로테이션 대신 특정 프로필 고정:

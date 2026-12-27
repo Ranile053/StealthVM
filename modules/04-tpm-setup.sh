@@ -60,18 +60,43 @@ setup_swtpm() {
     # STEALTHVM_TPM_REINIT=1. On the preserve path the idempotent launcher is
     # still regenerated and the manufacturer re-verified so re-runs keep working.
     local reinit="${STEALTHVM_TPM_REINIT:-0}"
+    local complete_marker="$tpm_dir/.stealthvm-tpm-complete"
     if [[ -e "$tpm_dir/tpm2-00.permall" && "$reinit" != "1" ]]; then
-        log_ok "기존 vTPM 상태 보존: $tpm_dir/tpm2-00.permall (강제 재초기화: STEALTHVM_TPM_REINIT=1)"
+        # AR-07: a persistent state file is NOT proof the first setup FINISHED.
+        # PR#24 preserved state (good) but then declared "완료" unconditionally
+        # and downgraded a verify failure to a warning. Distinguish complete
+        # (our end-of-setup marker present AND manufacturer verifies) from
+        # in-progress/unverified, resume the non-destructive finishing steps when
+        # incomplete, and NEVER delete state on this path (EK/SRK/sealed secrets
+        # live in permall).
         create_swtpm_launch_script "$tpm_dir"
-        verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" \
-            || log_warn "기존 vTPM 제조사 검증 실패 — 재초기화하려면 STEALTHVM_TPM_REINIT=1 로 재실행"
-        log_ok "TPM 설정 완료 (기존 상태 유지)"
-        return 0
+        local vrc=0
+        verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
+        if [[ -f "$complete_marker" && "$vrc" -eq 0 ]]; then
+            log_ok "기존 vTPM 상태 보존 (완료 마커 + 제조사 검증 통과): $tpm_dir"
+            return 0
+        fi
+        if [[ ! -f "$complete_marker" ]]; then
+            log_warn "기존 vTPM 상태가 있으나 완료 마커 없음 — 이전 설정 미완료로 보고 상태를 보존한 채 마무리 단계만 재수행 (삭제하지 않음)"
+            [[ -n "${TPM_EK_CERT_PATH:-}" ]] && inject_ek_cert "$tpm_dir"
+            [[ -n "${TPM_PCR0_REFERENCE_PATH:-}" ]] && seed_pcr0_reference "$tpm_dir"
+            vrc=0
+            verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
+        fi
+        case "$vrc" in
+            0)  sudo touch "$complete_marker" 2>/dev/null || true
+                log_ok "TPM 설정 완료 (기존 상태 유지, 검증 통과)"
+                return 0 ;;
+            77) log_warn "제조사 검증 불가(tpm2-tools 미설치) — 상태 보존하되 '완료' 미표시. tpm2-tools 설치 후 재실행하여 검증 권장"
+                return 0 ;;
+            *)  log_err "기존 vTPM 제조사 검증 실패 — 상태는 보존됨(삭제 안 함). 재초기화하려면 STEALTHVM_TPM_REINIT=1 (EK/봉인 비밀 소실 주의)"
+                return 1 ;;
+        esac
     fi
     if [[ -e "$tpm_dir/tpm2-00.permall" ]]; then
         log_warn "STEALTHVM_TPM_REINIT=1 — 기존 vTPM 상태 삭제 후 재초기화 (EK/SRK/봉인 비밀 소실)"
     fi
-    sudo rm -f "$tpm_dir"/tpm2-00.permall "$tpm_dir"/*.lock 2>/dev/null || true
+    sudo rm -f "$tpm_dir"/tpm2-00.permall "$tpm_dir"/*.lock "$complete_marker" 2>/dev/null || true
 
     # swtpm_setup — R4: --tpm-manufacturer 지원 시 바로 전달
     local mfr_args=()
@@ -119,14 +144,20 @@ setup_swtpm() {
         seed_pcr0_reference "$tpm_dir"
     fi
 
-    # R4-D4: 설치 직후 검증 — 거짓 성공을 로그로 통과시키지 않음
-    verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" || {
-        log_err "TPM_PT_MANUFACTURER 검증 실패 — libtpms 재빌드 필요"
-        log_err "  해결: sudo bash $SCRIPT_DIR/modules/04-tpm-setup.sh --patch-source"
-        return 1
-    }
-
-    log_ok "TPM 설정 완료"
+    # R4-D4 / AR-07: verify after setup and record a completion marker only on a
+    # genuine pass. 0 = verified → mark complete; 77 = tools absent → cannot
+    # verify, do NOT mark complete (next run re-verifies) but do not hard-fail;
+    # other = real mismatch → fail.
+    local vrc=0
+    verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
+    case "$vrc" in
+        0)  sudo touch "$complete_marker" 2>/dev/null || true
+            log_ok "TPM 설정 완료 (검증 통과, 완료 마커 기록)" ;;
+        77) log_warn "TPM 제조사 검증 불가(tpm2-tools 미설치) — '완료' 미표시 (다음 실행에서 재검증). 프로덕션에서는 tpm2-tools 설치 필수" ;;
+        *)  log_err "TPM_PT_MANUFACTURER 검증 실패 — libtpms 재빌드 필요"
+            log_err "  해결: sudo bash $SCRIPT_DIR/modules/04-tpm-setup.sh --patch-source"
+            return 1 ;;
+    esac
 }
 
 create_swtpm_launch_script() {
@@ -274,9 +305,12 @@ verify_tpm_manufacturer() {
     local tpm_dir="$1" expected_vid="$2" expected_mfr="$3"
     log_step "TPM_PT_MANUFACTURER 검증 (tpm2_getcap --tcti=swtpm)"
 
+    # AR-07: "tools absent" must NOT read as "verified OK". Return 77 so callers
+    # can tell could-not-verify (do not mark the state complete) from a genuine
+    # pass (0) or a real mismatch (non-zero, non-77).
     command -v tpm2_getcap >/dev/null 2>&1 || {
-        log_warn "tpm2-tools 미설치 — 검증 건너뜀 (프로덕션에서는 설치 필수)"
-        return 0
+        log_warn "tpm2-tools 미설치 — 검증 불가(NOT verified). 프로덕션에서는 설치 필수"
+        return 77
     }
 
     # 임시 swtpm 기동
@@ -309,6 +343,14 @@ main() {
     local tpm_type="${TPM_TYPE:-swtpm}"
 
     if [[ "$tpm_type" == "passthrough" ]]; then
+        # AR-10: host TPM passthrough binds the physical TPM to the guest, which
+        # couples host/guest trust state and requires EXCLUSIVE access (no host
+        # service or other VM using tpm0). Refuse by default in a shared lab; the
+        # shipped default is the isolated swtpm. Opt-in asserts exclusivity.
+        if [[ "${STEALTHVM_ALLOW_TPM_PASSTHROUGH:-0}" != "1" ]]; then
+            die "TPM_TYPE=passthrough 는 호스트 TPM 을 게스트에 직접 연결합니다(호스트/게스트 신뢰 결합, 독점 사용 필요). 공유 환경 기본 차단 — 격리된 swtpm 사용, 또는 전용·미사용 TPM 확인 후 STEALTHVM_ALLOW_TPM_PASSTHROUGH=1 로 재실행"
+        fi
+        log_warn "STEALTHVM_ALLOW_TPM_PASSTHROUGH=1 — 호스트 TPM passthrough 진행 (독점 사용·전용 장치 여부를 직접 확인하세요)"
         log_info "물리 TPM passthrough 모드 — swtpm 설정 건너뜀"
         log_info "TPM 디바이스가 IOMMU 그룹에서 분리 가능한지 확인:"
         log_info "  ls /sys/class/tpm/tpm0/device/iommu_group/devices/"

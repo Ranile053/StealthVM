@@ -107,6 +107,8 @@ write_hardening_conf() {
 # * rtl8139 에뮬레이션:    ~100 Mbps, 레거시 — 비추천
 #
 # 이 파일은 06-xml-generate.sh 가 로드하여 <interface> 블록 결정에 사용
+# AR-69: stamp the owning VM so module 06 won't apply another VM's MAC/mode.
+STEALTHVM_NIC_VM="${VM_NAME:-}"
 NIC_HARDENING_MODE="${mode}"
 NIC_HARDENING_MAC="${mac}"
 NIC_HARDENING_DEV="${dev}"

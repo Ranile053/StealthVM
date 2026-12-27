@@ -343,6 +343,13 @@ require_cmd() {
 # every helper above is defined before profile-env.sh gets a chance to call
 # anything.
 _stealthvm_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# AR-03: identity persistence helpers (sv_persist_id / sv_gen_*). Sourced here
+# so every installer entry point and module has them available BEFORE it sources
+# stealthvm.conf, which uses them to pin VM_NAME / SMBIOS UUID / serials once.
+if [[ -r "${_stealthvm_common_dir}/identity.sh" ]]; then
+    # shellcheck source=identity.sh
+    . "${_stealthvm_common_dir}/identity.sh"
+fi
 if [[ -r "${_stealthvm_common_dir}/profile-env.sh" ]]; then
     # shellcheck source=profile-env.sh
     . "${_stealthvm_common_dir}/profile-env.sh"
