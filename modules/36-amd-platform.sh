@@ -77,9 +77,21 @@ SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
 ap_uninstall() {
-    rm -f "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
-          "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"
-    log "uninstalled"
+    # AR-48: remove only the files this module creates, and report an explicit,
+    # verified result (even on the disabled path -- main() runs this before the
+    # enable gate). A residual module-owned file is a hard failure.
+    local f removed=0 missing=0 failed=0
+    for f in "${AMD_MODPROBE_FILE}" "${AMD_PLATFORM_ENV_FILE}" \
+             "${AMD_LIBVIRT_SNIPPET}" "${AMD_APPLY_SENTINEL}"; do
+        if [[ -e "$f" || -L "$f" ]]; then
+            if rm -f "$f"; then log "  removed ${f}"; removed=$((removed+1))
+            else warn "  FAILED to remove ${f}"; failed=$((failed+1)); fi
+        else
+            missing=$((missing+1))
+        fi
+    done
+    log "uninstall result: removed=${removed} already-absent=${missing} failed=${failed}"
+    (( failed == 0 )) || die_m "uninstall incomplete: ${failed} module-owned path(s) could not be removed"
     exit 0
 }
 
@@ -300,9 +312,13 @@ ap_summary() {
 
 main() {
     log "begin"
-    [[ "${STEALTHVM_AMD_PLATFORM_ENABLE}" == "1" ]] || { log "disabled (STEALTHVM_AMD_PLATFORM_ENABLE=0)"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
+    # AR-48: honor uninstall BEFORE the enable gate so "disable + remove"
+    # (STEALTHVM_AMD_PLATFORM_ENABLE=0 + STEALTHVM_AMD_PLATFORM_UNINSTALL=1)
+    # actually removes the artifacts and reports a verified result, instead of
+    # exiting success at the disable check with apply markers left behind.
     [[ "${STEALTHVM_AMD_PLATFORM_UNINSTALL}" == "1" ]] && ap_uninstall
+    [[ "${STEALTHVM_AMD_PLATFORM_ENABLE}" == "1" ]] || { log "disabled (STEALTHVM_AMD_PLATFORM_ENABLE=0)"; exit 0; }
     have install mktemp || die_m "need install/mktemp"
 
     ap_load_profile
