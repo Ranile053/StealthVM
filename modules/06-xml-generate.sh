@@ -618,22 +618,6 @@ ${devices_xml}
     <!-- 에뮬레이션 디바이스 최소화 -->
     <qemu:arg value='-nodefaults'/>
 
-    <!-- ═══ R4 D2-cpuid-deep: CPU 심화 은닉 ═══
-         libvirt 는 이미 -cpu host,<hv features>,kvm=off 를 생성.
-         QEMU cpu opts 는 merge_lists=true 이므로 추가 -cpu 는 property 를 병합.
-          • enforce=on                 : 광고되지 않은 feature 요청 시 #UD
-          • kvm-pv-enforce-cpuid=on    : 광고되지 않은 KVM PV MSR 접근 시 #GP
-          • host-cache-info=on         : L1/L2/L3 cache CPUID 호스트 값
-          • model-id=<brand>           : CPUID 0x80000002..4 brand string
-          • tsc-frequency=<hz>         : CPUID 0x15/0x16 + invtsc
-          • -kvmclock,-kvm-asyncpf,
-            -kvm-steal-time,-kvm-pv-eoi,
-            -kvm-pv-unhalt,-kvm-pv-tlb-flush,
-            -kvm-pv-ipi,-kvm-poll-control
-                                       : 각 KVM PV feature 를 CPUID 에서 삭제 -->
-    <qemu:arg value='-cpu'/>
-    <qemu:arg value='host,enforce=on,host-cache-info=on,kvm-pv-enforce-cpuid=on,model-id=${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz},tsc-frequency=${CPUID_TSC_FREQ:-2304000000},-kvmclock,-kvm-asyncpf,-kvm-steal-time,-kvm-pv-eoi,-kvm-pv-unhalt,-kvm-pv-tlb-flush,-kvm-pv-ipi,-kvm-poll-control'/>
-
     <!-- R4 D2+D4: CPU power management passthrough.
          KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE 를 한 번에 활성화.
          RDTSC;CPUID;RDTSC 지터 ~1000 cycle -> ~100-300 cycle.
