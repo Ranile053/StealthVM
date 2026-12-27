@@ -264,6 +264,9 @@ HV_NO_NONARCH_CORESHARING="on"
 CPUID_VENDOR="GenuineIntel"              # GenuineIntel | AuthenticAMD
 
 # CPUID 0x80000002..4 brand string.
+# 06-xml-generate.sh는 이 값을 두 번째 -cpu가 아니라 QEMU -global
+# host-x86_64-cpu.model-id=<값>으로 libvirt가 만든 단일 CPU 객체에 적용한다.
+# 같은 경로로 kvm-pv-enforce-cpuid=on과 enforce=on도 함께 적용한다.
 # 선지원 SKU (11-cpuid-hardening.sh validate_topology 테이블):
 #   4c/8t    : i3-10100, i3-10300, i3-12100
 #   6c/12t   : i5-10400/11400/11500/11600, i5-9600, Ryzen 5 5600X/7600X
