@@ -266,12 +266,32 @@ R6.1은 R6 검증자가 짚은 5개 블로커와 5개 신규 지문을 봉합한
 
 R7.1 완성. R7 draft 의 8개 blocker 중 치명적인 3개가 봉합됐고 교차검증 2건이 반영됐다.
 
-### BLOCKER 1 — rdtsc-flatten WRMSR/RDMSR 불변 보존
-`arch/x86/kvm/x86.c` 의 post-exit hide hook 이 `MSR_IA32_TSC` WRMSR/RDMSR VMEXIT 에서는 `l1_tsc_offset` 를 건드리지 않도록 세 단계 gate 추가:
-- `kvm_set_msr_common`/`kvm_get_msr_common` 의 `MSR_IA32_TSC` case 에서 per-vcpu flag `stealthvm_rdtsc_tsc_msr_pending` 셋.
-- post_exit 가 flag 를 소비하고 return (gates a/b).
-- 추가로 2-exit shadow window (gate c) 로 `WRMSR; <unrelated exit>; RDMSR` 패턴 보호.
-- vendor-neutral (VMX `EXIT_REASON_MSR_{READ,WRITE}`, SVM `SVM_EXIT_MSR` 양쪽 공통 dispatcher 통과).
+### BLOCKER 1 / 누적-계정 수정 — rdtsc-flatten host-gap 측정 + v6.6 정합
+R23+ 수정: hide hook 이 보상해야 하는 구간은 **host 측 VMEXIT→VMENTRY gap 뿐**이다.
+`stealthvm_rdtsc_post_exit()` 가 VMEXIT 시점 host TSC 를 `stealthvm_rdtsc_last_exit_tsc` 에
+기록하고, 직후 `stealthvm_rdtsc_pre_enter()` 가 `host_gap = rdtsc_ordered() - last_exit_tsc`
+(= guest 미실행 구간) 만큼만 `l1_tsc_offset` 에서 bounded surplus 를 뺀다. 이전 리비전은
+반대 구간(pre_enter..post_exit = vendor run = guest workload 포함)을 재서 뺐기 때문에 긴
+workload 뒤 guest TSC 가 역행/정체 → CPUID/INVD/WBINVD 주변 RDTSC/RDTSCP delta 가 음수가
+됐다. 새 설계는 `surplus <= host_gap` 를 보장(`stealthvm_rdtsc_calc_subtract`)하므로 모든
+exit·반복 실행에서 guest TSC 는 단조 비감소.
+- **v6.6 정합**: offset 변경은 `kvm_vcpu_write_tsc_offset(vcpu, l1_offset)` 정식 경로로
+  `l1_tsc_offset` 와 `tsc_offset`(nested 재계산 포함)를 함께 갱신하고 vendor callback
+  `static_call(kvm_x86_write_tsc_offset)(vcpu)`(v6.6 **1-인자** 프로토타입)를 호출. 이전
+  코드의 2-인자 호출은 빌드 불가 + `tsc_offset` 미갱신 버그였다.
+- **WRMSR/RDMSR 불변**: `kvm_{set,get}_msr_common` 의 `MSR_IA32_TSC`/`MSR_IA32_TSC_ADJUST`
+  case 가 `stealthvm_rdtsc_tsc_msr_pending` 을 셋하면, 다음 `pre_enter` 가 보정 계산 전에
+  이를 소비해 `last_tsc_msr_exit = exit_counter` 로 기록하고 해당 진입과 이후 2-exit shadow
+  window 동안 보상 skip. `WRMSR(X); <0..2 무관 exit>; RDMSR==X` 보존. vendor-neutral
+  (VMX `EXIT_REASON_MSR_{READ,WRITE}`, SVM `SVM_EXIT_MSR`).
+- **경계·토글 안전성**: `kvm_arch_vcpu_ioctl_run` 시작과 `vcpu_block` 진입 시 exit snapshot 을
+  폐기해 userspace 체류·halt/idle 시간을 보상하지 않는다. 한 `vcpu_run()` 안의 in-kernel
+  exit(예: CPUID)는 계속 보상된다. pre_enter 는 feature off 에서도 snapshot/pending 을
+  소비하고 post_exit 도 off 일 때 상태를 지워 disable→re-enable 후 stale 값이 발화하지 않는다.
+- **안전 gate (`stealthvm_rdtsc_compensation_safe`)**: nested L2(`is_guest_mode`), HW TSC
+  scaling(`l1_tsc_scaling_ratio != kvm_caps.default_tsc_scaling_ratio`), 활성 Hyper-V
+  reference-TSC page(`hv_tsc_page_status` SET/GUEST/HOST_CHANGED)에서는 보상을 끄고(no-op)
+  제약으로 문서화. host TSC 역행(마이그레이션) 시에도 빼지 않는다.
 
 ### BLOCKER 7 — HV TIME_REF_COUNT anchor 반-호스트부팅 & 비-시드-고정
 `stealthvm_hv_init_partition_anchor()` 신규. `anchor = ktime_get_boottime_ns() - sha256(STEALTHVM_SEED | vm_uuid | sysctl_bootid)[0..7] mod (365일 ns)`
@@ -299,7 +319,7 @@ R7.1 완성. R7 draft 의 8개 blocker 중 치명적인 3개가 봉합됐고 교
 ### Reshape — rdtsc-env 비밀 노출 차단
 세 값은 `SHA256(STEALTHVM_SEED | tag)` 결정론적 유도이므로 joint codomain (~1.8M) 으로 seed 역탐 가능. 완화책:
 - `/opt/stealthvm/rdtsc-env` 및 `${STEALTHVM_PREFIX}/seed` 모두 `0600 root:root`.
-- `/etc/modprobe.d/kvm-stealthvm-r7.conf` 는 **마스터 gate (`stealthvm_rdtsc_hide_vmexit=1`)만** 포함 — per-seed 값이 dmesg/audit/`modinfo -F parm` 로 새지 않도록.
+- `/etc/modprobe.d/kvm-stealthvm-r7.conf` 는 **마스터 gate (`stealthvm_rdtsc_hide_vmexit=1`)만** 포함 — per-seed 값이 dmesg/audit/`modinfo -F parm` 로 새지 않도록. (R23+: 이 modprobe.d 작성은 `KVM_PATCH=true` 일 때만 — stock kvm.ko 는 해당 파라미터가 없어 `modprobe kvm` 이 unknown-param 으로 거부되므로. load 후 sysfs/서비스 경로는 param 존재 여부를 self-guard 한다.)
 - `stealthvm-rdtsc-shape.service` (oneshot) 가 boot 시 0600 env 를 읽어 `/sys/module/kvm/parameters/*` 로 inject. 하드닝: `ProtectSystem=strict`, `CapabilityBoundingSet=CAP_SYS_MODULE`, `ReadOnlyPaths=${rdtsc-env}`, `ReadWritePaths=/sys/module/kvm/parameters`.
 - sysfs-live 로그는 값 대신 `<redacted>` 출력, apply 스크립트 종료 전 `unset` 로 환경에서 scrub.
 
@@ -307,6 +327,7 @@ R7.1 완성. R7 draft 의 8개 blocker 중 치명적인 3개가 봉합됐고 교
 R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x1000)` 를 걸었으나 IOAPIC 윈도우와 겹친다. 실제 Intel OEM DSDT 는 ACPI0033 에 MMIO `_CRS` 를 주지 않는다 (hotplug 명령/제어 레지스터는 per-port PCIe config space 로 접근). R7.1 은 빈 resource template 를 emit.
 
 ### 알려진 제약 (R7.1)
+- rdtsc-flatten host-gap 보상은 nested L2 / HW TSC scaling / 활성 HV reference-TSC page 조합에서 자동 off (정확 보상 불가 — 위 BLOCKER 1 참조). TSC-deadline 타이머는 guest TSC 기준이라 단조성 유지 시 정상(최대 `cap` cycle 지연). kvmclock master-clock 을 주 clocksource 로 쓰는 guest 는 bounded(≤`stealthvm_rdtsc_max_subtract_cycles`) 편차 가능 → 하드웨어 검증 권장 항목.
 - VMX preemption timer 경로는 `apic_timer_fn` 을 우회하므로 fire-latency shaping 미적용 (R7.2 drop 에서 preempt-timer VMEXIT handler 에 `stealthvm_tsc_deadline_fire_delay` 호출 예정 — 심볼은 이미 `EXPORT_SYMBOL_GPL`).
 - `modules/16-timing-hardening.sh` 생성 `tsc-adjust.env` 는 여전히 소비자 없음.
 - `ignore_msrs=1` silent-zero, `stealthvm_lock_perf_msrs` silent-drop fingerprint 는 R7.1 범위 밖.

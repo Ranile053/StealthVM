@@ -122,6 +122,16 @@ EOF
 
 rdtsc_write_modprobe_conf() {
     local tmp existing=""
+    # Coherence gate: the modprobe option line sets kvm module params that
+    # exist ONLY in the StealthVM-patched kvm.ko (KVM_PATCH=true builds it via
+    # modules/08-kvm-patch.sh). Writing them for a stock kvm.ko would make
+    # `modprobe kvm` reject an unknown parameter and fail to load KVM. The
+    # per-seed values are still applied post-load by the sysfs/service path
+    # (both self-guard on param presence), so nothing is lost when skipped.
+    if [[ "${KVM_PATCH}" != "true" ]]; then
+        log "KVM_PATCH=${KVM_PATCH}: skipping ${MODPROBE_CONF} (stock kvm.ko lacks stealthvm_rdtsc_* params)"
+        return 0
+    fi
     [[ -r "${MODPROBE_CONF}" ]] && existing=$(grep -vE 'stealthvm_(rdtsc|tsc_deadline)_' "${MODPROBE_CONF}" || true)
     tmp=$(mktemp); chmod 0600 "${tmp}"
     {
