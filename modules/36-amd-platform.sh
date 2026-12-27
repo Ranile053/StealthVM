@@ -54,7 +54,13 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_AMD_MICROCODE_REVISION:=}"
 : "${STEALTHVM_AMD_ROOT_COMPLEX:=1}"
 : "${STEALTHVM_AMD_PSP:=1}"
-: "${STEALTHVM_AMD_PSP_BDF:=00:60.5}"
+# AR-49: do NOT ship a hardcoded PSP BDF default. The old default 00:60.5 has
+# slot 0x60, which exceeds the PCI 5-bit device-number maximum 0x1f, so the
+# SV-038 range check in ap_validate_invariants correctly rejected it -- merely
+# enabling this optional module aborted on its own bundled default. The valid
+# slot is a per-persona impersonation choice, so the operator supplies it when
+# PSP is enabled (validated below); a PSP-disabled run does not need it.
+: "${STEALTHVM_AMD_PSP_BDF:=}"
 : "${STEALTHVM_AMD_RAPL:=0}"
 : "${STEALTHVM_AMD_RAPL_TASKSPEC:=0}"
 : "${STEALTHVM_AMD_RAPL_CANONICAL:=1}"
@@ -122,21 +128,24 @@ ap_validate_invariants() {
     # name the persona instead of silently emitting a Genoa row.
     amd_topology_resolve "${STEALTHVM_AMD_TOPOLOGY_PROFILE}" >/dev/null \
         || die_m "amd-pci-topology: no row for resolved persona '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'"
-    # PSP BDF sanity.
-    [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
-        || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF"
-    # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
-    # above accepts two hex digits (00-ff), so an out-of-range slot (e.g. the
-    # 0x60 in a mistyped BDF) passes validation but reaches QEMU as
-    # 'addr=<slot>.<fn>', where QEMU aborts the guest with 'PCI slot ... out
-    # of range'. Range-check the slot here so an invalid value is a clear,
-    # early config error rather than a cryptic launch failure. Gated on
-    # STEALTHVM_AMD_PSP=1 (the only path that emits the device), so PSP-
-    # disabled runs are unaffected. The valid slot value itself is a
-    # platform-impersonation choice left to the operator, not defaulted here.
+    # PSP BDF sanity -- only when the PSP device is actually emitted. PSP-
+    # disabled runs never use the BDF, so they are not validated.
     if [[ "${STEALTHVM_AMD_PSP:-0}" == "1" ]]; then
-        local _psp_sf="${STEALTHVM_AMD_PSP_BDF#*:}"   # slot.function, e.g. 60.5
-        local _psp_slot=$(( 0x${_psp_sf%%.*} ))       # 0x60 -> 96
+        # AR-49: the BDF is operator-supplied (no bundled default). Require it
+        # explicitly here with an actionable message instead of validating a
+        # shipped value that could never pass the range check below.
+        [[ -n "${STEALTHVM_AMD_PSP_BDF}" ]] \
+            || die_m "STEALTHVM_AMD_PSP=1 but STEALTHVM_AMD_PSP_BDF is unset; set it to a valid in-range BDF (bus:slot.func, slot <= 0x1f) for your AMD persona, or set STEALTHVM_AMD_PSP=0"
+        [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
+            || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF (expected bus:slot.func, hex)"
+        # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
+        # above accepts two hex digits (00-ff), so an out-of-range slot passes
+        # the pattern but reaches QEMU as 'addr=<slot>.<fn>', where QEMU aborts
+        # the guest with 'PCI slot ... out of range'. Range-check the slot here
+        # so an invalid value is a clear, early config error rather than a
+        # cryptic launch failure.
+        local _psp_sf="${STEALTHVM_AMD_PSP_BDF#*:}"   # slot.function, e.g. 06.5
+        local _psp_slot=$(( 0x${_psp_sf%%.*} ))
         (( _psp_slot <= 0x1f )) \
             || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' slot 0x${_psp_sf%%.*} exceeds the PCI maximum 0x1f; set STEALTHVM_AMD_PSP_BDF to a slot <= 0x1f, or STEALTHVM_AMD_PSP=0"
     fi
