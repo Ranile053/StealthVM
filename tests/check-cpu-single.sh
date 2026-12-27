@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# tests/check-cpu-single.sh -- CPU command-line consistency regression gate.
+#
+# Guards regression CPU-DUAL-001 repaired in modules/06-xml-generate.sh.
+#
+# Root cause (verified against reference/ public sources):
+#   * QEMU stores -cpu in a SINGLE scalar (static const char *cpu_option;
+#     vl.c:166), overwritten on every -cpu (vl.c:2937); only the LAST one is
+#     passed to parse_cpu_option() (vl.c:3834-3835) -> multiple -cpu is
+#     last-wins, NOT a merge.
+#   * libvirt emits its own -cpu early in qemuBuildCpuCommandLine()
+#     (qemu_command.c:10947) and appends <qemu:commandline> args much later
+#     (qemu_command.c:11106-11116) -> a raw second '-cpu' is always last and
+#     silently discards libvirt's CPU policy (kvm=off / hv-* / -hypervisor...).
+#
+# Fix contract enforced here:
+#   (a) The module must NOT emit a second raw '-cpu' qemu:arg
+#       (neither in the source template, nor in any rendered branch).
+#   (b) The CPU policy that must survive (now owned solely by the libvirt
+#       <cpu>/<features>/<clock> block, i.e. the single -cpu libvirt builds)
+#       is present: kvm=off (<kvm><hidden>), -hypervisor, kvmclock=off,
+#       tsc-frequency, host-cache-info=on (<cache passthrough>), hyperv.
+#   (c) (a)+(b) hold across the in-template branches (NVMe disk on/off,
+#       TPM swtpm/passthrough) -- the CPU region is branch-independent and is
+#       proven so by actually rendering the heredoc under each combination.
+#
+# This gate is pure-static + a self-contained render (bash/awk only); it never
+# self-skips: it either verifies the tree or fails loudly. It does NOT and
+# cannot launch libvirt/QEMU, so "exactly one -cpu in the final argv" is
+# verified only at the XML layer (no raw -cpu + policy intact); the runtime
+# assembly is out of scope for a static gate (see CPU_CONFIG_REPORT.md).
+#
+# Exit codes:  0 clean | 1 violation | 2 setup error
+
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+cd "$REPO_ROOT"
+
+MOD="modules/06-xml-generate.sh"
+
+info() { printf 'info: %s\n' "$*"; }
+ok()   { printf 'ok  : %s\n' "$*"; }
+err()  { printf 'FAIL: %s\n' "$*" >&2; }
+
+command -v awk  >/dev/null 2>&1 || { err "awk not available"; exit 2; }
+[[ -f "$MOD" ]]                 || { err "module not found: $MOD"; exit 2; }
+
+violations=0
+fail() { err "$1"; violations=$(( violations + 1 )); }
+
+# ── helpers ────────────────────────────────────────────────────────────────
+# count matches of an ERE in a file (0 on no match, never errors)
+count_re() { grep -cE "$2" "$1" 2>/dev/null || true; }
+# require ERE present (>=1) in file $1
+need() {
+    local f="$1" re="$2" label="$3" n
+    n="$(count_re "$f" "$re")"; n="${n//[^0-9]/}"; n="${n:-0}"
+    if (( n >= 1 )); then ok "$label present ($n)"; else fail "$label MISSING ($f)"; fi
+}
+# require ERE absent (==0) in file $1
+forbid() {
+    local f="$1" re="$2" label="$3" n
+    n="$(count_re "$f" "$re")"; n="${n//[^0-9]/}"; n="${n:-0}"
+    if (( n == 0 )); then ok "$label absent"; else fail "$label present x$n (must be 0) in $f"; fi
+}
+
+# Exact-once check (e.g. a single <cpu> element)
+need_exactly() {
+    local f="$1" re="$2" want="$3" label="$4" n
+    n="$(count_re "$f" "$re")"; n="${n//[^0-9]/}"; n="${n:-0}"
+    if (( n == want )); then ok "$label == $want"; else fail "$label == $n (want $want) in $f"; fi
+}
+
+# ERE that matches a raw CPU qemu:arg in template OR rendered XML.
+RAW_CPU_RE="<qemu:arg[[:space:]][^>]*value='-cpu'"
+
+echo "── (1) static source checks on $MOD ───────────────────────────────"
+# (a) no second raw -cpu qemu:arg
+forbid "$MOD" "$RAW_CPU_RE" "A[no-raw-cpu-arg] raw '-cpu' qemu:arg"
+# exactly one <cpu> element drives libvirt's single -cpu.
+# NOTE: patterns are anchored to the start-of-element ("^[[:space:]]*<...") so
+# they match the ACTUAL XML element only, NOT the documentation comment that
+# also names these constructs -- otherwise deleting an element but keeping the
+# comment could pass the gate.
+need_exactly "$MOD" "^[[:space:]]*<cpu mode='host-passthrough'" 1 "one <cpu> element"
+# (b) surviving policy (single source of truth = libvirt <cpu>/<features>/<clock>)
+need "$MOD" "^[[:space:]]*<kvm>"                                        "B[kvm block]"
+need "$MOD" "^[[:space:]]*<hidden state='on'/>"                         "B[kvm=off via <hidden>]"
+need "$MOD" "^[[:space:]]*<feature policy='disable' name='hypervisor'/>" "B[-hypervisor]"
+need "$MOD" "^[[:space:]]*<timer name='kvmclock' present='no'/>"        "B[kvmclock=off]"
+need "$MOD" "^[[:space:]]*<timer name='tsc'[^>]*frequency="            "B[tsc-frequency]"
+need "$MOD" "^[[:space:]]*<cache mode='passthrough'/>"                  "B[host-cache-info=on]"
+need "$MOD" "^[[:space:]]*<hyperv mode='custom'>"                       "B[hyperv custom]"
+need "$MOD" "^[[:space:]]*<vendor_id state='on'"                         "B[hv-vendor-id]"
+# guard against the false belief that caused the bug ever returning verbatim
+forbid "$MOD" "merge_lists=true 이므로 추가 -cpu" "A[stale merge_lists claim]"
+
+echo ""
+echo "── (2) render the XMLEOF heredoc & re-check across branches ────────"
+
+# Build a standalone renderer around the module's XMLEOF heredoc. The body is
+# emitted verbatim inside an unquoted  cat <<XMLEOF  so ${..}/$(..) expand.
+RENDER="$(mktemp "${TMPDIR:-/tmp}/cpu-render.XXXXXX.sh")"
+trap 'rm -f "$RENDER"' EXIT
+
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'set +u'
+    printf '%s\n' 'xml_escape(){ printf "%s" "${1-}"; }'
+    # Minimal environment so the CPU region renders with realistic values.
+    printf '%s\n' 'VM_NAME=testvm'
+    printf '%s\n' 'vm_uuid=00000000-0000-0000-0000-000000000000'
+    printf '%s\n' 'ovmf_code=/usr/share/OVMF/OVMF_CODE.fd'
+    printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
+    printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""'
+    printf '%s\n' 'hp_num=1; hp_unit=GiB; HOST_TSC_HZ=2304000000'
+    printf '%s\n' 'STEALTHVM_IOMMU_MODEL=""'
+    # Extract the heredoc body: everything strictly between the line that opens
+    # "cat <<XMLEOF" and the first line that is exactly "XMLEOF".
+    printf '%s\n' 'cat <<XMLEOF'
+    awk '
+        $0 ~ /cat <<XMLEOF/ { grab=1; next }
+        grab && $0 == "XMLEOF" { exit }
+        grab { print }
+    ' "$MOD"
+    printf '%s\n' 'XMLEOF'
+} > "$RENDER"
+
+bodylines="$(awk 'f && $0=="XMLEOF"{exit} f{c++} /cat <<XMLEOF/{f=1} END{print c+0}' "$MOD")"
+if [[ "${bodylines:-0}" -lt 50 ]]; then
+    fail "heredoc extraction looked wrong (only ${bodylines:-0} body lines)"
+fi
+info "extracted heredoc body: ${bodylines} lines"
+
+render_one() {
+    # $1=label  $2=NVME_PCI  $3=TPM_TYPE
+    local label="$1" xml
+    if ! xml="$(NVME_PCI="$2" TPM_TYPE="$3" bash "$RENDER" 2>/dev/null)"; then
+        fail "render failed for branch: $label"
+        return
+    fi
+    # sanity: this really is the domain XML
+    if ! grep -q "<domain" <<<"$xml"; then
+        fail "render produced no <domain> for branch: $label"
+        return
+    fi
+    local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/cpu-xml.XXXXXX")"
+    printf '%s' "$xml" > "$tmp"
+
+    local nraw; nraw="$(count_re "$tmp" "$RAW_CPU_RE")"; nraw="${nraw//[^0-9]/}"; nraw="${nraw:-0}"
+    if (( nraw == 0 )); then ok "[$label] (a) no raw '-cpu' arg in rendered XML"
+    else fail "[$label] rendered XML has $nraw raw '-cpu' arg(s)"; fi
+
+    # Anchored to start-of-element so the documentation comment (which the
+    # heredoc also emits into the XML) cannot by itself satisfy the check.
+    local p miss=0
+    for p in \
+        "^[[:space:]]*<hidden state='on'/>" \
+        "^[[:space:]]*<feature policy='disable' name='hypervisor'/>" \
+        "^[[:space:]]*<timer name='kvmclock' present='no'/>" \
+        "^[[:space:]]*<timer name='tsc'[^>]*frequency=" \
+        "^[[:space:]]*<cache mode='passthrough'/>" \
+        "^[[:space:]]*<hyperv mode='custom'>"
+    do
+        local n; n="$(count_re "$tmp" "$p")"; n="${n//[^0-9]/}"; n="${n:-0}"
+        (( n >= 1 )) || { fail "[$label] (b) policy missing in rendered XML: $p"; miss=1; }
+    done
+    (( miss == 0 )) && ok "[$label] (b) CPU policy preserved in single-source block"
+    rm -f "$tmp"
+}
+
+# (c) every relevant in-template branch combination
+render_one "nvme=off,tpm=swtpm"      ""            "swtpm"
+render_one "nvme=on ,tpm=swtpm"      "0000:01:00.0" "swtpm"
+render_one "nvme=off,tpm=passthru"   ""            "passthrough"
+render_one "nvme=on ,tpm=passthru"   "0000:01:00.0" "passthrough"
+
+echo ""
+if (( violations == 0 )); then
+    ok "cpu-single gate: single -cpu invariant + policy preservation hold (static + rendered)"
+    exit 0
+fi
+err "cpu-single gate: ${violations} violation(s)"
+exit 1
