@@ -55,7 +55,7 @@ new file mode 100644
 +#include "hw/pci/pci_bus.h"
 +#include "hw/pci/pci_host.h"
 +#include "hw/pci-host/q35.h"
-+#include "hw/qdev-properties.h"
++#include "hw/core/qdev-properties.h"
 +#include "migration/vmstate.h"
 +
 +#define TYPE_AMD_SP5_HOST_BRIDGE "amd-sp5-pcihost"

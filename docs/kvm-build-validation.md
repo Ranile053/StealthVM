@@ -1,9 +1,69 @@
-# KVM patch set — build-time invariants validated statically
+# KVM and QEMU patch validation
 
-## Motivation
+## What the results establish
 
-`patches/kvm/*.patch` is applied with `patch -p1` into the kernel's KVM
-tree and then compiled with `make -C ${KVM_SRC_DIR} M=arch/x86/kvm`.
+The checks below measure patch text, selected identifiers and application
+outcomes. None compiles or links the Linux 6.6 kernel modules or QEMU
+11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
+in the Windows review environment.
+
+| Check | Result in the reviewed sources | Limit |
+| --- | --- | --- |
+| KVM symbols | 38 patches, no S1–S6 findings | Selected C targets only. No C scope or type analysis. |
+| QEMU hunk counts | 22 patches, 81 hunks, no mismatches | Checks line counts, not upstream context. |
+| ACPI identifiers | 17 patches, 746 candidate occurrences, 146 distinct AutoVirt identifiers, 0 `STALE_SYMBOL` | Snapshot-dependent name lookup. No header resolution. |
+| ACPI environment names | 16 distinct names, 0 default collisions, 0 undocumented | Checks references in patch text and documentation. |
+
+## How self-check reports coverage
+
+`install.sh --self-check` schedules 13 gates unconditionally, including
+pristine-symbols, apply-order, the KVM struct-anchor check and the
+build-unverified gate. Only the ACPI chain smoke is optional. It runs
+when `QEMU_ACPI_VERIFY_TREE` is nonempty. The installer passes that value
+to the chain as its positional tree argument. Other checks resolve their
+own prerequisites independently.
+
+| Gate outcome | Effect on `--self-check` |
+| --- | --- |
+| All requested checks return 0 | 0, PASS |
+| At least one 77 (missing prerequisite), no failures | 2, INCOMPLETE. A skipped check supplies no verification. |
+| Required or requested script missing (internal 200), or a failing gate including a standalone exit 2 | 1, FAIL. This takes precedence over skips. |
+| Chain not requested (internal 201) | Excluded from the tally |
+
+The full-install preflight stops on 1. On 2 it warns and continues
+with base modules 01–07. The CLI `--self-check` returns the aggregate
+status unchanged. A standalone chain skip with no tree returns 0, unlike
+pristine-symbols, apply-order and the KVM struct-anchor check.
+
+## Deployment gate and outstanding build evidence
+
+`tests/check-build-unverified-artifacts.sh` is a separate refusal check.
+It scans patch text even when the two deployment flags are false.
+
+| Finding | What the gate checks | Review status |
+| --- | --- | --- |
+| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | The original pattern was detected at `6ab4e89` and is absent in the repaired local revision (four file diffs, eight hunks). The 37-patch module-08 sequence applied in order on a temporary Linux 6.6 subset, including the UUID patch at #22. C scope, linkage and compile remain unverified. |
+| AR-35 | The KVM selection includes the two userspace helpers | Cross-process ioctl behavior remains unresolved. The gate performs no runtime test. |
+| AR-37 | Added includes using four known obsolete paths across `patches/qemu-*/*.patch` | Five matches in three files at `6ab4e89`; all are repaired to the actual QEMU 11.0.3 headers. The gate now reports no obsolete include paths in the 22 shipped QEMU patches. Compile and Meson execution remain unverified. |
+
+With neither bundle selected, static findings are reported and the gate
+returns 0. With `KVM_PATCH=true` or `QEMU_ACPI_BUILD=true`, a finding in
+the selected bundle or missing build evidence returns 1. A readable
+`STEALTHVM_BUILD_VERIFIED_RECORD` cannot override a selected static
+finding. The gate only checks record readability and does not authenticate
+its contents or run a build. Input or detector errors return 2.
+`tests/build-unverified-artifacts-test.sh` exercises the refusal paths
+using isolated synthetic inputs.
+
+The separate source inventory counted 38 added include directives across
+22 patches. Of these, 29 reference existing QEMU 11.0.3 headers, three
+reference patch-created headers, six use system or GLib headers, and none
+use the four AR-37-relocated paths. These are occurrences, including
+repeated paths. File presence does not establish compiler search paths or
+dependency availability.
+
+## KVM symbol checks
+
 Through R17 the only automated gate on these patches was
 "`patch --dry-run` succeeds"; the R15/R16/R17 preservation suites all
 check text-level invariants (no bare `---`, no bare `@@`, no accidental
@@ -21,24 +81,23 @@ gate because they only surface at compile / link time:
 | `extern u32 stealthvm_hv_shape_vp_index(u32)` declared and called in `hv-persona-full.patch` with no patch defining the function (the actual helper is `stealthvm_hv_vpindex` from `hv-msr-shape.patch`) | link break | `undefined reference to 'stealthvm_hv_shape_vp_index'` |
 | `extern u8 stealthvm_hv_seed[]` in `hv-persona-full.patch` vs `static char stealthvm_hv_seed[128]` in `hv-msr-shape.patch` (same TU, same name, different storage class and different type) | compile break | `error: static declaration of 'stealthvm_hv_seed' follows non-static declaration` |
 
-Each of these is observable *in the patch text itself*, before `make`
-is ever invoked; `make` cannot be invoked at all on the Windows CI
-box where R13..R17 drift was first caught, so the invariants need
-their own static gate.
-
-`tests/check-kvm-symbol-collisions.sh` is that gate.
+`tests/check-kvm-symbol-collisions.sh` looks for these patterns in added
+lines. The historical diagnostics above are examples, not build output
+from this review.
 
 ## Invariants it enforces
 
-The checker scans every `patches/kvm/*.patch` (37 as of R19), isolates
+The checker reads every `patches/kvm/*.patch` file, isolates
 each patch's `+target = arch/x86/kvm/*.c` files, and emits a record per
 file-scope declaration / registration / export seen inside those `+`
-hunks. It then applies five invariants:
+hunks. It then applies six checks.
 
 ### S1. No duplicate variable definition per TU
 
 Within a single translation unit (= single `+target .c` file), the
-same C symbol must not be defined by two different patches.
+checker reports repeated variable definitions within or across patches.
+It also flags a non-static definition paired with an extern declaration
+in the same target, even when the compiler would accept the pair.
 
 Why: a second definition is `error: redefinition of 'X'` (same
 storage class) or `error: static declaration of 'X' follows
@@ -105,7 +164,7 @@ so S4 is checked globally across all patches, not just per-file.
 ### S5. Every extern function is defined by some patch
 
 For every `extern RET NAME(args);` declaration (possibly spanning
-multiple lines) emitted anywhere in `patches/kvm/`, the checker
+multiple lines) recognized in an in-scope C target, the checker
 verifies that at least one patch adds a function definition for
 `NAME` (body, not just forward declaration) in some arch/x86/kvm/
 TU.
@@ -141,13 +200,11 @@ dup-param case).
 
 - `+target` file set: any `.c` file under `arch/x86/kvm/`, including
   the `vmx/` and `svm/` subdirectories (so `vmx/vmx.c`, `svm/svm.c`,
-  etc. are in scope). Headers (`.h`) are intentionally out of scope:
-  their collision class is cross-TU and modpost enforces it
-  independently when the module is built.
+  etc. are in scope). Headers and `virt/kvm/kvm_main.c` are outside this scan.
 - `+target` file granularity: "same TU" for S1/S2/S3 means "same
-  path after `b/` prefix in `diff --git`". Patches that split an edit
+  target path recognized from `diff --git` or `+++`". Patches that split an edit
   across `arch/x86/kvm/hyperv.c` and `arch/x86/include/asm/kvm_host.h`
-  are evaluated per-file.
+  contribute only the C file to the symbol scan.
 - File-scope filter: a declaration is considered file-scope only if
   it appears at column 0 immediately after the `+` prefix.
   Continuation lines of multi-line function signatures are allowed
@@ -175,9 +232,9 @@ skipped before pattern matching.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | all invariants hold |
+| 0 | no findings in the recognized input |
 | 1 | at least one invariant violated (diagnostics on stderr) |
-| 2 | setup error (no patches/kvm/ directory, no *.patch files) |
+| 2 | setup error or an in-scope target was declared but not tracked (AR-54), absent other findings |
 
 ## Running
 
@@ -197,8 +254,7 @@ pre-build CI tier.
 
 - Variable detection relies on column 0 to separate file-scope from
   local variables. A file-scope variable whose definition is
-  accidentally indented will be missed; tested patches follow kernel
-  coding style and keep file-scope defs at column 0.
+  accidentally indented can be missed.
 - Function-sig detection recognises a defined set of type leaders
   (`u8`/`u16`/…`u64`, `int`/`uint`/…, `void`, `bool`, `struct NAME`,
   `enum NAME`, `union NAME`). An exotic type keyword (e.g. a typedef
@@ -206,12 +262,14 @@ pre-build CI tier.
   bypass detection. Add it to the type-leader regex in `parse_patch()`
   as needed.
 - A function defined through a macro expansion is not detected (no
-  `+TYPE NAME(args)` line exists). None of the current KVM patches
-  emit functions this way.
-- Headers (`.h`) are not scanned. R13 G4 put every unified extern in
-  `<linux/stealthvm-params.h>`, which is already covered by
-  `include/linux/stealthvm-params.h` itself; cross-TU drift in that
-  file is caught at modpost when the kernel is built in CI.
+  `+TYPE NAME(args)` line exists).
+- S5 matches names across scanned files. It does not compare function
+  signatures or prove that a symbol is available to the linker.
+- The separate `tests/check-kvm-struct-anchor-apply.sh` check (SV-048)
+  examines only two patches' `kvm_host.h` hunks and field markers.
+  It returns 77 without a usable Linux header. Lookup order is `$1`,
+  `STEALTHVM_PRISTINE_LINUX`, `KVM_TREE`, then `.cache/linux-6.6`.
+  It does not exercise the UUID patch or the full current KVM patch series.
 
 ## Changelog
 
@@ -222,22 +280,13 @@ pre-build CI tier.
   `module_param*()` in the same patch). 37 patches still scan clean.
   Simulated regressions where DESC migrates to a feature patch while
   `module_param*()` lives in `00-stealthvm-params-def.patch` are
-  detected. See the R20 F6 section below for the companion QEMU
-  hunk-count checker and the `install.sh --self-check` integration.
+  detected. See [QEMU hunk counts](#qemu-hunk-counts) for the companion check.
 
-# QEMU patch set — hunk-count invariants validated statically (R20 F6)
+# QEMU hunk counts
 
-## Motivation
-
-`patches/qemu-{acpi,memory,smbios,amd-pci}/*.patch` are applied with
-`patch -F0` against the QEMU 11.0.3 tree before the module build runs
-upstream. R18 V3 shipped qemu-acpi hunks whose `@@ -A,B +C,D @@`
-header counts did not match the body, and R19 F1 only partially
-cleaned them up: `patch` still applied the hunks "with offset N"
-because the surrounding context was unambiguous, so the regression
-went unreported downstream until a reviewer noticed the counts were
-off. `tests/check-qemu-patch-counts.sh` is the static pre-apply gate
-that catches this class of drift.
+`tests/check-qemu-patch-counts.sh` checks the internal arithmetic of
+unified diffs without opening a QEMU source tree. A matching count
+says nothing about where the hunk would land.
 
 ## Invariant it enforces
 
@@ -263,7 +312,7 @@ Body line classification:
 | `+` | add | `post` only |
 | `-` | delete | `pre` only |
 | `\` | "no newline at EOF" marker | neither (ignored) |
-| truly empty | blank context | `pre` and `post` (IFF followed by another body line — otherwise treated as inter-hunk separator) |
+| truly empty | buffered | counted as context unless discarded at a recognized boundary |
 
 Hunk-body termination:
 
@@ -273,27 +322,24 @@ Hunk-body termination:
   (git format-patch mbox signature marker)
 - any other non-body prefix → end current hunk
 
-Empty lines are buffered: an empty line that immediately precedes a
-body-prefixed line is a blank context line (contributes to `pre` and
-`post`); an empty line that immediately precedes a hunk-terminator is
-discarded (it was the separator, not a body line).
+The parser discards pending empty lines at a new hunk, a `diff --git`
+header, an mbox signature or EOF. Other non-body prefixes flush the
+pending lines as context before closing the hunk.
 
 ## Scope
 
 - Every `*.patch` under `patches/qemu-acpi/`, `patches/qemu-memory/`,
   `patches/qemu-smbios/`, `patches/qemu-amd-pci/` (overrideable via
   `QEMU_SUBDIRS=" …"` and `PATCH_ROOT_OVERRIDE=…`).
-- `patches/kvm/*.patch` is deliberately out of scope: those hunks are
-  machine-generated by `git format-patch` and already pass the R15/R16
-  text-level arithmetic suites.
+- The count excludes KVM patches.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | every hunk's declared counts match its body |
-| 1 | at least one hunk count mismatch (diagnostics on stderr) |
-| 2 | setup error (no patches/qemu-*/ dirs, no *.patch files) |
+| 1 | A count mismatch, malformed hunk header or missing configured directory when other patches were found. The summary groups missing-directory errors with mismatches. |
+| 2 | No input directories or patches, or a parser failure or empty patch (AR-55) without a higher-priority finding. |
 
 ## Running
 
@@ -312,23 +358,6 @@ Pair with `bash -n tests/check-qemu-patch-counts.sh` (no changes
 expected) and `tests/check-kvm-symbol-collisions.sh` as a pre-build
 CI tier; `install.sh --self-check` runs both.
 
-## install.sh integration
-
-`install.sh --self-check` runs both static checkers and exits
-non-zero if either reports an issue:
-
-```
-# Just verify the patch tree (no apply, no build):
-bash install.sh --self-check
-
-# Full install: self-check runs FIRST and aborts on failure.
-bash install.sh --full
-```
-
-The `--full` path fails fast before any `patch` or `make` invocation
-when either static invariant is violated, matching the R20 F6
-"catch it before the kernel tree sees it" posture.
-
 ## Known limitations
 
 - A single line of exactly `-- ` or `--` inside a hunk body (for
@@ -346,529 +375,156 @@ when either static invariant is violated, matching the R20 F6
   The diagnostic shows both the header-declared counts and the body-
   actual counts so a reviewer can tell which side needs fixing.
 
-## Changelog
+## Observed coverage
 
-- R20 F6: initial drop of `tests/check-qemu-patch-counts.sh`. Scans
-  `patches/qemu-{acpi,memory,smbios,amd-pci}/*.patch` (22 patches /
-  ~90 hunks as of R20 F6). Passes clean on qemu-smbios, qemu-memory,
-  qemu-amd-pci. Reports any remaining qemu-acpi v6..v17 mismatches
-  that R20 F1 left unfixed. Wired into `install.sh --self-check`
-  alongside the updated `tests/check-kvm-symbol-collisions.sh` (S6).
+The four directories contain 17 ACPI patches, two memory patches, one
+SMBIOS patch and two AMD PCI patches. The count gate reported **22 patches
+and 81 hunks**. This includes the ACPI base and helper.
 
-# QEMU patch set — full-chain apply smoke (R21)
+# QEMU ACPI chain smoke
 
-## Motivation
+`tests/check-qemu-acpi-chain.sh` tests the ACPI directory on a scratch
+copy using GNU patch with `-F3 --forward`. It does not test the other
+QEMU directories, reproduce module 09's per-file selection rules, compile
+the new sources or verify Meson registration.
 
-The R20 F6 static gate (`tests/check-qemu-patch-counts.sh`) proves each
-hunk's `@@ -A,B +C,D @@` arithmetic is internally consistent, but it
-never applies a patch to a tree. A hunk can be arithmetically perfect
-and still fail to land — its context lines no longer match 11.0.3, an
-earlier patch in the chain changed the surrounding code, or a patch
-depends on a file a *later*-sorted patch was supposed to create. That
-class of drift only surfaces when `patch` actually runs.
+## Inputs and scoring
 
-`tests/check-qemu-acpi-chain.sh` is the dynamic complement: it copies a
-real QEMU source tree and runs the whole `patches/qemu-acpi/` chain with
-`patch -p1 -F3 --forward`, then reports how many of the 16 scored ACPI
-patches apply cleanly. It is the smoke test module 09 would be if module
-09 could run in CI — but unlike module 09 it needs no root, no build
-dependencies, and no network, and it never touches the caller's tree
-(everything happens in an `mktemp -d` copy that a cleanup trap removes).
-
-It is CI-safe by construction: with **no** QEMU tree configured it prints
-a skip line and exits 0, so it can share the pre-build tier with the two
-static checkers without forcing a multi-hundred-MB QEMU checkout into CI.
-
-## What it does
-
-1. Resolve the tree: `$1`, else `$QEMU_ACPI_TREE`. If neither is set →
-   print a skip message and `exit 0` (not a failure).
-2. Copy the tree to a scratch dir (`cp -a`, falling back to `cp -R`).
-3. Apply the AutoVirt base first *if present* — `$ACPI_AUTOVIRT_BASE_PATCH`
-   then repo-local `patches/qemu-acpi/autovirt-base.patch`, discovery
-   identical to `modules/09-qemu-acpi-hardening.sh`. The base is
-   **uncounted**; it only raises how many downstream patches can land.
-4. Apply `v*.patch` in **module-09 order** (see below) with
-   `patch -p1 -F3 --forward --no-backup-if-mismatch --reject-file=/dev/null`.
-   `stdin` is `/dev/null` so a stray "File to patch:" prompt can never
-   hang CI; the first diagnostic line of any failure is shown in-table.
-5. Tally PASS/FAIL and print a summary table (rows in apply order).
-6. Exit 0 if `scored_pass >= QEMU_ACPI_MIN_PASS` (default 15 after R24 F2;
-   was 12 in R22/R23, 13 pre-R22), else 1.
-
-## Apply order (load-bearing)
-
-The script globs `patches/qemu-acpi/v*.patch`, which expands in
-alphanumeric filename order — **exactly** what
-`modules/09-qemu-acpi-hardening.sh` iterates and what the manual repro
-block in `patches/qemu-acpi/README.md` uses.  After R22 F1 deleted
-`v2-cumulative.patch`:
-
-```
-v10 v11 v12 v12a v13 v14 v15 v16 v17 v3 v4 v5 v6 v7 v8 v9
-```
-
-(Pre-R22 the glob included `v2` after `v17`; its payload now lives in
-`patches/qemu-acpi/autovirt-base.patch`, applied before this chain by
-`apply_autovirt_base()` and not scored by this smoke test.  Pre-R24 F1
-the helper slot was spelled `v12.5`; see R24 F1 below.)
-
-This order is deliberate, not a bug to be "fixed" into numeric order.
-`v12a-env-helpers.patch` **creates** `hw/acpi/stealthvm.c`, and both
-`v12b-mcfg-base.patch` and `v17-amd-mcfg-ivrs.patch` patch that new
-file. R24 F1 renamed the helper from `v12.5-env-helpers.patch` to
-`v12a-env-helpers.patch`; R24 F6 then renamed `v9-mcfg-base.patch` to
-`v12b-mcfg-base.patch`. Under plain `sort` and bash-glob both files
-sort between `v12-bert-pptt` and `v13-amd-srat-ccd`; under `sort -V`
-they sort just before `v12-bert-pptt` (version order ranks `v12a` /
-`v12b` ahead of the `v12-` spelling). In all three collations the
-helper `v12a` still precedes its consumers (`v12b`, `v17`), so no
-collation can run a consumer before the helper and break the chain.
-The smoke test keeps glob order so it reproduces module 09's real
-behaviour exactly. See R22 F2/F3, R24 F1 and R24 F6 in
-`tests/check-qemu-acpi-chain.sh` for the recorded decision.
-
-## Scored set (the "/15" after R22 F1) vs. helpers
-
-The scored denominator is the **integer-numbered table-shaping patches**
-`v3..v17`, matching module 09's `gate_for` map.  R22 F1 deleted
-`v2-cumulative.patch` (its payload moved into
-`patches/qemu-acpi/autovirt-base.patch`), dropping the denominator from
-"/16" (R20 / R21) to "/15" (R22+).
-
-Interstitial *helper* patches — any `*env-helpers*` patch (currently
-`v12a-env-helpers.patch`; was `v12.5-env-helpers.patch` pre-R24 F1), or
-a fractional version like `v12.5` — are applied in-sequence but tallied
-on a separate `helper` line, **not** in the `/15`. They add new
-translation units, not spoofed ACPI tables, so counting them would
-inflate coverage. The script classifies a patch as a helper via
-`is_helper()` (`*env-helpers*` or `^v[0-9]+\.[0-9]+-`); the fractional
-branch is retained as a safety net for future interstitial spellings and
-matches no shipping patch after R24 F1.
-
-## Tree selection, AutoVirt base, threshold
-
-| Input | Source (first non-empty wins) | Default |
-| --- | --- | --- |
-| QEMU tree | `$1`, then `$QEMU_ACPI_TREE` | none → skip, exit 0 |
-| AutoVirt base | `$ACPI_AUTOVIRT_BASE_PATCH`, then `patches/qemu-acpi/autovirt-base.patch` | none → skipped, 6 dependent patches fail (R22 F1; was 7 pre-R22 when v2 was still in-tree) |
-| pass threshold | `$QEMU_ACPI_MIN_PASS` | 15 (R24 F2; was 12 in R22/R23, 13 pre-R22) |
-| patch dir | `$QEMU_ACPI_PATCH_DIR` | `patches/qemu-acpi` |
-
-The default threshold is **15** (R24 F2 raised it from 12 to track the
-actual pass count once R23 brought all 15 scored patches to PASS against
-`pristine 11.0.3 + autovirt-base`; previously 12 was an honest floor
-while 3 of the 15 were still fragile).  It intentionally assumes an
-AutoVirt base is
-supplied: without one, the remaining AutoVirt-dependent patches fail and
-the run lands at 9/15 after R22 F1 (was 9/16 pre-R22, before
-`v2-cumulative.patch` was deleted).  Operators running a pristine-only
-smoke should set `QEMU_ACPI_MIN_PASS=9` (or lower) to assert the no-base
-floor.
-
-## Exit codes
-
-| Code | Meaning |
+| Input | Resolution |
 | --- | --- |
-| 0 | no tree configured (skip), OR `scored_pass >= threshold` |
-| 1 | `scored_pass < threshold` |
-| 2 | setup error (tree arg not a dir, `patch(1)` missing, `patches/qemu-acpi/` missing, no `v*.patch`) |
+| Tree | `$1`, then `QEMU_ACPI_TREE`. No value gives a standalone skip with exit 0. |
+| Patch directory | `QEMU_ACPI_PATCH_DIR` or `patches/qemu-acpi` |
+| Unscored base | `ACPI_AUTOVIRT_BASE_PATCH` if specified, otherwise the readable `autovirt-base.patch` in the patch directory. An unreadable explicit override causes a warning without falling back. |
+| Threshold | `QEMU_ACPI_MIN_PASS`, default **15** |
 
-## Running
+The script processes `v*.patch` in shell glob order. The 16 files comprise
+15 scored patches, including `v12b-mcfg-base.patch`, and one helper,
+`v12a-env-helpers.patch`. Names containing `env-helpers` and dotted
+versions matching `v<digits>.<digits>-` are helpers. The base is handled
+separately before the glob. The helper result is printed separately and
+does not enter the threshold decision.
 
-```
-# CI default: no tree -> skip, exit 0
-bash tests/check-qemu-acpi-chain.sh
+A zero patch exit gives PASS, possibly with fuzz or offsets. The smoke
+also counts IDEM (already-applied diagnostics without a recognized
+reject) as covered. Reject markers take precedence over idempotence
+markers in mixed output. Inspect the helper and base rows separately
+from the score. A synthetic helper failure with 15 scored passes returned
+0 in the smoke and 1 in the apply-order check.
 
-# Against a pristine (no-base) tree, assert the R22 9/15 floor:
-QEMU_ACPI_MIN_PASS=9 bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
-
-# With an AutoVirt base, default 15/15 bar (R24 F2; was 12/15 in R22/R23, 13/16 pre-R22):
-ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt.patch \
-    bash tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
-```
-
-Pair with `bash -n tests/check-qemu-acpi-chain.sh` (no changes expected).
-
-## install.sh integration
-
-`install.sh --self-check` runs the two static checkers unconditionally;
-the chain smoke is an **opt-in dynamic tier** that runs only when
-`QEMU_ACPI_VERIFY_TREE` points at a QEMU source tree. When unset (the CI
-default) it is skipped and `--self-check` stays tree-free. When set, its
-exit status gates `--self-check` exactly like the static checkers:
-
-```
-# Static only (default):
-bash install.sh --self-check
-
-# Add the chain-apply smoke against a configured tree:
-QEMU_ACPI_VERIFY_TREE=/path/to/qemu-11.0.3 bash install.sh --self-check
-
-# Pristine floor (no AutoVirt base) without failing the gate:
-QEMU_ACPI_VERIFY_TREE=/path/to/qemu-11.0.3 \
-    QEMU_ACPI_MIN_PASS=9 bash install.sh --self-check
-```
-
-## Observed coverage (pristine 11.0.3, no AutoVirt base)
-
-Against a pristine, pruned QEMU 11.0.3 tree (the `hw/` + `include/`
-subset the qemu-acpi patches touch), with no AutoVirt base applied.
-R22 F1 deleted `v2-cumulative.patch`, dropping the scored denominator
-from 16 to 15.  The R20 F1 verification of the sibling 15 patches
-(every `v*.patch` except the deleted v2) remains in force:
-
-```
-scored : 9/15 passed    helper : 1/1    threshold : 12
-```
-
-| Result | Patches |
+| Standalone exit | Meaning |
 | --- | --- |
-| PASS (scored, 9) | v5, v6, v9, v10, v11, v13, v14, v16, v17 |
-| FAIL (scored, 6) | v3, v4, v7, v8, v12, v15 — the AutoVirt-dependent remnant after v2's deletion |
-| PASS (helper, 1) | v12a (R24 F1 rename of v12.5) |
+| 0 | No tree configured, or the score meets the threshold without a failed base |
+| 1 | A present base failed, or coverage fell below a reachable threshold |
+| 2 | Setup error or threshold above the number of scored patches present. With 15 present, a threshold of 16 is INCOMPLETE. |
 
-The pass/fail split matches `patches/qemu-acpi/README.md`'s R22 F1
-status table and `autovirt-requirements.md` exactly: the FAIL rows are
-precisely the patches carrying the
-`# Requires ACPI_AUTOVIRT_BASE_PATCH applied first` preamble.  Supplying
-the AutoVirt base (default: the shipped repo-local
-`patches/qemu-acpi/autovirt-base.patch` from R21 F1) is expected to
-bring them into PASS, clearing the default 12/15 bar.
-
-## Known limitations
-
-- Needs a **pristine** tree. Re-running against an already-patched tree
-  makes `--forward` skip "previously applied" hunks, which read back as
-  FAIL — the script always works on a fresh `mktemp` copy, so this only
-  bites if the *source* tree was pre-patched.
-- Fuzzy (`-F3`) applies can land a hunk at an offset. A PASS therefore
-  means "all hunks applied, possibly with fuzz", not "applied at the
-  exact declared line". The static hunk-count gate remains the arbiter
-  of header/body arithmetic; this smoke is the arbiter of *appliability*.
-- Coverage depends on the exact upstream revision. A tree that is not
-  11.0.3 may report a different count without any patch being wrong;
-  cross-check `patches/qemu-acpi/README.md`'s version pin first.
-- Reject output is discarded (`--reject-file=/dev/null`); the table shows
-  only the first failure line per patch. For a full reject dump, apply
-  the patch manually against the tree.
-
-## Changelog
-
-- R21: initial drop of `tests/check-qemu-acpi-chain.sh`. Full-chain
-  apply smoke over `patches/qemu-acpi/` (16 scored + v12.5 helper) in
-  module-09 glob order with `patch -F3`. CI-safe skip when no tree is
-  configured. Verified 9/16 against a pristine 11.0.3 subset (the 7
-  FAILs are the AutoVirt-dependent set). Wired into `install.sh
-  --self-check` as an opt-in tier gated on `QEMU_ACPI_VERIFY_TREE`.
-- R22 F1 / F2 / F3 / F4 / F5 / F6: `v2-cumulative.patch` deleted from
-  `patches/qemu-acpi/` (payload wholly subsumed by `autovirt-base.patch`);
-  scored denominator drops from 16 to 15 across every tally and
-  apply-order block in this document, default threshold drops from 13
-  to 12.  No chain-script body edits for F2 / F3 -- the existing
-  glob-order sort already satisfies the scope-review Option (A) for
-  v9 / v17 chain ordering; a block comment in
-  `tests/check-qemu-acpi-chain.sh` records the decision and defers
-  Option (B) (v12.5 rename to sort earlier in every collation) to R23.
-  R22 F4 rescues for `v3-delta.patch` and `v15-amd-pptt.patch` are
-  design-documented in `patches/qemu-acpi/autovirt-requirements.md` and
-  deferred to R23.  R22 F5 removed the legacy
-  `STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX}` env-name fallback from
-  `modules/17-hv-msr-hardening.sh` (breaking change for operators who
-  hand-edited stealthvm.conf before R20; see
-  `docs/r22-release-notes.md`).
-- R23 F1..F5: five `patches/qemu-acpi/v*.patch` rewrites land in the
-  chain so the full set applies on `pristine 11.0.3 + autovirt-base`.
-  Under module 09's bash-glob order the chain smoke now reports
-  **15 / 15 PASS** (every scored patch + the v12.5 helper apply with
-  RC=0 against `pristine + autovirt-base`).  Under a strict `sort -V`
-  numeric apply order the chain reports **13 / 15 PASS** -- a +5
-  delta from the R22 `sort -V` baseline of 8 / 15, with the five
-  newly-passing patches being exactly the five R23 rewrites
-  (v3, v7, v8, v12, v15).  The remaining two `sort -V` FAILs
-  (v9, v17) are order-only and are documented as R24 Option (B)
-  (v12.5 rename to sort earlier in every collation).  No chain-script
-  body change; default `MIN_PASS` stays at 12 (R22 F1 value).  See
-  `docs/r23-release-notes.md` for the full scope split.
-- R24 F1: `patches/qemu-acpi/v12.5-env-helpers.patch` renamed to
-  `patches/qemu-acpi/v12a-env-helpers.patch` to execute R23's
-  Option (B) (helper filename that sorts earlier in every collation).
-  Under `sort -V` the glob now expands with the helper between
-  `v12` and `v13` (`... v12 v12a v13 ...`) instead of after `v120+`,
-  so a strict-numeric harness no longer places `v9`/`v17` before the
-  helper -- the two order-only `sort -V` FAILs documented in the R23
-  changelog entry go away without a body edit.  Module 09's bash-glob
-  order already placed the helper at position 4 and is unaffected
-  (`.` < `a` in ASCII so `v12.5` and `v12a` share the same slot under
-  glob).  Chain-smoke helper classification is preserved: the
-  `is_helper()` basename check already matches `*env-helpers*`
-  regardless of the version prefix.  No patch-body or apply-order
-  changes; `MIN_PASS` stays at 15 (R24 F2 value).
-- R24 F2: chain-smoke threshold tightened from 12 to 15 in
-  `tests/check-qemu-acpi-chain.sh` (default `MIN_PASS`, help/usage
-  string, and summary printf all updated).  R23 brought the actual
-  scored pass count to 15/15 against `pristine 11.0.3 + autovirt-base`,
-  so the 12 floor was leaving room for up to 3 silent regressions to
-  slip past CI; R24 F2 closes that gap by raising the floor to the
-  actual pass count.  Verified RC=0 with the new default against the
-  pinned R19 tree-wide snapshot + repo-local `autovirt-base.patch`,
-  RC=1 with `QEMU_ACPI_MIN_PASS=16` (one above the floor), and RC=0
-  with `QEMU_ACPI_MIN_PASS=14` (below the new default -- 15 still
-  clears a lowered bar).  No patch-body or apply-order changes; at
-  the time F2 landed, the R24 Option (B) rename was still deferred
-  (it was subsequently taken in R24 F1).
-
-# QEMU patch set — pristine-symbol static gate (R23 F6)
-
-## Motivation
-
-R21 verification against pristine QEMU 11.0.3 surfaced a new failure
-mode that none of the prior gates caught:
-
-| Regression | Symptom | GCC diagnostic |
-| --- | --- | --- |
-| `v12-bert-pptt.patch` referenced `x86ms->numa_nodes` (field never defined on `X86MachineState`) | `patch -F3` applied cleanly, `make` broke on the first `.o` | `error: 'X86MachineState' has no member named 'numa_nodes'` |
-| Same patch referenced `acpi_has_iommu()` (helper that does not exist in pristine) | `patch -F3` applied cleanly, `make` broke at link time | `undefined reference to 'acpi_has_iommu'` |
-| Same patch also defined a duplicate `build_madt()` whose signature did not match the real `acpi_build_madt` | `patch -F3` applied cleanly, `make` broke on the second `.o` | `error: conflicting types for 'build_madt'` |
-
-The R21 chain-apply smoke scored this **13/16 PASS** because every
-hunk landed by text-context alone — the compile wall only hit when an
-integrator actually ran `make`. R21 fixup had to be rolled back to the
-honest **12/16** after an independent verifier re-measured against the
-pinned snapshot.
-
-The whole class is "apply-clean / compile-broken": a patch whose
-`+lines` name an identifier (field after `->`, or function called
-with `foo(`) that does not exist anywhere in pristine QEMU 11.0.3.
-`tests/check-qemu-patch-pristine-symbols.sh` is the static gate that
-catches it before `patch` is ever invoked.
-
-## Scope
-
-`patches/qemu-acpi/v*.patch` and `patches/qemu-acpi/autovirt-base.patch`.
-(The other `qemu-*` subdirs do not reference `x86ms->` fields or
-QEMU-internal helpers; they rewrite SMBIOS tables / PCI topology in
-place and are already covered by the hunk-count gate.)
-
-## What it does
-
-For every `+line` (ignoring `+++` headers and block-comment
-continuations `+ *`) the checker:
-
-1. Extracts candidate identifiers:
-   - field accesses `x->Y` → captured identifier `Y`
-   - function calls `Y(` with **no space** between name and paren
-     (so `for (` does not look like a call)
-2. Drops identifiers that:
-   - are `stealthvm_*` / `STEALTHVM_*` (patch-added helper namespace)
-   - are on the built-in whitelist (C keywords/types, libc, glib,
-     compiler intrinsics, cross-TU QEMU macros that live in
-     `osdep.h` / `glib.h` / `qemu/compiler.h` — none of those headers
-     are inside the pristine snapshot subset)
-   - appear whole-word anywhere in the pristine 11.0.3 snapshot
-   - are added by `autovirt-base.patch` (unless the current patch
-     IS `autovirt-base`; those helpers are "added, not required-to-
-     exist" per R23 scope)
-   - for `CALL` candidates only: are defined by the current patch
-     itself (`+static <type> <name>(`, `+<type> <name>(`, `+#define`,
-     `+typedef ... <name>;`, file-scope `+<type> <name> [= ...] ;`).
-     `FIELD` candidates deliberately skip this fallback — a patch
-     cannot invent a struct field, so a field name that only lives on
-     the patch side is precisely the R21 bug class we are catching.
-3. Reports every surviving identifier as a `STALE_SYMBOL` violation
-   (patch name, line in the patch, kind, identifier). Exit 1 if any
-   violation; exit 0 otherwise.
-
-## Snapshot
-
-| Input | Source (first non-empty wins) | Default |
-| --- | --- | --- |
-| Pristine snapshot | `$1`, then `$STEALTHVM_PRISTINE_QEMU` | `C:/Users/ER/AppData/Local/Temp/claude/s/015540522568/scratchpad/r19-qemu-11.0.3-tree-wide.snapshot`, then `/tmp/.../scratchpad/r19-qemu-11.0.3-tree-wide.snapshot`, then `${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot`; if none of those exists the gate **self-skips (exit 0)** and prints an `info:` line. |
-
-The snapshot is the R19 tree-wide pruning the R20 / R21 / R22 / R23
-rounds verified against (`hw/{acpi,i386,nvram,pci-host,smbios}/*.c` +
-the matching `include/hw/**/*.h`). The gate does not bundle it to
-avoid committing a multi-MB tree into the StealthVM repo; operators
-who want hard-fail behaviour point `$STEALTHVM_PRISTINE_QEMU` at a
-local checkout.
-
-## install.sh integration
-
-`install.sh --self-check` runs the gate **unconditionally** alongside
-the KVM symbol-collision checker and the QEMU hunk-count checker.
-When the snapshot is not reachable the gate self-skips and
-`--self-check` stays green; when it is reachable the gate is a hard
-fail, so a future apply-clean / compile-broken drift aborts both
-`--self-check` and `--full` before anything touches the kernel or
-QEMU tree.
-
-```
-# Default (looks for the snapshot at the known paths above):
-bash install.sh --self-check
-
-# Point at a custom snapshot location:
-STEALTHVM_PRISTINE_QEMU=/path/to/pristine-qemu-11.0.3 \
-    bash install.sh --self-check
-```
+A failed base takes precedence over the threshold comparison. The
+standalone exit 2 is a failing gate in the aggregate self-check.
 
 ## Observed coverage
 
-Against the pinned R19 tree-wide snapshot the R23 tree scans
+The conformance audit at `6ab4e89` recorded the following results on
+copies of the QEMU 11.0.3 `hw/` and `include/` trees. These are historical
+observations, not a new application run or a guarantee for another
+snapshot. A pristine source directory alone does not imply a no-base
+test because the script also looks in the patch directory.
 
-```
-17 patch(es), 707 candidate identifier(s), 7761 pristine identifiers,
-131 autovirt-added identifier(s), 0 STALE_SYMBOL
-```
+| Audit input | Scored | Default threshold | Exit |
+| --- | ---: | ---: | ---: |
+| With AutoVirt base | 15/15 | 15 | 0 |
+| Without base | 13/15 | 15 | 1 |
 
-in under 3 seconds on a developer workstation, under 5 seconds for
-the whole `--self-check` composition. Re-running after re-introducing
-the R21 regression (`x86ms->numa_nodes`, `acpi_has_iommu()`,
-`build_madt()`) flags three violations and exits 1, proving the gate
-catches the exact apply-clean / compile-broken class R21 verification
-turned up.
+The audit recorded helper coverage of 1/1 with the base. The no-base
+failures were v3 and v10. Those historical scores were not evidence that
+the helper's `hw/acpi/meson.build` hunk applied without fuzz. In this
+remediation, the hunk was rebased onto the actual QEMU 11.0.3 Meson file;
+the helper applied with `patch -F0` and `git apply --check` on isolated
+copies. `tests/check-qemu-acpi-chain.sh` on a fresh QEMU 11.0.3 `hw/` and
+`include/` copy returned 15/15 scored, helper 1/1, exit 0. This is
+apply-only evidence; build and Meson execution remain unverified.
 
-## Known limitations
+# QEMU ACPI pristine identifiers
 
-- The pristine snapshot is a pruned subset: only the C files the
-  qemu-acpi chain actually patches plus their canonical headers. A
-  symbol that pristine QEMU does advertise but lives in a file OUTSIDE
-  the snapshot (e.g. a glibc / glib / QEMU cross-TU helper) would
-  false-fail. The built-in whitelist covers the known cross-TU surface
-  (libc, glib, compiler intrinsics, QEMU `osdep.h` macros); extend it
-  in `check-qemu-patch-pristine-symbols.sh` if a new false positive
-  shows up.
-- Only arrow-style (`x->Y`) field accesses are scanned. Dot-style
-  accesses (`ms->smp.sockets`, `blocks[k].data_type`) are left out
-  because locally-declared struct arrays legitimately introduce their
-  own field names, and the checker has no cheap way to tell those
-  apart from stale references to a field that pristine never defined.
-  The R21 regression is arrow-level; dot-level drift is a future tier.
-- The built-in whitelist is expressed as literal strings; a new
-  cross-TU macro (e.g. a next-release `QEMU_FOO_BAR` helper) needs to
-  be added explicitly if a patch starts calling it before the snapshot
-  gets rebuilt. The alternative (deriving the whitelist from an actual
-  `osdep.h` scan) was deliberately rejected as out-of-scope for a
-  pure-bash-and-awk CI gate.
-- Comment-stripping is heuristic: `//` line comments are stripped from
-  the tail of each `+line`, pure block-comment continuations (`+ *`)
-  are dropped, and `/* ... */` on a single line is removed. Multi-line
-  block comments whose middle lines do NOT start with `*` are not
-  recognised; a stray `foo(` inside one would false-fail. No such
-  construct exists in the current patch set.
-
-## Changelog
-
-- R23 F6: initial drop of `tests/check-qemu-patch-pristine-symbols.sh`.
-  Static apply-clean / compile-broken gate over
-  `patches/qemu-acpi/{v*.patch, autovirt-base.patch}` (17 patches as of
-  R23). Scans every `+line` for field accesses `x->Y` and function
-  calls `Y(`, drops the stealthvm_ namespace plus a built-in C /
-  libc / glib / QEMU-cross-TU whitelist, and reports any identifier
-  that does not exist in the pinned R19 tree-wide snapshot of QEMU
-  11.0.3. CI-safe self-skip when the snapshot is not reachable. Wired
-  into `install.sh --self-check` alongside the KVM symbol-collision
-  checker (R19 F7 / R20 F6 S6) and the QEMU hunk-count checker
-  (R20 F6). Verified clean on the current R23 tree; verified it flags
-  the exact three R21 regressions when fed a synthesised broken v7.
-
-# QEMU patch set — env-collisions static gate (R24 F3)
-
-## Motivation
-
-R20..R23 added env-vars across `patches/qemu-acpi/v*.patch` to dial
-in per-SKU ACPI shaping (HMAT bandwidth, PPTT cache sizes, SRAT
-affinity). Those vars have to be documented in **one of two**
-corpora so operators can set them without reading the patch bodies:
-
-- `stealthvm.conf.example` — the user-facing conf file.
-- `patches/qemu-acpi/README.md` env-vars table — the integrator-
-  facing reference.
-
-Nothing catches the drift when a new v* patch lands a new
-`getenv("STEALTHVM_*")` but forgets to add the var to either
-corpus. The R24 F3 gate is that catch.
+`tests/check-qemu-patch-pristine-symbols.sh` scans added lines in
+`patches/qemu-acpi/v*.patch` and the base when present. The other QEMU
+patch directories are outside this check.
 
 ## What it does
 
-For every `+line` of `patches/qemu-acpi/v*.patch` the checker:
+1. Extracts occurrences of arrow fields (`x->Y`) and names immediately
+   followed by `(`. These are candidates, not unique symbols.
+2. Filters the project namespace, built-in allowlist and whole-word
+   identifiers found anywhere in the snapshot's `.c` and `.h` files.
+   Non-base patches may also reference identifiers added by the base.
+   Calls can match a definition recognized in the same patch. Fields
+   do not use that fallback.
+3. Reports remaining candidates as `STALE_SYMBOL` and returns 1. A clean
+   scan returns 0. A missing patch directory or empty input set returns 2.
 
-1. Extracts every `STEALTHVM_*` env name seen inside `getenv(...)`
-   or `g_getenv(...)` on the patch side.
-2. Extracts every `STEALTHVM_*` name documented in
-   `stealthvm.conf.example` and in `patches/qemu-acpi/README.md`
-   env-vars table.
-3. Reports:
-   - COLLISION: an env var declared in a patch body AND in a doc
-     corpus but under incompatible shapes (e.g. same name, two
-     different value domains). Current tree: 0.
-   - UNDOCUMENTED_ENV: an env var consumed by a patch body that
-     no doc corpus mentions. Current tree: 11 (the
-     `STEALTHVM_AMD_HMAT_*` family consumed by `v14-amd-hmat-ccd`
-     + `STEALTHVM_HMAT` consumed by `v12a-env-helpers`; shipped
-     pre-R24, surfaced by this gate).
-4. Exits 1 if any finding; 0 otherwise.
+String and comment handling is heuristic. The checker does not resolve
+types, signatures, dot fields, include paths, build rules or linkage.
+Names from unrelated files may mask a stale reference. Pruning the
+snapshot may also exclude a valid name.
 
-## install.sh integration
+## Snapshot and observed coverage
 
-Mandatory static tier (no tree required). `install.sh --self-check`
-runs it unconditionally; a failure fails `--self-check` and `--full`
-unless `STEALTHVM_SKIP_ENV_COLLISIONS_GATE=1` is set.
+The lookup order is `$1`, `STEALTHVM_PRISTINE_QEMU`, then
+`.cache/r19-qemu-11.0.3-tree-wide.snapshot` at the repository root.
+An unavailable snapshot returns **77**. With no other failure the
+aggregate `--self-check` result is **INCOMPLETE (2)**.
 
-## Changelog
+For QEMU 11.0.3, the review used a temporary subset of 148 C files
+under `hw/{acpi,i386,nvram,pci-host,smbios}` and 831 headers under
+`include/hw`, including subdirectories.
 
-- R24 F3: initial drop of
-  `tests/check-stealthvm-env-collisions.sh` (~293 lines of bash).
-  Scans `patches/qemu-acpi/v*.patch` for `STEALTHVM_*` env usage and
-  cross-references against `stealthvm.conf.example` +
-  `patches/qemu-acpi/README.md`. Wired into
-  `install.sh --self-check` as a mandatory tree-free tier. Current
-  tree: 0 collisions, 11 UNDOCUMENTED_ENV findings; closing those
-  out is R25 F1 scope.
+| Patches | Candidate occurrences | Unique snapshot identifiers | AutoVirt identifiers | `STALE_SYMBOL` |
+| ---: | ---: | ---: | ---: | ---: |
+| 17 | 746 | 54,530 | 146 | 0 |
 
-# QEMU patch set — apply-order static gate (R24 F4)
+The snapshot count depends on the exact files included. The other
+counts describe the patch set scanned here.
 
-## Motivation
+# QEMU ACPI environment names
 
-`patches/qemu-acpi/*.patch` have to apply with the same pass / fail
-outcome under every sane filename collation. Module 09 uses bash
-glob (alphanumeric); `install.sh --self-check`'s chain-smoke uses
-the same; a well-meaning rewrite to `for p in $(ls v*.patch | sort
--V)` would silently change the applied subset because `sort -V`
-places the env-helpers helper at a different slot than bash glob.
-R23 shipped Option (A) — keep the harness in glob order — but left
-the collation-divergence invariant ungated. R24 F1 narrowed the
-divergence (renamed `v12.5` -> `v12a` so `sort -V` + glob both
-place the helper before v10..v17) but did not eliminate it (`sort
--V` still places `v9` before `v12a`). R24 F4 is the gate that makes
-the remaining divergence visible instead of latent.
+`tests/check-stealthvm-env-collisions.sh` scans added lines in **all**
+ACPI `*.patch` files for literal `STEALTHVM_*` names passed to
+`stealthvm_env_flag`, `stealthvm_env_u32` or `stealthvm_env_u64`.
+It does not search arbitrary `getenv` calls.
 
-## What it does
+- `DEFAULT_COLLISION` means a name has multiple distinct default tokens
+  after whitespace normalization. Flags use a separate marker.
+- `UNDOCUMENTED_ENV` means the name is missing as a whole word from
+  `stealthvm.conf.example`, `patches/qemu-acpi/README.md` and the text
+  before the first `diff --git` line in every ACPI patch.
 
-Patches a pristine QEMU 11.0.3 tree twice:
+The review found **16 names across 17 patches, 0 default collisions
+and 0 undocumented names**. Findings return 1. A missing or empty patch
+directory returns 77. The installer schedules this gate unconditionally.
 
-1. Once in plain `sort` (alphanumeric / glob) order.
-2. Once in `sort -V` (numeric) order.
+# QEMU ACPI apply order
 
-For each run it tallies PASS / idempotent / FAIL per patch and
-compares. If the two per-patch outcomes diverge the gate exits 1
-and prints the offending patch(es). A single pass count below the
-chain-smoke threshold is NOT a FAIL at this gate — divergence is.
+`tests/check-qemu-apply-order.sh` uses two scratch copies, one for
+`sort` and one for `sort -V`. It tries the local base when available
+and counts **all 16** `v*.patch` files, including the helper. Both
+orders must have zero failures. Equal nonzero failure counts still
+return 1. The divergence message is printed only when the failure
+counts differ. There is no score threshold or per-file equality test.
 
-## install.sh integration
+The base result is printed separately. In a synthetic test with a
+failed base and all 16 versioned files accepted, this gate returned 0.
+The chain smoke returned 1 for the same inputs. The order check
+accepts reverse/already-applied diagnostics without the chain smoke's
+mixed-reject check. A bare skip message alone is insufficient.
 
-Optional dynamic tier (same gating as the chain-apply smoke: runs
-only when `QEMU_ACPI_VERIFY_TREE` is exported or a positional tree
-arg is passed). CI-safe self-skip exit 0 otherwise.
-`STEALTHVM_SKIP_APPLY_ORDER_GATE=1` skips the gate even with a tree
-configured.
+The gate runs as part of `--self-check` even when the chain smoke was
+not requested. Tree lookup uses `$1`, `STEALTHVM_PRISTINE_QEMU`,
+`QEMU_ACPI_TREE`, then `.cache/r19-qemu-11.0.3-tree-wide.snapshot`.
+Missing tree returns 77. Missing patch tools or inputs return 2.
 
-## Changelog
-
-- R24 F4: initial drop of `tests/check-qemu-apply-order.sh`
-  (~222 lines of bash). Patches a pristine tree twice (plain
-  `sort` and `sort -V`) and compares per-patch outcomes. Wired
-  into `install.sh --self-check` under the same tree gate as the
-  chain-apply smoke. Current tree: `sort` PASS=16, `sort -V`
-  PASS=15 (v9 fails under `sort -V` only); exits 1 with a
-  "collations DIVERGE" message. Closing the divergence is R25 F2
-  scope.
+The conformance audit at `6ab4e89` recorded 16 passes and zero failures
+under each ordering on its QEMU 11.0.3 copy. In this remediation, the
+same check returned 16/16 for both `sort` and `sort -V`, and a separate
+module-09-order replay of all 22 QEMU patches (base first, then the four
+directories' glob order) returned 22/22 PASS with `patch -F3`, no rejects.
+The replay also required rebasing the stale `v1-amd-genoa.patch` SMBIOS
+hunks; added code was preserved. These are apply-only results, not compile
+or runtime evidence.

@@ -88,7 +88,7 @@ index 0000000..a1b4c8e
 +
 +#include "hw/pci/pci_device.h"
 +#include "qom/object.h"
-+#include "exec/memory.h"
++#include "system/memory.h"
 +
 +#define TYPE_AMD_PSP "amd-psp"
 +OBJECT_DECLARE_SIMPLE_TYPE(AMDPSPState, AMD_PSP)
@@ -154,7 +154,7 @@ index 0000000..b2d5e0a
 +#include "qemu/module.h"
 +#include "qemu/error-report.h"
 +#include "qapi/error.h"
-+#include "hw/qdev-properties.h"
++#include "hw/core/qdev-properties.h"
 +#include "hw/pci/pci.h"
 +#include "hw/pci/msi.h"
 +#include "migration/vmstate.h"

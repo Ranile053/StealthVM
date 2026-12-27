@@ -51,10 +51,10 @@ diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
 @@ -1,6 +1,7 @@
  acpi_ss = ss.source_set()
  acpi_ss.add(files(
-   'acpi_interface.c',
-+  'stealthvm.c',
    'aml-build.c',
++  'stealthvm.c',
    'bios-linker-loader.c',
+   'core.c',
    'utils.c',
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
 new file mode 100644
@@ -79,8 +79,8 @@ index 0000000..b7e4a5c
 +#include "hw/acpi/aml-build.h"
 +#include "hw/acpi/bios-linker-loader.h"
 +#include "hw/acpi/stealthvm.h"
-+#include "hw/boards.h"
-+#include "sysemu/numa.h"
++#include "hw/core/boards.h"
++#include "system/numa.h"
 +
 +#include <stdlib.h>
 +

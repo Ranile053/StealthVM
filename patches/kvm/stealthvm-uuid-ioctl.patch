@@ -20,57 +20,44 @@
 # calls stealthvm_get_vp_index_salt(), and
 # stealthvm_hv_init_partition_anchor() (hv-persona-full.patch) calls
 # stealthvm_derive_salt(kvm, "partition-anchor-v1").
-
+#
+# R23 AR-34 structural repair (no behavior change): the kvm_host.h field
+# block, the two x86.c salt helpers and the kvm_main.c pending-queue
+# block (#define/struct/static storage + stealthvm_pending_queue/
+# stealthvm_pending_apply/stealthvm_ioctl_queue) are emitted at valid
+# file scope. The pre-repair hunks mis-anchored the field block inside
+# enum kvm_apicv_inhibit and inserted the helper DEFINITIONS inside
+# kvm_arch_vcpu_ioctl()/kvm_vm_ioctl() bodies (nested function
+# definitions = invalid C). The ioctl switch cases, the create-vm call
+# site, the forward declaration and the UAPI struct/defines are
+# unchanged. Verified context against pinned linux-6.6 (6.6.0).
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1309,6 +1309,11 @@
- 	 * which AVIC doesn't support for edge triggered interrupts.
- 	 */
- 	APICV_INHIBIT_REASON_PIT_REINJ,
+@@ -1244,6 +1244,16 @@
+ };
+ 
+ struct kvm_arch {
++	/*
++	 * StealthVM R8.1 D3 / SV-044: per-VM UUID + derived vp-index salt.
++	 * Relocated into struct kvm_arch (was mis-anchored inside
++	 * enum kvm_apicv_inhibit); kvm->arch.stealthvm_vm_uuid resolves here.
++	 */
 +	struct { unsigned char b[16]; } stealthvm_vm_uuid;
 +	bool stealthvm_vm_uuid_set;
 +	u64 stealthvm_vp_index_salt;
 +	bool stealthvm_vp_index_salt_set;
 +
- 
- 	/*
- 	 * AVIC is disabled because SEV doesn't support it.
+ 	unsigned long n_used_mmu_pages;
+ 	unsigned long n_requested_mmu_pages;
+ 	unsigned long n_max_mmu_pages;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -5828,6 +5828,27 @@
- 		r = 0;
- 		break;
+@@ -5640,6 +5640,90 @@
  	}
-+	case KVM_SET_STEALTHVM_VM_UUID: {
-+		struct stealthvm_vm_uuid_user {
-+			unsigned char b[16];
-+			unsigned int  flags;
-+		} u;
-+		if (copy_from_user(&u, argp, sizeof(u)))
-+			return -EFAULT;
-+		if (u.flags != 0)
-+			return -EINVAL;
-+		mutex_lock(&kvm->lock);
-+		if (kvm->arch.stealthvm_vm_uuid_set) {
-+			mutex_unlock(&kvm->lock);
-+			return -EBUSY;
-+		}
-+		memcpy(kvm->arch.stealthvm_vm_uuid.b, u.b, 16);
-+		kvm->arch.stealthvm_vm_uuid_set = true;
-+		mutex_unlock(&kvm->lock);
-+		memzero_explicit(&u, sizeof(u));
-+		r = 0;
-+		break;
-+	}
- 	default:
- 		r = -ENXIO;
- 	}
-@@ -6057,6 +6078,89 @@
- 		r = -EFAULT;
- 		if (copy_from_user(&va, argp, sizeof(va)))
- 			goto out;
+ }
+ 
 +/*
 + * R8.2 C1: HKDF-Extract-and-Expand-shaped salt derivation with explicit
 + * domain separation. Both consumers call this with their own info tag;
@@ -154,9 +141,38 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	return kvm->arch.stealthvm_vp_index_salt;
 +}
 +EXPORT_SYMBOL_GPL(stealthvm_get_vp_index_salt);
- 		idx = srcu_read_lock(&vcpu->kvm->srcu);
- 		r = kvm_lapic_set_vapic_addr(vcpu, va.vapic_addr);
- 		srcu_read_unlock(&vcpu->kvm->srcu, idx);
++
+ long kvm_arch_vcpu_ioctl(struct file *filp,
+ 			 unsigned int ioctl, unsigned long arg)
+ {
+@@ -6781,6 +6865,27 @@
+ 	} u;
+ 
+ 	switch (ioctl) {
++	case KVM_SET_STEALTHVM_VM_UUID: {
++		struct stealthvm_vm_uuid_user {
++			unsigned char b[16];
++			unsigned int  flags;
++		} u;
++		if (copy_from_user(&u, argp, sizeof(u)))
++			return -EFAULT;
++		if (u.flags != 0)
++			return -EINVAL;
++		mutex_lock(&kvm->lock);
++		if (kvm->arch.stealthvm_vm_uuid_set) {
++			mutex_unlock(&kvm->lock);
++			return -EBUSY;
++		}
++		memcpy(kvm->arch.stealthvm_vm_uuid.b, u.b, 16);
++		kvm->arch.stealthvm_vm_uuid_set = true;
++		mutex_unlock(&kvm->lock);
++		memzero_explicit(&u, sizeof(u));
++		r = 0;
++		break;
++	}
+ 	case KVM_SET_TSS_ADDR:
+ 		r = kvm_vm_ioctl_set_tss_addr(kvm, arg);
+ 		break;
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
@@ -185,10 +201,10 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
  
  	mutex_lock(&kvm_lock);
  	list_add(&kvm->vm_list, &vm_list);
-@@ -4797,6 +4808,85 @@
+@@ -4788,6 +4799,85 @@
+ 	return fd;
+ }
  
- 	if (kvm->mm != current->mm || kvm->vm_dead)
- 		return -EIO;
 +/*
 + * R8.1 D3: /dev/kvm-level pending-UUID queue. The libvirt prepare/begin
 + * hook calls KVM_QUEUE_STEALTHVM_VM_UUID BEFORE QEMU is forked. The
@@ -268,19 +284,19 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +	return 0;
 +}
 +
- 	switch (ioctl) {
- 	case KVM_CREATE_VCPU:
- 		r = kvm_vm_ioctl_create_vcpu(kvm, arg);
-@@ -4972,6 +5062,9 @@
- 		break;
+ static long kvm_vm_ioctl(struct file *filp,
+ 			   unsigned int ioctl, unsigned long arg)
+ {
+@@ -4973,6 +5063,9 @@
  	case KVM_GET_STATS_FD:
  		r = kvm_vm_ioctl_get_stats_fd(kvm);
-+		break;
+ 		break;
 +	case KVM_QUEUE_STEALTHVM_VM_UUID:
 +		r = stealthvm_ioctl_queue((void __user *)arg);
- 		break;
++		break;
  	default:
  		r = kvm_arch_vm_ioctl(filp, ioctl, arg);
+ 	}
 diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h

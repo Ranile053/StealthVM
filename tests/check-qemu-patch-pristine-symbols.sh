@@ -53,15 +53,13 @@
 #   0 -- every +line identifier resolves (or is skipped by the rules)
 #   1 -- at least one STALE_SYMBOL violation
 #   2 -- setup error (patch dir missing, no patches at all)
+#  77 -- pristine snapshot unavailable, no symbols verified
 #
 # Snapshot location
 #   $1 (positional, highest precedence)
 #   $STEALTHVM_PRISTINE_QEMU
-#   default: the R19 tree-wide snapshot the R20/R21/R22/R23 rounds
-#            verified against.
-#   When the snapshot is not present on disk, the checker prints a
-#   skip line and exits 0 so --self-check stays viable in environments
-#   that do not carry the snapshot (e.g. a fresh CI runner).
+#   default: ${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot
+#   A skip makes --self-check INCOMPLETE (2) in the absence of failures.
 
 set -Eeuo pipefail
 

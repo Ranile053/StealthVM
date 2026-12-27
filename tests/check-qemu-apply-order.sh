@@ -3,52 +3,19 @@
 #
 # Collation-robustness gate for patches/qemu-acpi/*.patch.
 #
-# Rationale
-# ---------
-# Module 09 applies the qemu-acpi stack via a bash glob (alphanumeric
-# filename order).  Downstream tooling, operator one-liners, and some
-# CI runners iterate the same directory via `sort -V` (version-
-# numeric) instead -- which, pre-R24 F1, swapped v12.5-env-helpers
-# with v9-mcfg-base (v9 would sort AFTER v10..v12 under `sort -V`),
-# breaking the chain even though module 09's glob order applied
-# cleanly.  R24 F1 renamed the helper to v12a-env-helpers so BOTH
-# orderings place it ahead of v9/v17; this gate is the regression
-# guard: any future rename that makes the two orderings diverge
-# must trip CI before it ships.
+# Compare all v*.patch files, including the helper, in two scratch trees.
+# Each run tries the local base first and reports its status separately.
+# Only the failure counts for v*.patch enter the verdict. An equal number
+# of failures in both orders still fails the gate.
 #
-# Approach
-# --------
-# 1. Resolve a pristine QEMU 11.0.3 source tree.  Resolution order
-#    mirrors check-qemu-acpi-chain.sh with the snapshot fallbacks
-#    that tests/check-qemu-patch-pristine-symbols.sh uses:
-#      $1                              positional argument
-#      $STEALTHVM_PRISTINE_QEMU
-#      $QEMU_ACPI_TREE                 (chain.sh's env var)
-#      ${TEMP_SNAPSHOT_A}              r19 Temp snapshot (/c/Users/...)
-#      ${TEMP_SNAPSHOT_B}              r19 Temp snapshot (/tmp/...)
-#      ${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot
-#    (neither set -> CI-safe skip, exit 0).
-#
-# 2. Copy the tree to TWO scratch directories.  In the first, apply
-#    autovirt-base.patch, then every v*.patch in `sort` (plain lex)
-#    order.  In the second, apply autovirt-base.patch, then every
-#    v*.patch in `sort -V` (version-numeric) order.  Count the
-#    per-collation failures, using the same pass/idem/fail bucket
-#    semantics as check-qemu-acpi-chain.sh (a "Reversed (or
-#    previously applied)" hunk counts as covered -- the tree ends
-#    in the intended state).
-#
-# 3. RC=0 iff BOTH orderings yield zero failures.
-#    RC=1 if either ordering has >0 failures: the two collations
-#    disagree on whether the chain is self-consistent, which is a
-#    latent portability bug -- module 09 and the operator's `sort -V`
-#    one-liner would not apply the same set of patches.
+# Tree lookup: $1, STEALTHVM_PRISTINE_QEMU, QEMU_ACPI_TREE, then
+# ${REPO_ROOT}/.cache/r19-qemu-11.0.3-tree-wide.snapshot.
 #
 # Exit codes
-#   0 -- both orderings clean, OR CI-safe skip (no tree reachable).
-#   1 -- at least one ordering has failures.
-#   2 -- setup error (tree arg is not a dir, patch(1) missing,
-#        patches dir missing, no v*.patch files).
+#   0 -- zero failures in both orders
+#   1 -- at least one ordering has failures
+#   2 -- missing patch tool, patch directory or v*.patch inputs
+#  77 -- no usable pristine tree (not verified)
 #
 # Overrides
 #   QEMU_ACPI_PATCH_DIR=/path       override patches/qemu-acpi
@@ -56,9 +23,8 @@
 #                                   pristine-symbols gate uses)
 #   QEMU_ACPI_TREE=/path            alt env name (chain.sh)
 #
-# Intended wiring: static --self-check tier of install.sh, after the
-# R23 F6 pristine-symbols block.  Self-skips with RC=0 when no tree
-# is reachable, so CI without a QEMU checkout remains green.
+# Scheduled unconditionally by install.sh --self-check. A 77 makes the
+# aggregate INCOMPLETE (2) in the absence of failures.
 
 set -Eeuo pipefail
 
@@ -126,10 +92,8 @@ trap 'rm -rf -- "$WORK"' EXIT
 
 # ---------------------------------------------------------------------
 # apply_one <tree> <patchfile>
-#   Echoes "pass"|"idem"|"fail" and never exits non-zero -- same
-#   semantics as check-qemu-acpi-chain.sh so the two gates agree on
-#   what "applied" means.
-# ---------------------------------------------------------------------
+#   A reverse/already-applied marker gives "idem" on nonzero exit.
+#   Unlike the chain smoke this classifier has no mixed-reject check.
 apply_one() {
     local tree="$1" pf="$2" out rc=0
     out="$(patch -p1 -F3 --forward --no-backup-if-mismatch \

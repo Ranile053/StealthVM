@@ -12,9 +12,8 @@ processor_characteristics.
 diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 --- a/hw/smbios/smbios.c
 +++ b/hw/smbios/smbios.c
-@@ -45,6 +45,41 @@
- #include "qemu/uuid.h"
- #include "hw/smbios/smbios.h"
+@@ -675,5 +675,40 @@
+ }
  
 +/*
 + * StealthVM R11: AMD EPYC persona vendor table.
@@ -54,19 +53,32 @@ diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
  static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
                                        SmbiosEntryPointType ep_type,
                                        Error **errp)
-@@ -612,11 +643,27 @@ static void smbios_build_type_4_table(MachineState *ms, unsigned instance,
-     SMBIOS_TABLE_SET_STR(4, processor_version_str,
-                          type4.version ?: "Not Specified");
+@@ -705,27 +740,43 @@
+     SMBIOS_TABLE_SET_STR(4, processor_version_str, type4.version);
      t->voltage = 0;
--    t->external_clock = cpu_to_le16(0);
+-    t->external_clock = cpu_to_le16(0); /* Unknown */
 +    t->external_clock = cpu_to_le16(100);
      t->max_speed = cpu_to_le16(type4.max_speed);
      t->current_speed = cpu_to_le16(type4.current_speed);
-     t->status = 0x41;
-     t->processor_upgrade = 0x01;
-     t->processor_family = 0x01;
-     t->processor_family2 = cpu_to_le16(type4.processor_family2 ? :
-                                        smbios_cpu_default_family());
+     t->status = 0x41; /* Socket populated, CPU enabled */
+     t->processor_upgrade = 0x01; /* Other */
+     t->l1_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
+     t->l2_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
+     t->l3_cache_handle = cpu_to_le16(0xFFFF); /* N/A */
+     SMBIOS_TABLE_SET_STR(4, serial_number_str, type4.serial);
+     SMBIOS_TABLE_SET_STR(4, asset_tag_number_str, type4.asset);
+     SMBIOS_TABLE_SET_STR(4, part_number_str, type4.part);
+ 
+     threads_per_socket = machine_topo_get_threads_per_socket(ms);
+     cores_per_socket = machine_topo_get_cores_per_socket(ms);
+ 
+     t->core_count = (cores_per_socket > 255) ? 0xFF : cores_per_socket;
+     t->core_enabled = t->core_count;
+ 
+     t->thread_count = (threads_per_socket > 255) ? 0xFF : threads_per_socket;
+ 
+     t->processor_characteristics = cpu_to_le16(0x02); /* Unknown */
+     t->processor_family2 = cpu_to_le16(type4.processor_family);
 +    {
 +        const StealthvmAmdPersona *amd =
 +            stealthvm_amd_persona_lookup(type4.version);
@@ -83,5 +95,8 @@ diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
 +            t->processor_characteristics = cpu_to_le16(0x00FC);
 +        }
 +    }
+ 
+     if (tbl_len == SMBIOS_TYPE_4_LEN_V30) {
+         t->core_count2 = t->core_enabled2 = cpu_to_le16(cores_per_socket);
 -- 
 2.44.0
