@@ -38,22 +38,33 @@ pristine-symbols, apply-order and the KVM struct-anchor check.
 ## Deployment gate and outstanding build evidence
 
 `tests/check-build-unverified-artifacts.sh` is a separate refusal check.
-It scans patch text even when the two deployment flags are false.
+It scans patch text for every run, regardless of which lanes are selected.
+Since R23 default-kernel-on it uses a **per-lane** policy over three
+independently selected lanes: `KVM_PATCH=true` (AR-34 kernel patch),
+`QEMU_ACPI_BUILD=true` (AR-37 bundle) and `STEALTHVM_UUID_HELPER_DEPLOY=true`
+(AR-35 cross-mm helper, opt-in). It also reads `STEALTHVM_KVM_BUILD`.
 
 | Finding | What the gate checks | Review status |
 | --- | --- | --- |
-| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | The original pattern was detected at `6ab4e89` and is absent in the repaired local revision (four file diffs, eight hunks). The 37-patch module-08 sequence applied in order on a temporary Linux 6.6 subset, including the UUID patch at #22. C scope, linkage and compile remain unverified. |
-| AR-35 | The KVM selection includes the two userspace helpers | Cross-process ioctl behavior remains unresolved. The gate performs no runtime test. |
-| AR-37 | Added includes using four known obsolete paths across `patches/qemu-*/*.patch` | Five matches in three files at `6ab4e89`; all are repaired to the actual QEMU 11.0.3 headers. The gate now reports no obsolete include paths in the 22 shipped QEMU patches. Compile and Meson execution remain unverified. |
+| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | PR #30 repaired it (function/file-scope constructs moved out of `kvm_vm_ioctl()`); `detect_ar34` no longer fires on the shipped patch. The 39-patch module-08 sequence applies in order on a temporary Linux 6.6 subset (`applied=39 reject=0`), including the UUID patch. C scope, linkage and compile remain unverified (judged by module 08's real `make`). |
+| AR-35 | The two userspace helpers (opt-in lane) | Cross-process ioctl behavior (`-EIO`) remains an UNRESOLVED, separate design issue, now **decoupled** from the KVM kernel-build lane: it never blocks the default install. Surfaced as a non-blocking note unless `STEALTHVM_UUID_HELPER_DEPLOY=true`, which then requires an isolated build+boot attestation record. The gate performs no runtime test. |
+| AR-37 | Added includes using four known obsolete paths across `patches/qemu-*/*.patch` | PR #30 repaired all to the actual QEMU 11.0.3 headers. The gate reports no obsolete include paths in the shipped QEMU patches. `QEMU_ACPI_BUILD` ships `false`; when selected, AR-37 findings still block. Compile and Meson execution remain unverified. |
 
-With neither bundle selected, static findings are reported and the gate
-returns 0. With `KVM_PATCH=true` or `QEMU_ACPI_BUILD=true`, a finding in
-the selected bundle or missing build evidence returns 1. A readable
-`STEALTHVM_BUILD_VERIFIED_RECORD` cannot override a selected static
-finding. The gate only checks record readability and does not authenticate
-its contents or run a build. Input or detector errors return 2.
-`tests/build-unverified-artifacts-test.sh` exercises the refusal paths
-using isolated synthetic inputs.
+Per-lane decision: a static defect (AR-34/AR-37) in a **selected** lane and
+an unreadable input ALWAYS block (rc 1/2) and can **never** be bypassed by a
+`STEALTHVM_BUILD_VERIFIED_RECORD`. With no static defect: the KVM lane passes
+when `STEALTHVM_KVM_BUILD=1` (the shipped default — the patched kvm.ko is
+built in-install and module 08's real `make` judges success, fail-closed),
+and requires a readable record only in review-only mode (`STEALTHVM_KVM_BUILD=0`);
+the QEMU lane (when selected) is record-gated; the AR-35 helper lane (when
+opted in) is record-gated. With no lane selected the gate is non-blocking.
+The gate only checks record readability and does not authenticate its contents
+or run a build. Input or detector errors return 2.
+`tests/build-unverified-artifacts-test.sh` exercises every path (22 synthetic
+scenarios: static-defect-blocks-even-with-build=1, build=1-passes, review-only-
+needs-record, helper opt-in record-gated, unreadable-input/parser errors).
+See `docs/r23-cpuid-tsc-fidelity-notes.md` and `docs/DETECTION-VECTORS.md`
+("패치된 kvm.ko 빌드 (표준 프로필 기본)") for the full standard-default build flow.
 
 The separate source inventory counted 38 added include directives across
 22 patches. Of these, 29 reference existing QEMU 11.0.3 headers, three

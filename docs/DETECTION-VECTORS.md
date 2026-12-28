@@ -246,3 +246,84 @@ include 경로와 v12a Meson·v1-amd-genoa SMBIOS 컨텍스트를 교정해 임�
 | KVM 공통 심볼 | 외부 선언과 정의 | R13 G05 공통 정의 포함. S5가 이름을 대조하는 범위에서 미정의 항목 0건 | `modules/08-kvm-patch.sh` | `patches/kvm/00-stealthvm-params-def.patch` | shipped · 링크 미검증 |
 | QEMU 공통 함수 | R13 G09 소스 이력 | 공통 함수 패치가 있고 v8에는 로컬 `_stub` 정의와 호출도 남아 있음. 식별자 검사로 시그니처나 링크를 확정할 수 없음 | `modules/09-qemu-acpi-hardening.sh` | `patches/qemu-acpi/v12a-env-helpers.patch`, `v8-srat-x2apic-affinity.patch` | shipped · QEMU 11.0.3 적용 확인, 링크 미검증 |
 | AMD 공통 선언 | 중복 정의 이력 | R13 G10 공통 저장소 및 외부 참조 확인 | `modules/34-amd-msr-shaping.sh`, `modules/36-amd-platform.sh` | `patches/kvm/amd-cpuid-persona.patch`, `patches/kvm/amd-msr-corpus.patch` | shipped · 링크 미검증 |
+
+### R23 — CPUID timing leaves (0x15/0x16/0x1F), HV reference-TSC, RDTSC exit-class, INVD/WBINVD cache fidelity
+
+`status` 범례:
+**shipped (QEMU/libvirt)** = 커널 재빌드 없이 표준 QA 프로파일에서 활성(QEMU/libvirt 측,
+stock kvm.ko).
+**표준 기본 (kernel build)** = 표준 프로필 기본값(`KVM_PATCH=true` + `STEALTHVM_KVM_BUILD=1`)이
+설치 중 패치된 kvm.ko 를 빌드·설치·적재한다. 빌드/설치 실패는 module 08 에서 fail-closed(die)
+— stock kvm.ko 로의 조용한 fallback 없음. 이 툴킷 환경에는 커널 빌드 능력이 없어
+compile/boot/hardware-timing 은 미검증이며, 승인된 격리 Linux 빌드 호스트에서 확정된다
+(아래 "패치된 kvm.ko 빌드 (표준 프로필 기본)" 참조).
+
+| vector | detection_surface | shaping_mechanism | module_file | patch_file | status |
+|--------|-------------------|-------------------|-------------|------------|--------|
+| CPUID 0x1F (v2 Extended Topology) 부재 — 최신 Intel host-passthrough 에서 0xB 만 있고 0x1F 가 없으면 bare-metal 과 불일치 | 게스트 CPUID.0:EAX≥0x1F 를 광고하는 Intel 호스트에서 leaf 0x1F 전부 0 | QEMU `-global host-x86_64-cpu.x-force-cpuid-0x1f=on` (stock-QEMU prop) 로 libvirt 단일 `<cpu>` 에 0x1F 방출. PR #31 SKU 레지스트리 판단(`CPUID_1F_MODE=auto` → 0x1F-capable SKU, 즉 Intel 12세대+ 에만; `force\|on` 강제; `off\|no` 미적용; AMD force 는 fail-closed). die/cluster 수를 부풀리지 않고 0xB 와 일관된 토폴로지만 노출 | `modules/06-xml-generate.sh` (`sku_cpuid_1f_decision`), `lib/sku-topology.sh` 레지스트리 | *(QEMU stock prop — no kernel patch)* | shipped (기본 ON, QEMU-side) |
+| HV reference-TSC page — Hyper-V 가장 persona 가 0x40000000 features 에 reference-TSC page 를 광고하면 VM-공유 TSC page 가 per-vCPU TSC offset 보정(rdtsc-flatten)을 무력화 | reference-TSC page 활성 시 게스트가 per-vCPU offset 과 다른 VM-공유 timestamp 로 역산 → 보정 no-op | 기본 `HV_POLICY=hidden` — HV persona/reference-TSC page 미방출. per-vCPU TSC offset 보정이 유효해지고 HV 벤더 시그니처도 제거. (`features` 모드를 선택하면 `<hyperv>` + reference-TSC 로 Windows enlightenment 를 얻지만 RDTSC 보정과 비호환임을 감수) | `modules/06-xml-generate.sh` (`resolve_hv_policy`) | *(policy — HV persona 패치 미적용)* | shipped (기본 hidden) |
+| CPUID 0x16(Processor Frequency)·0x15(TSC/crystal) = 0 — host-passthrough 인데 base/max/bus MHz, TSC/crystal ratio 가 전부 0 | 물리 CPU 는 0x15/0x16 non-zero; KVM upstream 은 0 | 패치된 kvm.ko 가 host 의 real 0x15/0x16 을 forwarding (guest max basic leaf + host 지원 경계 존중, 명시적 guest entry 우선, 미지원 시 0 창작 안 함). `cpuid_timing_passthrough` param(`stealthvm_params.c` 단일 소스), 커널 기본 0=upstream; module 08 이 빌드 성공 후 `options kvm cpuid_timing_passthrough=1` 기록 | `modules/08-kvm-patch.sh` (modprobe.d writer) | `patches/kvm/cpuid-timing-passthrough.patch` | 표준 기본 (kernel build) |
+| RDTSC/RDTSCP ↔ CPUID VMEXIT 보정 불일치 — RDTSC 는 보정되나 CPUID round-trip host-gap 이 남아 둘의 delta 가 VM-특유, 혹은 과보정으로 음수/고정 delta | RDTSC/CPUID 교차 측정에서 host-gap 누출 또는 음수/고정 delta | rdtsc-flatten host-gap accounting(Linux v6.6 `l1_tsc_offset` 경로) + exit-class: 비싼 flush exit 는 보정에서 제외(special-exit)하여 실제 비용을 게스트 TSC 에 남김, 단조성 보존. module 19 가 `stealthvm_rdtsc_hide_vmexit=1` 기록 | `modules/19-rdtsc-shaping.sh` | `patches/kvm/rdtsc-flatten.patch` | 표준 기본 (kernel build) |
+| INVD/WBINVD NOP — noncoherent-DMA 없는 일반 VM 에서 게스트 INVD 는 NOP, WBINVD 는 flush 없이 반환 → 캐시 미-무효화 + ~고정 vmexit 타이밍 | WBINVD 후 캐시-미스 타이밍 부재 + ~32-cycle 고정 delta | 패치된 kvm.ko 가 모든 게스트 INVD/WBINVD 에 host-safe `wbinvd_on_all_cpus()`(writeback+invalidate) 실행 — raw `invd()` 절대 미사용; `need_emulate_wbinvd` early-return 이전에 수행(일반 VM 도 flush); special-exit 로 RDTSC 보정 제외해 실제 캐시-미스 비용 노출. `stealthvm_cache_fidelity` param 기본 0=upstream; module 19 가 `STEALTHVM_CACHE_FIDELITY=true` 일 때 `stealthvm_cache_fidelity=1` 기록 | `modules/19-rdtsc-shaping.sh` | `patches/kvm/invd-wbinvd-fidelity.patch` | 표준 기본 (kernel build) |
+
+INVD 잔여 차이(정직한 한계): 게스트 INVD 는 "writeback 없는 무효화"를 의도하지만, 호스트의
+수정(dirty) 라인을 선별적으로 버리는 host-safe 방법이 없으므로 writeback+invalidate 로
+근사한다. 즉 게스트가 버리려던 수정 라인은 먼저 writeback 된다 — 호스트 안전과 맞바꾼
+의도적 근사이며 `pr_debug_ratelimited` 로 INVD/WBINVD 를 구분 로깅한다. 또한
+`wbinvd_on_all_cpus()` 는 호스트 전 CPU 캐시를 flush 하므로 게스트가 WBINVD 를 남발하면
+noisy-neighbor 성능 영향이 있다(`STEALTHVM_CACHE_FIDELITY=false` 로 opt-out 가능).
+
+#### 패치된 kvm.ko 빌드 (표준 프로필 기본)
+
+위 "표준 기본 (kernel build)" 세 벡터(0x15/0x16 forwarding, RDTSC exit-class,
+INVD/WBINVD flush)는 패치된 kvm.ko 를 요구한다. 표준 프로필 기본값은 이제
+`KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"` 이다(`stealthvm.conf.example`). 일반 설치
+흐름(`sudo ./install.sh --full` 또는 모듈 08 직접 실행)이 다음을 수행한다:
+
+1. **preflight 통과.** `install.sh` 의 `run_preflight_gate` → `self_check` →
+   `tests/check-build-unverified-artifacts.sh` 가 표준 기본값에서 통과한다. 새 정책:
+   정적으로 검출 가능한 구조 결함(AR-34/AR-37)과 읽을 수 없는 입력은 **항상 차단**하지만,
+   정적 결함이 없고 `STEALTHVM_KVM_BUILD=1` 로 **설치 중 실제 빌드를 수행하는 경로**는 사전
+   증빙 파일 없이 통과시키고 빌드 성패는 module 08 의 실제 `make` 가 판정한다. 빌드만 생략
+   하고 검토만 하는 경로(`STEALTHVM_KVM_BUILD=0`)는 여전히
+   `STEALTHVM_BUILD_VERIFIED_RECORD` 증빙 파일을 요구한다. **어떤 분기에서도 정적 결함은
+   증빙 파일로 우회되지 않는다.**
+2. **module 08: 패치 적용 + 빌드 + 설치 + depmod + param.** 전체 KVM 패치 시리즈(39개)를
+   priority 순서로 적용하고(실패 시 백업 롤백, fail-closed), `make -C <src>
+   M=arch/x86/kvm modules` 로 kvm.ko 를 빌드, `/lib/modules/$(uname -r)/updates/` 에
+   vermagic 확인 후 설치, `depmod -a`, `/etc/modprobe.d/kvm-stealthvm-cpuid16.conf` 에
+   `options kvm cpuid_timing_passthrough=1` 기록. 빌드/설치/툴체인 실패는 `die`
+   (fail-closed, AR-29/AR-31) — 조용한 stock-kvm.ko fallback 없음, 깨진 빌드에 대한 성공
+   보고 없음.
+3. **module 19: RDTSC + 캐시 충실도 param.** `/etc/modprobe.d/kvm-stealthvm-r7.conf` 에
+   `options kvm stealthvm_rdtsc_hide_vmexit=1`(+ `STEALTHVM_CACHE_FIDELITY=true` 이면
+   `stealthvm_cache_fidelity=1`)을 기록하고, sysfs/`stealthvm-rdtsc-shape.service` 로
+   per-seed 값을 적용(둘 다 param 존재를 self-guard).
+4. **재적재.** 재부팅 또는 `modprobe -r kvm_intel kvm_amd kvm && modprobe kvm_intel`
+   (또는 `kvm_amd`) 후 패치된 kvm.ko 가 적재된다.
+
+빌드 전제(커널 헤더/소스, `gcc/make/bc/cpio/flex/bison/elfutils-libelf/openssl`, `patch`)가
+없으면 module 08 이 `die` 한다(fail-closed). 전체 39-패치 시리즈가 module 08 priority
+순서대로 `patch -p1 -F3 -N` 로 pristine linux-6.6 에 **전부 clean 적용**됨을 확인했다
+(apply-only; compile/link/boot 은 빌드 호스트에서 검증). 개별 R23 커널 벡터의 적용/구조
+게이트: `tests/check-kvm-cpuid16-forward.sh`, `tests/rdtsc-flatten-accounting-test.sh`,
+`tests/check-invd-wbinvd-fidelity.sh`.
+
+**AR 상태(정직한 분리):**
+
+* **AR-34** `patches/kvm/stealthvm-uuid-ioctl.patch` — `kvm_vm_ioctl()` 본문 안의 함수/파일
+  범위 정의 문제는 **PR #30 에서 교정**되어 함수·자료가 파일 범위로 이동했고,
+  `check-build-unverified-artifacts.sh` 의 `detect_ar34` 가 더 이상 발화하지 않는다
+  (정적 heuristic 통과; 실제 compile 은 빌드 호스트에서 module 08 의 `make` 가 판정).
+* **AR-35** `templates/stealthvm-anchor-helper.c`, `templates/stealthvm-set-vm-uuid.c` —
+  별도 프로세스 helper 의 cross-mm 제약(VM 생성 mm 과 다른 호출자에게 `-EIO`)은 **아직
+  미해결된 별도 설계 이슈**이다. helper 는 컴파일되고 실패 시 명시적으로(exit 4, errno)
+  종료하며 쿠키를 성공 시에만 unlink 하므로 설치를 깨지 않는다(best-effort). 이 제약은
+  표준 커널 빌드 경로와 **분리**되어, AR-35 만을 이유로 기본 설치를 막지 않는다. 게이트
+  에서 helper 배포 증빙은 별도 opt-in(`STEALTHVM_UUID_HELPER_DEPLOY=true`)으로만 요구
+  된다(기본 off → AR-35 를 unresolved 로 가시화하되 비차단). 모듈 23/27 은
+  `STEALTHVM_VM_UUID_ENABLE`/`STEALTHVM_ANCHOR_MIGRATION_ENABLE` 로 helper 를 설치한다.
+* **AR-37** `patches/qemu-acpi/*` 등 — QEMU 11.0.3 이 재배치한 `#include` 경로는 **PR #30
+  에서 교정**됨(`hw/core/boards.h`, `system/numa.h`, `hw/core/qdev-properties.h`,
+  `system/memory.h`). `QEMU_ACPI_BUILD` 기본값은 `false`(이번 범위 밖)이며, true 로
+  선택하면 AR-37 정적 게이트가 여전히 적용된다.

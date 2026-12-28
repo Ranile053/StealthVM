@@ -96,6 +96,20 @@ has '+	if (vcpu->arch.l1_tsc_scaling_ratio != kvm_caps.default_tsc_scaling_ratio
 has '+	switch (to_kvm_hv(vcpu->kvm)->hv_tsc_page_status) {' \
 	|| err "Hyper-V reference-TSC-page safety gate missing"
 
+# ---- STATIC: R23 exit-class (INVD/WBINVD special exit) ----
+# A cache-flush exit is NOT folded to the vmexit budget: the field exists, is
+# consumed (cleared + skip) in pre_enter, and is also cleared while disabled so
+# a stale flag cannot suppress a later ordinary exit.
+has '+	bool stealthvm_rdtsc_special_exit;' \
+	|| err "patch does not add the stealthvm_rdtsc_special_exit exit-class field"
+has '+	if (unlikely(vcpu->arch.stealthvm_rdtsc_special_exit)) {' \
+	|| err "pre_enter does not skip compensation for a special (cache-flush) exit"
+# The flag is cleared in BOTH the disabled branch and the consume path: expect
+# at least two assignments to false.
+sx_clears=$(printf '%s\n' "${PATCH_LF}" | grep -Fc 'vcpu->arch.stealthvm_rdtsc_special_exit = false;' || true)
+[[ "${sx_clears}" -ge 2 ]] \
+	|| err "special-exit flag must be cleared on consume AND while disabled (found ${sx_clears})"
+
 # ---- STATIC: module-param registration (enablement wiring) ----
 for p in stealthvm_rdtsc_hide_vmexit stealthvm_rdtsc_vmexit_budget_cycles \
 	 stealthvm_rdtsc_sigma stealthvm_rdtsc_max_subtract_cycles; do

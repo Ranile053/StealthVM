@@ -89,10 +89,15 @@ forbid "$MOD" "$RAW_CPU_RE" "A[no-raw-cpu-arg] raw '-cpu' qemu:arg"
 need "$MOD" "^[[:space:]]*resolve_hv_policy\\(\\) \\{" "A[hv-policy resolver]"
 need "$MOD" "features \\| hidden" "A[hv-policy accepted values]"
 need "$MOD" "HV_POLICY 값입니다" "A[hv-policy error diagnostic]"
-if grep -qF 'HV_POLICY="${HV_POLICY:-features}"' stealthvm.conf.example; then
-    ok "A[conf hv-policy default] HV_POLICY=\${HV_POLICY:-features}"
+# R23 CPUID-TSC: the shipped QA profile selects hidden so the RDTSC/VMEXIT
+# compensation is effective (no live Hyper-V reference-TSC page) and the HV
+# signature leaf is not exposed. The module's resolve_hv_policy still falls back
+# to features when HV_POLICY is unset (legacy), which the render checks below
+# exercise; the SHIPPED conf default must be hidden.
+if grep -qF 'HV_POLICY="${HV_POLICY:-hidden}"' stealthvm.conf.example; then
+    ok "A[conf hv-policy default] HV_POLICY=\${HV_POLICY:-hidden} (R23 QA default)"
 else
-    fail "A[conf hv-policy default] missing from stealthvm.conf.example"
+    fail "A[conf hv-policy default] shipped conf must default HV_POLICY to hidden (R23)"
 fi
 # exactly one <cpu> element drives libvirt's single -cpu.
 # NOTE: patterns are anchored to the start-of-element ("^[[:space:]]*<...") so

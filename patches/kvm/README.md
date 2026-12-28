@@ -94,6 +94,31 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                               STEALTHVM_KVM_BUILD=1 build + install succeeded and
                               CPUID_TIMING_PASSTHROUGH=true.  A patch-only run
                               never writes it: a stock kvm.ko has no such param.
+- `invd-wbinvd-fidelity.patch` - make a guest INVD/WBINVD perform a REAL,
+                              host-safe cache writeback+invalidate
+                              (wbinvd_on_all_cpus()) instead of upstream's NOP
+                              (INVD) / noncoherent-DMA-only flush (WBINVD), so an
+                              ordinary VM's cache is actually invalidated.
+                              NEVER issues raw invd() (that would drop the host's
+                              dirty lines); an INVD is approximated as
+                              writeback+invalidate with the residual difference
+                              documented.  Sets the per-vCPU
+                              stealthvm_rdtsc_special_exit flag (added by
+                              rdtsc-flatten.patch) so the RDTSC compensation
+                              leaves the real flush cost in the guest TSC instead
+                              of folding WBINVD to the ~32-cycle vmexit budget.
+                              Covers VMX + SVM via the common
+                              kvm_emulate_invd()/kvm_emulate_wbinvd_noskip()
+                              helpers; no double-flush (the emulator path also
+                              goes through _noskip()).  Gated on the kvm.ko param
+                              stealthvm_cache_fidelity (default 0 = strict
+                              upstream); file-static in arch/x86/kvm/x86.c
+                              (consumed only there, sibling rdtsc-flatten
+                              convention).  Activated via module 19's
+                              modprobe.d/sysfs path (KVM_PATCH gate,
+                              STEALTHVM_CACHE_FIDELITY=true).  Apply AFTER
+                              rdtsc-flatten (needs its struct field + the
+                              <linux/moduleparam.h> include).
 
 ## Apply order
 `modules/08-kvm-patch.sh` applies the full series in this explicit
@@ -141,8 +166,14 @@ before its base `-mask.patch`) against pristine linux-6.6.
 36. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
 37. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
 38. cpuid-timing-passthrough      (R23; extends 00-stealthvm-params-def TU, pristine cpuid.c)
+39. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
 
 ## Build
+The standard shipped profile (`KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"` in
+`stealthvm.conf.example`) runs the steps below automatically from
+`modules/08-kvm-patch.sh` during `install.sh`, fail-closed on any build/install
+failure (AR-29/AR-31). Run manually only for a review/patch-only
+(`STEALTHVM_KVM_BUILD=0`) tree:
 ```
 make -C ${KVM_SRC_DIR} M=arch/x86/kvm modules -j$(nproc)
 install -D -m 0644 ${KVM_SRC_DIR}/arch/x86/kvm/kvm.ko \

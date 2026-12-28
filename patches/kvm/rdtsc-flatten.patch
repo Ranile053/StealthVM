@@ -55,6 +55,18 @@
 # timers remain keyed on the monotonic guest TSC and may observe at most the
 # bounded per-exit adjustment.
 #
+# ── R23 exit-class (special exits) ────────────────────────────────────
+# The budget folding above is for CHEAP in-kernel exits (e.g. CPUID), whose
+# real host overhead is a few hundred cycles. An expensive cache-flush exit
+# (INVD/WBINVD, patches/kvm/invd-wbinvd-fidelity.patch) is NOT such an exit:
+# flattening its real flush+exit cost to ~32 cycles would make WBINVD look
+# instantaneous, which is itself a tell. That handler sets the per-vCPU
+# vcpu->arch.stealthvm_rdtsc_special_exit flag; pre_enter consumes it and
+# SKIPS compensation for that one entry, leaving the full host gap (the real
+# flush+exit cost) in the guest TSC. Guest-visible TSC still only moves
+# forward (we never add), so monotonicity holds and the WBINVD delta stays a
+# realistic, cache-miss-dominated value rather than a fixed 32 cycles.
+#
 # All behavior is gated on stealthvm_rdtsc_hide_vmexit=1 (module default 0;
 # module 19 enables it). With the switch at 0, hooks are no-ops and clear any
 # carried calibration state.
@@ -72,10 +84,10 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 index 70d1394..f8ca9c2 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -800,6 +800,35 @@ struct kvm_vcpu_arch {
+@@ -800,6 +800,45 @@ struct kvm_vcpu_arch {
  	 */
  	struct fpu_guest guest_fpu;
- 
+
 +	/* ── StealthVM R7 D1 state (zero-initialised with kvm_vcpu_arch) ──
 +	 *
 +	 * stealthvm_rdtsc_last_exit_tsc:
@@ -99,15 +111,25 @@ index 70d1394..f8ca9c2 100644
 +	 *   set by kvm_{set,get}_msr_common() at the TSC MSR cases and consumed
 +	 *   by the post-VMEXIT hook. Cross-vendor substitute for VMX's
 +	 *   EXIT_REASON_MSR_{WRITE,READ} / SVM's SVM_EXIT_MSR.
++	 *
++	 * stealthvm_rdtsc_special_exit:
++	 *   R23 exit-class flag. Set by a cache-flushing exit handler (INVD /
++	 *   WBINVD, patches/kvm/invd-wbinvd-fidelity.patch) so the next
++	 *   pre-VMENTRY hook EXCLUDES that exit from the vmexit budget -- the
++	 *   real cache-flush + exit cost stays in the guest TSC instead of
++	 *   collapsing to the ~32-cycle budget (a 32-cycle WBINVD would itself
++	 *   be a tell). Consumed (cleared) at every pre_enter, enabled or not,
++	 *   so a stale flag never suppresses a later ordinary exit.
 +	 */
 +	u64  stealthvm_rdtsc_last_exit_tsc;
 +	u64  stealthvm_rdtsc_exit_counter;
 +	u64  stealthvm_rdtsc_last_tsc_msr_exit;
 +	bool stealthvm_rdtsc_tsc_msr_pending;
++	bool stealthvm_rdtsc_special_exit;
 +
  	u64 xcr0;
  	u64 guest_supported_xcr0;
- 
+
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 index 41cce50..fcde9f5 100644
 --- a/arch/x86/kvm/x86.c
@@ -129,7 +151,7 @@ index 41cce50..fcde9f5 100644
  
  #define CREATE_TRACE_POINTS
  #include "trace.h"
-@@ -2649,6 +2652,241 @@ static void kvm_vcpu_write_tsc_multiplier(struct kvm_vcpu *vcpu, u64 l1_multipli
+@@ -2649,6 +2652,254 @@ static void kvm_vcpu_write_tsc_multiplier(struct kvm_vcpu *vcpu, u64 l1_multipli
  		static_call(kvm_x86_write_tsc_multiplier)(vcpu);
  }
  
@@ -295,6 +317,19 @@ index 41cce50..fcde9f5 100644
 +
 +	if (likely(!READ_ONCE(stealthvm_rdtsc_hide_vmexit))) {
 +		vcpu->arch.stealthvm_rdtsc_tsc_msr_pending = false;
++		vcpu->arch.stealthvm_rdtsc_special_exit = false;
++		return;
++	}
++
++	/*
++	 * R23 exit-class: a cache-flushing INVD/WBINVD exit set this flag. Do
++	 * NOT fold its (large, real) flush+exit cost toward the vmexit budget;
++	 * consume the flag and leave the full host gap in the guest TSC so the
++	 * guest observes a realistic WBINVD cost, not a ~32-cycle no-op. Any
++	 * low-cost exit (e.g. CPUID) keeps the default budget below.
++	 */
++	if (unlikely(vcpu->arch.stealthvm_rdtsc_special_exit)) {
++		vcpu->arch.stealthvm_rdtsc_special_exit = false;
 +		return;
 +	}
 +
@@ -371,7 +406,7 @@ index 41cce50..fcde9f5 100644
  static inline bool kvm_check_tsc_unstable(void)
  {
  #ifdef CONFIG_X86_64
-@@ -3731,6 +3969,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3731,6 +3982,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		kvm_set_lapic_tscdeadline_msr(vcpu, data);
  		break;
  	case MSR_IA32_TSC_ADJUST:
@@ -381,7 +416,7 @@ index 41cce50..fcde9f5 100644
  		if (guest_cpuid_has(vcpu, X86_FEATURE_TSC_ADJUST)) {
  			if (!msr_info->host_initiated) {
  				s64 adj = data - vcpu->arch.ia32_tsc_adjust_msr;
-@@ -3776,6 +4017,10 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -3776,6 +4030,10 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		vcpu->arch.msr_ia32_power_ctl = data;
  		break;
  	case MSR_IA32_TSC:
@@ -392,7 +427,7 @@ index 41cce50..fcde9f5 100644
  		if (msr_info->host_initiated) {
  			kvm_synchronize_tsc(vcpu, data);
  		} else {
-@@ -4106,6 +4351,8 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4106,6 +4364,8 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		msr_info->data = vcpu->arch.msr_ia32_power_ctl;
  		break;
  	case MSR_IA32_TSC: {
@@ -401,7 +436,7 @@ index 41cce50..fcde9f5 100644
  		/*
  		 * Intel SDM states that MSR_IA32_TSC read adds the TSC offset
  		 * even when not intercepted. AMD manual doesn't explicitly
-@@ -4161,6 +4408,8 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -4161,6 +4421,8 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  		msr_info->data = kvm_get_lapic_tscdeadline_msr(vcpu);
  		break;
  	case MSR_IA32_TSC_ADJUST:
@@ -410,7 +445,7 @@ index 41cce50..fcde9f5 100644
  		msr_info->data = (u64)vcpu->arch.ia32_tsc_adjust_msr;
  		break;
  	case MSR_IA32_MISC_ENABLE:
-@@ -10771,7 +11020,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+@@ -10771,7 +11033,9 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
  		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
  			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
  
@@ -420,7 +455,7 @@ index 41cce50..fcde9f5 100644
  		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
  			break;
  
-@@ -10888,6 +11139,13 @@ static inline int vcpu_block(struct kvm_vcpu *vcpu)
+@@ -10888,6 +11152,13 @@ static inline int vcpu_block(struct kvm_vcpu *vcpu)
  {
  	bool hv_timer;
  
@@ -434,7 +469,7 @@ index 41cce50..fcde9f5 100644
  	if (!kvm_arch_vcpu_runnable(vcpu)) {
  		/*
  		 * Switch to the software timer before halt-polling/blocking as
-@@ -11105,6 +11363,13 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+@@ -11105,6 +11376,13 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
  	struct kvm_run *kvm_run = vcpu->run;
  	int r;
  

@@ -299,6 +299,7 @@ apply_r1_r12_patches() {
         patches/kvm/tsx-ctrl-write-shadow.patch
         patches/kvm/mcu-opt-ctrl-shadow.patch
         patches/kvm/cpuid-timing-passthrough.patch
+        patches/kvm/invd-wbinvd-fidelity.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -773,8 +774,8 @@ main() {
     prune_cpuid16_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
-        log_info "KVM 소스 패치 비활성 (stealthvm.conf: KVM_PATCH=true 로 변경)"
-        log_info "대부분의 경우 kvm=off + hv_vendor_id + ignore_msrs 로 충분"
+        log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
+        log_info "비활성 시 kvm=off + hv_vendor_id + ignore_msrs 만으로는 R23 커널측 충실도(0x15/0x16·RDTSC·INVD/WBINVD)가 적용되지 않음"
         return 0
     fi
 
@@ -802,7 +803,7 @@ main() {
         install_and_reload
         write_cpuid16_modprobe
     else
-        log_info "STEALTHVM_KVM_BUILD=0 (default) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
+        log_info "STEALTHVM_KVM_BUILD=0 (review-only; 표준 프로필 기본값은 1) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
         if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" && ! -e "$CPUID16_MODPROBE_CONF" ]]; then
             log_info "CPUID 0x15/0x16 forwarding: 이번 실행은 $CPUID16_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm cpuid_timing_passthrough=1' 을 직접 기록"
