@@ -5,7 +5,8 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
 ## R5.1
 - `mtrr-shaping.patch`     - MTRR / PAT / SMRR shaping.
 - `smm-latency.patch`      - SMM entry/exit latency mixture.
-- `pmu-lbr.patch`          - PMU / LBR / PERF_CAPS / PLATFORM_INFO shaping.
+- `pmu-lbr.patch`          - PMU / LBR / PERF_CAPS / PLATFORM_INFO shaping, and
+                              fixed counter 3 on request (see "Fixed counter 3").
 
 ## R6.1
 - `hv-msr-shape.patch`     - Hyper-V enlightenment MSR + CPUID TLFS v5 shaping
@@ -234,6 +235,27 @@ before its base `-mask.patch`) against pristine linux-6.6.
 39. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
 40. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
 
+## Fixed counter 3 (pmu-lbr.patch)
+Stock v6.6 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
+above 3 (`STEALTHVM_PMU_FIXED_COUNTERS`, or the icx-sp / spr-sp profile), the
+patched KVM also backs counter 3, TOPDOWN.SLOTS: MSR 0x30C, RDPMC 0x40000003, its
+control, global and overflow bits, and its PMI. The host must be an Intel CPU with
+PMU v5+ that lists the counter in CPUID 0xA.ECX. On any other host an Intel guest
+sees three and dmesg has a warning. AMD guests and VMs without a vPMU never get it.
+
+- PERF_METRICS (MSR 0x329) is not emulated, so `topdown-*` events do not work in
+  the guest. Clear bit 15 of `STEALTHVM_PERF_CAPS`, which the example config sets:
+  with it a Linux guest cannot enable any counter, however many there are.
+- A logical CPU has one counter 3. While a host event is using it, the guest's
+  counter stays at 0.
+- Hosts that migrate VMs to each other need the same parameter value.
+- Module 08 refuses a kernel tree that carries an earlier `pmu-lbr.patch`. Unpack
+  the kernel source again.
+- `tests/test-pmu-fixed-counters.sh` runs the patched KVM code against a model of
+  perf. Building and loading the modules, and RDPMC in a KVM guest, are untested.
+
+To check it in a Linux guest: `perf stat -e cpu/event=0x00,umask=0x4/ true`.
+
 ## Build
 The standard shipped profile (`KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"` in
 `stealthvm.conf.example`) runs the steps below automatically from
@@ -242,8 +264,11 @@ failure (AR-29/AR-31). Run manually only for a review/patch-only
 (`STEALTHVM_KVM_BUILD=0`) tree:
 ```
 make -C ${KVM_SRC_DIR} M=arch/x86/kvm modules -j$(nproc)
-install -D -m 0644 ${KVM_SRC_DIR}/arch/x86/kvm/kvm.ko \
-        /lib/modules/$(uname -r)/updates/kvm.ko
+install -D -m 0644 -t /lib/modules/$(uname -r)/updates \
+        ${KVM_SRC_DIR}/arch/x86/kvm/kvm*.ko
 depmod -a $(uname -r)
 ```
+Install `kvm.ko` and the vendor modules together: the patches change structs that
+they share.
+
 Reboot required; StealthVM never auto-reboots.

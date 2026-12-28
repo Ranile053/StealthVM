@@ -492,6 +492,16 @@ apply_r1_r12_patches() {
     done < <(_kvm_applied_patches "$scratch" "${series[@]}")
     rm -rf "$scratch"
 
+    # pmu-lbr.patch was extended in place (fixed counter 3). On a tree that has an
+    # earlier revision the probe above does not find it, and the forward check
+    # below does not refuse it either: at -F3 insert-only hunks need no context, so
+    # all of them would go in a second time and the build fail on redefinitions.
+    if [[ -z "${in_tree[pmu-lbr.patch]:-}" ]] \
+        && grep -qs 'stealthvm_pmu_version' "$kernel_src/arch/x86/kvm/x86.c"; then
+        _kvm_rollback
+        die "이전 버전의 pmu-lbr.patch 가 적용된 트리라 덧적용할 수 없음 — 원본 커널 소스를 다시 풀고 재실행: $kernel_src"
+    fi
+
     pushd "$kernel_src" >/dev/null
 
     # ── priority pass: R13 G4 Kconfig+params-def + R12 D1a..D1e ──────
@@ -743,8 +753,10 @@ R12 D1 tracepoint / module_param / UAPI ioctl. It defaults to
     scripts/config --enable CONFIG_KVM_HYPERV_STEALTH
     make olddefconfig
     make -j\$(nproc) M=arch/x86/kvm modules
-    sudo install -D -m 0644 arch/x86/kvm/kvm.ko \\
-        /lib/modules/\$(uname -r)/updates/kvm.ko
+    # kvm.ko and the vendor modules share structs that the patches change:
+    # install all of them together.
+    sudo install -D -m 0644 -t /lib/modules/\$(uname -r)/updates \\
+        arch/x86/kvm/kvm*.ko
     sudo depmod -a
     sudo modprobe -r kvm_intel kvm_amd kvm
     sudo modprobe kvm_intel   # or kvm_amd

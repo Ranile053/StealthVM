@@ -1,9 +1,9 @@
 From 0000000000000000000000000000000000000054 Mon Sep 17 00:00:00 2001
 From: StealthVM R5.1 D4-pmu-lbr <stealthvm@local>
 Subject: [PATCH] KVM: x86: PERF_CAPS / PLATFORM_INFO / DS+LBR / PMU-version
- shaping
+ shaping, opt-in fixed counter 3
 
-Six vectors (R5 -> R5.1: MSR 0x345 default is driven by brand-resolved
+Seven vectors (R5 -> R5.1: MSR 0x345 default is driven by brand-resolved
 module_param from 15-pmu-lbr-hardening.sh::r5_perf_caps_for_brand):
 
  * MSR 0x345 IA32_PERF_CAPABILITIES -- module_param, no literal
@@ -12,16 +12,17 @@ module_param from 15-pmu-lbr-hardening.sh::r5_perf_caps_for_brand):
  * CPUID.1:EDX[21] DS                -- cleared when LBR absent (hide_ds_without_lbr)
  * CPUID 0xA.EAX[7:0] PMU version     -- pinned to stealthvm_pmu_version
  * CPUID 0xA.EDX[4:0] fixed counters  -- stealthvm_pmu_fixed_counters (profile corpus)
+ * MSR 0x30C / RDPMC 0x40000003       -- fixed counter 3, if the above is > 3
 
-All params default 0 (= don't override).  Writes to the three MSRs are
+All params default 0 (= don't override).  Writes to the first three MSRs are
 silently dropped when stealthvm_lock_perf_msrs is set (BIOS-locked
 semantics on real HW); host-initiated writes bypass the lock so that
 userspace can still restore state across migration.
 
 stealthvm_pmu_version, stealthvm_pmu_fixed_counters and
 stealthvm_hide_ds_without_lbr are defined non-static here so
-arch/x86/kvm/cpuid.c can observe them via extern; the remaining four
-knobs are file-local to x86.c.  Shaping overrides apply only to Intel
+arch/x86/kvm/cpuid.c and pmu.h can observe them via extern; the remaining
+four knobs are file-local to x86.c.  Shaping overrides apply only to Intel
 guests (GenuineIntel vendor string on CPUID.0), mirroring real-silicon
 behaviour -- an AMD guest reads these MSRs the same way it would on
 bare metal (currently #GP, so no ABI change).
@@ -32,16 +33,43 @@ there, so shaping any later lets guest CPUID and the vPMU disagree.
 
 The fixed-counter count is a property of the CPU model, so there is no
 built-in default: 0 keeps the count userspace passed in.  A count above
-kvm_pmu_cap.num_counters_fixed is clamped with a warning, because RDPMC of
-a counter the vPMU does not back raises #GP.  v6.6..v6.12 KVM backs three
-(KVM_PMC_MAX_FIXED), so 4 only reaches the guest on a KVM that also
-implements fixed counter 3 (TOPDOWN.SLOTS).
+what the vCPU's vPMU backs is clamped with a warning, because RDPMC of a
+counter the vPMU does not back raises #GP.
 
-Target: Linux v6.6..v6.12.  Applied by modules/08-kvm-patch.sh via 15.
+Fixed counter 3 (TOPDOWN.SLOTS)
+
+v6.6 KVM backs three fixed counters (KVM_PMC_MAX_FIXED).  This patch has
+room for four, but kvm_pmu_cap stays at three unless
+stealthvm_pmu_fixed_counters is above 3 and the host is an Intel CPU with
+PMU v5+ that has counter 3 in CPUID 0xA.ECX.  KVM_GET_SUPPORTED_CPUID says
+three regardless; the fourth only goes to Intel guests that have a vPMU.
+Its perf event is raw 0x0400, which perf runs on fixed counter 3 only.
+
+The fixed counters move to struct vcpu_vmx.  Module 08 rebuilds only
+arch/x86/kvm, while vmlinux has the layout of struct kvm_pmu and struct
+kvm_vcpu compiled in (intel_guest_get_msrs(), kvm_handle_signal_exit()).
+A fourth slot in struct kvm_pmu would shift both without modversions
+noticing.  kvm.ko and kvm-intel.ko have to be installed together.
+
+One change is not gated: reprogram_fixed_counters() kept the previous
+FIXED_CTR_CTRL in a u8, so KVM missed the guest turning off counter 2 (or 3)
+and left its perf event running.
+
+PERF_METRICS (MSR 0x329, GLOBAL_CTRL[48], RDPMC 0x20000000) is not
+emulated.  Leave bit 15 of stealthvm_perf_caps clear, or a Linux guest sets
+GLOBAL_CTRL[48] and takes a #GP.  This is so with three counters as well.
+
+Target: Linux v6.6 (checked against v6.6.0; later versions not tried).
+Applied by modules/08-kvm-patch.sh via 15.
 ----
- arch/x86/kvm/x86.c   | 101 ++++++++++++++++++++++++++++++++++++++++++++
- arch/x86/kvm/cpuid.c |  57 ++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 158 insertions(+)
+ arch/x86/include/asm/kvm_host.h |  13 +++-
+ arch/x86/kvm/cpuid.c            |  61 ++++++++++++++++-
+ arch/x86/kvm/pmu.c              |   6 +-
+ arch/x86/kvm/pmu.h              |  30 ++++-----
+ arch/x86/kvm/vmx/pmu_intel.c    |  45 ++++++++++---
+ arch/x86/kvm/vmx/vmx.h          |   3 +
+ arch/x86/kvm/x86.c              | 105 ++++++++++++++++++++++++++++-
+ 7 files changed, 231 insertions(+), 32 deletions(-)
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
@@ -88,7 +116,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		&stealthvm_pmu_fixed_counters, 0444);
 +__MODULE_PARM_TYPE(stealthvm_pmu_fixed_counters, "uint");
 +MODULE_PARM_DESC(stealthvm_pmu_fixed_counters,
-+	"R5.1 D4: fixed-counter count via CPUID 0xA.EDX[4:0] (1..31, clamped to what the vPMU backs; 0=passthrough).");
++	"R5.1 D4: fixed-counter count via CPUID 0xA.EDX[4:0] (1..31, clamped to what the vPMU backs; above 3 also backs fixed counter 3 if the host has it; 0=passthrough).");
 +module_param_named(stealthvm_hide_ds_without_lbr,
 +		   stealthvm_hide_ds_without_lbr, bool, 0644);
 +MODULE_PARM_DESC(stealthvm_hide_ds_without_lbr,
@@ -111,6 +139,15 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  const struct _kvm_stats_desc kvm_vm_stats_desc[] = {
  	KVM_GENERIC_VM_STATS(),
  	STATS_DESC_COUNTER(VM, mmu_shadow_zapped),
+@@ -1468,7 +1526,7 @@
+
+ static const u32 msrs_to_save_pmu[] = {
+ 	MSR_ARCH_PERFMON_FIXED_CTR0, MSR_ARCH_PERFMON_FIXED_CTR1,
+-	MSR_ARCH_PERFMON_FIXED_CTR0 + 2,
++	MSR_ARCH_PERFMON_FIXED_CTR0 + 2, MSR_ARCH_PERFMON_FIXED_CTR0 + 3,
+ 	MSR_CORE_PERF_FIXED_CTR_CTRL, MSR_CORE_PERF_GLOBAL_STATUS,
+ 	MSR_CORE_PERF_GLOBAL_CTRL, MSR_CORE_PERF_GLOBAL_OVF_CTRL,
+ 	MSR_IA32_PEBS_ENABLE, MSR_IA32_DS_AREA, MSR_PEBS_DATA_CFG,
 @@ -3654,6 +3712,9 @@
  		vcpu->arch.arch_capabilities = data;
  		break;
@@ -190,22 +227,30 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case MSR_MISC_FEATURES_ENABLES:
  		msr_info->data = vcpu->arch.msr_misc_features_enables;
  		break;
+@@ -7207,7 +7308,7 @@
+ {
+ 	unsigned i;
+
+-	BUILD_BUG_ON_MSG(KVM_PMC_MAX_FIXED != 3,
++	BUILD_BUG_ON_MSG(KVM_PMC_MAX_FIXED != 4,
+ 			 "Please update the fixed PMCs in msrs_to_save_pmu[]");
+
+ 	num_msrs_to_save = 0;
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 --- a/arch/x86/kvm/cpuid.c
 +++ b/arch/x86/kvm/cpuid.c
-@@ -17,6 +17,11 @@
+@@ -17,6 +17,10 @@
  #include <linux/uaccess.h>
  #include <linux/sched/stat.h>
 
 +/* StealthVM R5.1 D4: owned by arch/x86/kvm/x86.c. */
 +extern unsigned int stealthvm_pmu_version;
-+extern unsigned int stealthvm_pmu_fixed_counters;
 +extern bool stealthvm_hide_ds_without_lbr;
 +
  #include <asm/processor.h>
  #include <asm/user.h>
  #include <asm/fpu/xstate.h>
-@@ -262,6 +267,46 @@
+@@ -262,6 +266,47 @@
  	return (best->eax | ((u64)best->edx << 32)) & kvm_caps.supported_xcr0;
  }
 
@@ -215,10 +260,11 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 + * Must run before kvm_pmu_refresh(), which latches the fixed-counter count that
 + * RDPMC, FIXED_CTRn and GLOBAL_CTRL accesses are checked against.
 + */
-+static void stealthvm_shape_pmu_leaf(struct kvm_cpuid_entry2 *entries, int nent)
++static void stealthvm_shape_pmu_leaf(struct kvm_vcpu *vcpu,
++				    struct kvm_cpuid_entry2 *entries, int nent)
 +{
 +	struct kvm_cpuid_entry2 *e;
-+	u32 fixed;
++	u32 backed, fixed;
 +
 +	e = cpuid_entry2_find(entries, nent, 0, KVM_CPUID_INDEX_NOT_SIGNIFICANT);
 +	if (!e || !is_guest_vendor_intel(e->ebx, e->ecx, e->edx))
@@ -237,8 +283,8 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 +		return;
 +
 +	/* A counter the vPMU doesn't back would #GP on RDPMC. */
-+	fixed = min_t(u32, stealthvm_pmu_fixed_counters,
-+		      kvm_pmu_cap.num_counters_fixed);
++	backed = vcpu->kvm->arch.enable_pmu ? kvm_pmu_cap.num_counters_fixed : 0;
++	fixed = min_t(u32, stealthvm_pmu_fixed_counters, backed);
 +	if (fixed != stealthvm_pmu_fixed_counters)
 +		pr_warn_once("stealthvm_pmu_fixed_counters=%u clamped to the %u the vPMU backs\n",
 +			     stealthvm_pmu_fixed_counters, fixed);
@@ -257,7 +303,7 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
  					   MSR_IA32_MISC_ENABLE_MWAIT);
  	}
 +
-+	stealthvm_shape_pmu_leaf(entries, nent);
++	stealthvm_shape_pmu_leaf(vcpu, entries, nent);
  }
 
  void kvm_update_cpuid_runtime(struct kvm_vcpu *vcpu)
@@ -276,5 +322,266 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
  }
  EXPORT_SYMBOL_GPL(kvm_update_cpuid_runtime);
 
+@@ -986,7 +1043,9 @@
+ 		eax.split.num_counters = kvm_pmu_cap.num_counters_gp;
+ 		eax.split.bit_width = kvm_pmu_cap.bit_width_gp;
+ 		eax.split.mask_length = kvm_pmu_cap.events_mask_len;
+-		edx.split.num_counters_fixed = kvm_pmu_cap.num_counters_fixed;
++		/* Only stealthvm_shape_pmu_leaf() hands out fixed counter 3. */
++		edx.split.num_counters_fixed = min(kvm_pmu_cap.num_counters_fixed,
++						   KVM_PMC_STOCK_FIXED);
+ 		edx.split.bit_width_fixed = kvm_pmu_cap.bit_width_fixed;
+
+ 		if (kvm_pmu_cap.version)
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -509,7 +509,9 @@
+ #define KVM_INTEL_PMC_MAX_GENERIC	8
+ #define MSR_ARCH_PERFMON_PERFCTR_MAX	(MSR_ARCH_PERFMON_PERFCTR0 + KVM_INTEL_PMC_MAX_GENERIC - 1)
+ #define MSR_ARCH_PERFMON_EVENTSEL_MAX	(MSR_ARCH_PERFMON_EVENTSEL0 + KVM_INTEL_PMC_MAX_GENERIC - 1)
+-#define KVM_PMC_MAX_FIXED	3
++#define KVM_PMC_MAX_FIXED	4
++/* What stock KVM backs.  Counter 3 is opt-in, see kvm_init_pmu_capability(). */
++#define KVM_PMC_STOCK_FIXED	3
+ #define MSR_ARCH_PERFMON_FIXED_CTR_MAX	(MSR_ARCH_PERFMON_FIXED_CTR0 + KVM_PMC_MAX_FIXED - 1)
+ #define KVM_AMD_PMC_MAX_GENERIC	6
+ struct kvm_pmu {
+@@ -527,7 +529,14 @@
+ 	u64 reserved_bits;
+ 	u64 raw_event_mask;
+ 	struct kvm_pmc gp_counters[KVM_INTEL_PMC_MAX_GENERIC];
+-	struct kvm_pmc fixed_counters[KVM_PMC_MAX_FIXED];
++	/*
++	 * Unused, the fixed counters are in struct vcpu_vmx.  Making room for a
++	 * fourth one here would move the fields below, which perf reads in
++	 * intel_guest_get_msrs(), and what follows "arch" in struct kvm_vcpu,
++	 * which kernel/entry/kvm.c writes to.  Both are part of vmlinux, which
++	 * is not rebuilt along with the KVM modules.
++	 */
++	struct kvm_pmc __unused_fixed_counters[KVM_PMC_STOCK_FIXED];
+
+ 	/*
+ 	 * Overlay the bitmap with a 64-bit atomic so that all bits can be
+diff --git a/arch/x86/kvm/pmu.c b/arch/x86/kvm/pmu.c
+--- a/arch/x86/kvm/pmu.c
++++ b/arch/x86/kvm/pmu.c
+@@ -48,8 +48,8 @@
+  * - Each perf counter is defined as "struct kvm_pmc";
+  * - There are two types of perf counters: general purpose (gp) and fixed.
+  *   gp counters are stored in gp_counters[] and fixed counters are stored
+- *   in fixed_counters[] respectively. Both of them are part of "struct
+- *   kvm_pmu";
++ *   in fixed_counters[] respectively. The former is part of "struct
++ *   kvm_pmu", the latter of "struct vcpu_vmx";
+  * - pmu.c understands the difference between gp counters and fixed counters.
+  *   However AMD doesn't support fixed-counters;
+  * - There are three types of index to access perf counters (PMC):
+@@ -67,7 +67,7 @@
+  *        all perf counters (both gp and fixed). The mapping relationship
+  *        between pmc and perf counters is as the following:
+  *        * Intel: [0 .. KVM_INTEL_PMC_MAX_GENERIC-1] <=> gp counters
+- *                 [INTEL_PMC_IDX_FIXED .. INTEL_PMC_IDX_FIXED + 2] <=> fixed
++ *                 [INTEL_PMC_IDX_FIXED .. INTEL_PMC_IDX_FIXED + 3] <=> fixed
+  *        * AMD:   [0 .. AMD64_NUM_COUNTERS-1] and, for families 15H
+  *          and later, [0 .. AMD64_NUM_COUNTERS_CORE-1] <=> gp counters
+  */
+diff --git a/arch/x86/kvm/pmu.h b/arch/x86/kvm/pmu.h
+--- a/arch/x86/kvm/pmu.h
++++ b/arch/x86/kvm/pmu.h
+@@ -131,21 +131,6 @@
+ 	return NULL;
+ }
+
+-/* returns fixed PMC with the specified MSR */
+-static inline struct kvm_pmc *get_fixed_pmc(struct kvm_pmu *pmu, u32 msr)
+-{
+-	int base = MSR_CORE_PERF_FIXED_CTR0;
+-
+-	if (msr >= base && msr < base + pmu->nr_arch_fixed_counters) {
+-		u32 index = array_index_nospec(msr - base,
+-					       pmu->nr_arch_fixed_counters);
+-
+-		return &pmu->fixed_counters[index];
+-	}
+-
+-	return NULL;
+-}
+-
+ static inline u64 get_sample_period(struct kvm_pmc *pmc, u64 counter_value)
+ {
+ 	u64 sample_period = (-counter_value) & pmc_bitmask(pmc);
+@@ -178,10 +163,14 @@
+
+ extern struct x86_pmu_capability kvm_pmu_cap;
+
++/* StealthVM R5.1 D4: owned by arch/x86/kvm/x86.c. */
++extern unsigned int stealthvm_pmu_fixed_counters;
++
+ static inline void kvm_init_pmu_capability(const struct kvm_pmu_ops *pmu_ops)
+ {
+ 	bool is_intel = boot_cpu_data.x86_vendor == X86_VENDOR_INTEL;
+ 	int min_nr_gp_ctrs = pmu_ops->MIN_NR_GP_COUNTERS;
++	int max_nr_fixed_ctrs = KVM_PMC_STOCK_FIXED;
+
+ 	/*
+ 	 * Hybrid PMUs don't play nice with virtualization without careful
+@@ -213,11 +202,20 @@
+ 		return;
+ 	}
+
++	/*
++	 * Back fixed counter 3 (TOPDOWN.SLOTS) only on request, and only if the
++	 * host has it.  perf's count can't tell: it is the highest fixed counter
++	 * plus one and may span holes.  PMU v5+ lists each counter in ECX.
++	 */
++	if (stealthvm_pmu_fixed_counters > KVM_PMC_STOCK_FIXED && is_intel &&
++	    kvm_pmu_cap.version >= 5 && (cpuid_ecx(0xa) & BIT(3)))
++		max_nr_fixed_ctrs = KVM_PMC_MAX_FIXED;
++
+ 	kvm_pmu_cap.version = min(kvm_pmu_cap.version, 2);
+ 	kvm_pmu_cap.num_counters_gp = min(kvm_pmu_cap.num_counters_gp,
+ 					  pmu_ops->MAX_NR_GP_COUNTERS);
+ 	kvm_pmu_cap.num_counters_fixed = min(kvm_pmu_cap.num_counters_fixed,
+-					     KVM_PMC_MAX_FIXED);
++					     max_nr_fixed_ctrs);
+ }
+
+ static inline void kvm_pmu_request_counter_reprogram(struct kvm_pmc *pmc)
+diff --git a/arch/x86/kvm/vmx/pmu_intel.c b/arch/x86/kvm/vmx/pmu_intel.c
+--- a/arch/x86/kvm/vmx/pmu_intel.c
++++ b/arch/x86/kvm/vmx/pmu_intel.c
+@@ -44,6 +44,12 @@
+ 	 * core crystal clock or the bus clock (yeah, "architectural").
+ 	 */
+ 	PSEUDO_ARCH_REFERENCE_CYCLES = NR_REAL_INTEL_ARCH_EVENTS,
++
++	/*
++	 * Pseudo-architectural event used to implement IA32_FIXED_CTR3, a.k.a.
++	 * TOPDOWN.SLOTS.  perf runs this encoding on fixed counter 3 only.
++	 */
++	PSEUDO_ARCH_TOPDOWN_SLOTS,
+ 	NR_INTEL_ARCH_EVENTS,
+ };
+
+@@ -59,6 +65,7 @@
+ 	[INTEL_ARCH_BRANCHES_RETIRED]		= { 0xc4, 0x00 },
+ 	[INTEL_ARCH_BRANCHES_MISPREDICTED]	= { 0xc5, 0x00 },
+ 	[PSEUDO_ARCH_REFERENCE_CYCLES]		= { 0x00, 0x03 },
++	[PSEUDO_ARCH_TOPDOWN_SLOTS]		= { 0x00, 0x04 },
+ };
+
+ /* mapping between fixed pmc index and intel_arch_events array */
+@@ -66,12 +73,28 @@
+ 	[0] = INTEL_ARCH_INSTRUCTIONS_RETIRED,
+ 	[1] = INTEL_ARCH_CPU_CYCLES,
+ 	[2] = PSEUDO_ARCH_REFERENCE_CYCLES,
++	[3] = PSEUDO_ARCH_TOPDOWN_SLOTS,
+ };
+
++/* returns fixed PMC with the specified MSR */
++static struct kvm_pmc *get_fixed_pmc(struct kvm_pmu *pmu, u32 msr)
++{
++	int base = MSR_CORE_PERF_FIXED_CTR0;
++
++	if (msr >= base && msr < base + pmu->nr_arch_fixed_counters) {
++		u32 index = array_index_nospec(msr - base,
++					       pmu->nr_arch_fixed_counters);
++
++		return &to_vmx(pmu_to_vcpu(pmu))->fixed_counters[index];
++	}
++
++	return NULL;
++}
++
+ static void reprogram_fixed_counters(struct kvm_pmu *pmu, u64 data)
+ {
+ 	struct kvm_pmc *pmc;
+-	u8 old_fixed_ctr_ctrl = pmu->fixed_ctr_ctrl;
++	u64 old_fixed_ctr_ctrl = pmu->fixed_ctr_ctrl;
+ 	int i;
+
+ 	pmu->fixed_ctr_ctrl = data;
+@@ -146,7 +169,7 @@
+
+ 	idx &= ~(3u << 30);
+ 	if (fixed) {
+-		counters = pmu->fixed_counters;
++		counters = to_vmx(vcpu)->fixed_counters;
+ 		num_counters = pmu->nr_arch_fixed_counters;
+ 	} else {
+ 		counters = pmu->gp_counters;
+@@ -468,13 +491,14 @@
+
+ static void setup_fixed_pmc_eventsel(struct kvm_pmu *pmu)
+ {
++	struct vcpu_vmx *vmx = to_vmx(pmu_to_vcpu(pmu));
+ 	int i;
+
+ 	BUILD_BUG_ON(ARRAY_SIZE(fixed_pmc_events) != KVM_PMC_MAX_FIXED);
+
+ 	for (i = 0; i < pmu->nr_arch_fixed_counters; i++) {
+ 		int index = array_index_nospec(i, KVM_PMC_MAX_FIXED);
+-		struct kvm_pmc *pmc = &pmu->fixed_counters[index];
++		struct kvm_pmc *pmc = &vmx->fixed_counters[index];
+ 		u32 event = fixed_pmc_events[index];
+
+ 		pmc->eventsel = (intel_arch_events[event].unit_mask << 8) |
+@@ -541,6 +565,10 @@
+ 	} else {
+ 		pmu->nr_arch_fixed_counters = min_t(int, edx.split.num_counters_fixed,
+ 						    kvm_pmu_cap.num_counters_fixed);
++		/* Fixed counter 3 is for Intel guests only, like the override. */
++		if (!guest_cpuid_is_intel(vcpu))
++			pmu->nr_arch_fixed_counters = min_t(int, KVM_PMC_STOCK_FIXED,
++							    pmu->nr_arch_fixed_counters);
+ 		edx.split.bit_width_fixed = min_t(int, edx.split.bit_width_fixed,
+ 						  kvm_pmu_cap.bit_width_fixed);
+ 		pmu->counter_bitmask[KVM_PMC_FIXED] =
+@@ -610,6 +638,7 @@
+ 	int i;
+ 	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
+ 	struct lbr_desc *lbr_desc = vcpu_to_lbr_desc(vcpu);
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
+
+ 	for (i = 0; i < KVM_INTEL_PMC_MAX_GENERIC; i++) {
+ 		pmu->gp_counters[i].type = KVM_PMC_GP;
+@@ -619,10 +648,10 @@
+ 	}
+
+ 	for (i = 0; i < KVM_PMC_MAX_FIXED; i++) {
+-		pmu->fixed_counters[i].type = KVM_PMC_FIXED;
+-		pmu->fixed_counters[i].vcpu = vcpu;
+-		pmu->fixed_counters[i].idx = i + INTEL_PMC_IDX_FIXED;
+-		pmu->fixed_counters[i].current_config = 0;
++		vmx->fixed_counters[i].type = KVM_PMC_FIXED;
++		vmx->fixed_counters[i].vcpu = vcpu;
++		vmx->fixed_counters[i].idx = i + INTEL_PMC_IDX_FIXED;
++		vmx->fixed_counters[i].current_config = 0;
+ 	}
+
+ 	lbr_desc->records.nr = 0;
+@@ -644,7 +673,7 @@
+ 	}
+
+ 	for (i = 0; i < KVM_PMC_MAX_FIXED; i++) {
+-		pmc = &pmu->fixed_counters[i];
++		pmc = &to_vmx(vcpu)->fixed_counters[i];
+
+ 		pmc_stop_counter(pmc);
+ 		pmc->counter = pmc->prev_counter = 0;
+diff --git a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -356,6 +356,9 @@
+ 	struct pt_desc pt_desc;
+ 	struct lbr_desc lbr_desc;
+
++	/* Not in struct kvm_pmu, see __unused_fixed_counters there. */
++	struct kvm_pmc fixed_counters[KVM_PMC_MAX_FIXED];
++
+ 	/* Save desired MSR intercept (read: pass-through) state */
+ #define MAX_POSSIBLE_PASSTHROUGH_MSRS	16
+ 	struct {
 --
 2.44.0

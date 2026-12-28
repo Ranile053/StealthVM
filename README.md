@@ -1,27 +1,43 @@
 # StealthVM
 
-**Anti-Detect VM Builder** — KVM/QEMU 가상 머신 자동 구축 도구
+**Configuration QA VM Builder** — KVM/QEMU 가상 머신 자동 구축 도구
 
 > 커널 보안 연구·견고성 분석을 위한 테스트베드 환경 구축 자동화
 
 ## Overview
 
-기존 도구(AutoVirt 등)가 커버하지 못하는 **8대 VM 탐지 축**을 모두 대응합니다:
+StealthVM 는 KVM/QEMU host-passthrough QA 게스트를 네이티브 머신에 가깝게 구성하는
+자동화 도구다. 모듈 `00..38` 이 CPU/펌웨어/타이밍/MSR/ACPI/TPM 표면을, 게스트
+PowerShell 스크립트가 게스트-내부 아티팩트를 다룬다. 두 계층으로 나뉜다:
 
-| 탐지 축 | 대응 | 모듈 |
-|---------|------|------|
-| CPUID (hypervisor bit, vendor) | KVM 숨김 + Hyper-V enlightenment | XML Generator |
-| MSR (KVM 전용 레지스터) | ignore_msrs + PV enforce | Base Setup |
-| 타이밍 (RDTSC VM exit) | CPU 핀닝 + hugepages + TSC passthrough | Performance |
-| 하드웨어 (PCI/USB) | GPU/NVMe/NIC/USB 풀 passthrough | XML Generator |
-| 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS 위조 + OVMF ACPI OEM 패치 | OVMF Build + XML |
-| 레지스트리/WMI | 게스트 클린업 스크립트 | Guest Scripts |
-| TPM/측정부팅 | swtpm 제조사 위조 + 물리 TPM passthrough | TPM Setup |
-| 메모리/하이퍼바이저 | Hyper-V 행세 + KVM 소스 패치 | KVM Patch |
-| **메모리 레이아웃** | E820 overlay + ECAM/PCI hole 랜덤화 + MTRR/PAT/SMRR/SMM/PMU/LBR shaping | **R5 (모듈 14/15)** |
-| **타이밍 / HV MSR / IOMMU** | TSC/LAPIC/HPET 일관성 + Hyper-V enlightenment MSR shaping + DMAR/IVRS 생성 | **R6.1 (모듈 16/17/18)** |
-| **RDTSC / PCI 토폴로지 / HV persona** | RDTSC bimodal jitter 평탄화 + TSC_DEADLINE VMX preemption-timer + PCI topology↔RMRR BDF 교차검증 + DSDT ACPI0030/AMDI0030 + Hyper-V TLFS v8 persona (HvCallGetVpIndexFromApicId, VP_ASSIST_PAGE, TIME_REF_COUNT, sgdt stub) | **R7.1 (모듈 19/20)** |
-| **Preempt-timer / pcihp / VM_UUID / MSR #GP** | VMX preemption-timer VMEXIT fire-latency, pcihp AML 식별자 제거, KVM_SET_STEALTHVM_VM_UUID ioctl + libvirt hook, MSR #GP selective shaping (HW whitelist) | **R8.1 (모듈 21/22/23)** |
+- **stock `kvm.ko` 로 활성(커널 재빌드 불필요)** — SMBIOS/ACPI 위조, CPUID
+  하이퍼바이저-비트 off + KVM PV 숨김(`HV_POLICY=hidden` 기본), CPUID 0x1F SKU
+  레지스트리 방출, NIC/OUI 하드닝, CPU 핀닝/hugepages, swtpm/OVMF.
+- **패치된 `kvm.ko`/`qemu` 요구(표준 프로필이 설치 중 빌드, fail-closed)** — CPUID
+  0x15/0x16 forwarding, RDTSC/VMEXIT host-gap 보정 + exit-class, INVD/WBINVD 캐시
+  충실도, VMCALL fallback #UD, MSR #GP shaping(`ignore_msrs=0` 베이스라인), HV
+  persona(features 모드), AMD Zen4/5 persona, ACPI deep tables(QEMU 11.0.3).
+
+관측 축별 "지원 / 부분 / 미지원 / 게스트 이미지 의존 / 실측 필요" 판정과 경로:행
+근거는 **[하드웨어 패리티 매트릭스](docs/baremetal-readiness-matrix.md)** 를 보라.
+이 도구는 **"전부 우회"를 주장하지 않는다** — 실제 벤더 서명 TPM attestation,
+호스트 TSX active 시 per-guest XBEGIN #UD, 공유 호스트 타이밍, 게스트-내부 상태
+(레지스트리·커널 이미지·VBS)는 KVM 단독으로 보장 불가다(매트릭스 "KVM 단독 불가"
+절 참조).
+
+| 표면 그룹 | 대표 메커니즘 | 모듈 |
+|-----------|---------------|------|
+| CPUID 하이퍼바이저 비트/벤더 leaf | `hypervisor` feature disable + `<kvm hidden>` + `HV_POLICY=hidden` | 06, 11 |
+| CPUID 0x0B/0x1F 토폴로지 | SKU 레지스트리 + `x-force-cpuid-0x1f`(하이브리드 strict fail-closed) | 06, 11 (`lib/sku-topology.sh`) |
+| CPUID 0x15/0x16 · RDTSC · INVD/WBINVD | 패치된 kvm.ko (forwarding / host-gap 보정 / host-safe flush) | 08, 19 |
+| MSR #GP / 그룹별 fidelity | `ignore_msrs=0` + msr-gp-shaping, AMD VM_CR/DEBUGCTL, HV MSR | 01, 25, 28, 08 |
+| 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS Type 0..22 위조 + OVMF ACPI OEM + QEMU ACPI v3..v17 | 03, 09, 10, 31, 35 |
+| 하드웨어 passthrough (GPU/NVMe/NIC/USB) | VFIO full passthrough + virtio 블랙리스트 | 02, 06, 12 |
+| 타이밍 | CPU 핀닝/hugepages + TSC 10 ppm 게이트 + rdtsc-flatten | 05, 16, 19 |
+| TPM / 측정부팅 | swtpm 제조사 위조 + EK/PCR0 + OVMF Secure Boot (벤더 서명 attestation 은 미지원) | 03, 04, 13 |
+| HV persona / 중첩 (opt-in) | TLFS v8/v9 persona, nested enlightenment (기본 OFF) | 17, 30, 32 |
+| AMD Zen4/Zen5 persona | SMBIOS/ACPI/MSR/PCI/RAPL/CPPC/IBS corpus | 33–38 |
+| 게스트 아티팩트 | verify.ps1 / cleanup.ps1 (게스트 이미지 의존) | Guest Scripts |
 
 ## Quick Start
 
@@ -40,7 +56,22 @@ chmod +x install.sh
 
 # 또는 전체 자동 설치
 sudo ./install.sh --full
+
+# 패치 정적 불변식만 검사 (빌드/부팅 아님)
+./install.sh --self-check
 ```
+
+> **R23 표준 프로필 주의.** `stealthvm.conf.example` 기본값은 `KVM_PATCH="true"` +
+> `STEALTHVM_KVM_BUILD="1"` 이다(과거 `STEALTHVM_*` 가 아니라 `STEALTHVM_*` 접두사).
+> 즉 설치 중 모듈 08 이 `make -C arch/x86/kvm` 로 패치된 `kvm.ko` 를 **실제
+> 빌드·설치**한다 — 커널 소스/헤더(`STEALTHVM_KERNEL_SRC`/`KVM_SRC_DIR`)와
+> `gcc/make/bc/cpio/flex/bison/elfutils-libelf/openssl + patch` 가 필요하고, 빌드/
+> vermagic/툴체인 실패는 **fail-closed(`die`)** 로 stock kvm.ko 로 조용히 폴백하지
+> 않는다. 검토만 하려면 `STEALTHVM_KVM_BUILD=0`(패치만 적용, 증빙 레코드 필요).
+> `--self-check` 는 **정적/적용-전용** 게이트이며 compile·link·boot·게스트 거동을
+> 검증하지 않는다(트리 없으면 exit 2 = INCOMPLETE). 자세한 절차는
+> [docs/kvm-build-validation.md](docs/kvm-build-validation.md) 와
+> [docs/DETECTION-VECTORS.md](docs/DETECTION-VECTORS.md) "패치된 kvm.ko 빌드" 참조.
 
 ## Requirements
 
@@ -58,55 +89,55 @@ sudo ./install.sh --full
 
 ```
 StealthVM/
-├── install.sh                 # 메인 런처 (대화형 메뉴)
-├── stealthvm.conf.example     # 설정 파일 템플릿
+├── install.sh                 # 메인 런처 (대화형 메뉴 + --full / --module / --self-check / --help)
+├── stealthvm.conf.example      # 설정 템플릿 (R23 기본: KVM_PATCH=true, STEALTHVM_KVM_BUILD=1, HV_POLICY=hidden)
+├── conf/stealthvm.conf.d/      # install.sh 가 lexical 순서로 dispatch 하는 conf 조각
+│   ├── 30-r11-amd.conf        # AMD Zen4/Zen5 persona + ACPI/platform 토글
+│   └── 32-hv-nested.conf      # R12 Hyper-V nested enlightenment 노브 (기본 전부 OFF)
 ├── lib/
-│   └── common.sh              # 공통 유틸리티
-├── modules/
-│   ├── 01-base-setup.sh       # KVM/QEMU/libvirt 패키지 설치
-│   ├── 02-iommu-vfio.sh       # IOMMU + VFIO 설정 + initramfs
-│   ├── 03-ovmf-build.sh       # 커스텀 OVMF 빌드 (ACPI OEM 패치)
-│   ├── 04-tpm-setup.sh        # swtpm 설정 + 제조사 위조 (R4-D4 확장)
-│   ├── 05-performance.sh      # CPU 핀닝, hugepages, 거버너 (R4-D4 커널 cmdline/NUMA)
-│   ├── 06-xml-generate.sh     # 안티디텍트 libvirt XML 생성기 (R4 D1+D2+D3+D4 통합)
-│   ├── 07-deploy.sh           # VM 디스크 생성 + 정의 + 시작
-│   ├── 08-kvm-patch.sh        # KVM 소스 패치 (고급)
-│   ├── 09-qemu-acpi-hardening.sh  # QEMU 소스 ACPI 하드닝 (AML 랜덤화·host OEM)
-│   ├── 10-smbios-hardening.sh # R4-D1: Types 0/1/2/3/4/11/17/22 완전 하드닝 + 월별 프로필
-│   ├── 11-cpuid-hardening.sh  # R4-D2: 벤더/토폴로지/brand 교차검증 + PV-MSR enforce
-│   ├── 12-nic-hardening.sh    # R4-D3: OUI 풀 랜덤 MAC + macvtap passthrough + virtio 블랙리스트
-│   ├── 13-tpm-timing-deep.sh  # R4-D4: libtpms 재빌드 + EK cert + PCR0 + 응답 지연 + GRUB
-│   ├── 14-memory-layout-hardening.sh  # R5-D1+D3: E820 overlay + ECAM/PCI hole 랜덤화
-│   ├── 15-pmu-lbr-hardening.sh        # R5-D2+D4: MTRR/PAT/SMM/PMU/LBR MSR shaping
-│   ├── 16-timing-hardening.sh         # R6-D1: TSC/CPUID 0x15-0x16/ARAT/HPET 일관성
-│   ├── 17-hv-msr-hardening.sh         # R6-D2: Hyper-V MSR shaping + 비밀 salt + systemd-apply
-│   └── 18-iommu-acpi.sh               # R6-D3: DMAR/IVRS + per-seed RMRR/BDFs
+│   ├── common.sh              # 공통 유틸(log_module_start / require_cmd 등, R13)
+│   ├── sku-topology.sh        # R23 SKU 레지스트리 (0x0B/0x1F 토폴로지 단일 진실원천)
+│   └── tsx-policy.sh          # TSX_CTRL(0x122) ↔ guest CPUID RTM/HLE 정합 결정기
+├── modules/                   # 00..38 (install.sh glob 순서로 실행; 00 이 먼저)
+│   ├── 00-profile-env.sh      # STEALTHVM_PROFILE_* 유도 (11 에서 추출, R13)
+│   ├── 01..07                 # base/IOMMU-VFIO/OVMF/TPM/성능/XML 생성/배포
+│   ├── 08-kvm-patch.sh        # patches/kvm 적용 + kvm.ko 재빌드/설치 (fail-closed)
+│   ├── 09-qemu-acpi-hardening.sh  # QEMU 11.0.3 ACPI 패치 적용 (autovirt-base + v3..v17)
+│   ├── 10..13                 # SMBIOS/CPUID/NIC/TPM 심화 (R4)
+│   ├── 14..18                 # 메모리레이아웃/PMU-LBR/타이밍/HV-MSR/IOMMU-ACPI (R5–R6.1)
+│   ├── 19..23                 # RDTSC shaping/PCI 토폴로지/preempt-timer/pcihp/VM-UUID (R7–R8.1)
+│   ├── 24..29                 # fastpath-nested/perf-MSR#GP/AppArmor/anchor-migration/sidechan/coherence (R9–R10)
+│   ├── 30..32                 # HV v9 persona/ACPI deep tables/HV nested (R10–R12)
+│   └── 33..38                 # AMD SMBIOS/MSR/ACPI/platform/IBS/RAPL persona (R11–R20)
 ├── patches/
-│   ├── qemu-acpi/             # QEMU ACPI v2+v3 패치 번들 + DSL 템플릿
-│   ├── qemu-memory/           # R5-D1+D3: e820-normalize + pci-hole-randomize (qemu v11.0.3)
-│   └── kvm/                   # R5-D2+D4: mtrr-shaping + smm-latency + pmu-lbr (linux 6.6+)
-├── scripts/
-│   ├── acpi/                  # aml_randomizer.py / strip_iasl_banner.py / spoof_acpi.sh
-│   └── probe/                 # R5 자체점검 (mtrr-pat-check.sh)
-├── templates/
-│   ├── hooks/
-│   │   └── qemu               # libvirt QEMU 훅 스크립트
-│   └── tpm/                   # R4-D4: EK 인증서 주입, PCR0 reference, TPM 응답 지연 주입기
-│       ├── ek-cert-inject.sh
-│       ├── pcr0-reference.sh
-│       └── latency-inject.rs
+│   ├── kvm/                   # linux 6.6 커널 패치 (apply-order = patches/kvm/README.md)
+│   ├── qemu-acpi/             # autovirt-base + v3..v17 ACPI 패치 (QEMU 11.0.3)
+│   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
+│   ├── qemu-smbios/           # v1-amd-genoa 등 SMBIOS
+│   └── qemu-amd-pci/          # amd-root-complex + amd-psp
+├── probe/x86-state/           # 신규 저수준 x86 상태 프로브 (CPL3+CPL0 JSONL)
+├── scripts/                   # acpi/ (aml_randomizer·spoof_acpi) + probe/ 자체점검
+├── templates/                 # tpm/ · rdtsc/ · libvirt-hooks/ · anchor-helper 등
+├── tests/                     # 정적 게이트 (install.sh --self-check 가 호출)
 ├── guest/
-│   ├── verify.ps1             # 게스트 내 탐지 벡터 검증
-│   └── cleanup.ps1            # 게스트 VM 아티팩트 제거
+│   ├── verify.ps1             # 게스트 내 10축 점검 (exit 0/1/2, UNKNOWN 분리)
+│   └── cleanup.ps1            # 게스트 아티팩트 제거 (기본 인벤토리, -Apply opt-in)
 └── docs/
-    ├── DETECTION-VECTORS.md   # 탐지 벡터 상세 문서
-    └── research/              # AutoVirt ACPI 분석 보고서 + R1→R2→R3 변경 이력
+    ├── baremetal-readiness-matrix.md  # ★ 관측 축별 패리티/준비도 매트릭스
+    ├── DETECTION-VECTORS.md   # 구성 점검 항목 × 소스 상세 (라운드별)
+    ├── kvm-build-validation.md        # 정적 게이트 범위/한계, --self-check 계약
+    ├── r22/r23/r24-release-notes.md, r23-apic-topology.md, r23-cpuid-tsc-fidelity-notes.md
+    └── research/              # AutoVirt ACPI 분석 + 보안 Addendum
 ```
+
+> 이 저장소 체크아웃은 문서 감사용 **부분 트리**다(모듈/패치/conf/README 중심). 위
+> 레이아웃은 전체 트리 기준이며 `scripts/`·`templates/`·`tests/`·일부 `patches/*`
+> 하위는 다른 문서가 가리키는 실제 경로다.
 
 ## Modules
 
 ### 01 — Base Setup
-KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치하고 KVM 모듈 옵션(`ignore_msrs`, `report_ignored_msrs`)을 설정합니다.
+KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치합니다. KVM 모듈 옵션은 **`ignore_msrs=0`** 을 기록합니다(`modules/01-base-setup.sh:21`) — 구현되지 않은 MSR 접근이 silent-zero 가 아니라 아키텍처 기본 `#GP` 를 따르는 베이스라인. 이 `#GP` 베이스라인 위에 `patches/kvm/msr-gp-shaping.patch`(모듈 25/08)가 HW whitelist 기반 선택적 shaping 을 얹습니다. (`ignore_msrs` 는 모든 kvm.ko 가 지원하는 표준 param 이라 패치 없이 항상 안전하게 기록됩니다.)
 
 ### 02 — IOMMU / VFIO
 IOMMU 커널 파라미터, VFIO 모듈 로딩, GPU vfio-pci 바인딩, initramfs 갱신을 자동화합니다. CPU 격리(`isolcpus`)와 hugepages 커널 파라미터도 여기서 설정합니다.
@@ -121,7 +152,7 @@ swtpm 초기화 및 제조사 ID 위조를 수행합니다. 옵션으로 libtpms
 CPU 핀닝(vcpupin), hugepages 할당, IRQ 어피니티 조정, CPU 거버너 설정, cgroup 슬라이스 생성을 수행합니다. **타이밍 사이드채널 완화**의 핵심 모듈입니다.
 
 ### 06 — XML Generator (핵심)
-모든 안티디텍트 설정이 반영된 완전한 libvirt 도메인 XML 을 생성합니다:
+모든 가상화 구성 QA 설정이 반영된 완전한 libvirt 도메인 XML 을 생성합니다:
 - SMBIOS 전체 위조 (Type 0/1/2/3/4/17)
 - Hyper-V enlightenment 전체 활성화
 - KVM hidden state
@@ -134,11 +165,30 @@ CPU 핀닝(vcpupin), hugepages 할당, IRQ 어피니티 조정, CPU 거버너 �
 ### 07 — Deploy
 가상 디스크 생성, swtpm 시작, VM 도메인 정의, libvirt 훅 설치, Windows ISO 연결, VM 시작을 자동화합니다.
 
-### 08 — KVM Patch (고급)
-KVM 소스 패치 가이드를 제공합니다:
-- CPUID Hyper-V MaxLeaf 제한
-- KVM PV MSR 완전 차단 (enforce_cpuid = true)
-- steal time 보고 비활성화
+### 08 — KVM Patch (표준 프로필 기본 활성)
+`patches/kvm/*.patch` 시리즈를 커널 소스 트리에 priority 순서로 적용하고
+`kvm.ko` 를 재빌드·설치합니다(`/lib/modules/.../updates/`, vermagic 확인, depmod).
+적용 순서·의존성은 `patches/kvm/README.md` 의 명시적 리스트가 기준입니다(파일명
+알파벳 순서가 **아님**). R23 변경점:
+
+- **R23 신규 패치**: `cpuid-timing-passthrough`(host CPUID 0x15/0x16 forwarding),
+  `invd-wbinvd-fidelity`(host-safe INVD/WBINVD flush), `vmcall-fallback-ud`(미인식
+  VMCALL/VMMCALL → #UD), `svm-msr-fidelity`(AMD VM_CR 0xC0010114 / DEBUGCTL 0x1D9).
+- **제거**: `tsc-adjust-multisocket`(dead + unsound — env 가 커널에 전달된 적 없고
+  shadow 가 TSC-offset 과 불일치), `perf-msrs-gp-shaping` 의 비컴파일
+  `IA32_FEATURE_CONTROL 0x3A` dead-case.
+- **빌드 게이트**: `KVM_PATCH=true` + `STEALTHVM_KVM_BUILD=1`(기본값) 이면 설치 중
+  실제 `make` 로 빌드하고, 빌드/vermagic/툴체인 실패는 **fail-closed(`die`)** —
+  stock kvm.ko 로 조용히 폴백하지 않음(AR-29/AR-31). 각 커널-측 param 의 modprobe.d
+  활성화는 빌드·설치 성공 후에만 기록됩니다. `STEALTHVM_KVM_BUILD=0` 은 패치만 적용
+  (검토용, 증빙 레코드 요구).
+- **검증 범위**: 39-패치 시리즈가 pristine linux-6.6 에 clean 적용됨을 확인(apply-
+  only). compile/link/boot/하드웨어 타이밍은 이 환경에서 **미검증** — 승인된 Linux
+  빌드 호스트에서 확정([docs/kvm-build-validation.md](docs/kvm-build-validation.md)).
+
+> 이전 README 가 적던 "CPUID Hyper-V MaxLeaf 제한 / enforce_cpuid=true / steal time
+> 비활성화 가이드" 는 현재 구조와 맞지 않아 삭제했습니다(HV 노출은 `HV_POLICY`,
+> PV enforce 는 모듈 06 의 `-global ...kvm-pv-enforce-cpuid=on` 으로 이관).
 
 ### 09 — QEMU ACPI 하드닝 (R3, 고급)
 QEMU 소스를 직접 패치하여 ACPI 표면 지문을 제거합니다. AML 바이트 랜덤화, 누락된 테이블(HPET/MCFG/WAET 등) 보강, host OEM ID 이식, AML SHA256 해시 검증, TPM2 EventLog 플레이스홀더, DMAR/IVRS placeholders 등을 수행합니다.
@@ -146,30 +196,53 @@ QEMU 소스를 직접 패치하여 ACPI 표면 지문을 제거합니다. AML �
 ### 10 — SMBIOS 완전 하드닝 (R4-D1, 신규)
 Types 0/1/2/3/4/11/17/22 를 QEMU `-smbios` + libvirt sysinfo 로 완전 채웁니다. 월별 노트북 프로필 로테이션(Dell XPS 15 9510 / Lenovo ThinkPad T14 G3 / HP EliteBook 840 G9 / Samsung Galaxy Book 3 Pro) + `Default string`·`00000000`·`To be filled by O.E.M.` placeholder 검사. SMBIOS_SEED 로 재현 가능한 serial 생성.
 
-### 11 — CPUID 심화 은닉 (R4-D2, 신규)
+### 11 — CPUID 심화 설정 (R4-D2, 신규)
 `host-passthrough` + preflight 교차검증: 호스트 CPU vendor ↔ `CPUID_VENDOR` ↔ `SMBIOS_CPU_MANUFACTURER` 가 일치해야 통과. VM_SOCKETS×VM_CORES×VM_THREADS 가 CPUID_BRAND 의 코어수와 일치해야 통과. 06 은 libvirt XML로 단일 `-cpu`를 만들고, QEMU `-global host-x86_64-cpu...`로 `kvm-pv-enforce-cpuid=on`, `enforce=on`, `model-id=<CPUID_BRAND>`를 같은 CPU 객체에 적용합니다. `HV_POLICY=hidden`에서는 Hyper-V 그룹과 `hypervclock` 타이머도 비활성화합니다. **R23 CPUID-TSC**: 같은 단일 `<cpu>` 에 CPUID 0x1F(v2 Extended Topology)를 `-global host-x86_64-cpu.x-force-cpuid-0x1f=on` 으로 방출합니다(`CPUID_1F_MODE` + `lib/sku-topology.sh` 레지스트리: `auto`=0x1F-capable SKU(Intel 12세대+ 클라이언트)에만, `force|on`=강제, `off|no`=미적용, AMD force=fail-closed; die/cluster 수를 부풀리지 않고 0xB 와 일관). 이 0x1F 와 `HV_POLICY=hidden`(기본값)은 커널 재빌드 없이 기본 ON 입니다. 호스트 CPUID 0x15/0x16 forwarding·RDTSC exit-class·INVD/WBINVD 캐시 충실도는 패치된 kvm.ko 를 요구하며, **표준 프로필 기본값**이 이를 설치 중 빌드·설치합니다(`KVM_PATCH=true` + `STEALTHVM_KVM_BUILD=1`; 빌드/설치/툴체인 실패 시 fail-closed, stock kvm.ko 로 조용히 폴백하지 않음). 절차·검증은 `docs/DETECTION-VECTORS.md` "패치된 kvm.ko 빌드 (표준 프로필 기본)" 와 `docs/kvm-build-validation.md` 를 참조하세요.
 
 ### 12 — NIC 하드닝 (R4-D3, 신규)
 IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택하여 MAC 생성. 물리 Ethernet 감지 시 `macvtap` passthrough, 없으면 e1000e 폴백. virtio-net 은 블랙리스트 — 06 의 `validate_xml()` 이 전수 재검사.
 
 ### 13 — TPM / 타이밍 심화 (R4-D4, 신규)
-`TPM_PT_MANUFACTURER` 를 libtpms 재빌드로 실제 Infineon/STM/Nuvoton/Intel/AMD 값으로 교체 (설치 직후 `tpm2_getcap` readback 검증). EK 인증서 주입(`templates/tpm/ek-cert-inject.sh`), PCR0 reference 시드(`templates/tpm/pcr0-reference.sh`), 응답 지연 주입기(`templates/tpm/latency-inject.rs` -> LD_PRELOAD). 커널 cmdline 에 `tsc=reliable` + `isolcpus` + `hugepages` 삽입(선택적).
+`TPM_PT_MANUFACTURER` 를 libtpms 재빌드로 실제 Infineon/STM/Nuvoton/Intel/AMD 값으로 교체 (설치 직후 `tpm2_getcap` readback 검증). EK 인증서 주입(`templates/tpm/ek-cert-inject.sh`), PCR0 reference 시드(`templates/tpm/pcr0-reference.sh`), 응답 지연 주입기(`templates/tpm/latency-inject.rs` -> LD_PRELOAD). 커널 cmdline 에 `tsc=reliable` + `isolcpus` + `hugepages` 삽입(선택적). 단, swtpm EK 는 **벤더 서명이 아니므로** 원격 attestation 대응은 운영자가 제조사 서명 EK 를 공급해야 함(모듈 04/13 이 명시적으로 경고).
+
+### 14–38 — 심화/번들 모듈 (R5–R20)
+
+메뉴 letter(대화형) 또는 `--module <name>` 으로 실행합니다. 상세 설계는 각 라운드
+문서(`docs/`) 및 `patches/*/README.md` 참조.
+
+| 모듈 | 라운드 / 메뉴 | 요약 |
+|------|---------------|------|
+| 00 | R9 (자동) | `STEALTHVM_PROFILE_*` 유도, `/opt/stealthvm/profile-env`(0600) 작성 |
+| 14–15 | R5.1 · `f` | E820 overlay + ECAM/PCI-hole 랜덤화 · MTRR/PAT/SMRR/SMM/PMU/LBR MSR shaping |
+| 16–18 | R6.1 · `g` | TSC/LAPIC/HPET 일관성(**TSC 10 ppm 게이트**) · Hyper-V MSR shaping · DMAR/IVRS |
+| 19–20 | R7.1 · `h` | RDTSC host-gap 평탄화 + exit-class · PCI 토폴로지↔RMRR BDF 교차검증 |
+| 21–23 | R8.1 · `i` | preempt-timer fire-latency · pcihp AML 식별자 제거 · per-VM UUID→KVM anchor |
+| 24–28 | R9.1 · `j` | VMX fastpath / nested-VMX mask / perf-MSR #GP / AppArmor / anchor 마이그 / sidechan MSR |
+| 29 | R10 | persona↔MSR↔ACPI cross-module coherence 게이트(불일치 시 bail-out) |
+| 30–31 | R10 · `k` | Hyper-V TLFS v9 persona(opt-in) · ACPI deep tables v7–v12(QEMU) |
+| 32 | R12 · `m` | Hyper-V nested enlightenment(sysfs `hv_*`, **기본 전부 OFF**) |
+| 33–38 | R11–R20 · `l` | AMD Zen4/Zen5 persona: SMBIOS/MSR/ACPI(SRAT/HMAT/PPTT/IVRS)/platform/IBS/RAPL |
+
+**TSC 10 ppm 게이트**: 모듈 16 은 `CPUID_TSC_FREQ` 가 호스트 실측 TSC 와 `TSC_TOLERANCE_PPM`(기본 **10 ppm**)을 넘게 다르면 `die` 합니다(`modules/16-timing-hardening.sh:54,127-133`). 비우면 경고만 남기고 비교를 건너뜁니다. `CPUID_BRAND` 의 GHz 표기는 이 비교에 쓰지 않습니다.
 
 ## Guest Scripts
 
 Windows 게스트에서 실행하는 PowerShell 스크립트:
 
 ### verify.ps1
-VM 탐지 벡터 10개 축을 자동 점검하고 통과율을 표시합니다:
-- SMBIOS/WMI, ACPI 테이블, PCI 디바이스, 디스크/네트워크
-- 레지스트리, 드라이버, TPM, Secure Boot, 타이밍
+VM 구성 점검 항목 10축을 점검하고 통과율을 표시합니다:
+- SMBIOS/WMI, ACPI 테이블, PCI 디바이스, 디스크/네트워크(MAC 프리픽스)
+- 레지스트리, 드라이버, TPM(제조사/SpecVersion), Secure Boot, 타이밍(QPC 기반 지터), HV counters
+
+수집 실패 항목은 **UNKNOWN** 으로 별도 집계되어(무음 통과 금지) exit code 로 전파됩니다:
+`0`=전부 clean, `1`=아티팩트 검출, `2`=필수 데이터 누락/수집 실패(`guest/verify.ps1:449-461`).
 
 ### cleanup.ps1
-VM 아티팩트를 자동 제거합니다:
-- VirtIO/QEMU 드라이버 잔여물
-- 레지스트리 VM 흔적
-- Guest Agent 서비스
-- 유령 디바이스/드라이버 패키지
+VM 아티팩트 제거 스크립트. **기본 실행은 읽기 전용 인벤토리**이며 아무것도 바꾸지 않습니다 — 실제 제거는 **`-Apply`(opt-in)** 로만 수행합니다(`guest/cleanup.ps1:13-19`). 대상:
+- VirtIO/QEMU 드라이버·서비스 잔여물 — 단, **부팅-임계 저장소 드라이버(viostor/vioscsi, Start=Boot/System)는 항상 보존**(삭제 시 INACCESSIBLE_BOOT_DEVICE)
+- 레지스트리 VM 흔적(VBox/VMware/SPICE/QEMU; 부팅-임계 VEN_1AF4 enum 은 보존)
+- Guest Agent 서비스, 유령 디바이스/드라이버 패키지(해석 불가 INF 는 보존)
+- 이벤트 로그·WMI 는 기본 미변경(인벤토리만); `-Apply` 에서만 clear/recompile, 실패는 명시 보고
 
 ## Configuration
 
@@ -191,6 +264,29 @@ GUEST_CPUS="4-11"
 HOST_CPUS="0-3"
 ```
 
+### R23 / R23.5 표준 프로필 키
+
+| 키 | 기본값 | 의미 |
+|----|--------|------|
+| `KVM_PATCH` | `true` | 모듈 08 이 patches/kvm 적용 |
+| `STEALTHVM_KVM_BUILD` | `1` | 설치 중 kvm.ko 빌드·설치(fail-closed). `0`=패치만(증빙 레코드 요구) |
+| `HV_POLICY` | `hidden` | `<hyperv>` 미렌더(HV 벤더 시그니처 제거, RDTSC 보정과 정합). `features`=Windows enlightenment(보정 포기) |
+| `CPUID_TIMING_PASSTHROUGH` | `true` | 패치된 kvm.ko 에 host CPUID 0x15/0x16 forwarding 활성(빌드 성공 후 modprobe.d 기록) |
+| `STEALTHVM_CACHE_FIDELITY` | `true` | 게스트 INVD/WBINVD host-safe 실제 flush(`false`=upstream NOP) |
+| `STEALTHVM_VMCALL_FALLBACK_UD` | `true` | 미인식 VMCALL/VMMCALL → #UD(PV 숨긴 게스트 한정) |
+| `CPUID_1F_MODE` | `auto` | 0x1F 방출: `auto`=Intel 12세대+ 만, `force\|on`=강제, `off\|no`=미적용, AMD force=`die` |
+| `CPUID_STRICT` | `true` | vendor/topology/brand·per-core 스레드·하이브리드 불일치 시 `die` |
+| `TSC_TOLERANCE_PPM` | `10` | \|`CPUID_TSC_FREQ` − host TSC\| 가 이 ppm 초과면 모듈 16 `die` |
+| `NET_MODEL` | `e1000e` | `e1000e\|rtl8139` 화이트리스트(virtio-* 자동 거부) |
+| `STEALTHVM_UUID_HELPER_DEPLOY` | `false` | AR-35 cross-mm helper 배포(opt-in, 증빙 레코드 요구) |
+
+AMD persona 는 `conf/stealthvm.conf.d/30-r11-amd.conf`, Hyper-V nested 노브는
+`conf/stealthvm.conf.d/32-hv-nested.conf`(기본 전부 OFF)에서 토글합니다.
+
+> **이름 주의**: 빌드 토글은 `STEALTHVM_KVM_BUILD` 입니다. `STEALTHVM_KVM_BUILD`
+> 같은 키는 이 트리에 **존재하지 않습니다**(게스트-가시 sysfs 노드만 `stealthvm_`
+> 토큰을 떼고 `hv_*` 로 노출되며, conf/env 변수는 `STEALTHVM_` 접두사를 유지).
+
 ## vs AutoVirt
 
 | 기능 | AutoVirt | StealthVM |
@@ -209,6 +305,106 @@ HOST_CPUS="0-3"
 | **libvirt 훅** | ❌ | ✅ |
 | **E820 overlay + ECAM 랜덤화** | ❌ | ✅ R5 |
 | **MTRR/PAT/SMRR/SMM 지터/PMU/LBR shaping** | ❌ | ✅ R5 |
+
+## R23 / R23.5 — 현재 표준 프로필
+
+R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값을 전환, QEMU-ACPI
+정합은 R23→R24 에서 정리)의 핵심 변화. 근거는
+[docs/r23-cpuid-tsc-fidelity-notes.md](docs/r23-cpuid-tsc-fidelity-notes.md),
+[docs/r23-apic-topology.md](docs/r23-apic-topology.md),
+[patches/kvm/README.md](patches/kvm/README.md),
+[patches/qemu-acpi/README.md](patches/qemu-acpi/README.md).
+
+- **패치된 kvm.ko 가 표준 기본 ON.** `stealthvm.conf.example` 기본값이
+  `KVM_PATCH=true` + `STEALTHVM_KVM_BUILD=1` 로, 설치 중 모듈 08 이 `kvm.ko` 를
+  빌드·설치한다(빌드/vermagic/툴체인 실패 = fail-closed `die`, AR-29/AR-31). 과거
+  "고급 옵션" 에서 표준 경로로 승격.
+- **`HV_POLICY=hidden` 기본.** `<hyperv>` 를 렌더하지 않아 Hyper-V 벤더 시그니처를
+  제거하고, VM-공유 reference-TSC page 와 per-vCPU RDTSC 보정의 비호환을 피한다.
+  Windows enlightenment 가 필요하면 `features` 로 전환(RDTSC 보정 포기 감수).
+- **`ignore_msrs=0` + MSR #GP shaping.** 모듈 01 이 `ignore_msrs=0`(아키텍처 #GP
+  베이스라인)을 기록하고, 그 위에 `msr-gp-shaping` 이 HW whitelist 기반 선택적 #GP +
+  허용 MSR 의 plausible 값(RAPL_POWER_UNIT/UCODE_REV 등)을 얹는다.
+- **VMCALL fallback #UD.** 백엔드 없는(PV 숨김) 게스트의 미인식 VMCALL/VMMCALL 을
+  베어메탈처럼 #UD 로(Intel/AMD 공통 핸들러). PV 광고 게스트는 upstream -ENOSYS 유지.
+- **타이밍 10 ppm 게이트.** 모듈 16 은 `CPUID_TSC_FREQ` 가 호스트 실측 TSC 와
+  `TSC_TOLERANCE_PPM`(기본 10) ppm 초과로 다르면 `die`(올림 비교 — 10.4 ppm 은 통과
+  아님). 비우면 경고 후 비교만 skip.
+- **모델-aware RDPMC 고정 카운터 + 조건부 4번째 fixed counter.**
+  `stealthvm_pmu_fixed_counters`(모듈 15)가 `STEALTHVM_PROFILE` 코퍼스/override 로
+  CPUID 0xA.EDX[4:0] 를 맞춘다. `0`=KVM/QEMU 보고 값 유지. 패치된 KVM 에서
+  `stealthvm_pmu_fixed_counters>=4`, Intel PMU v5 이상, host CPUID 0xA.ECX bit 3 이
+  모두 참일 때 fixed counter 3(TOPDOWN.SLOTS, MSR 0x30C, RDPMC `0x40000003`)을
+  실제로 노출·에뮬레이션한다. 그 밖의 host/guest 에서는 upstream 3개 고정 카운터
+  동작을 보존한다. FIXED_CTR_CTRL 예약 마스크는 `nr_arch_fixed_counters` 로
+  동적화(R9.1 B3). **미검증:** 실제 `kvm.ko`/`kvm-intel.ko` 빌드·적재와 KVM guest
+  RDPMC/PMI 실측은 아직 수행하지 않았다(정적 적용·C 모델 148건만 통과).
+- **TSX_CPUID ↔ RTM/HLE 정합.** `lib/tsx-policy.sh` 가 효과적 `IA32_TSX_CTRL`
+  (0x122) bit0/bit1 에 맞춰 guest CPUID RTM/HLE 를 `disable` 로 정합시킨다
+  (sidechan-msrs / tsx-ctrl-write-shadow). **정직한 한계**: KVM 은 per-guest XBEGIN
+  #UD 를 만들 수 없다 — 완전 패리티는 호스트 TSX off(`tsx=off`)가 필요하며,
+  preflight 가 호스트 TSX 상태를 탐지해 경고하되 **보장하지 않는다**.
+- **`probe/x86-state`.** CPL3+CPL0 에서 CPUID/CR/SIDT/SGDT/RDPMC/VMREAD/XBEGIN/MSR
+  거동을 JSONL 로 기록하는 저수준 프로브. **아직 KVM/실하드웨어에서 실행 안 됨**
+  (TCG 에뮬만) — 첫 KVM 실행에서 RDPMC/트랜잭션/VMREAD/실 MSR 을 먼저 확인할 것.
+- **신규 회귀 게이트.** `check-qemu-patch-pristine-symbols`(R23 F6, apply-clean/
+  compile-broken 검출), `check-stealthvm-env-collisions`(R24 F3), `check-qemu-apply-order`
+  (R24 F4), `check-build-unverified-artifacts`(per-lane fail-closed 배포 게이트),
+  `check-invd-wbinvd-fidelity` 등. `install.sh --self-check` 가 13개 static 게이트를
+  호출(+opt-in chain-apply smoke).
+- **제거/교정.** `tsc-adjust-multisocket.patch`(dead+unsound)와 perf-msrs-gp-shaping
+  의 비컴파일 `FEATURE_CONTROL 0x3A` dead-case 를 R23 에서 제거. QEMU-ACPI 헬퍼
+  `v12.5-env-helpers`→`v12a`, `v9-mcfg-base`→`v12b` 로 collation-안전 rename(R24).
+
+## 검증 상태와 알려진 한계
+
+**이 저장소 상태에서 확정된 것은 정적 분석 · 모델 테스트 · pristine 트리 clean
+적용(apply-only) 뿐이다.** 실제 `kvm.ko` 빌드/적재, QEMU 빌드·Meson, 게스트 부팅,
+실하드웨어 타이밍은 **수행되지 않았다**(Windows 검토 환경, 커널 빌드 능력 없음).
+
+| 범주 | 수행한 검증 | 미검증(경계) |
+|------|-------------|--------------|
+| KVM 패치 | priority 순서 39-패치 pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트 | compile/link/boot, 런타임 MSR/CPUID/RDTSC 효과 |
+| QEMU-ACPI | autovirt-base + v3..v17 적용(glob 15/15, sort -V 16/16); pristine-symbol 게이트 | compile, Meson, 게스트 ACPI 덤프 |
+| CPU 토폴로지 | `check-apic-topology-model`(76) · `check-sku-topology-registry`(787) rc0 | 실 libvirt define→start, 게스트 cpuid 덤프 |
+| TPM | manufacturer readback 설계, EK/PCR0 주입기 존재 | **벤더 서명 EK 체인·원격 attestation(swtpm 만으로는 불가)** |
+| 타이밍 | rdtsc-flatten 회계 모델 테스트 | 공유 호스트 실측(DV-16 UNVERIFIABLE) |
+
+**KVM 단독으로 보장 불가(설계상):** ① 게스트 설치 에이전트·레지스트리·디바이스
+이름·커널 이미지/VBS 상태(게스트 이미지 의존) ② 실제 벤더 서명 TPM EK/attestation
+③ 호스트 TSX active 시 per-guest XBEGIN #UD ④ 공유 호스트 타이밍 ⑤ 하이브리드 P/E
+정확 토폴로지(upstream 경로 부재, strict fail-closed). RDTSC host-gap 보정은 nested
+L2 / HW TSC scaling / 활성 HV reference-TSC page 조합에서 **자동 off**. 축별 상세는
+아래 매트릭스를 보라.
+
+## 하드웨어 패리티 매트릭스
+
+관측 15축(CPUID 0x1.ECX[31] · 0x40000000 · 레지스트리 · 디바이스/파이프 이름 · NIC
+OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WBINVD · RDMSR/WRMSR
+그룹 · VMCALL/하이퍼콜 · CR/SIDT/SGDT/…/XBEGIN · TPM/측정부팅/attestation · ACPI/LAPIC
+· 게스트 커널 이미지)별로 **지원 / 부분 / 미지원 / 게스트 이미지 의존 / 실측 필요**
+판정과 경로:행 근거, 남은 공백을 정리한 문서:
+
+➡ **[docs/baremetal-readiness-matrix.md](docs/baremetal-readiness-matrix.md)**
+
+## 문서
+
+| 문서 | 내용 |
+|------|------|
+| [docs/baremetal-readiness-matrix.md](docs/baremetal-readiness-matrix.md) | 관측 축별 패리티/준비도 매트릭스(+KVM 단독 불가·운영자 실측 절차) |
+| [docs/DETECTION-VECTORS.md](docs/DETECTION-VECTORS.md) | 구성 점검 항목 × 소스(라운드별 vector 표) |
+| [docs/kvm-build-validation.md](docs/kvm-build-validation.md) | 정적 게이트 범위/한계, `--self-check` 계약, 배포 게이트 |
+| [docs/r23-cpuid-tsc-fidelity-notes.md](docs/r23-cpuid-tsc-fidelity-notes.md) | CPUID 0x15/0x16/0x1F, HV reference-TSC, RDTSC exit-class, INVD/WBINVD |
+| [docs/r23-apic-topology.md](docs/r23-apic-topology.md) | SKU 레지스트리 + 0x0B/0x1F + 하이브리드 한계 |
+| [docs/r22-release-notes.md](docs/r22-release-notes.md) · [r23](docs/r23-release-notes.md) · [r24](docs/r24-release-notes.md) | qemu-acpi 패치셋 정리/rename, static 게이트 |
+| [patches/kvm/README.md](patches/kvm/README.md) · [patches/qemu-acpi/README.md](patches/qemu-acpi/README.md) | 패치 apply-order/의존성/적용 상태 |
+| [probe/x86-state/README.md](probe/x86-state/README.md) | 저수준 x86 상태 프로브 사용법·검증 상태 |
+
+---
+
+> 아래는 **릴리스 히스토리(R5–R14)** 다. 당시 설계 의도의 기록이며 현재 제품의
+> 관측 결과가 아니다. R15–R24 의 상세는 위 `docs/` 문서로 이관됐다. 일부 "현재형"
+> 서술은 이후 라운드에서 갱신/제거됐을 수 있으니 위 섹션과 매트릭스를 우선하라.
 
 ## R5 → R5.1 (2025-12)
 
@@ -328,7 +524,7 @@ R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x10
 
 ### 알려진 제약 (R7.1)
 - rdtsc-flatten host-gap 보상은 nested L2 / HW TSC scaling / 활성 HV reference-TSC page 조합에서 자동 off (정확 보상 불가 — 위 BLOCKER 1 참조). TSC-deadline 타이머는 guest TSC 기준이라 단조성 유지 시 정상(최대 `cap` cycle 지연). kvmclock master-clock 을 주 clocksource 로 쓰는 guest 는 bounded(≤`stealthvm_rdtsc_max_subtract_cycles`) 편차 가능 → 하드웨어 검증 권장 항목.
-- VMX preemption timer 경로는 `apic_timer_fn` 을 우회하므로 fire-latency shaping 미적용 (R7.2 drop 에서 preempt-timer VMEXIT handler 에 `stealthvm_tsc_deadline_fire_delay` 호출 예정 — 심볼은 이미 `EXPORT_SYMBOL_GPL`).
+- VMX preemption timer 경로는 `apic_timer_fn` 을 대체하므로 fire-latency shaping 미적용 (R7.2 drop 에서 preempt-timer VMEXIT handler 에 `stealthvm_tsc_deadline_fire_delay` 호출 예정 — 심볼은 이미 `EXPORT_SYMBOL_GPL`).
 - `modules/16-timing-hardening.sh` 생성 `tsc-adjust.env` 는 여전히 소비자 없음.
 - `ignore_msrs=1` silent-zero, `stealthvm_lock_perf_msrs` silent-drop fingerprint 는 R7.1 범위 밖.
 - QEMU pcihp 고유 식별자 (`PCNT`, per-slot `_E01`) 는 Device(PEHP) 주입 후에도 남음 — 완전 제거는 pcihp off + 정적 슬롯 템플릿 필요 (별도 drop).
@@ -502,7 +698,7 @@ Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFI
 
 ## R11 — AMD Zen4/Zen5 persona corpus
 
-R11 ships a full AMD-side persona for the SMBIOS/ACPI/MSR surfaces that had been Intel-only through R10, letting the stealth stack wear an EPYC Genoa, Bergamo, Siena, or Turin face instead of only an Intel Xeon/ADL persona.
+R11 ships a full AMD-side persona for the SMBIOS/ACPI/MSR surfaces that had been Intel-only through R10, letting the config stack wear an EPYC Genoa, Bergamo, Siena, or Turin face instead of only an Intel Xeon/ADL persona.
 
 ### Profiles
 
@@ -579,7 +775,7 @@ R12 is the Hyper-V surface enlargement pass: five new patches extend `patches/kv
 
 ### Kconfig gate
 
-A new master gate `CONFIG_KVM_HYPERV_STEALTH=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
+A new master gate `CONFIG_KVM_HYPERV_STEALTHVM=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
 
 ### R12.1 — sysfs names
 
@@ -608,7 +804,7 @@ R13 is a build-pass and cross-stack coherence sweep across R11 + R12 + the R10 h
 
 ### Kconfig build pass
 
-Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTH={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
+Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTHVM={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
 
 ### KVM linkage: central `stealthvm_params.c`
 

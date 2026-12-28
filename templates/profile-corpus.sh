@@ -78,7 +78,8 @@
 #   STEALTHVM_PROFILE_PMU_FIXED_COUNTERS
 #       Architectural fixed-counter count, CPUID.0xA:EDX[4:0]. Module 15
 #       hands it to kvm.ko as stealthvm_pmu_fixed_counters. 0 = the model
-#       does not determine the count: keep what KVM/QEMU report.
+#       does not determine the count: keep what KVM/QEMU report. 4 also
+#       makes the patched KVM back fixed counter 3 if the host has it.
 #       Checked against Linux v6.6 arch/x86/events/intel/core.c (QEMU's
 #       CPU models carry no leaf 0xA data):
 #         SKX/CLX 3  intel_skl_event_constraints: counters 0..2
