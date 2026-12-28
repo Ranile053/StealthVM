@@ -9,7 +9,8 @@
 #   • CPUID 0x40000000             — KVMKVMKVM 시그니처 (kvm=off)
 #   • CPUID 0x40000001..6          — KVM/HV feature leaf
 #   • CPUID 0x80000002..4          — brand string (model-id)
-#   • CPUID 0xB / 0x1F             — topology (sockets×cores×threads 검증)
+#   • CPUID 0xB / 0x1F             — topology (SKU 레지스트리 대조: per-core SMT +
+#                                     물리코어 + 하이브리드 fail-closed; 0x1F 열거 모드)
 #   • CPUID 0x15 / 0x16            — host timing-info (KVM 패치가 호스트값 forwarding; tsc-frequency 아님)
 #   • MSR 0x4B564D00..07           — KVM PV (kvm-pv-enforce-cpuid=on)
 #   • Host CPU 벤더 불일치          — validate_cpu_vendor (die)
@@ -17,6 +18,8 @@
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
+# R23 APIC 토폴로지: SKU 레지스트리(단일 진실 원천). module 06 과 공유한다.
+source "$SCRIPT_DIR/lib/sku-topology.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
 
 FRAG_DIR="/opt/stealthvm/cpuid"
@@ -62,51 +65,140 @@ validate_cpu_vendor() {
     log_ok "CPU 벤더 일관: host=$CPU_TYPE, CPUID='$declared', SMBIOS='$smbios_cpu'"
 }
 
-# ── CPUID_BRAND ↔ VM_SOCKETS × VM_CORES × VM_THREADS 검증 ──
+# ── 양의 정수 검증 헬퍼 (산술 전; 빈 값/공백/0/음수/비숫자/1+1 거부) ──
+_require_pos_int() {
+    local name="$1" val="$2"
+    if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+        die "$name 는 양의 정수여야 합니다 (현재: '$val'). 빈 값/공백/음수/비숫자 거부 — stealthvm.conf 수정 후 재실행."
+    fi
+    if (( 10#$val <= 0 )); then
+        die "$name 는 1 이상이어야 합니다 (현재: '$val')."
+    fi
+}
+
+# ── CPUID_BRAND(SKU) ↔ VM_SOCKETS × VM_CORES × VM_THREADS × VM_VCPUS 검증 ──
+# lib/sku-topology.sh 레지스트리의 SKU 사양과 대조한다:
+#   • 숫자 검증(양의 정수) 후 산술
+#   • VM_VCPUS == sockets*cores*threads (구조적; <topology>↔<vcpu> 모순 차단)
+#   • 대칭 SKU : VM_THREADS==per-core SMT, sockets*cores==물리코어 수
+#   • 하이브리드 SKU(P:SMT2 + E:SMT1): 대칭 <topology cores=C threads=T> 로는
+#     혼합 SMT 와 물리코어 수를 동시에 표현 불가 → CPUID_STRICT=true 에서 fail-closed
 validate_topology() {
     log_step "CPU 토폴로지 일관성 검증"
-    local sockets="${VM_SOCKETS:-1}"
-    local cores="${VM_CORES:-8}"
-    local threads="${VM_THREADS:-2}"
-    local vcpus="${VM_VCPUS:-16}"
-    local expected=$((sockets * cores * threads))
+    # '-'(colon 없음): 미설정이면 기본값, 설정됐지만 빈 값이면 그대로 둬서 아래
+    # _require_pos_int 가 거부하도록 한다('${VAR:-N}' 는 빈 값을 기본값으로 가려버림).
+    local sockets="${VM_SOCKETS-1}"
+    local cores="${VM_CORES-8}"
+    local threads="${VM_THREADS-2}"
+    local vcpus="${VM_VCPUS-16}"
+    local strict="${CPUID_STRICT:-true}"
 
-    if (( expected != vcpus )); then
-        die "VM_VCPUS($vcpus) != VM_SOCKETS*VM_CORES*VM_THREADS ($sockets*$cores*$threads=$expected).
+    _require_pos_int VM_SOCKETS "$sockets"
+    _require_pos_int VM_CORES   "$cores"
+    _require_pos_int VM_THREADS "$threads"
+    _require_pos_int VM_VCPUS   "$vcpus"
+
+    local product=$((sockets * cores * threads))
+    if (( product != vcpus )); then
+        die "VM_VCPUS($vcpus) != VM_SOCKETS*VM_CORES*VM_THREADS ($sockets*$cores*$threads=$product).
        이 상태로 XML 을 생성하면 <topology> 와 <vcpu> 가 모순되어 libvirt 가 거부하거나
-       CPUID leaf 0xB/0x1F 가 설정과 다른 값을 보고한다."
+       CPUID leaf 0xB/0x1F 가 설정과 다른 값을 보고한다. VM_VCPUS 또는 토폴로지를 맞춰라."
     fi
 
     local total_cores=$((sockets * cores))
     local brand="${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
-    local brand_cores=""
 
-    case "$brand" in
-        *"i3-10100"*|*"i3-10300"*|*"i3-12100"*) brand_cores=4 ;;
-        *"i5-10400"*|*"i5-10500"*|*"i5-11400"*|*"i5-11500"*|*"i5-11600"*|*"i5-9600"*|*"Ryzen 5 5600X"*|*"Ryzen 5 7600X"*) brand_cores=6 ;;
-        *"i7-9700"*|*"i7-10700"*|*"i7-11700"*|*"i7-11800H"*|*"i9-9900"*|*"i9-11900"*|*"Ryzen 7 5800X"*|*"Ryzen 7 5700X"*|*"Ryzen 7 7700X"*) brand_cores=8 ;;
-        *"i5-12600K"*|*"i5-12600KF"*) brand_cores=10 ;;
-        *"i7-12700"*|*"Ryzen 9 5900X"*|*"Ryzen 9 7900X"*) brand_cores=12 ;;
-        *"i5-13600K"*|*"i5-14600K"*) brand_cores=14 ;;
-        *"i7-13700K"*|*"i7-14700K"*|*"i9-12900"*|*"Ryzen 9 5950X"*|*"Ryzen 9 7950X"*) brand_cores=16 ;;
-        *"i9-13900K"*|*"i9-14900K"*) brand_cores=24 ;;
-        *)
-            log_warn "CPUID_BRAND '$brand' — 코어 수 사전등록 안됨. 토폴로지 교차검증 건너뜀."
-            log_warn "안티치트는 brand string 과 CPUID 0xB/0x1F 코어수 일치를 검사함. 수동 확인 필수."
-            return 0
-            ;;
-    esac
+    local rec
+    if ! rec="$(sku_topo_lookup "$brand")"; then
+        log_warn "CPUID_BRAND '$brand' — SKU 레지스트리 미등재. 토폴로지 교차검증 건너뜀."
+        log_warn "  (등재 SKU 는 정확 토큰으로 매칭됨 — 부분 문자열 오매칭 없음. 수동 확인 필수.)"
+        return 0
+    fi
 
-    if (( brand_cores != total_cores )); then
-        log_warn "Brand '$brand' (${brand_cores}c) vs 토폴로지 ${total_cores}c 불일치."
-        log_warn "  CPUID 0x80000002..4 brand string 과 CPUID 0xB logical count 가 다르면"
-        log_warn "  EAC/Vanguard 최신 빌드가 이 교차검증에서 즉시 flag."
-        if [[ "${CPUID_STRICT:-true}" == "true" ]]; then
-            die "CPUID_STRICT=true — stealthvm.conf 의 VM_CORES/VM_THREADS 또는 CPUID_BRAND 수정 후 재실행.
+    local sku hybrid tcores tthreads pcores ecores pthreads ethreads
+    sku="$(sku_topo_field "$rec" sku)"
+    hybrid="$(sku_topo_field "$rec" hybrid)"
+    tcores="$(sku_topo_field "$rec" total_cores)"
+    tthreads="$(sku_topo_field "$rec" total_threads)"
+    pcores="$(sku_topo_field "$rec" p_cores)"
+    ecores="$(sku_topo_field "$rec" e_cores)"
+    pthreads="$(sku_topo_field "$rec" p_threads)"
+    ethreads="$(sku_topo_field "$rec" e_threads)"
+
+    if [[ "$hybrid" == "1" ]]; then
+        # 하이브리드: 기대 논리 CPU = sockets*(P*pt + E*et). 대칭 <topology cores=C threads=T>
+        # 는 모든 코어에 동일한 T 를 적용하므로 (혼합 SMT + 물리코어 수) 를 동시에 표현 불가.
+        local expected_logical=$(( sockets * (pcores * pthreads + ecores * ethreads) ))
+        local symmetric_reports=$(( sockets * cores * threads ))
+        log_warn "하이브리드 SKU '$brand' ($sku): ${pcores}P(×${pthreads}T)+${ecores}E(×${ethreads}T) = ${tcores}c/${tthreads}t, 기대 논리 CPU=${expected_logical}."
+        log_warn "  현재 대칭 <topology sockets=${sockets} cores=${cores} threads=${threads}> 는 ${symmetric_reports} 논리 CPU(코어×스레드)를 보고 — 혼합 SMT 와 물리코어 수를 동시에 표현 불가."
+        log_warn "  (cores=${tcores} threads=2 => $((sockets*tcores*2)) 논리(≠${expected_logical}); cores=${pcores} threads=2 => $((sockets*pcores*2)) 논리이나 물리 ${pcores}c(≠${tcores}); 어느 대칭 조합도 동시 충족 불가.)"
+        if [[ "$strict" == "true" ]]; then
+            die "CPUID_STRICT=true — 하이브리드 SKU 는 stock QEMU/libvirt 대칭 토폴로지로 CPUID 0x0B/0x1F 를 정확히 방출할 수 없어 fail-closed.
+       해결: (a) 대칭(비-하이브리드) SKU 브랜드로 CPUID_BRAND 변경, 또는
+             (b) 하이브리드 방출 경로 지원 전까지 보류, 또는
+             (c) CPUID_STRICT=false 로 '기대 논리 CPU=${expected_logical} vs 보고 ${symmetric_reports}' 불일치를 감수(비권장)."
+        fi
+        log_warn "CPUID_STRICT=false — 경고 후 계속. 게스트 보고 논리 CPU(${symmetric_reports})가 실제 SKU 사양(${expected_logical})과 다르다."
+        return 0
+    fi
+
+    # 대칭 SKU: 코어당 스레드 + 물리 코어 수 검증.
+    local mismatch=0
+    if (( threads != pthreads )); then
+        mismatch=1
+        log_warn "SKU '$brand' ($sku) 는 코어당 ${pthreads} 스레드(SMT)인데 VM_THREADS=${threads}."
+        log_warn "  기대 VM_THREADS=${pthreads} (SKU per-core SMT), 설정=${threads}. VM_THREADS 를 ${pthreads} 로 수정."
+    fi
+    if (( total_cores != tcores )); then
+        mismatch=1
+        log_warn "SKU '$brand' ($sku) 물리 코어 ${tcores}c vs 토폴로지 ${total_cores}c (=${sockets}s×${cores}c) 불일치."
+        log_warn "  CPUID 0x80000002..4 brand string 과 CPUID 0xB/0x1F logical count 가 어긋난다. 기대 sockets*cores=${tcores}, 설정=${total_cores}. VM_CORES/VM_SOCKETS 또는 CPUID_BRAND 수정."
+    fi
+    if (( mismatch )); then
+        if [[ "$strict" == "true" ]]; then
+            die "CPUID_STRICT=true — stealthvm.conf 의 VM_CORES/VM_THREADS/VM_SOCKETS 또는 CPUID_BRAND 수정 후 재실행.
        (강제로 넘기려면 CPUID_STRICT=false — 비권장)"
         fi
+        log_warn "CPUID_STRICT=false — 경고 후 계속 진행."
+        return 0
+    fi
+    log_ok "토폴로지 일관: ${sockets}s × ${cores}c × ${threads}t = ${vcpus} vCPU, SKU=$sku (${tcores}c/${tthreads}t, per-core ${pthreads}T)"
+}
+
+# ── CPUID_1F_MODE 검증 + 0x1F 열거 정책 (06 과 동일 판단 사용) ──
+# auto(기본): 레지스트리상 0x1F-capable SKU 에만 적용 / force|on: 강제 /
+# off|no: 미적용 / 잘못된 값: fail-closed. force 를 AMD 에 적용: 거부(die).
+validate_cpuid_1f() {
+    log_step "CPUID 0x1F 열거 모드 검증"
+    local mode="${CPUID_1F_MODE:-auto}"
+    local brand="${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
+    local vendor="${CPUID_VENDOR:-GenuineIntel}"
+    local decision="" rc=0
+    decision="$(sku_cpuid_1f_decision "$mode" "$brand" "$vendor")" || rc=$?
+    case "$rc" in
+        0) : ;;
+        2) die "CPUID_1F_MODE 값이 잘못됨: '$mode' (허용: auto|force|on|off|no). preflight fail-closed." ;;
+        3) die "CPUID_1F_MODE='$mode' (force) 는 AMD/AMD SKU 에 적용 불가 — AMD Zen 은 CPUID 0x1F 를 열거하지 않고(0xB + 0x8000001E topoext), QEMU 는 non-Intel 에서 force 시 cpuid_min_level 을 0x1F 로 올리지도 않아 무효(target/i386/cpu.c:9669-9672). CPUID_1F_MODE=off 로 두거나 Intel SKU 로 변경(fail-closed)." ;;
+        *) die "CPUID_1F_MODE 해석 실패 (rc=$rc)." ;;
+    esac
+
+    if [[ "$decision" == "on" ]]; then
+        local m="${mode,,}" rec cap=0 reg=0
+        if rec="$(sku_topo_lookup "$brand")"; then
+            reg=1
+            case " $rec " in *" cpuid_1f=1 "*) cap=1 ;; esac
+        fi
+        if [[ "$m" == "force" || "$m" == "on" ]]; then
+            if (( reg == 1 && cap == 0 )); then
+                log_warn "CPUID_1F_MODE=$mode — SKU '$brand' 는 실제 하드웨어에서 0x1F 를 열거하지 않는 세대지만 강제 적용(운영자 override). 게스트 0x1F 가 실제 SKU 와 달라질 수 있음."
+            elif (( reg == 0 )); then
+                log_warn "CPUID_1F_MODE=$mode — 미등재 Intel SKU 에 0x1F 강제 적용(운영자 override). 실제 하드웨어 열거 여부 수동 확인 권장."
+            fi
+        fi
+        log_ok "CPUID 0x1F 열거: ON (mode=$mode) — 06 이 -global host-x86_64-cpu.x-force-cpuid-0x1f=on 적용 (dies/clusters 불변)."
     else
-        log_ok "토폴로지 일관: ${sockets}s × ${cores}c × ${threads}t = ${vcpus} vCPU, brand=${brand_cores}c"
+        log_ok "CPUID 0x1F 열거: OFF (mode=$mode) — leaf 0x1F 미노출(스톡 동작 유지)."
     fi
 }
 
@@ -183,6 +275,7 @@ show_summary() {
     echo "  CPUID Brand       : ${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
     echo "  TSC Frequency     : ${CPUID_TSC_FREQ:-2304000000} Hz"
     echo "  Topology          : ${VM_SOCKETS:-1}s × ${VM_CORES:-8}c × ${VM_THREADS:-2}t = ${VM_VCPUS:-16} vCPU"
+    echo "  CPUID 0x1F mode   : ${CPUID_1F_MODE:-auto}"
     echo "  Hyper-V vendor_id : ${hv_vendor_summary}"
     echo "  Hyper-V mode      : ${hv_mode_summary}"
     echo "  KVM signature     : hidden (kvm=off via <kvm><hidden state='on'/>)"
@@ -193,7 +286,7 @@ show_summary() {
     echo "   [v] CPUID 0x40000000            KVMKVMKVM            — -cpu kvm=off"
     echo "${hv_feature_summary}"
     echo "   [v] CPUID 0x80000002..4         brand string         — -cpu model-id=..."
-    echo "   [v] CPUID 0xB / 0x1F            topology             — sockets*cores*threads 검증"
+    echo "   [v] CPUID 0xB / 0x1F            topology             — SKU 레지스트리(threads/하이브리드) + 0x1F 모드=${CPUID_1F_MODE:-auto}"
     echo "   [v] CPUID 0x15 / 0x16           host timing-info     — KVM 패치 forwarding (CPUID_TIMING_PASSTHROUGH)"
     echo "   [v] MSR 0x4B564D00..07          KVM PV               — kvm-pv-enforce-cpuid=on"
     echo "   [v] MSR unknown read behavior   non-#GP leak         — enforce=on, -kvmclock,-kvm-*"
@@ -204,6 +297,7 @@ show_summary() {
 main() {
     validate_cpu_vendor
     validate_topology
+    validate_cpuid_1f
     validate_hv_vendor_id
     generate_vendor_feature_fragment
     show_summary

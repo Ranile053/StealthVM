@@ -11,6 +11,8 @@
 # ═══════════════════════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
+# R23 APIC 토폴로지: SKU 레지스트리(단일 진실 원천). module 11 preflight 와 동일 판단.
+source "$SCRIPT_DIR/lib/sku-topology.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
 
 # ── R6 D1: TSC/ARAT/HPET env (모듈 16 산출물) ───────────────
@@ -182,6 +184,26 @@ generate_xml() {
     else
         log_warn "11-cpuid-hardening.sh 없음 — vendor/topology 교차검증 생략 (권장 X)"
         detect_cpu
+    fi
+
+    # ── R23: 게스트 APIC ID 토폴로지 CPUID 0x1F 열거 (x-force-cpuid-0x1f) ──
+    # preflight(11)와 동일한 레지스트리 판단을 재사용한다. auto 는 0x1F-capable SKU
+    # 에만, force|on 은 강제, off|no 는 미적용. 잘못된 값/AMD force 는 fail-closed.
+    # dies/clusters 를 건드리지 않으므로 게스트 die/cluster 계층·APIC ID 비트 레이아웃·
+    # ACPI PPTT 가 왜곡되지 않는다 (target/i386/cpu.h:2735-2739,
+    # target/i386/cpu.c:8869-8876,9669-9672, kvm/kvm.c:1896-1919).
+    local cpuid_1f_decision="" _c1f_rc=0
+    cpuid_1f_decision="$(sku_cpuid_1f_decision "${CPUID_1F_MODE:-auto}" \
+        "${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}" \
+        "${CPUID_VENDOR:-GenuineIntel}")" || _c1f_rc=$?
+    if (( _c1f_rc != 0 )); then
+        die "CPUID_1F_MODE='${CPUID_1F_MODE:-auto}' 해석 실패(rc=$_c1f_rc) — 값(auto|force|on|off|no) 또는 벤더(AMD force 거부) 확인. XML 생성 차단(fail-closed)."
+    fi
+    local cpuid_1f_cmdline=""
+    if [[ "$cpuid_1f_decision" == "on" ]]; then
+        cpuid_1f_cmdline="    <!-- R23: 게스트 APIC ID 토폴로지 CPUID 0x1F 강제 열거 (0x1F-capable SKU 또는 force) -->
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.x-force-cpuid-0x1f=on'/>"
     fi
 
     local ovmf_code="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE.fd}"
@@ -524,6 +546,9 @@ ${cpupin_xml}  </cputune>
 
   <!-- ═══ CPU (R4 D2-cpuid-deep) + Hyper-V Enlightenment + KVM 숨김 ═══ -->
   <cpu mode='host-passthrough' check='partial' migratable='off'>
+    <!-- R23: dies/clusters 는 1 유지(실제 die/cluster 계층 없음 → APIC ID 비트
+         레이아웃·ACPI PPTT 왜곡 방지). 게스트 CPUID 0x1F 확장 토폴로지는 아래
+         qemu:commandline 의 x-force-cpuid-0x1f 로 열거한다(CPUID_1F_MODE). -->
     <topology sockets='${VM_SOCKETS:-1}' dies='1' cores='${VM_CORES:-8}' threads='${VM_THREADS:-2}'/>
     <cache mode='passthrough'/>
     <vendor>${CPUID_VENDOR:-GenuineIntel}</vendor>
@@ -652,6 +677,7 @@ ${devices_xml}
     <qemu:arg value='host-x86_64-cpu.enforce=on'/>
     <qemu:arg value='-global'/>
     <qemu:arg value='host-x86_64-cpu.model-id=$(xml_escape "${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}")'/>
+${cpuid_1f_cmdline}
 
     <!-- R4 D2+D4: CPU power management passthrough.
          KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE 를 한 번에 활성화.
