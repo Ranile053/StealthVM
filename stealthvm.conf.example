@@ -314,13 +314,20 @@ CPUID_VENDOR="GenuineIntel"              # GenuineIntel | AuthenticAMD
 #   하이브리드 SKU 는 대칭 <topology> 로 정확히 표현 불가 → CPUID_STRICT=true 차단.
 CPUID_BRAND="Intel(R) Core(TM) i7-11800H @ 2.30GHz"
 
-# CPUID_TSC_FREQ — 명목 TSC 주파수(Hz). QEMU -cpu tsc-frequency=<hz> 로 전달되어
-# KVM_SET_TSC_KHZ, Hyper-V TSC 주파수 leaf 0x40000010, invtsc(CONSTANT_TSC) 게이팅에
-# 영향을 준다. basic CPUID 0x15/0x16 은 여기서 채워지지 않는다 — 그 leaf 들은
-# host-passthrough 에서 KVM 패치가 호스트값을 forwarding 한다(아래 CPUID_TIMING_PASSTHROUGH).
-#   i7-11800H  -> 2304000000 (2.3 GHz)
-#   i9-13900K  -> 3000000000 (3.0 GHz)
-#   Ryzen 9 5900X -> 3700000000 (3.7 GHz)
+# CPUID_TSC_FREQ — guest 에 설정할 TSC 주파수(Hz, 양의 정수). host 의 실제 TSC 값을
+# 적는다. CPUID_BRAND 의 GHz 는 base clock 표기라 TSC 와 다를 수 있다:
+#   i7-11800H  -> brand "@ 2.30GHz", TSC 2304000000 (2.304 GHz)
+#   • 검사 : 16-timing-hardening.sh 가 host TSC 와 비교해 차이가 TSC_TOLERANCE_PPM
+#            (기본 10 ppm)을 넘으면 중단한다. CPUID_BRAND 는 이 비교에 쓰지 않는다.
+#   • 비우면(또는 미설정) : 16 이 경고를 남기고 비교만 건너뛴다. 그 경고의 host_tsc=
+#            값이 16 이 읽은 host TSC 다.
+#   • 전달 : 06-xml-generate.sh 는 16 이 host 에서 유도한 HOST_TSC_HZ 를 libvirt
+#            <timer name='tsc' frequency=...> 에 쓴다(QEMU -cpu tsc-frequency=<hz>).
+#            CPUID_TSC_FREQ 는 /opt/stealthvm/tsc-env 가 없을 때만 대신 쓰인다.
+# tsc-frequency 는 KVM_SET_TSC_KHZ, Hyper-V TSC 주파수 leaf 0x40000010,
+# invtsc(CONSTANT_TSC) 게이팅에 영향을 준다. basic CPUID 0x15/0x16 은 여기서
+# 채워지지 않는다 — 그 leaf 들은 host-passthrough 에서 KVM 패치가 host값을
+# forwarding 한다(아래 CPUID_TIMING_PASSTHROUGH).
 CPUID_TSC_FREQ="2304000000"
 
 # vendor/topology/brand 불일치 시 즉시 die (권장).
@@ -601,6 +608,15 @@ STEALTHVM_TURBO_RATIO_LIMIT=""
 # PMU 버전 (CPUID 0xA.EAX[7:0]). 3 = SKL+ 아키텍처 PMU.
 STEALTHVM_PMU_VERSION="3"
 
+# 아키텍처 fixed counter 수 (CPUID 0xA.EDX[4:0]).
+#   비움  = STEALTHVM_PROFILE 의 코퍼스 값 사용
+#           (`bash templates/profile-corpus.sh list` 의 FIXED 열)
+#   0     = 재정의 없음 — KVM/QEMU 가 보고한 host 수를 그대로 둔다
+#   1..31 = 프로필보다 우선하는 명시 값. 범위를 벗어나면 15 가 중단한다.
+# kvm.ko 는 vPMU 가 지원하는 수까지만 노출하고, 넘으면 dmesg 에 경고를 남긴다.
+# Linux v6.6..v6.12 KVM 은 3개까지 지원하므로 4 를 지정해도 guest 에는 3 이 보인다.
+STEALTHVM_PMU_FIXED_COUNTERS=""
+
 # LBR 광고. "on" → kvm_intel.enable_lbrv=1 + -cpu lbr=on.
 #            "off" → CPUID.1:EDX[21](DS) 비트 제거해서 DS/LBR 선언 숨김.
 STEALTHVM_LBR_ENABLE="on"
@@ -659,6 +675,7 @@ STEALTHVM_SMM_JITTER_MAX_US=2000
 # R6.1 D1 - TIMING_HARDENING (modules/16-timing-hardening.sh)
 # ============================================================================
 TIMING_HARDENING=true
+# Largest accepted |CPUID_TSC_FREQ - host TSC| in whole ppm; module 16 aborts above it.
 TSC_TOLERANCE_PPM=10
 TIMING_FORCE_HPET=auto
 TIMING_MODPROBE_APPLY=true
@@ -854,7 +871,17 @@ STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000
 #   STEALTHVM_PROFILE_NAME        adl | skx | icx | spr
 #   STEALTHVM_PROFILE_INT         1=adl 2=skx 3=icx 4=spr (uint mirror)
 #   STEALTHVM_PROFILE_ARCH_CAP    u64 for IA32_ARCH_CAPABILITIES
-#   STEALTHVM_PROFILE_TSX_CTRL    u64 for IA32_TSX_CTRL (MSR 0x122)
+#   STEALTHVM_PROFILE_TSX_CTRL    u64 for IA32_TSX_CTRL (MSR 0x122). This is the
+#                                SINGLE effective value: it drives both the
+#                                KVM-visible RDMSR(0x122) (modules/28 + the KVM
+#                                shaping patches) AND the guest CPUID RTM/HLE
+#                                policy (modules/06 via lib/tsx-policy.sh). When
+#                                it has RTM_DISABLE(bit0) or TSX_CPUID_CLEAR
+#                                (bit1) set (e.g. SKX/CLX/ICX => 0x3), the
+#                                generated <cpu> hides CPUID.7.0:EBX RTM(bit11)/
+#                                HLE(bit4). Corpus-derived & overwritten at
+#                                install time (see STEALTHVM_PROFILE below); the
+#                                literal here is only a documentation example.
 #   STEALTHVM_PROFILE_VMX_MISC_RATE L1-visible preempt-timer rate (5)
 STEALTHVM_PROFILE_NAME="adl"
 STEALTHVM_PROFILE_INT="1"
@@ -970,7 +997,28 @@ STEALTHVM_COHERENCE_STRICT="0"
 # 1 = per-vCPU write-shadow (closes fingerprint where WRMSR+RDMSR of
 # the same guest returns the corpus value instead of what was written).
 STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE="0"
-STEALTHVM_TSX_CTRL_RESET_VALUE="0x0"
+# Write-shadow reset seed (kvm.ko param stealthvm_profile_tsx_ctrl, 0444 =
+# load-time only). LEAVE EMPTY to derive it from the effective
+# STEALTHVM_PROFILE_TSX_CTRL (modules/28 sc_resolve_tsx) so the shadow reset,
+# the R9 D4 sidechan constant, and the guest CPUID (modules/06) all come from
+# ONE value. A non-empty value that disagrees with the profile re-opens the
+# WRMSR/RDMSR fingerprint and is flagged; only set it to force a value.
+# (The old default "0x0" contradicted an ICX/SKX profile whose effective is
+# 0x3 -- that drift is what the empty-derive default fixes.)
+STEALTHVM_TSX_CTRL_RESET_VALUE=""
+
+# modules/06 guest CPUID RTM/HLE disposition vs the effective TSX_CTRL:
+#   auto        (default) value-driven: hide RTM/HLE iff TSX_CTRL requests
+#               RTM_DISABLE(bit0) or TSX_CPUID_CLEAR(bit1).
+#   disable     always hide RTM/HLE in the generated <cpu> (e.g. to present a
+#               fuse-removed persona whose MSR still reads 0x0).
+#   passthrough always leave RTM/HLE to host-passthrough/the CPU model.
+# HONEST LIMIT: hiding the CPUID bits does NOT make XBEGIN #UD. KVM cannot
+# trap TSX per guest; a guest executing XBEGIN still succeeds unless the HOST
+# has TSX disabled (microcode tsx=off / RTM fused off). modules/06, 28 and 29
+# detect the host state and warn when parity cannot be confirmed; they never
+# claim XBEGIN #UD is guaranteed.
+STEALTHVM_GUEST_TSX_CPUID="auto"
 
 # Gated writes to IA32_MCU_OPT_CTRL (MSR 0x123). 0 = upstream (returns
 # #GP when ARCH_CAP bit 9 clear), 1 = feature-gated shadow.

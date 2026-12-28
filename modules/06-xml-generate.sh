@@ -17,6 +17,9 @@ load_config "$SCRIPT_DIR/stealthvm.conf"
 
 # ── R6 D1: TSC/ARAT/HPET env (모듈 16 산출물) ───────────────
 # NOTE: must come AFTER lib/common.sh so die/log_warn exist
+# guest TSC 주파수(<timer name='tsc' frequency=>)로 쓰는 값은 모듈 16 이 host 에서
+# 유도한 HOST_TSC_HZ 다. CPUID_TSC_FREQ 는 모듈 16 이 HOST_TSC_HZ 와 대조하는
+# 설정값이며, 여기서는 tsc-env 에 HOST_TSC_HZ 가 없을 때만 대신 쓰인다.
 TSC_ENV_FILE="${TSC_ENV_FILE:-/opt/stealthvm/tsc-env}"
 if [[ -r "$TSC_ENV_FILE" ]]; then
     # shellcheck disable=SC1090
@@ -28,6 +31,25 @@ fi
 : "${HOST_TSC_HZ:=${CPUID_TSC_FREQ:-2304000000}}"
 : "${ARAT_PRESENT:=1}"
 : "${HPET_PRESENT:=no}"
+
+# ── TSX 정책: profile-env 의 effective IA32_TSX_CTRL 로 guest CPUID 정렬 ──
+# /opt/stealthvm/profile-env (모듈 00 산출물, 코퍼스 유래) 의
+# STEALTHVM_PROFILE_TSX_CTRL 가 단일 진실 원천. 이 값이 RTM_DISABLE(bit0)/
+# TSX_CPUID_CLEAR(bit1) 를 요청하면 아래 <cpu> 에서 RTM/HLE 를 비광고한다.
+# profile-env 가 없으면 conf/환경의 STEALTHVM_PROFILE_TSX_CTRL(또는 0x0)로 폴백.
+# 이 파일은 모듈 00 이 0600 root:root 로 생성하는 신뢰 산출물이다(다른
+# /opt/stealthvm/*-env 로드와 동일한 취급).
+PROFILE_ENV_FILE="${PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}"
+if [[ -r "$PROFILE_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$PROFILE_ENV_FILE"
+    log_info "profile-env 로드: profile=${STEALTHVM_PROFILE_NAME:-?} TSX_CTRL=${STEALTHVM_PROFILE_TSX_CTRL:-?}"
+else
+    log_warn "profile-env 없음 — 00-profile-env.sh 를 먼저 실행하세요 (STEALTHVM_PROFILE_TSX_CTRL 폴백 사용)"
+fi
+# effective 값(없으면 0x0=NO-OP) 과 선택적 override(auto|disable|passthrough).
+: "${STEALTHVM_PROFILE_TSX_CTRL:=0x0}"
+: "${STEALTHVM_GUEST_TSX_CPUID:=auto}"
 
 # ── R6 D3: IOMMU env (모듈 18 산출물) ───────────────────────
 IOMMU_ENV_FILE="${IOMMU_ENV_FILE:-/opt/stealthvm/iommu-env}"
@@ -291,6 +313,31 @@ generate_xml() {
     local vendor_feature_frag=""
     if [[ -r "/opt/stealthvm/cpuid/topoext-feature.xml" ]]; then
         vendor_feature_frag="$(cat /opt/stealthvm/cpuid/topoext-feature.xml)"
+    fi
+
+    # ── TSX: guest CPUID RTM/HLE 를 effective IA32_TSX_CTRL 과 정렬 ──
+    # 단일 결정은 lib/tsx-policy.sh 에 있다(모듈 28 의 KVM shadow 와 동일 값 사용).
+    # effective 가 bit0/bit1 을 요청하면 rtm/hle 를 disable 로 비광고, 아니면
+    # host-passthrough 가 광고하는 그대로 둔다(다른 feature 는 건드리지 않음).
+    local tsx_ctrl_eff="${STEALTHVM_PROFILE_TSX_CTRL:-0x0}"
+    local tsx_feature_frag=""
+    if declare -F stealthvm_tsx_cpu_feature_xml >/dev/null 2>&1; then
+        tsx_feature_frag="$(stealthvm_tsx_cpu_feature_xml "$tsx_ctrl_eff" "    " "${STEALTHVM_GUEST_TSX_CPUID:-auto}")" || tsx_feature_frag=""
+    else
+        log_warn "lib/tsx-policy.sh 미로드 — TSX/CPUID 정렬 생략 (RTM/HLE host-passthrough 그대로)"
+    fi
+    if [[ -n "$tsx_feature_frag" ]]; then
+        log_info "TSX: effective TSX_CTRL=${tsx_ctrl_eff} → guest CPUID RTM/HLE 비광고 (feature disable rtm,hle)"
+    else
+        log_info "TSX: effective TSX_CTRL=${tsx_ctrl_eff} → guest CPUID RTM/HLE 는 host/model 그대로 (policy=${STEALTHVM_GUEST_TSX_CPUID:-auto})"
+    fi
+    # host XBEGIN/XEND 한계 preflight (경고만; 치명적 아님). CPUID 비트를
+    # 지워도 host TSX 가 꺼져 있지 않으면 XBEGIN 은 여전히 성공할 수 있다 —
+    # KVM 는 게스트별 XBEGIN #UD 를 만들 수 없다(상세는 lib/tsx-policy.sh).
+    if declare -F stealthvm_tsx_preflight >/dev/null 2>&1; then
+        local _tsx_pf=""
+        _tsx_pf="$(stealthvm_tsx_preflight "$tsx_ctrl_eff")" || true
+        [[ -n "$_tsx_pf" ]] && log_info "$_tsx_pf"
     fi
 
     # ── R4 D1: SMBIOS extra qemu:arg 라인 (Types 0/1/2/3/4/11/17/22) ─
@@ -587,7 +634,11 @@ ${cpupin_xml}  </cputune>
     <feature policy='require' name='invtsc'/>
     <feature policy='require' name='x2apic'/>
     <feature policy='$( [[ "${ARAT_PRESENT:-1}" == "1" ]] && echo require || echo disable )' name='arat'/>
-${vendor_feature_frag}
+    <!-- TSX: IA32_TSX_CTRL(0x122) 와 guest CPUID 일관성. effective 값이
+         RTM_DISABLE(bit0)/TSX_CPUID_CLEAR(bit1) 를 요청하면 RTM(CPUID.7.0:EBX.11)
+         /HLE(bit4) 를 비광고한다. 주의: host TSX 가 실제로 꺼져 있지 않으면
+         CPUID 만으로 XBEGIN #UD 를 보장하지 못한다(host tsx=off 필요). -->
+${tsx_feature_frag}${vendor_feature_frag}
   </cpu>
 
   <features>

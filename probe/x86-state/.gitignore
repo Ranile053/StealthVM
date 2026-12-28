@@ -1,0 +1,12 @@
+# Build products
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+/tools/x86_state_probe_user
+__pycache__/
+# Probe results contain kernel addresses
+*.jsonl

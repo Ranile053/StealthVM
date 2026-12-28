@@ -47,6 +47,19 @@ ARCH_CAP bit 9 (RNGDS_MITG_DIS supported), mask = (BIT(0) | BIT(4))
 == (RNGDS_MITG_DIS | FB_CLEAR_DIS). That patch MUST be applied
 after this one so both shadows share the same reset hook ordering.
 
+StealthVM wiring: modules/28-sidechan-msrs.sh (sc_resolve_tsx) derives the
+reset seed `stealthvm_profile_tsx_ctrl` from the effective
+STEALTHVM_PROFILE_TSX_CTRL (leave STEALTHVM_TSX_CTRL_RESET_VALUE empty to
+derive), so this shadow's reset value, the R9 D4 sidechan constant
+stealthvm_sidechan_tsx_ctrl(), and the guest CPUID RTM/HLE policy
+(modules/06 via lib/tsx-policy.sh) are all the SAME value and cannot
+drift. Both params here are 0444 (load-time only), so the derived value
+is recorded in /opt/stealthvm/sidechan-env for modprobe wiring, never
+pushed to sysfs. The R9 D4 read shim removed by Hunk #2 below means
+stealthvm_sidechan_tsx_ctrl_apply() is dead on the R10 read path; the
+sidechan constant stays authoritative as the shadow's reset seed, so the
+two never disagree.
+
 Signed-off-by: StealthVM <stealthvm@invalid>
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
