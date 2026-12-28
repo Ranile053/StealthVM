@@ -59,11 +59,13 @@ _seed_pick() {
 reuse_existing() {
     [[ "${STEALTHVM_MEMLAYOUT_REROLL:-false}" == "true" ]] && return 1
     [[ -r "$ENV_FILE" ]] || return 1
-    # shellcheck disable=SC1090
-    source "$ENV_FILE"
-    local cur; cur="$(date -u +%Y%m)"
-    [[ "${MEMLAYOUT_MONTH:-}" == "$cur" ]] || return 1
-    log_ok "기존 memlayout.env 재사용 (월=${MEMLAYOUT_MONTH})"
+    # source 하지 않고 월만 읽는다. 이 파일의 STEALTHVM_* 는 파생된 출력이라, 셸에
+    # 남으면 roll_memlayout 이 운영자 입력으로 받아 지난달 시드·레이아웃을 재사용한다.
+    local env_month cur
+    env_month="$(sed -n 's/^MEMLAYOUT_MONTH=//p' "$ENV_FILE" | head -n1 | tr -d '"')"
+    cur="$(date -u +%Y%m)"
+    [[ "$env_month" == "$cur" ]] || return 1
+    log_ok "기존 memlayout.env 재사용 (월=${env_month})"
     return 0
 }
 
@@ -110,6 +112,16 @@ roll_memlayout() {
         ecam_size="${STEALTHVM_ECAM_SIZE}"
     else
         ecam_size="${ECAM_SIZE_POOL[$(_seed_pick "$seed" 1 ${#ECAM_SIZE_POOL[@]})]}"
+    fi
+
+    # 두 풀을 따로 뽑으면 0xF0000000 + 256 MiB 가 나올 수 있고, 아래 가드에서 항상
+    # die 한다. 자동 선택한 쪽만 맞는 값으로 바꾸고 운영자 지정값은 유지한다.
+    if (( ecam_base + ecam_size > 0xFEC00000 )); then
+        if [[ -z "${STEALTHVM_ECAM_SIZE:-}" ]]; then
+            ecam_size="0x08000000"
+        elif [[ -z "${STEALTHVM_ECAM_BASE:-}" ]]; then
+            ecam_base="0xE0000000"
+        fi
     fi
 
     local ecam_end=$(( ecam_base + ecam_size ))

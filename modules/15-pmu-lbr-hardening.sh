@@ -382,6 +382,16 @@ write_modprobe_conf() {
 
 # ── 공통 KVM 옵션 (ABI 안정) ──
 options kvm ignore_msrs=1 report_ignored_msrs=0 enable_pmu=1
+EOF
+        # SV-R23: the stealthvm_* params below exist only in the KVM-patched
+        # kvm.ko (KVM_PATCH=true builds it via modules/08-kvm-patch.sh). On a
+        # stock kvm.ko modprobe rejects the whole 'options kvm ...' line at the
+        # first unknown param, which would also drop the stable common options
+        # above. Gate them as module 19 does; the common line above and the
+        # vendor case below stay unconditional. mod15 runs `set -u` and defines
+        # no KVM_PATCH default, so use the ${KVM_PATCH:-false} expansion.
+        if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+            cat <<EOF
 
 # ── MTRR/PAT/SMRR (D2) ──
 options kvm   stealthvm_mtrr_vcnt=${R5_MTRR_VCNT_RESOLVED}
@@ -410,6 +420,7 @@ options kvm   stealthvm_pmu_version=${R5_PMU_VERSION_RESOLVED}
 options kvm   stealthvm_hide_ds_without_lbr=$([[ "${STEALTHVM_HIDE_DS_WITHOUT_LBR:-true}" == "true" ]] && echo 1 || echo 0)
 options kvm   stealthvm_lock_perf_msrs=$([[ "${STEALTHVM_LOCK_PERF_MSRS:-true}" == "true" ]] && echo 1 || echo 0)
 EOF
+        fi
         case "$host_vendor" in
             amd)
                 cat <<EOF

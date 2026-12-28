@@ -184,14 +184,31 @@ Write-Host ""
 Write-Host "[ Guest Agents ]" -ForegroundColor Cyan
 
 $agents = @("QEMU Guest Agent", "QEMU-GA", "Spice Agent", "spice-webdavd")
+
+# AR-08 / R23: detect installed products via the READ-ONLY Uninstall registry
+# hive. Enumerating Win32_Product triggers an MSI self-heal / consistency check
+# on EVERY installed product (a real side effect), so it must never run on the
+# default read-only path -- it is deferred to the -Apply branch below, where
+# its .Uninstall() method is actually required.
+$uninstallRoots = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+)
+$installedNames = @(Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName } |
+    Select-Object -ExpandProperty DisplayName)
+
 foreach ($agent in $agents) {
+    if (-not $Apply) {
+        # Read-only default run: report by name from the registry, no WMI.
+        if ($installedNames -match $agent) {
+            Write-Host "[WOULD REMOVE] Product: $agent" -ForegroundColor DarkCyan
+        }
+        continue
+    }
+    # -Apply only: Win32_Product yields the WMI object whose .Uninstall() we call.
     $app = Get-WmiObject Win32_Product | Where-Object { $_.Name -match $agent }
     if ($app) {
-        # AR-08: product uninstall is opt-in; default run only reports it.
-        if (-not $Apply) {
-            Write-Host "[WOULD REMOVE] Product: $agent" -ForegroundColor DarkCyan
-            continue
-        }
         try {
             $rc = $app.Uninstall()
             if ($rc -and $rc.ReturnValue -ne 0) {

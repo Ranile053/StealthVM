@@ -32,14 +32,19 @@ NESTED_SPR_PATCH="${STEALTHVM_ROOT}/patches/kvm/nested-vmx-msr-mask-spr.patch"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 declare -A CHIPSET_OK=(
     [z690]='adl' [z790]='adl' [b760]='adl' [q670]='adl' [w680]='adl' [h670]='adl'
-    [c621]='skx' [c622]='skx' [c741]='icx' [c621a]='icx' [w790]='spr'
+    # c741 = Emmitsburg PCH (Eagle Stream) -> Sapphire/Emerald Rapids = spr
+    # family (c621a is the Ice Lake-SP PCH, kept distinct). R23 remediation.
+    [c621]='skx' [c622]='skx' [c741]='spr' [c621a]='icx' [w790]='spr'
 )
 STEALTHVM_PROFILE_NAME=""; STEALTHVM_PROFILE_INT=0
+# Base family (adl|skx|icx|spr) of the validated profile, set by co_preflight.
+# CHIPSET_OK and the patch symbols exist per family only, so the rpl*/clx*
+# aliases collapse to adl/skx, as in lib/profile-env.sh.
+CO_PROFILE_FAMILY=""
 # SV-058: checks that could not verify their input record a human-readable
 # reason here instead of silently returning 0. A non-empty array downgrades
 # the coherence verdict from OK to INCOMPLETE (co_write_env / co_summary).
 declare -a CO_INCOMPLETE=()
-mkdir -p "${STEALTHVM_RUN_DIR}"
 # Record an "incomplete" (could-not-verify) condition. Under strict mode this
 # is promoted to a hard failure; otherwise it is logged loudly (never silent)
 # and tracked so the written verdict is honest.
@@ -61,7 +66,10 @@ co_preflight() {
     : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME}"
     : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT}"
     case "${STEALTHVM_PROFILE_NAME}:${STEALTHVM_PROFILE_INT}" in
-        adl:1|adl-p:1|rpl:1|rpl-s:1|skx:2|skx-sp:2|clx:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
+        adl:1|adl-p:1|rpl:1|rpl-s:1)   CO_PROFILE_FAMILY="adl" ;;
+        skx:2|skx-sp:2|clx:2|clx-sp:2) CO_PROFILE_FAMILY="skx" ;;
+        icx:3|icx-sp:3)                CO_PROFILE_FAMILY="icx" ;;
+        spr:4|spr-sp:4)                CO_PROFILE_FAMILY="spr" ;;
         off:0) log "profile=off; coherence gate is a no-op"; exit 0 ;;
         *) die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT}" ;;
     esac
@@ -71,16 +79,20 @@ co_check_fastpath_env() {
     [[ -r "${FASTPATH_ENV_FILE}" ]] || die_m "${FASTPATH_ENV_FILE} missing; run modules/24-fastpath-nested.sh first"
     local nested
     nested=$(set +u; . "${FASTPATH_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE:-}")
-    [[ "${nested}" =~ ^[0-9]+$ ]] || die_m "nested_vmx_mask_profile='${nested}' not numeric"
-    if (( nested != STEALTHVM_PROFILE_INT )); then die_m "m24 int=${nested} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
+    # Canonical decimal only, compared as a string. Inside (( )) a value such as
+    # 08 is an invalid octal literal: the test errors out as "false" and the
+    # mismatch would be logged as ok.
+    [[ "${nested}" =~ ^(0|[1-9][0-9]*)$ ]] || die_m "nested_vmx_mask_profile='${nested}' not numeric (canonical decimal, no leading zeros)"
+    if [[ "${nested}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m24 int=${nested} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
     log "m24 nested_vmx_mask_profile=${nested} ok"
 }
 co_check_sidechan_env() {
     [[ -r "${SIDECHAN_ENV_FILE}" ]] || die_m "${SIDECHAN_ENV_FILE} missing; run modules/28-sidechan-msrs.sh first"
     local sc
     sc=$(set +u; . "${SIDECHAN_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_SIDECHAN_PROFILE_INT:-}")
-    [[ "${sc}" =~ ^[0-9]+$ ]] || die_m "sidechan_profile_int='${sc}' not numeric"
-    if (( sc != STEALTHVM_PROFILE_INT )); then die_m "m28 int=${sc} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
+    # Canonical decimal, string compare: same reason as co_check_fastpath_env.
+    [[ "${sc}" =~ ^(0|[1-9][0-9]*)$ ]] || die_m "sidechan_profile_int='${sc}' not numeric (canonical decimal, no leading zeros)"
+    if [[ "${sc}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m28 int=${sc} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
     log "m28 sidechan_profile_int=${sc} ok"
 }
 co_check_smbios_chipset() {
@@ -96,7 +108,7 @@ co_check_smbios_chipset() {
         co_incomplete "chipset check: ${SMBIOS_ENV_FILE} missing (no module writes smbios-env; chipset/profile coherence UNVERIFIED)"
         return 0
     fi
-    local chipset base_profile
+    local chipset
     chipset=$(set +u; . "${SMBIOS_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_SMBIOS_CHIPSET:-}")
     if [[ -z "${chipset}" ]]; then
         co_incomplete "chipset check: STEALTHVM_SMBIOS_CHIPSET empty in ${SMBIOS_ENV_FILE} (UNVERIFIED)"
@@ -107,9 +119,10 @@ co_check_smbios_chipset() {
         co_incomplete "chipset check: unknown chipset='${chipset}' not in CHIPSET_OK table (cannot confirm compatibility with profile='${STEALTHVM_PROFILE_NAME}')"
         return 0
     fi
-    base_profile="${STEALTHVM_PROFILE_NAME%%-*}"
-    if [[ ",${allow}" != *",${base_profile}"* ]]; then
-        die_m "chipset='${chipset}' (allows [${allow}]) incompatible with profile='${STEALTHVM_PROFILE_NAME}'"
+    # Compare on the base family so rpl*/clx* match their adl/skx chipsets. Both
+    # sides are comma-delimited: whole-token match, and an empty family fails.
+    if [[ ",${allow}," != *",${CO_PROFILE_FAMILY},"* ]]; then
+        die_m "chipset='${chipset}' (allows [${allow}]) incompatible with profile='${STEALTHVM_PROFILE_NAME}' (family=${CO_PROFILE_FAMILY})"
     fi
     log "m10 chipset='${chipset}' ok for profile='${STEALTHVM_PROFILE_NAME}'"
 }
@@ -118,7 +131,8 @@ co_check_corpora() {
     [[ -r "${PROCBASED_CORPUS}" ]] || die_m "missing ${PROCBASED_CORPUS}"
     [[ -r "${SIDECHAN_PATCH}" ]] || die_m "missing ${SIDECHAN_PATCH}"
     [[ -r "${NESTED_PATCH}" ]] || die_m "missing ${NESTED_PATCH}"
-    local prof_u="${STEALTHVM_PROFILE_NAME^^}"; prof_u="${prof_u%%-*}"
+    # The patches define ADL/SKX/ICX/SPR symbols only; there is no RPL or CLX one.
+    local prof_u="${CO_PROFILE_FAMILY^^}"
     grep -Eq "STEALTHVM_ARCH_CAP_${prof_u}\\b" "${SIDECHAN_PATCH}" || die_m "${SIDECHAN_PATCH} missing STEALTHVM_ARCH_CAP_${prof_u}"
     if (( STEALTHVM_PROFILE_INT == 4 )); then
         if ! grep -Eq "STEALTHVM_NESTED_PROFILE_SPR\\b" "${NESTED_PATCH}" ; then
@@ -157,50 +171,84 @@ co_check_sysfs_live() {
     fi
     return 0
 }
-# AR-50: stamp the verdict file as PENDING (OK=0) before any check runs, so a
-# stale OK=1 from a previous run cannot survive if this module dies mid-run and
-# be mistaken for the current verdict. co_write_env overwrites it with the real
-# verdict at the end; if the module aborts first, the PENDING (not-OK) state
-# remains and the previous success is invalidated.
+# Publish $2 as $1 with mode 0600 (root:root when privileged). The temp file is
+# created next to the target, so mv is a rename(2): readers see the old file or
+# the new one, never a partial one, and a symlink at $1 is replaced instead of
+# followed. On failure the temp file is removed, $1 is left as it was, and the
+# caller decides what that means.
+co_publish() {
+    local target="$1" content="$2" tmp
+    tmp=$(mktemp "${target}.XXXXXX") || return 1
+    if printf '%s\n' "${content}" > "${tmp}" \
+        && chmod 0600 "${tmp}" \
+        && { [[ ${EUID:-$(id -u)} -ne 0 ]] || chown root:root "${tmp}"; } \
+        && mv -fT "${tmp}" "${target}"; then
+        return 0
+    fi
+    rm -f "${tmp}"
+    return 1
+}
+# AR-50: stamp the verdict and the summary as PENDING (not OK) before anything
+# that can exit, so an OK from an earlier run cannot be mistaken for the current
+# one. main() calls this ahead of co_preflight because the preflight exits (gate
+# disabled, not root, profile-env missing or inconsistent, profile=off) must not
+# leave the previous result standing either. A complete run replaces both files
+# at the end (co_write_env / co_summary); any other run leaves them PENDING. The
+# profile is not resolved yet here, so its fields hold the initial empty/0.
 co_invalidate_prior_verdict() {
-    local tmp
-    install -d -m 0755 -o root -g root "$(dirname "${COHERENCE_ENV_FILE}")"
-    tmp=$(mktemp "${COHERENCE_ENV_FILE}.XXXXXX")
-    chmod 0600 "${tmp}"; chown root:root "${tmp}" 2>/dev/null || true
-    {
-        printf '# Generated by modules/29-profile-coherence.sh @ %s (PENDING — run in progress)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local why="no verdict: latest run in progress, skipped or aborted"
+    local env_body summary_body failed=""
+    env_body=$(
+        printf '# Generated by modules/29-profile-coherence.sh @ %s (PENDING — no verdict)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'STEALTHVM_COHERENCE_OK=0\n'
         printf 'STEALTHVM_COHERENCE_PROFILE=%s\n' "${STEALTHVM_PROFILE_NAME}"
         printf 'STEALTHVM_COHERENCE_PROFILE_INT=%s\n' "${STEALTHVM_PROFILE_INT}"
         printf 'STEALTHVM_COHERENCE_INCOMPLETE_COUNT=1\n'
-        printf 'STEALTHVM_COHERENCE_INCOMPLETE=%q\n' "coherence run in progress (no verdict yet)"
-    } > "${tmp}"
-    install -m 0600 -o root -g root "${tmp}" "${COHERENCE_ENV_FILE}"; rm -f "${tmp}"
-    log "prior verdict invalidated -> PENDING before checks (AR-50)"
+        printf 'STEALTHVM_COHERENCE_INCOMPLETE=%q\n' "${why}"
+    )
+    summary_body=$(
+        printf 'module: %s\n' "${MODULE_NAME}"
+        printf 'timestamp: %s\n' "$(date -Iseconds)"
+        printf 'result: pending (%s)\n' "${why}"
+    )
+    if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        install -d -m 0755 -o root -g root "$(dirname "${COHERENCE_ENV_FILE}")" || true
+        mkdir -p "${STEALTHVM_RUN_DIR}" || true
+    fi
+    # If PENDING cannot be written, dropping the old file still invalidates it.
+    co_publish "${COHERENCE_ENV_FILE}" "${env_body}" \
+        || { failed+=" ${COHERENCE_ENV_FILE}"; rm -f "${COHERENCE_ENV_FILE}" || true; }
+    co_publish "${SUMMARY_FILE}" "${summary_body}" \
+        || { failed+=" ${SUMMARY_FILE}"; rm -f "${SUMMARY_FILE}" || true; }
+    if [[ -z "${failed}" ]]; then
+        log "prior verdict and summary invalidated -> PENDING (AR-50)"
+    elif [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+        die_m "cannot write PENDING state:${failed}"
+    else
+        # Root-owned state is out of reach here; co_preflight ends the run next.
+        warn "not root; cannot write PENDING state:${failed} (any verdict there is from an earlier run)"
+    fi
 }
 co_write_env() {
-    local tmp
     install -d -m 0755 -o root -g root "$(dirname "${COHERENCE_ENV_FILE}")"
-    tmp=$(mktemp "${COHERENCE_ENV_FILE}.XXXXXX")
-    chmod 0600 "${tmp}"; chown root:root "${tmp}" 2>/dev/null || true
     # SV-058: OK=1 only when every check actually verified. If any check could
     # not verify its input (CO_INCOMPLETE non-empty), record OK=0 plus the
     # reasons so the written verdict never overstates what was checked.
-    local ok=1 incomplete_csv=""
+    local ok=1 incomplete_csv="" body
     if (( ${#CO_INCOMPLETE[@]} > 0 )); then
         ok=0
         incomplete_csv=$(printf '%s; ' "${CO_INCOMPLETE[@]}")
         incomplete_csv="${incomplete_csv%; }"
     fi
-    {
+    body=$(
         printf '# Generated by modules/29-profile-coherence.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         printf 'STEALTHVM_COHERENCE_OK=%s\n' "${ok}"
         printf 'STEALTHVM_COHERENCE_PROFILE=%s\n' "${STEALTHVM_PROFILE_NAME}"
         printf 'STEALTHVM_COHERENCE_PROFILE_INT=%s\n' "${STEALTHVM_PROFILE_INT}"
         printf 'STEALTHVM_COHERENCE_INCOMPLETE_COUNT=%s\n' "${#CO_INCOMPLETE[@]}"
         printf 'STEALTHVM_COHERENCE_INCOMPLETE=%q\n' "${incomplete_csv}"
-    } > "${tmp}"
-    install -m 0600 -o root -g root "${tmp}" "${COHERENCE_ENV_FILE}"; rm -f "${tmp}"
+    )
+    co_publish "${COHERENCE_ENV_FILE}" "${body}" || die_m "cannot write ${COHERENCE_ENV_FILE}"
     if (( ok == 1 )); then
         log "wrote ${COHERENCE_ENV_FILE} (0600 root:root) — verdict=OK"
     else
@@ -210,20 +258,25 @@ co_write_env() {
 co_summary() {
     # SV-058: report 'incomplete' (with reasons) rather than a flat 'ok' when
     # any check could not verify its input.
-    local result="ok" r
+    local result="ok" r body
     (( ${#CO_INCOMPLETE[@]} > 0 )) && result="incomplete (${#CO_INCOMPLETE[@]} unverified)"
-    { printf 'module: %s\n' "${MODULE_NAME}"
-      printf 'timestamp: %s\n' "$(date -Iseconds)"
-      printf 'profile=%s (int=%s)\n' "${STEALTHVM_PROFILE_NAME}" "${STEALTHVM_PROFILE_INT}"
-      printf 'result: %s\n' "${result}"
-      for r in "${CO_INCOMPLETE[@]}"; do printf 'incomplete: %s\n' "${r}"; done
-    } > "${SUMMARY_FILE}"
-    chmod 0600 "${SUMMARY_FILE}"
+    # Expanding an empty array under set -u is an unbound-variable error on
+    # bash < 4.4, so the reasons loop is guarded on the count.
+    body=$(
+        printf 'module: %s\n' "${MODULE_NAME}"
+        printf 'timestamp: %s\n' "$(date -Iseconds)"
+        printf 'profile=%s (int=%s)\n' "${STEALTHVM_PROFILE_NAME}" "${STEALTHVM_PROFILE_INT}"
+        printf 'result: %s\n' "${result}"
+        if (( ${#CO_INCOMPLETE[@]} > 0 )); then
+            for r in "${CO_INCOMPLETE[@]}"; do printf 'incomplete: %s\n' "${r}"; done
+        fi
+    )
+    co_publish "${SUMMARY_FILE}" "${body}" || die_m "cannot write ${SUMMARY_FILE}"
 }
 main() {
+    co_invalidate_prior_verdict   # AR-50: ahead of every exit, so no run leaves an old OK standing
     log "begin"
     co_preflight
-    co_invalidate_prior_verdict   # AR-50: no stale OK survives a mid-run abort
     co_check_fastpath_env
     co_check_sidechan_env
     co_check_smbios_chipset

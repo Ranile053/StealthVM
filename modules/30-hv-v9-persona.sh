@@ -27,7 +27,7 @@ ENV_FILE="${STEALTHVM_PREFIX}/hv-v9-env"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 REFTSC_CORPUS="${STEALTHVM_ROOT}/templates/hv-v9/reference-tsc-corpus.sh"
 STIMER_CORPUS="${STEALTHVM_ROOT}/templates/hv-v9/stimer-corpus.sh"
-SYSFS_BASE="/sys/module/kvm/parameters"
+HV_V9_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-hv-v9.conf"
 mkdir -p "${STEALTHVM_RUN_DIR}"
 hv_preflight() {
     [[ "${STEALTHVM_HV_V9_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
@@ -50,19 +50,43 @@ hv_resolve_gpas() {
     fi
     log "SIMP_GPA=${STEALTHVM_HV_V9_SIMP_GPA} SIEFP_GPA=${STEALTHVM_HV_V9_SIEFP_GPA}"
 }
-hv_push_sysfs() {
-    [[ -d "${SYSFS_BASE}" ]] || { log "kvm sysfs absent (patch not loaded); skipping live push"; return 0; }
-    local k v
-    for pair in \
-        stealthvm_hv_ref_tsc_v9="${STEALTHVM_HV_V9_REFERENCE_TSC}" \
-        stealthvm_hv_stimer_persona="${STEALTHVM_HV_V9_STIMER_DEFAULTS}" \
-        stealthvm_hv_synic_simp_v9="${STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP}" \
-        stealthvm_hv_v9_cpuid_ext="${STEALTHVM_HV_V9_CPUID_40000005_6}" \
-        stealthvm_hv_v9_crash_ctl="${STEALTHVM_HV_V9_CRASH_CTL}"; do
-        k="${pair%%=*}"; v="${pair#*=}"
-        [[ -w "${SYSFS_BASE}/${k}" ]] && { echo "${v}" > "${SYSFS_BASE}/${k}" 2>/dev/null || warn "could not push ${k}"; }
-    done
-    log "sysfs push ok"
+hv_write_modprobe_conf() {
+    # SV-R23: the five TLFS v9 persona knobs are module_param_named(..., 0444)
+    # in patches/kvm/hv-*.patch -- read-only sysfs, settable ONLY at kvm load
+    # via /etc/modprobe.d, never by writing /sys/module/kvm/parameters/* live.
+    # The old hv_push_sysfs() wrote those 0444 nodes (always refused by its
+    # [[ -w ]] guard) and still logged "sysfs push ok"; it also used two names
+    # that no patch defines (stealthvm_hv_v9_cpuid_ext / _v9_crash_ctl) and
+    # mapped the enable-flag STEALTHVM_HV_V9_STIMER_DEFAULTS onto the uint ENUM
+    # stealthvm_hv_stimer_persona (0=reference, 1=strict). Persist via modprobe.
+    #
+    # Ownership: stealthvm_hv_{ref_tsc_v9,stimer_persona,synic_simp_v9,
+    # crash_v9_passthrough} are written canonically by module 17
+    # (/etc/modprobe.d/kvm-stealthvm.conf) from its own operator-tunable
+    # STEALTHVM_HV_* knobs (stimer_persona defaults to 0 there). To avoid two
+    # drop-ins setting the same `options kvm` key -- whose resolution would
+    # depend on modprobe.d filename sort order -- module 30 owns ONLY the two
+    # CPUID params module 17 does not emit: stealthvm_hv_cpuid_40000005/6
+    # (both gated by STEALTHVM_HV_V9_CPUID_40000005_6).
+    if [[ "${KVM_PATCH}" != "true" ]]; then
+        log "KVM_PATCH=${KVM_PATCH}: skipping ${HV_V9_MODPROBE_CONF} (stock kvm.ko lacks stealthvm_hv_cpuid_4000000{5,6}; 0444 params apply at kvm load only)"
+        return 0
+    fi
+    local cpuid56 tmp
+    cpuid56="${STEALTHVM_HV_V9_CPUID_40000005_6}"
+    tmp=$(mktemp); chmod 0600 "${tmp}"
+    cat > "${tmp}" <<EOF
+# StealthVM R10 D3 (module 30) -- Hyper-V TLFS v9 CPUID leaf 0x40000005/6 gate.
+# Managed file -- regenerated each run; do not hand-edit.
+# 0444 kvm module params: applied at kvm load, NOT via live sysfs.
+# ref_tsc_v9/stimer_persona/synic_simp_v9/crash_v9_passthrough are owned by
+# module 17 (kvm-stealthvm.conf); not re-emitted here to avoid a conflicting
+# duplicate 'options kvm' key across drop-ins.
+options kvm stealthvm_hv_cpuid_40000005=${cpuid56} stealthvm_hv_cpuid_40000006=${cpuid56}
+EOF
+    install -m 0600 -o root -g root "${tmp}" "${HV_V9_MODPROBE_CONF}"
+    rm -f "${tmp}"
+    log "wrote ${HV_V9_MODPROBE_CONF} (0600; cpuid 0x40000005/6 gate=${cpuid56}; applies at next kvm load)"
 }
 hv_write_env() {
     local tmp
@@ -99,7 +123,7 @@ main() {
     log "begin"
     hv_preflight
     hv_resolve_gpas
-    hv_push_sysfs
+    hv_write_modprobe_conf
     hv_write_env
     hv_summary
     log "done"

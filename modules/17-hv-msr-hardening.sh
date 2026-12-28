@@ -158,6 +158,16 @@ hv_preflight() {
 # Write modprobe conf (NON-SECRET params only). Strip legacy salt lines.
 # ---------------------------------------------------------------------------
 hv_write_modprobe_conf() {
+    # SV-R23: every option emitted here is a patch-only stealthvm_hv_* param
+    # that exists ONLY in the StealthVM-patched kvm.ko (KVM_PATCH=true builds it
+    # via modules/08-kvm-patch.sh). Writing them for a stock kvm.ko makes
+    # `modprobe kvm` reject the whole options line and fail to load KVM. Gate
+    # exactly as module 19 does; the salt/seed service still pushes secrets
+    # post-load on a patched kernel.
+    if [[ "${KVM_PATCH}" != "true" ]]; then
+        log "KVM_PATCH=${KVM_PATCH}: skipping ${MODPROBE_CONF} (stock kvm.ko lacks stealthvm_hv_* params)"
+        return 0
+    fi
     local tsc_hz apic_hz guest_strict stub_style vp_shape ref_tsc tlfs5
     local crash_reset crash_v9_passthrough crash_log_ratelimit_sec
     local get_vp_idx guest_os_id_vendor_check
@@ -440,8 +450,8 @@ main "$@"
 
 # ── R7.1 C2: TLFS v8 override guard ──
 STEALTHVM_HV_TLFS_V8="${STEALTHVM_HV_TLFS_V8:-1}"
-if [[ "$STEALTHVM_HV_TLFS_V8" == "1" ]]; then
-    log_info "HV TLFS v8 override 활성"
+if [[ "$STEALTHVM_HV_TLFS_V8" == "1" && "${KVM_PATCH}" == "true" ]]; then
+    log_info "HV TLFS v8 override 활성 (KVM_PATCH=true)"
     # SV-064: append idempotently — the old unconditional '>>' grew a duplicate
     # 'options kvm ...' line on every run.
     _hvconf="/etc/modprobe.d/stealthvm-hv.conf"

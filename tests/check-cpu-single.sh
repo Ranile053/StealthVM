@@ -328,7 +328,6 @@ cat >"$ERROR_LOG.cmdline-expected" <<'EXPECTED'
     <qemu:arg value='kvm.halt-poll-ns=200000'/>
     <qemu:arg value='-rtc'/>
     <qemu:arg value='base=localtime,clock=host,driftfix=slew'/>
-    <qemu:arg value='-no-hpet'/>
     <qemu:arg value='-global'/>
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
   </qemu:commandline>

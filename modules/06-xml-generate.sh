@@ -160,6 +160,33 @@ resolve_hv_policy() {
     esac
 }
 
+# <emulator> 에 넣을 QEMU 경로를 stdout 으로 출력한다 (로그는 stderr — AR-18).
+#   1) STEALTHVM_QEMU_BIN : 절대경로이고 실행 가능한 파일일 때
+#   2) 모듈 09 산출물      : OUTPUT_DIR(/opt/stealthvm/qemu-acpi) 아래에 실제로 있을 때
+#   3) 배포판 스톡 QEMU
+# conf.example 의 STEALTHVM_QEMU_BIN 기본값은 빌드되지 않은 경로일 수 있으므로,
+# 1) 이 유효하지 않으면 die 대신 경고 후 다음 후보로 넘어간다.
+resolve_emulator_bin() {
+    local override="${STEALTHVM_QEMU_BIN:-}"
+    local acpi_bin="/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64"
+
+    if [[ -n "$override" ]]; then
+        # libvirt 스키마의 <emulator> 는 절대경로만 허용한다.
+        if [[ "$override" == /* && -f "$override" && -x "$override" ]]; then
+            printf '%s\n' "$override"
+            return 0
+        fi
+        log_warn "STEALTHVM_QEMU_BIN='$override' 사용 불가 (절대경로의 실행 파일이 아님) — 다음 후보로 폴백"
+    fi
+
+    if [[ -f "$acpi_bin" && -x "$acpi_bin" ]]; then
+        printf '%s\n' "$acpi_bin"
+        return 0
+    fi
+
+    printf '%s\n' "/usr/bin/qemu-system-x86_64"
+}
+
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
 
@@ -205,6 +232,10 @@ generate_xml() {
     <qemu:arg value='-global'/>
     <qemu:arg value='host-x86_64-cpu.x-force-cpuid-0x1f=on'/>"
     fi
+
+    local emulator_bin
+    emulator_bin="$(resolve_emulator_bin)"
+    log_info "QEMU 에뮬레이터: $emulator_bin"
 
     local ovmf_code="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE.fd}"
     local ovmf_vars="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
@@ -622,7 +653,7 @@ fi )
   </pm>
 
   <devices>
-    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <emulator>$(xml_escape "$emulator_bin")</emulator>
 
     <!-- ═══ 디스크 (NVMe passthrough 미사용 시) ═══ -->
 $(if [[ -z "${NVME_PCI:-}" ]]; then
@@ -694,8 +725,9 @@ ${cpuid_1f_cmdline}
     <qemu:arg value='-rtc'/>
     <qemu:arg value='base=localtime,clock=host,driftfix=slew'/>
 
-    <!-- HPET 비활성 (별도 R4 그룹이 ACPI HPET 테이블로 보완 예정) -->
-    <qemu:arg value='-no-hpet'/>
+    <!-- R23 remediation: '-no-hpet' 인자 제거. QEMU 9.0 에서 삭제된 옵션이라
+         핀닝된 11.0.3 에 raw qemu:arg 로 넘기면 도메인 기동이 실패한다.
+         HPET 비활성은 위 clock 블록의 hpet 타이머(present=no)로 표현된다. -->
 
     <!-- ═══ R4 D1: SMBIOS 추가 (모듈 10 산출물 — Types 0/1/2/3/4/11/17/22) ═══ -->
 ${smbios_extra}

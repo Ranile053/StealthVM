@@ -23,18 +23,26 @@ KERNEL_VERSION="$(uname -r)"
 
 # Where the kernel source tree lives. Honors both STEALTHVM_KERNEL_SRC
 # (task-brief name) and KVM_SRC_DIR (the convention used by modules
-# 17/19/21/23/24/27/28). Falls back to /usr/src/linux-$KERNEL_VERSION
-# when neither is set — distros that ship kernel sources under that
-# layout (Arch linux-headers, kernel-devel).
+# 17/19/21/23/24/27/28); a tree the operator names is never replaced. When
+# neither is set, extract_kvm_source() picks the running kernel's build tree,
+# then /usr/src/linux-$KERNEL_VERSION, then a verified kernel.org download.
+KERNEL_SRC_OVERRIDE="${STEALTHVM_KERNEL_SRC:-${KVM_SRC_DIR:-}}"
 : "${STEALTHVM_KERNEL_SRC:=${KVM_SRC_DIR:-/usr/src/linux-${KERNEL_VERSION}}}"
+
+# Shared by the forward apply and the reverse "already applied" check, so both
+# always match with the same fuzz.
+KVM_PATCH_FLAGS=(-p1 -F3 --silent)
 
 # SV-031 helper: emit the post `-p1` target paths of a unified-diff patch, one
 # per line, skipping /dev/null (new-file add / delete sentinels). Used by
 # apply_r1_r12_patches() to snapshot exactly the files the bundle can touch so
 # a failed apply can be rolled back. Target = the non-/dev/null side of each
 # file pair; the leading `a/`|`b/` component is stripped to match `patch -p1`.
+# patch(1) also strips the CRs of a CRLF patch; keeping them here would name
+# files that do not exist and leave the snapshot empty.
 _kvm_patch_targets() {
     awk '
+        { sub(/\r$/, "") }
         /^--- / { a=$2 }
         /^\+\+\+ / {
             b=$2
@@ -71,25 +79,46 @@ check_prerequisites() {
     command -v patch >/dev/null 2>&1 || die "'patch' 미설치"
 }
 
+# True if $1 holds the KVM sources themselves. Distro header packages ship
+# arch/x86/kvm with only Kconfig/Makefile, so the directory alone is no proof.
+has_kvm_source() {
+    [[ -f "$1/arch/x86/kvm/x86.c" ]]
+}
+
+# Settles STEALTHVM_KERNEL_SRC: the one tree every later stage patches, builds
+# and installs from.
 extract_kvm_source() {
     log_step "KVM 모듈 소스 추출"
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
     cd "$BUILD_DIR"
 
-    local kvm_src="/lib/modules/${KERNEL_VERSION}/build"
-
-    # KVM 소스 경로 (배포판마다 다름)
-    local arch_kvm_dir
-    if [[ -d "${kvm_src}/arch/x86/kvm" ]]; then
-        arch_kvm_dir="${kvm_src}/arch/x86/kvm"
-    else
+    local build_tree="/lib/modules/${KERNEL_VERSION}/build"
+    if [[ -n "$KERNEL_SRC_OVERRIDE" ]]; then
+        has_kvm_source "$STEALTHVM_KERNEL_SRC" \
+            || die "지정한 트리에 KVM 소스 없음: $STEALTHVM_KERNEL_SRC (arch/x86/kvm/x86.c 부재). STEALTHVM_KERNEL_SRC 또는 KVM_SRC_DIR 를 올바른 경로로 설정"
+    elif has_kvm_source "$build_tree"; then
+        STEALTHVM_KERNEL_SRC="$(realpath -e -- "$build_tree")"
+    elif ! has_kvm_source "$STEALTHVM_KERNEL_SRC"; then
         # 소스가 없으면 커널 소스 다운로드
-        log_info "커널 소스 다운로드 중..."
         local major_ver="${KERNEL_VERSION%%.*}"
         local kern_tar="linux-${KERNEL_VERSION%%-*}.tar.xz"
-        wget -q "https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/${kern_tar}" -O "${BUILD_DIR}/${kern_tar}" 2>/dev/null || \
-            die "커널 소스 다운로드 실패"
+        # A child of $BUILD_DIR, not $BUILD_DIR itself: the default backup dir
+        # lives there too and must stay outside the source tree.
+        local src_tree="${BUILD_DIR}/${kern_tar%.tar.xz}"
+        if has_kvm_source "$src_tree"; then
+            # Rerun: keep the tree with its applied patches, .config and build
+            # output. Unpacking over it would revert the patched files but not
+            # remove the ones the patches created. The archive it came from is
+            # verified again below.
+            log_info "기존 소스 트리 재사용: $src_tree"
+            [[ -f "${BUILD_DIR}/${kern_tar}" ]] \
+                || die "재검증할 원본 아카이브 없음: ${BUILD_DIR}/${kern_tar} — 이 트리를 그대로 쓰려면 STEALTHVM_KERNEL_SRC=$src_tree 로 지정"
+        else
+            log_info "커널 소스 다운로드 중..."
+            wget -q "https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/${kern_tar}" -O "${BUILD_DIR}/${kern_tar}" 2>/dev/null || \
+                die "커널 소스 다운로드 실패"
+        fi
         # SV-062/SV-031: verify the downloaded kernel tarball against a pinned
         # SHA-256 BEFORE unpacking. fail-closed on mismatch; when unpinned the
         # operator must pin it (patches/pinned-sources.sha256 or
@@ -97,21 +126,75 @@ extract_kvm_source() {
         local kern_pin
         kern_pin=$(resolve_pinned_sha256 "$kern_tar" STEALTHVM_KERNEL_SHA256)
         verify_source_sha256 "${BUILD_DIR}/${kern_tar}" "$kern_pin" "$kern_tar"
-        tar xf "${BUILD_DIR}/${kern_tar}" -C "$BUILD_DIR" --strip-components=1
-        arch_kvm_dir="${BUILD_DIR}/arch/x86/kvm"
+        if ! has_kvm_source "$src_tree"; then
+            # Unpack aside and rename, so an interrupted run never leaves a
+            # partial tree for the check above to reuse.
+            rm -rf "${src_tree}.partial"
+            mkdir "${src_tree}.partial"
+            tar xf "${BUILD_DIR}/${kern_tar}" -C "${src_tree}.partial" --strip-components=1
+            mv -T "${src_tree}.partial" "$src_tree" \
+                || die "소스 트리 배치 실패: $src_tree 가 이미 있으나 KVM 소스가 없음 — 확인 후 옮기고 재실행"
+        fi
         # AR-32: the tree we just SHA-256-verified must be the one that is
-        # patched AND built. apply_r1_r12_patches() / build_kvm_module() read
-        # $STEALTHVM_KERNEL_SRC; the pre-R23 code left it at the (missing or
-        # unverified) default, so the integrity check covered an archive that
-        # was never actually used. Pin every downstream stage to this verified
-        # tree so "verified archive" == "built tree".
-        STEALTHVM_KERNEL_SRC="$BUILD_DIR"
-        log_ok "  검증된 소스 트리 사용: STEALTHVM_KERNEL_SRC=$BUILD_DIR (AR-32)"
+        # patched AND built. The pre-R23 code left STEALTHVM_KERNEL_SRC at the
+        # (missing or unverified) default, so the integrity check covered an
+        # archive that was never actually used.
+        STEALTHVM_KERNEL_SRC="$src_tree"
     fi
+    log_ok "  패치·빌드 대상 소스 트리: STEALTHVM_KERNEL_SRC=$STEALTHVM_KERNEL_SRC (AR-32)"
 
-    # KVM 소스 복사 (legacy out-of-tree build 용)
-    cp -r "$arch_kvm_dir" "${BUILD_DIR}/kvm"
+    # KVM 소스 참조용 사본 (패치·빌드 대상 아님). Copy the contents ("/."), not
+    # the directory: on a rerun the latter would nest a second kvm/kvm.
+    local arch_kvm_dir="$STEALTHVM_KERNEL_SRC/arch/x86/kvm"
+    mkdir -p "${BUILD_DIR}/kvm"
+    cp -r "$arch_kvm_dir/." "${BUILD_DIR}/kvm/"
     log_ok "KVM 소스 추출 완료 ($arch_kvm_dir → ${BUILD_DIR}/kvm)"
+}
+
+# Decide where backups go, refusing a location that overlaps the source tree
+# (would snapshot into itself / be clobbered by patching). Creates nothing, so a
+# rejected path leaves no directory behind. Sets KVM_BACKUP_PARENT.
+resolve_backup_parent() {
+    local want="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}" src_abs
+    src_abs="$(realpath -e -- "$STEALTHVM_KERNEL_SRC")" \
+        || die "커널 소스 트리 접근 불가: $STEALTHVM_KERNEL_SRC"
+    KVM_BACKUP_PARENT="$(realpath -m -- "$want")" || die "백업 경로 해석 실패: $want"
+    if [[ "$KVM_BACKUP_PARENT" == "$src_abs" || "$KVM_BACKUP_PARENT" == "${src_abs%/}"/* \
+          || "$src_abs" == "${KVM_BACKUP_PARENT%/}"/* ]]; then
+        die "백업 경로가 커널 소스와 중첩됩니다 (backup=$KVM_BACKUP_PARENT, src=$src_abs) — 다른 STEALTHVM_KVM_BACKUP_DIR 지정"
+    fi
+}
+
+# Create a fresh, empty per-run dir under that parent. Sets KVM_RUN_BACKUP.
+make_run_backup_dir() {
+    resolve_backup_parent
+    mkdir -p "$KVM_BACKUP_PARENT" || die "백업 상위 디렉토리 생성 실패: $KVM_BACKUP_PARENT"
+    KVM_RUN_BACKUP="$(mktemp -d "$KVM_BACKUP_PARENT/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")" \
+        || die "백업 디렉토리 생성 실패 ($KVM_BACKUP_PARENT 하위)"
+    log_info "  per-run backup dir: $KVM_RUN_BACKUP (이전 세대는 보존)"
+}
+
+# Print the basename of every patch the tree already has. $1 is a scratch copy
+# of the patch targets (consumed); the rest is the series in apply order.
+#
+# The series is stacked: later patches rewrite lines that earlier ones added. On
+# a patched tree a lone `-R` check of an earlier patch therefore fails, while
+# the forward check can pass a second time (-F3 drops the whole 3-line context
+# of an insert-only hunk) and insert it twice. Unwinding last-to-first tests
+# each patch against the state it left behind.
+_kvm_applied_patches() {
+    local scratch="$1" i
+    shift
+    local -a series=("$@")
+    for (( i = ${#series[@]} - 1; i >= 0; i-- )); do
+        # A delete-only patch adds no line to look for, and at -F3 its reverse
+        # would match anywhere. Leave it to the forward check.
+        grep -qE '^\+([^+]|$)' "${series[i]}" || continue
+        if patch -d "$scratch" "${KVM_PATCH_FLAGS[@]}" -R -f --dry-run <"${series[i]}" >/dev/null 2>&1 \
+            && patch -d "$scratch" "${KVM_PATCH_FLAGS[@]}" -R -f <"${series[i]}" >/dev/null 2>&1; then
+            printf '%s\n' "${series[i]##*/}"
+        fi
+    done
 }
 
 # -----------------------------------------------------------------------------
@@ -151,7 +234,7 @@ extract_kvm_source() {
 #   that is a real integration break to resolve, not something to paper
 #   over with a partial kvm.ko.)
 #
-#   Patches already applied (per `patch -p1 -R --dry-run`) are reported
+#   Patches the tree already has (see _kvm_applied_patches) are reported
 #   as "already applied" rather than an error, so the function is
 #   idempotent across re-runs (and such a re-run does not trigger rollback).
 # -----------------------------------------------------------------------------
@@ -178,20 +261,8 @@ apply_r1_r12_patches() {
     [[ -w "$kernel_src" ]] \
         || die "커널 소스 트리 쓰기 불가: $kernel_src — plain patch(1) 적용 불가 (쓰기 권한/소유권 확인)"
 
-    local backup_parent="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}"
-    mkdir -p "$backup_parent" || die "백업 상위 디렉토리 생성 실패: $backup_parent"
-    # Refuse a backup location that overlaps the source tree (would snapshot into
-    # itself / be clobbered by patching). Compare resolved absolute prefixes.
-    local _ks_abs _bp_abs
-    _ks_abs="$(cd "$kernel_src" 2>/dev/null && pwd -P)" || _ks_abs="$kernel_src"
-    _bp_abs="$(cd "$backup_parent" 2>/dev/null && pwd -P)" || _bp_abs="$backup_parent"
-    if [[ "$_bp_abs" == "$_ks_abs" || "$_bp_abs" == "$_ks_abs"/* || "$_ks_abs" == "$_bp_abs"/* ]]; then
-        die "백업 경로가 커널 소스와 중첩됩니다 (backup=$_bp_abs, src=$_ks_abs) — 다른 STEALTHVM_KVM_BACKUP_DIR 지정"
-    fi
-    local backup_dir
-    backup_dir="$(mktemp -d "$backup_parent/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")" \
-        || die "백업 디렉토리 생성 실패 ($backup_parent 하위)"
-    log_info "  per-run backup dir: $backup_dir (이전 세대는 보존)"
+    make_run_backup_dir
+    local backup_dir="$KVM_RUN_BACKUP"
 
     # ── SV-011: install the shared header into the kernel tree ──────────
     # Four KVM-series patches '#include <linux/stealthvm-params.h>' and
@@ -395,6 +466,31 @@ apply_r1_r12_patches() {
         fi
     }
 
+    # Set of priority basenames, so the best-effort pass can skip them without
+    # double-applying.
+    local -A priority_set=()
+    for rel in "${priority[@]}"; do
+        priority_set["$(basename "$rel")"]=1
+    done
+
+    # Which patches does the tree already have? Probe the whole series in apply
+    # order (both passes below) on a scratch copy of the snapshot.
+    local -a series=()
+    local -A in_tree=()
+    local scratch
+    for rel in "${priority[@]}"; do
+        if [[ -e "$SCRIPT_DIR/$rel" ]]; then series+=("$SCRIPT_DIR/$rel"); fi
+    done
+    for p in "$SCRIPT_DIR/patches/kvm"/*.patch; do
+        if [[ -e "$p" && -z "${priority_set[${p##*/}]:-}" ]]; then series+=("$p"); fi
+    done
+    scratch="$(mktemp -d "$KVM_BACKUP_PARENT/.probe-XXXXXX")" && cp -r "$backup_dir/." "$scratch/" \
+        || { _kvm_rollback; die "적용 여부 판정용 사본 생성 실패 ($KVM_BACKUP_PARENT 하위)"; }
+    while IFS= read -r base; do
+        in_tree["$base"]=1
+    done < <(_kvm_applied_patches "$scratch" "${series[@]}")
+    rm -rf "$scratch"
+
     pushd "$kernel_src" >/dev/null
 
     # ── priority pass: R13 G4 Kconfig+params-def + R12 D1a..D1e ──────
@@ -410,28 +506,21 @@ apply_r1_r12_patches() {
             missing+=("$base")
             continue
         fi
-        if patch -p1 -F3 -N --silent --dry-run <"$p" >/dev/null 2>&1; then
-            if patch -p1 -F3 -N --silent <"$p" >/dev/null 2>&1; then
+        if [[ -n "${in_tree[$base]:-}" ]]; then
+            already+=("$base")
+            log_info "  already applied (priority): $base"
+        elif patch "${KVM_PATCH_FLAGS[@]}" -N --dry-run <"$p" >/dev/null 2>&1; then
+            if patch "${KVM_PATCH_FLAGS[@]}" -N <"$p" >/dev/null 2>&1; then
                 applied+=("$base")
                 log_ok "  applied (priority): $base"
             else
                 skipped+=("$base")
                 log_warn "  apply failed (priority, dry-run passed): $base"
             fi
-        elif patch -p1 -R --dry-run --silent <"$p" >/dev/null 2>&1; then
-            already+=("$base")
-            log_info "  already applied (priority): $base"
         else
             skipped+=("$base")
             log_warn "  priority skip (dry-run failed, manual review): $base"
         fi
-    done
-
-    # Build a set of priority basenames so we can skip them in the
-    # best-effort pass without double-applying.
-    local -A priority_set=()
-    for rel in "${priority[@]}"; do
-        priority_set["$(basename "$rel")"]=1
     done
 
     # ── catch-all pass: any *future* patch not in the ordered list above.
@@ -443,17 +532,17 @@ apply_r1_r12_patches() {
         [[ -e "$p" ]] || continue
         base="$(basename "$p")"
         [[ -n "${priority_set[$base]:-}" ]] && continue
-        if patch -p1 -F3 -N --silent --dry-run <"$p" >/dev/null 2>&1; then
-            if patch -p1 -F3 -N --silent <"$p" >/dev/null 2>&1; then
+        if [[ -n "${in_tree[$base]:-}" ]]; then
+            already+=("$base")
+            log_info "  already applied: $base"
+        elif patch "${KVM_PATCH_FLAGS[@]}" -N --dry-run <"$p" >/dev/null 2>&1; then
+            if patch "${KVM_PATCH_FLAGS[@]}" -N <"$p" >/dev/null 2>&1; then
                 applied+=("$base")
                 log_ok "  applied: $base"
             else
                 skipped+=("$base")
                 log_warn "  apply failed (dry-run passed): $base"
             fi
-        elif patch -p1 -R --dry-run --silent <"$p" >/dev/null 2>&1; then
-            already+=("$base")
-            log_info "  already applied: $base"
         else
             skipped+=("$base")
             log_warn "  skip (dry-run failed, manual review): $base"
@@ -499,53 +588,45 @@ apply_r1_r12_patches() {
 #   recommended) path is apply_r1_r12_patches().
 # -----------------------------------------------------------------------------
 apply_antidetect_legacy_sed() {
-    log_step "레거시 sed 기반 안티디텍트 edit (STEALTHVM_KVM_LEGACY_SED=1)"
-    cd "${BUILD_DIR}/kvm"
+    log_step "레거시 sed 기반 안티디텍트 edit (STEALTHVM_KVM_LEGACY_SED=1 → $STEALTHVM_KERNEL_SRC)"
+    local kvm_dir="$STEALTHVM_KERNEL_SRC/arch/x86/kvm" f
+    [[ -w "$kvm_dir" ]] \
+        || die "KVM 소스 쓰기 불가: $kvm_dir — sed -i 적용 불가 (쓰기 권한/소유권 확인)"
+
+    # The edits go into the tree that gets built, so keep the originals.
+    make_run_backup_dir
+    mkdir -p "$KVM_RUN_BACKUP/arch/x86/kvm"
+    for f in cpuid.c x86.c; do
+        [[ -f "$kvm_dir/$f" ]] || continue
+        cp -p "$kvm_dir/$f" "$KVM_RUN_BACKUP/arch/x86/kvm/$f" \
+            || die "백업 실패: $kvm_dir/$f (→ $KVM_RUN_BACKUP)"
+    done
 
     log_info "패치 1: Hyper-V MaxLeaf 제한"
-    if [[ -f cpuid.c ]]; then
-        sed -i 's/entry->eax = HYPERV_CPUID_MAX/entry->eax = HYPERV_CPUID_INTERFACE/' cpuid.c 2>/dev/null || true
+    if [[ -f "$kvm_dir/cpuid.c" ]]; then
+        sed -i 's/entry->eax = HYPERV_CPUID_MAX/entry->eax = HYPERV_CPUID_INTERFACE/' "$kvm_dir/cpuid.c" \
+            || die "sed 실패: $kvm_dir/cpuid.c (원본: $KVM_RUN_BACKUP)"
         log_ok "  CPUID MaxLeaf 제한 적용"
     fi
 
     log_info "패치 2: KVM PV MSR 접근 차단"
-    if [[ -f x86.c ]]; then
-        sed -i '/kvm_pv_enforce_cpuid/s/= false/= true/' x86.c 2>/dev/null || true
+    if [[ -f "$kvm_dir/x86.c" ]]; then
+        sed -i '/kvm_pv_enforce_cpuid/s/= false/= true/' "$kvm_dir/x86.c" \
+            || die "sed 실패: $kvm_dir/x86.c (원본: $KVM_RUN_BACKUP)"
         log_ok "  KVM PV MSR 차단 적용"
     fi
 
     log_info "패치 3: steal time 비활성"
-    if [[ -f x86.c ]]; then
-        if grep -q 'vcpu->arch\.st\.steal\.steal[[:space:]]*=' x86.c; then
-            sed -i 's|\(vcpu->arch\.st\.steal\.steal\s*=\s*\)[^;]*;|\10;|' x86.c
+    if [[ -f "$kvm_dir/x86.c" ]]; then
+        if grep -q 'vcpu->arch\.st\.steal\.steal[[:space:]]*=' "$kvm_dir/x86.c"; then
+            sed -i 's|\(vcpu->arch\.st\.steal\.steal\s*=\s*\)[^;]*;|\10;|' "$kvm_dir/x86.c" \
+                || die "sed 실패: $kvm_dir/x86.c (원본: $KVM_RUN_BACKUP)"
             log_ok "  steal time 비활성 적용"
         else
             log_warn "  x86.c 에 steal.steal anchor 없음 — 커널 버전 확인"
         fi
     fi
-}
-
-# -----------------------------------------------------------------------------
-# apply_r5_optional
-#
-#   R5 D3 PMU/LBR shaping is a separate bundle gated by
-#   PMU_LBR_HARDENING=true and lives in modules/15. We invoke the
-#   library-mode entry point so R5 patches get applied against the
-#   out-of-tree ${BUILD_DIR}/kvm copy as well.
-# -----------------------------------------------------------------------------
-apply_r5_optional() {
-    [[ "${PMU_LBR_HARDENING:-false}" == "true" ]] || return 0
-    log_info "R5 KVM 패치 적용 (MTRR/PAT/SMM/PMU/LBR)"
-    if [[ -f "$SCRIPT_DIR/modules/15-pmu-lbr-hardening.sh" ]]; then
-        R5_LIB_ONLY=1 source "$SCRIPT_DIR/modules/15-pmu-lbr-hardening.sh"
-        if declare -F apply_r5_kvm_patches >/dev/null 2>&1; then
-            apply_r5_kvm_patches "$BUILD_DIR/kvm" || log_warn "  R5 패치 일부 실패"
-        else
-            log_warn "  apply_r5_kvm_patches 함수 미발견 — R5 생략"
-        fi
-    else
-        log_warn "  modules/15-pmu-lbr-hardening.sh 없음 — R5 생략"
-    fi
+    log_info "  수정 전 원본 (복구용): $KVM_RUN_BACKUP"
 }
 
 build_kvm_module() {
@@ -602,7 +683,8 @@ install_and_reload() {
 
     # AR-31: back up any module we are about to overwrite so a mid-install
     # failure can be rolled back (don't leave a mixed-generation module set).
-    local mod_backup="${STEALTHVM_KVM_BACKUP_DIR:-$BUILD_DIR/kvm-src-backup}/modules-$(date +%Y%m%d-%H%M%S)-$$"
+    resolve_backup_parent
+    local mod_backup="$KVM_BACKUP_PARENT/modules-$(date +%Y%m%d-%H%M%S)-$$"
     sudo mkdir -p "$mod_backup"
     for ko in "${built[@]}"; do
         if [[ -f "${dst}/${ko}" ]]; then
@@ -779,6 +861,14 @@ main() {
         return 0
     fi
 
+    # R5 (mtrr-shaping, smm-latency, pmu-lbr) is part of the patch series, so the
+    # default path puts it into the built tree without a separate step. The
+    # legacy path skips the series: refuse rather than build a kvm.ko without the
+    # R5 that PMU_LBR_HARDENING asks for.
+    if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == "1" && "${PMU_LBR_HARDENING:-false}" == "true" ]]; then
+        die "STEALTHVM_KVM_LEGACY_SED=1 은 PMU_LBR_HARDENING=true 와 함께 쓸 수 없음 — R5 패치는 기본 경로(patches/kvm 시리즈)로만 적용됨. 둘 중 하나를 해제"
+    fi
+
     check_prerequisites
     extract_kvm_source
 
@@ -788,7 +878,6 @@ main() {
         apply_r1_r12_patches
     fi
 
-    apply_r5_optional
     generate_patch_manifest
 
     # Build + install are gated — operator may want to review patch
