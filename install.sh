@@ -278,8 +278,13 @@ self_check() {
     local r23_shell_safety_checker="$SCRIPT_DIR/tests/check-shell-safety.sh"
     # AR-34/35/37: fail-closed deploy gate for the build-dependent kernel/QEMU
     # artifacts that cannot be compile/ASL/boot-verified in this environment.
-    # Pure-static; PASSES on a default install (KVM_PATCH/QEMU_ACPI_BUILD=false)
-    # and FAILS CLOSED only when the operator opts into deploying them.
+    # Per-lane policy (R23 default-kernel-on): statically decidable structural
+    # defects (AR-34/AR-37) and unreadable inputs ALWAYS block; the standard
+    # default (KVM_PATCH=true + STEALTHVM_KVM_BUILD=1, no static defect) PASSES
+    # because the patched kvm.ko is built in-install by module 08 (its real make
+    # judges success, fail-closed). Review-only (STEALTHVM_KVM_BUILD=0) needs a
+    # STEALTHVM_BUILD_VERIFIED_RECORD; the AR-35 cross-mm helper is decoupled
+    # (opt-in via STEALTHVM_UUID_HELPER_DEPLOY), never blocking the default alone.
     local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
     local kvm_rc=0
     local qemu_rc=0

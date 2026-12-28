@@ -61,6 +61,7 @@ struct kvm_vcpu_arch_mock {
 	u64  stealthvm_rdtsc_exit_counter;
 	u64  stealthvm_rdtsc_last_tsc_msr_exit;
 	bool stealthvm_rdtsc_tsc_msr_pending;
+	bool stealthvm_rdtsc_special_exit;	/* R23 exit-class (INVD/WBINVD) */
 	u64  l1_tsc_offset;
 	u64  tsc_offset;
 	u64  l1_tsc_scaling_ratio;
@@ -104,6 +105,7 @@ static void reset_vcpu(struct kvm_vcpu *v, u64 base_offset)
 	v->arch.stealthvm_rdtsc_exit_counter = 0;
 	v->arch.stealthvm_rdtsc_last_tsc_msr_exit = 0;
 	v->arch.stealthvm_rdtsc_tsc_msr_pending = false;
+	v->arch.stealthvm_rdtsc_special_exit = false;
 	v->arch.l1_tsc_offset = base_offset;
 	v->arch.tsc_offset = base_offset;
 	v->arch.l1_tsc_scaling_ratio = TSC_RATIO_DEFAULT;
@@ -437,6 +439,69 @@ static void test_toggle_and_boundaries(void)
 	      "boundary-cleared snapshot still charged userspace/idle time");
 }
 
+/*
+ * T8: R23 exit-class. A cache-flushing exit (INVD/WBINVD) sets
+ * stealthvm_rdtsc_special_exit; pre_enter must EXCLUDE that exit from
+ * compensation (leave the real flush+exit cost in the guest TSC), consume the
+ * flag, and resume ordinary compensation on the next exit. The flag must also
+ * be cleared while the feature is disabled so it cannot leak into a later exit.
+ */
+static void test_special_exit_excluded(void)
+{
+	struct kvm_vcpu v;
+	const u64 BASE = 1ULL << 40;
+
+	set_params(true, 32, 0, 65536);
+
+	/* A WBINVD-class exit (large real host gap) must NOT be compensated. */
+	reset_vcpu(&v, BASE);
+	do_exit(&v, 100000);
+	v.arch.stealthvm_rdtsc_special_exit = true;     /* set by the flush handler */
+	do_enter(&v, 100000 + 2000000);                 /* 2,000,000-cycle flush gap */
+	CHECK(v.arch.l1_tsc_offset == BASE,
+	      "special-exit (WBINVD) was compensated: off=%llu",
+	      (unsigned long long)v.arch.l1_tsc_offset);
+	CHECK(v.arch.stealthvm_rdtsc_special_exit == false,
+	      "special-exit flag was not consumed by pre_enter");
+
+	/* The very next ORDINARY exit must compensate as usual. */
+	do_exit(&v, 100000 + 2000000 + 10);
+	do_enter(&v, 100000 + 2000000 + 10 + 50000);
+	CHECK(v.arch.l1_tsc_offset == BASE - (50000 - 32),
+	      "ordinary exit after a special-exit was not compensated: off=%llu",
+	      (unsigned long long)v.arch.l1_tsc_offset);
+
+	/* Monotonicity: a non-compensated WBINVD must never push guest TSC back.
+	 * off stays BASE across the special exit, so guest RDTSC only advances. */
+	reset_vcpu(&v, BASE);
+	do_enter(&v, 100000);                            /* first entry (no-op) */
+	{
+		u64 g_before = 100000 + v.arch.l1_tsc_offset;
+		u64 g_after;
+		do_exit(&v, 100000 + 100);
+		v.arch.stealthvm_rdtsc_special_exit = true;
+		do_enter(&v, 100000 + 100 + 900000);         /* long flush */
+		g_after = (100000 + 100 + 900000) + v.arch.l1_tsc_offset;
+		CHECK(g_after >= g_before,
+		      "guest TSC went backward across an uncompensated WBINVD");
+	}
+
+	/* Disabled: the flag is cleared, never carried into a later enabled exit. */
+	reset_vcpu(&v, BASE);
+	do_exit(&v, 100000);
+	v.arch.stealthvm_rdtsc_special_exit = true;
+	set_params(false, 32, 0, 65536);
+	do_enter(&v, 100000 + 50000);                    /* disabled: clears flag */
+	CHECK(v.arch.stealthvm_rdtsc_special_exit == false,
+	      "special-exit flag not cleared while disabled");
+	set_params(true, 32, 0, 65536);
+	reset_vcpu(&v, BASE);
+	do_exit(&v, 200000);
+	do_enter(&v, 200000 + 50000);                    /* no stale special flag */
+	CHECK(v.arch.l1_tsc_offset == BASE - (50000 - 32),
+	      "a stale special-exit flag suppressed a later ordinary exit");
+}
+
 int main(void)
 {
 	test_calc_subtract();
@@ -445,6 +510,7 @@ int main(void)
 	test_tsc_msr_invariant();
 	test_safety_gates();
 	test_toggle_and_boundaries();
+	test_special_exit_excluded();
 
 	if (failures) {
 		printf("rdtsc-flatten-accounting: %d check(s) FAILED\n", failures);

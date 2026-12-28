@@ -30,6 +30,11 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_RDTSC_ENABLE:=1}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
+# R23 CPUID-TSC: INVD/WBINVD cache-fidelity master gate (kvm.ko param
+# stealthvm_cache_fidelity, patches/kvm/invd-wbinvd-fidelity.patch). Plumbed
+# alongside the RDTSC master gate because both live in the same patched kvm.ko
+# and share the KVM_PATCH / sysfs-service activation path.
+: "${STEALTHVM_CACHE_FIDELITY:=true}"
 : "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-r7.conf"
@@ -132,14 +137,19 @@ rdtsc_write_modprobe_conf() {
         log "KVM_PATCH=${KVM_PATCH}: skipping ${MODPROBE_CONF} (stock kvm.ko lacks stealthvm_rdtsc_* params)"
         return 0
     fi
-    [[ -r "${MODPROBE_CONF}" ]] && existing=$(grep -vE 'stealthvm_(rdtsc|tsc_deadline)_' "${MODPROBE_CONF}" || true)
+    [[ -r "${MODPROBE_CONF}" ]] && existing=$(grep -vE 'stealthvm_(rdtsc|tsc_deadline|cache_fidelity)' "${MODPROBE_CONF}" || true)
     tmp=$(mktemp); chmod 0600 "${tmp}"
+    # Master gates on one line. hide_vmexit is always set when KVM_PATCH=true;
+    # cache_fidelity (R23 INVD/WBINVD) is appended only when enabled so an
+    # operator can keep the RDTSC gate without the all-CPU flush cost.
+    local opts="stealthvm_rdtsc_hide_vmexit=1"
+    [[ "${STEALTHVM_CACHE_FIDELITY}" == "true" ]] && opts+=" stealthvm_cache_fidelity=1"
     {
         [[ -n "${existing}" ]] && printf '%s\n' "${existing}"
         cat <<EOF
-# StealthVM R7.1 D1 -- master gate only. Per-seed values pushed from
-# the 0600 /opt/stealthvm/rdtsc-env by stealthvm-rdtsc-shape.service.
-options kvm   stealthvm_rdtsc_hide_vmexit=1
+# StealthVM R7.1 D1 + R23 CPUID-TSC -- master gates only. Per-seed values pushed
+# from the 0600 /opt/stealthvm/rdtsc-env by stealthvm-rdtsc-shape.service.
+options kvm   ${opts}
 EOF
     } > "${tmp}"
     install -m 0600 -o root -g root "${tmp}" "${MODPROBE_CONF}"
@@ -210,6 +220,7 @@ EOT
 
 rdtsc_push_sysfs_live() {
     local p
+    local cf=0; [[ "${STEALTHVM_CACHE_FIDELITY}" == "true" ]] && cf=1
     local -A params=(
         [stealthvm_rdtsc_hide_vmexit]="1"
         [stealthvm_rdtsc_vmexit_budget_cycles]="${R7_VMEXIT_BUDGET_CYCLES}"
@@ -217,6 +228,7 @@ rdtsc_push_sysfs_live() {
         [stealthvm_rdtsc_max_subtract_cycles]="${R7_MAX_SUBTRACT_CYCLES}"
         [stealthvm_tsc_deadline_arm_cycles]="${R7_ARM_CYCLES}"
         [stealthvm_tsc_deadline_fire_ns]="${R7_FIRE_NS}"
+        [stealthvm_cache_fidelity]="${cf}"
     )
     for p in "${!params[@]}"; do
         if [[ -w "/sys/module/kvm/parameters/${p}" ]] && printf '%s' "${params[$p]}" > "/sys/module/kvm/parameters/${p}" 2>/dev/null; then
@@ -260,6 +272,7 @@ rdtsc_summary() {
         printf 'TSC_DEADLINE_ARM_CYCLES=%s\n'    "${R7_ARM_CYCLES}"
         printf 'TSC_DEADLINE_FIRE_NS=%s\n'       "${R7_FIRE_NS}"
         printf 'KVM_PATCH=%s\n'                  "${KVM_PATCH}"
+        printf 'STEALTHVM_CACHE_FIDELITY=%s\n'   "${STEALTHVM_CACHE_FIDELITY}"
         printf 'rdtsc_env=%s (0600)\n'           "${RDTSC_ENV_FILE}"
         printf 'modprobe_conf=%s (0600; master gate only)\n' "${MODPROBE_CONF}"
         printf 'systemd_unit=%s\n'               "${SYSTEMD_UNIT_DST}"
