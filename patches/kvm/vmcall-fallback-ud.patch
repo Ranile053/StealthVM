@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000055 Mon Sep 17 00:00:00 2001
+From: StealthVM R23 VMCALL-UD <stealthvm@local>
+Subject: [PATCH] KVM: x86: deliver #UD for an unrecognized VMCALL/VMMCALL
+ when no hypercall backend is advertised (gated)
+
+R23 VMCALL-UD -- make an ordinary QA guest that has NO hypercall interface
+advertised behave like bare metal on VMCALL (Intel) / VMMCALL (AMD): the
+instruction #UDs instead of silently returning -ENOSYS and advancing RIP.
+
+Root cause (verified against Linux v6.6 reference sources):
+  * arch/x86/kvm/x86.c kvm_emulate_hypercall() always emulates the
+    instruction.  After the early returns for Xen
+    (kvm_xen_hypercall_enabled) and Hyper-V (kvm_hv_hypercall_enabled),
+    an unrecognized/unsupported hypercall number falls through to
+    ret = -KVM_ENOSYS, and the out: tail writes that to RAX and calls
+    kvm_skip_emulated_instruction().  So a guest that was never shown any
+    paravirt interface still sees VMCALL complete without a fault -- a
+    difference from real hardware, where VMCALL/VMMCALL raises #UD unless
+    the CPU is executing as a VMX/SVM guest.
+  * Both vendors route to this one common handler: VMX
+    arch/x86/kvm/vmx/vmx.c EXIT_REASON_VMCALL = kvm_emulate_hypercall;
+    SVM arch/x86/kvm/svm/svm.c SVM_EXIT_VMMCALL = kvm_emulate_hypercall.
+    Patching the common function is therefore vendor-neutral (no vmx.c /
+    svm.c change needed).
+
+Fix (gated by the new kvm.ko param stealthvm_vmcall_fallback_ud, default 0,
+so a stock/off build is byte-for-byte upstream):
+
+  1. Scope.  The #UD is delivered ONLY on the -ENOSYS fallback
+     (ret == -KVM_ENOSYS at the out: label), so a real serviced hypercall
+     and the CPL!=0 -> -KVM_EPERM corner are untouched.
+  2. "No backend advertised" predicate.  stealthvm_hypercall_backend_hidden()
+     is vcpu->arch.kvm_cpuid.base == 0, i.e. the guest CPUID carries no KVM
+     signature (KVMKVMKVM).  Xen and Hyper-V are already excluded by the
+     early returns above, so the KVM-PV signature is the only backend left
+     to test.  A guest that IS presented a KVM paravirt interface
+     (base != 0) keeps the upstream -ENOSYS contract -- strict no-op.
+  3. Fault semantics.  kvm_queue_exception(vcpu, UD_VECTOR) + return 1,
+     the exact pattern of kvm_handle_invalid_op(): no RIP advance (a #UD
+     is a fault reported at the faulting instruction) and the event is not
+     counted as a serviced hypercall (vcpu->stat.hypercalls untouched).
+  4. Xen / Hyper-V unchanged.  The two early-return paths are not touched.
+
+Scope note on PV advertisement: the standard hardened profile already hides
+the KVM signature (modules/06 emits <kvm><hidden state='on'/>, i.e. -cpu
+kvm=off; kvmclock off; kvm-pv-enforce-cpuid=on), so base == 0 and this fix
+is ACTIVE there.  It does NOT require advertising any KVM PV hypercall; on
+the contrary it is a no-op whenever the PV interface is advertised.
+
+Parameter placement: stealthvm_vmcall_fallback_ud is consumed ONLY within
+arch/x86/kvm/x86.c (kvm_emulate_hypercall lives there), so it is a
+file-static module_param here, following the sibling rdtsc-flatten /
+invd-wbinvd-fidelity convention for x86.c-local knobs.  <linux/moduleparam.h>
+is already included by x86.c, so this patch has no apply-order dependency on
+any other patch in the series.
+
+Not verified in this environment: actual kvm.ko compilation, module load,
+and VM boot (no kernel build / VM here).  Only the statically-applied source
+and the behavioural model are checked (tests/check-vmcall-fallback-ud.sh).
+----
+ arch/x86/kvm/x86.c | 52 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -9814,6 +9814,39 @@
+ 	return kvm_skip_emulated_instruction(vcpu);
+ }
+ 
++/* ───── StealthVM R23: VMCALL/VMMCALL fallback #UD fidelity ───── */
++
++static bool stealthvm_vmcall_fallback_ud __read_mostly;
++module_param_named(stealthvm_vmcall_fallback_ud, stealthvm_vmcall_fallback_ud,
++		   bool, 0644);
++MODULE_PARM_DESC(stealthvm_vmcall_fallback_ud,
++	"R23: deliver #UD for an unrecognized VMCALL/VMMCALL when the guest has "
++	"no hypercall backend advertised (not Xen, not Hyper-V, and no KVM "
++	"paravirt CPUID signature), matching bare metal instead of the upstream "
++	"-ENOSYS+skip tell (0=off, strict upstream).");
++
++/*
++ * stealthvm_hypercall_backend_hidden - true when this guest has been given NO
++ * KVM paravirt interface: the KVM CPUID signature (KVMKVMKVM in a 0x40000000-
++ * family leaf) is absent, so vcpu->arch.kvm_cpuid.base stayed 0 in
++ * kvm_set_cpuid() -> kvm_get_hypervisor_cpuid(vcpu, KVM_SIGNATURE).
++ *
++ * Xen and Hyper-V are NOT tested here: kvm_emulate_hypercall() returns early
++ * for both (kvm_xen_hypercall_enabled / kvm_hv_hypercall_enabled) and never
++ * reaches the -ENOSYS fallback, so the KVM-PV signature is the only backend
++ * left to decide.  On real x86 hardware VMCALL (Intel) / VMMCALL (AMD) raises
++ * #UD unless the CPU is executing as a VMX/SVM guest; upstream KVM instead
++ * writes -ENOSYS to RAX and skips the instruction, which is observably
++ * different from bare metal when the paravirt interface is intentionally
++ * hidden.  Keeping the test to base == 0 makes the fix a strict no-op for any
++ * guest that *is* presented a KVM paravirt interface, where an
++ * unknown-hypercall -ENOSYS is the documented contract some guests probe for.
++ */
++static inline bool stealthvm_hypercall_backend_hidden(struct kvm_vcpu *vcpu)
++{
++	return vcpu->arch.kvm_cpuid.base == 0;
++}
++
+ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
+ {
+ 	unsigned long nr, a0, a1, a2, a3, ret;
+@@ -9910,6 +9943,25 @@
+ 		break;
+ 	}
+ out:
++	/*
++	 * StealthVM R23: VMCALL/VMMCALL fidelity.  Upstream writes -ENOSYS to RAX
++	 * and skips the instruction for an unrecognized/unsupported hypercall; on
++	 * bare metal the instruction itself #UDs when the CPU is not executing as
++	 * a VMX/SVM guest.  When no hypercall backend is advertised to this guest
++	 * (no Xen, no Hyper-V -- both returned early above -- and no KVM paravirt
++	 * CPUID signature) and the knob is on, deliver that #UD instead of the
++	 * -ENOSYS tell.  #UD is a fault: no RIP advance, and this is not counted
++	 * as a serviced hypercall.  Any other ret (e.g. -KVM_EPERM from the
++	 * CPL!=0 path, or a real hypercall result) is left exactly as upstream,
++	 * and a guest that *is* presented a KVM paravirt interface keeps -ENOSYS.
++	 */
++	if (ret == -KVM_ENOSYS &&
++	    READ_ONCE(stealthvm_vmcall_fallback_ud) &&
++	    stealthvm_hypercall_backend_hidden(vcpu)) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
++
+ 	if (!op_64_bit)
+ 		ret = (u32)ret;
+ 	kvm_rax_write(vcpu, ret);
+-- 
+2.44.0

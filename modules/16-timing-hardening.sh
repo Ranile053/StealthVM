@@ -2,9 +2,17 @@
 # modules/16-timing-hardening.sh
 # R6.1 D1 - TSC / LAPIC / HPET coherence hardening.
 #
-# Unchanged from R6: no blockers were filed against this module.
-# Produces /opt/stealthvm/tsc-env and /opt/stealthvm/tsc-adjust.env which
-# modules 06 and 17 both consume as the single authority for host TSC rate.
+# Unchanged from R6 except the R23 tsc-adjust.env removal below.
+# Produces /opt/stealthvm/tsc-env, which modules 06 and 17 consume as the single
+# authority for host TSC rate.
+#
+# R23: the former /opt/stealthvm/tsc-adjust.env per-socket IA32_TSC_ADJUST seed
+# output was removed. Its only intended consumer, patches/kvm/
+# tsc-adjust-multisocket.patch, was dead: no install path ever fed the seeds to
+# the kvm.ko module param stealthvm_tsc_adjust_socket, and the patch itself has
+# been dropped. Upstream TSC_ADJUST is already architecturally faithful -- a
+# guest WRMSR adjusts the TSC offset and RDMSR returns the written value; a
+# single-socket KVM guest reads 0. See patches/kvm/README.md.
 #
 # Depends on: lib/common.sh, STEALTHVM_SEED (R5 module 14), CPUID_BRAND
 # (module 11).
@@ -38,7 +46,6 @@ fi
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${TSC_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-env}"
-: "${TSC_ADJUST_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-adjust.env}"
 : "${TSC_TOLERANCE_PPM:=10}"
 : "${TIMING_FORCE_HPET:=auto}"
 : "${VM_SOCKETS:=1}"
@@ -112,14 +119,6 @@ host_arat_bit() {
     echo $(( (eax >> 2) & 1 ))
 }
 
-tsc_adjust_seed() {
-    local socket_idx="$1" hex v
-    hex=$(printf '%s|tsc_adjust|%d' "${STEALTHVM_SEED}" "${socket_idx}" \
-          | sha256sum | awk '{print $1}')
-    v=$(( 16#${hex:0:8} ))
-    echo $(( 1024 + v % (16384 - 1024) ))
-}
-
 write_env_atomic() {
     # AR-19: before publishing, round-trip the file we just wrote and count the
     # real KEY=VALUE assignments in it. The previous version logged success even
@@ -173,20 +172,6 @@ ARAT_PRESENT=${arat_bit}
 EOF
 )" 4
     log "16-timing: wrote ${TSC_ENV_FILE}"
-
-    # AR-19: serialize per-socket offsets with REAL newlines. $(printf '...\n')
-    # strips the trailing newline in command substitution, so the newline is
-    # appended OUTSIDE the substitution via $'\n'; the header likewise uses a
-    # real newline, not a literal backslash-n. One assignment per socket is
-    # then verified on read-back by write_env_atomic.
-    local body i v
-    body="# per-socket TSC_ADJUST offsets, sha256(STEALTHVM_SEED|tsc_adjust|idx)"$'\n'
-    for (( i = 0; i < VM_SOCKETS; i++ )); do
-        if (( i == 0 )); then v=0; else v=$(tsc_adjust_seed "${i}"); fi
-        body+="$(printf 'TSC_ADJUST_SOCKET_%d=%d' "${i}" "${v}")"$'\n'
-    done
-    write_env_atomic "${TSC_ADJUST_ENV_FILE}" "${body}" "${VM_SOCKETS}"
-    log "16-timing: wrote ${TSC_ADJUST_ENV_FILE} for ${VM_SOCKETS} socket(s)"
 }
 
 main "$@"

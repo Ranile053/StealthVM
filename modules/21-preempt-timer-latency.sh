@@ -2,7 +2,9 @@
 # modules/21-preempt-timer-latency.sh -- StealthVM R8.1 D1
 #
 # Verifies VMX preempt-timer host support, applies
-# patches/kvm/preempt-timer-latency.patch + tsc-adjust-multisocket.patch
+# patches/kvm/preempt-timer-latency.patch
+# (R23: tsc-adjust-multisocket.patch dropped -- dead/architecturally-unsound
+#  per-socket IA32_TSC_ADJUST seed; upstream TSC_ADJUST is preserved as-is.)
 # into KVM_SRC_DIR, installs stealthvm-preempt-timer-latency.service.
 
 set -Eeuo pipefail
@@ -34,7 +36,7 @@ PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 UNIT_DST="/etc/systemd/system/stealthvm-preempt-timer-latency.service"
 APPLY_DST="/usr/local/sbin/stealthvm-preempt-timer-latency-apply"
-PATCHES=( preempt-timer-latency.patch tsc-adjust-multisocket.patch )
+PATCHES=( preempt-timer-latency.patch )
 
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
