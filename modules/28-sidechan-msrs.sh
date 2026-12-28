@@ -34,6 +34,13 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
+# R10 D2 write-shadow (tsx-ctrl-write-shadow.patch): 0=R9 D4 static corpus,
+# 1=per-vCPU write-shadow. The shadow's reset seed (kvm.ko param
+# stealthvm_profile_tsx_ctrl) MUST equal the effective TSX_CTRL; leave
+# STEALTHVM_TSX_CTRL_RESET_VALUE empty to derive it from the profile (so the
+# two MSR code paths cannot disagree -- see sc_resolve_tsx).
+: "${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE:=0}"
+: "${STEALTHVM_TSX_CTRL_RESET_VALUE:=}"
 
 ENV_FILE="${STEALTHVM_PREFIX}/sidechan-env"
 APPLY_DST="/usr/local/sbin/stealthvm-sidechan-msrs-apply"
@@ -49,6 +56,10 @@ STEALTHVM_PROFILE_NAME=""
 STEALTHVM_PROFILE_INT=0
 STEALTHVM_PROFILE_ARCH_CAP=""
 STEALTHVM_PROFILE_TSX_CTRL=""
+# Derived by sc_resolve_tsx from the single effective value.
+STEALTHVM_TSX_CTRL_EFFECTIVE=""
+STEALTHVM_TSX_RTM_HLE_POLICY=""
+STEALTHVM_TSX_HOST_STATE=""
 
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
@@ -105,6 +116,55 @@ sc_load_profile_env() {
     log "loaded profile=${STEALTHVM_PROFILE_NAME} (int=${STEALTHVM_PROFILE_INT})"
 }
 
+# sc_resolve_tsx -- single effective IA32_TSX_CTRL + coherent write-shadow reset.
+#
+# The effective value is STEALTHVM_PROFILE_TSX_CTRL (corpus-derived by
+# templates/profile-corpus.sh profile_tsx_ctrl, written to profile-env by
+# modules/00). It drives BOTH:
+#   * the guest CPUID RTM/HLE policy (modules/06, via lib/tsx-policy.sh), and
+#   * the KVM-visible RDMSR(0x122) value (R9 D4 sidechan constant AND the
+#     R10 D2 per-vCPU write-shadow reset seed stealthvm_profile_tsx_ctrl).
+#
+# Contradiction fixed: tsx-ctrl-write-shadow.patch documents its reset seed as
+# "Seeded from /opt/stealthvm/profile-env STEALTHVM_PROFILE_TSX_CTRL", but
+# nothing wired it and stealthvm.conf.example defaulted
+# STEALTHVM_TSX_CTRL_RESET_VALUE=0x0. On an SKX/CLX/ICX profile (effective 0x3)
+# that made the write-shadow reset to 0x0 while the sidechan constant and the
+# corpus say 0x3 -- the exact WRMSR/RDMSR divergence the write-shadow exists to
+# remove. We derive the reset value from the effective value here (empty =>
+# derive). An explicit operator override that disagrees is honored but loudly
+# flagged. NOTE: the shadow params are 0444 (load-time only), so the reset
+# value is recorded for module-load (modprobe) wiring, never pushed to sysfs.
+sc_resolve_tsx() {
+    STEALTHVM_TSX_CTRL_EFFECTIVE="${STEALTHVM_PROFILE_TSX_CTRL}"
+    if [[ -z "${STEALTHVM_TSX_CTRL_RESET_VALUE:-}" ]]; then
+        STEALTHVM_TSX_CTRL_RESET_VALUE="${STEALTHVM_TSX_CTRL_EFFECTIVE}"
+        log "tsx: write-shadow reset value derived from profile = ${STEALTHVM_TSX_CTRL_RESET_VALUE}"
+    elif declare -F stealthvm_tsx_ctrl_to_int >/dev/null 2>&1; then
+        local a b
+        a="$(stealthvm_tsx_ctrl_to_int "${STEALTHVM_TSX_CTRL_RESET_VALUE}" 2>/dev/null || echo NaN)"
+        b="$(stealthvm_tsx_ctrl_to_int "${STEALTHVM_TSX_CTRL_EFFECTIVE}" 2>/dev/null || echo NaN)"
+        if [[ "${a}" != "${b}" ]]; then
+            warn "tsx: STEALTHVM_TSX_CTRL_RESET_VALUE=${STEALTHVM_TSX_CTRL_RESET_VALUE} disagrees with profile effective ${STEALTHVM_TSX_CTRL_EFFECTIVE}; this re-opens the WRMSR/RDMSR fingerprint the write-shadow closes (honoring the explicit operator value)"
+        else
+            log "tsx: write-shadow reset value ${STEALTHVM_TSX_CTRL_RESET_VALUE} agrees with profile effective"
+        fi
+    fi
+    # Record the value-driven guest-CPUID policy + best-effort host TSX state.
+    if declare -F stealthvm_tsx_rtm_hle_policy >/dev/null 2>&1; then
+        STEALTHVM_TSX_RTM_HLE_POLICY="$(stealthvm_tsx_rtm_hle_policy "${STEALTHVM_TSX_CTRL_EFFECTIVE}" auto)" || STEALTHVM_TSX_RTM_HLE_POLICY="?"
+    fi
+    if declare -F stealthvm_tsx_host_state >/dev/null 2>&1; then
+        STEALTHVM_TSX_HOST_STATE="$(stealthvm_tsx_host_state)" || STEALTHVM_TSX_HOST_STATE="unknown"
+    fi
+    # Host XBEGIN/XEND limitation diagnostic (non-fatal; warnings to stderr).
+    if declare -F stealthvm_tsx_preflight >/dev/null 2>&1; then
+        local pf=""
+        pf="$(stealthvm_tsx_preflight "${STEALTHVM_TSX_CTRL_EFFECTIVE}")" || true
+        [[ -n "${pf}" ]] && log "${pf}"
+    fi
+}
+
 sc_preflight() {
     [[ "${STEALTHVM_SIDECHAN_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
@@ -134,6 +194,13 @@ STEALTHVM_SIDECHAN_PROFILE=${STEALTHVM_PROFILE_NAME}
 STEALTHVM_SIDECHAN_PROFILE_INT=${STEALTHVM_PROFILE_INT}
 STEALTHVM_SIDECHAN_ARCH_CAP=${STEALTHVM_PROFILE_ARCH_CAP}
 STEALTHVM_SIDECHAN_TSX_CTRL=${STEALTHVM_PROFILE_TSX_CTRL}
+# Single effective value that also drives the guest CPUID RTM/HLE policy
+# (modules/06 via lib/tsx-policy.sh) and the R10 D2 write-shadow reset seed.
+STEALTHVM_SIDECHAN_TSX_CTRL_EFFECTIVE=${STEALTHVM_TSX_CTRL_EFFECTIVE}
+STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE=${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE}
+STEALTHVM_SIDECHAN_TSX_CTRL_RESET_VALUE=${STEALTHVM_TSX_CTRL_RESET_VALUE}
+STEALTHVM_SIDECHAN_TSX_RTM_HLE_POLICY=${STEALTHVM_TSX_RTM_HLE_POLICY}
+STEALTHVM_SIDECHAN_TSX_HOST_STATE=${STEALTHVM_TSX_HOST_STATE}
 STEALTHVM_SIDECHAN_MSRS=0x10A,0x122
 STEALTHVM_SIDECHAN_PROFILE_CORPUS=${PROFILE_CORPUS}
 EOF
@@ -194,7 +261,10 @@ fi
 unset STEALTHVM_SIDECHAN_ENABLE STEALTHVM_SIDECHAN_PROFILE \
       STEALTHVM_SIDECHAN_PROFILE_INT STEALTHVM_SIDECHAN_ARCH_CAP \
       STEALTHVM_SIDECHAN_TSX_CTRL STEALTHVM_SIDECHAN_MSRS \
-      STEALTHVM_SIDECHAN_PROFILE_CORPUS
+      STEALTHVM_SIDECHAN_PROFILE_CORPUS \
+      STEALTHVM_SIDECHAN_TSX_CTRL_EFFECTIVE STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE \
+      STEALTHVM_SIDECHAN_TSX_CTRL_RESET_VALUE STEALTHVM_SIDECHAN_TSX_RTM_HLE_POLICY \
+      STEALTHVM_SIDECHAN_TSX_HOST_STATE
 exit 0
 EOT
     install -m 0750 -o root -g root "${tmp}" "${APPLY_DST}"
@@ -282,6 +352,11 @@ sc_summary() {
         printf 'profile=%s (int=%s)\n' "${STEALTHVM_PROFILE_NAME}" "${STEALTHVM_PROFILE_INT}"
         printf 'arch_cap=%s\n' "${STEALTHVM_PROFILE_ARCH_CAP}"
         printf 'tsx_ctrl=%s\n' "${STEALTHVM_PROFILE_TSX_CTRL}"
+        printf 'tsx_ctrl_effective=%s\n' "${STEALTHVM_TSX_CTRL_EFFECTIVE}"
+        printf 'tsx_ctrl_reset_value=%s\n' "${STEALTHVM_TSX_CTRL_RESET_VALUE}"
+        printf 'tsx_ctrl_shadow_shape=%s\n' "${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE}"
+        printf 'tsx_rtm_hle_policy=%s\n' "${STEALTHVM_TSX_RTM_HLE_POLICY}"
+        printf 'tsx_host_state=%s\n' "${STEALTHVM_TSX_HOST_STATE}"
         printf 'env=%s\n' "${ENV_FILE}"
         printf 'unit=%s\n' "${UNIT_DST}"
         printf 'apply=%s\n' "${APPLY_DST}"
@@ -293,6 +368,7 @@ sc_summary() {
 main() {
     log "begin"
     sc_preflight
+    sc_resolve_tsx
     sc_write_env
     sc_install_systemd_oneshot
     sc_apply_patch

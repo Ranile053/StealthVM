@@ -22,6 +22,7 @@ R5_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-r5.conf"
 R5_CPU_FRAGMENT="$R5_OUT_DIR/qemu-cpu-props.xml"
 R5_ENV_FILE="$R5_OUT_DIR/env"
 R5_PATCH_DIR="$SCRIPT_DIR/patches/kvm"
+R5_PROFILE_CORPUS="$SCRIPT_DIR/templates/profile-corpus.sh"
 
 r5_sku_lookup() {
     local brand="$1"
@@ -200,6 +201,31 @@ _r5_derive_smrr() {
     R5_SMRR_MASK_RESOLVED="$(printf '0x%X' "$mask_dec")"
 }
 
+# ── CPUID 0xA.EDX[4:0] 아키텍처 fixed counter 수 ───────────
+# 우선순위: STEALTHVM_PMU_FIXED_COUNTERS > STEALTHVM_PROFILE 의 코퍼스 행.
+# 0 = 재정의 없음 (KVM/QEMU 가 보고한 수 유지). 모델별 값과 프로필 미지정 시의
+# 처리는 templates/profile-corpus.sh 에만 둔다. 여기에 기본값을 추가하지 말 것.
+_r5_resolve_pmu_fixed() {
+    local vendor_is_amd="$1"
+    local val="${STEALTHVM_PMU_FIXED_COUNTERS:-}" src="STEALTHVM_PMU_FIXED_COUNTERS"
+    if [[ -z "$val" ]]; then
+        src="STEALTHVM_PROFILE"
+        # 서브셸: 코퍼스/SKU overlay 의 변수가 이 모듈로 새지 않게 한다.
+        val="$(source "$R5_PROFILE_CORPUS" \
+               && name="$(profile_resolve "${STEALTHVM_PROFILE:-}")" \
+               && profile_pmu_fixed "$name")" \
+            || die "STEALTHVM_PROFILE='${STEALTHVM_PROFILE:-}' 의 fixed counter 수를 코퍼스에서 찾지 못함"
+    fi
+    [[ "$val" =~ ^[0-9]{1,3}$ ]] && (( 10#$val <= 31 )) \
+        || die "$src: fixed counter 수 '$val' 가 잘못됨 — 0..31 정수 (CPUID 0xA.EDX[4:0] 은 5비트, 0=host 값 유지)"
+    val=$(( 10#$val ))   # kvm.ko 는 0 으로 시작하는 수를 8진수로 읽는다
+    if [[ "$vendor_is_amd" == "true" ]] && (( val )); then
+        log_warn "$src=$val 무시 — AMD guest 에는 CPUID 0xA fixed counter 가 없음"
+        val=0
+    fi
+    R5_PMU_FIXED_COUNTERS_RESOLVED="$val"
+}
+
 r5_resolve_values() {
     local brand="${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
     local sku; sku="$(r5_sku_lookup "$brand")"
@@ -260,13 +286,14 @@ r5_resolve_values() {
     (( R5_SMM_JITTER_MAX >= R5_SMM_JITTER_MIN )) || die "SMM_JITTER_MAX < MIN"
 
     R5_PMU_VERSION_RESOLVED="${STEALTHVM_PMU_VERSION:-3}"
+    _r5_resolve_pmu_fixed "$vendor_is_amd"
     R5_LBR_RESOLVED="${STEALTHVM_LBR_ENABLE:-on}"
 
     export R5_MTRR_VCNT_RESOLVED R5_MTRR_SMRR_RESOLVED R5_MTRR_WC_RESOLVED \
            R5_PAT_RESOLVED R5_SMRR_BASE_RESOLVED R5_SMRR_MASK_RESOLVED \
            R5_PERF_CAPS_RESOLVED R5_PLATFORM_INFO_RESOLVED R5_TURBO_RATIO_RESOLVED \
            R5_BASE_RATIO R5_TURBO_1C R5_SMM_JITTER_MIN R5_SMM_JITTER_MAX \
-           R5_PMU_VERSION_RESOLVED R5_LBR_RESOLVED
+           R5_PMU_VERSION_RESOLVED R5_PMU_FIXED_COUNTERS_RESOLVED R5_LBR_RESOLVED
 }
 
 # ── apply_r5_kvm_patches (R5.1 Blocker 1: cp -al 하드링크 shim) ──
@@ -417,6 +444,8 @@ options kvm   stealthvm_perf_caps=${R5_PERF_CAPS_RESOLVED}
 options kvm   stealthvm_platform_info=${R5_PLATFORM_INFO_RESOLVED}
 options kvm   stealthvm_turbo_ratio=${R5_TURBO_RATIO_RESOLVED}
 options kvm   stealthvm_pmu_version=${R5_PMU_VERSION_RESOLVED}
+# 0 = KVM/QEMU 가 보고한 fixed counter 수 유지. vPMU 지원 수를 넘으면 클램프 + dmesg 경고.
+options kvm   stealthvm_pmu_fixed_counters=${R5_PMU_FIXED_COUNTERS_RESOLVED}
 options kvm   stealthvm_hide_ds_without_lbr=$([[ "${STEALTHVM_HIDE_DS_WITHOUT_LBR:-true}" == "true" ]] && echo 1 || echo 0)
 options kvm   stealthvm_lock_perf_msrs=$([[ "${STEALTHVM_LOCK_PERF_MSRS:-true}" == "true" ]] && echo 1 || echo 0)
 EOF
@@ -479,6 +508,8 @@ R5_TURBO_1C=${R5_TURBO_1C}
 R5_SMM_JITTER_MIN_US=${R5_SMM_JITTER_MIN}
 R5_SMM_JITTER_MAX_US=${R5_SMM_JITTER_MAX}
 R5_PMU_VERSION=${R5_PMU_VERSION_RESOLVED}
+# 요청값 (0 = host 값 유지). guest 실제 값은 kvm.ko 의 vPMU 지원 수로 제한된다.
+R5_PMU_FIXED_COUNTERS=${R5_PMU_FIXED_COUNTERS_RESOLVED}
 R5_LBR=${R5_LBR_RESOLVED}
 CPUID_BRAND="${CPUID_BRAND:-}"
 CPUID_VENDOR="${CPUID_VENDOR:-GenuineIntel}"
@@ -503,6 +534,7 @@ show_summary() {
     echo "   MSR 0xCE  PLAT_INFO  : ${R5_PLATFORM_INFO_RESOLVED}"
     echo "   MSR 0x1AD TURBO      : ${R5_TURBO_RATIO_RESOLVED}"
     echo "   PMU version          : ${R5_PMU_VERSION_RESOLVED}"
+    echo "   PMU fixed counters   : ${R5_PMU_FIXED_COUNTERS_RESOLVED} (0 = host 값 유지)"
     echo "   LBR enable           : ${R5_LBR_RESOLVED}"
     echo
 }

@@ -269,11 +269,16 @@ show_summary() {
         hv_feature_summary="   [v] CPUID 0x40000001..6         KVM/HV feature leaf  — custom HV enlightenment"
     fi
 
+    local tsc_summary="not set (CPUID_TSC_FREQ; module 16 skips the host TSC check)"
+    if [[ -n "${CPUID_TSC_FREQ:-}" ]]; then
+        tsc_summary="${CPUID_TSC_FREQ} Hz (CPUID_TSC_FREQ; checked against the host by module 16)"
+    fi
+
     log_step "R4 D2-cpuid-deep 설정 요약"
     echo
     echo "  CPUID Vendor      : ${CPUID_VENDOR:-GenuineIntel}"
     echo "  CPUID Brand       : ${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}"
-    echo "  TSC Frequency     : ${CPUID_TSC_FREQ:-2304000000} Hz"
+    echo "  TSC Frequency     : ${tsc_summary}"
     echo "  Topology          : ${VM_SOCKETS:-1}s × ${VM_CORES:-8}c × ${VM_THREADS:-2}t = ${VM_VCPUS:-16} vCPU"
     echo "  CPUID 0x1F mode   : ${CPUID_1F_MODE:-auto}"
     echo "  Hyper-V vendor_id : ${hv_vendor_summary}"

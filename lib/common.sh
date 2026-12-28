@@ -391,4 +391,11 @@ if [[ -r "${_stealthvm_common_dir}/profile-env.sh" ]]; then
     # shellcheck source=profile-env.sh
     . "${_stealthvm_common_dir}/profile-env.sh"
 fi
+# TSX_CTRL <-> guest CPUID (RTM/HLE) policy resolver. Same exists-guard +
+# idempotent-source contract as profile-env.sh, so modules 06/28/29 (and any
+# future consumer) get the stealthvm_tsx_* helpers for free.
+if [[ -r "${_stealthvm_common_dir}/tsx-policy.sh" ]]; then
+    # shellcheck source=tsx-policy.sh
+    . "${_stealthvm_common_dir}/tsx-policy.sh"
+fi
 unset _stealthvm_common_dir

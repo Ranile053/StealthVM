@@ -126,6 +126,54 @@ co_check_smbios_chipset() {
     fi
     log "m10 chipset='${chipset}' ok for profile='${STEALTHVM_PROFILE_NAME}'"
 }
+co_check_tsx_coherence() {
+    # The guest CPUID RTM/HLE policy (modules/06) and the KVM-visible
+    # RDMSR(0x122) value (R9 D4 sidechan constant + R10 D2 write-shadow reset)
+    # MUST derive from ONE effective value: STEALTHVM_PROFILE_TSX_CTRL. Assert
+    # the sidechan env agrees with profile-env; then, when the effective value
+    # requests RTM_DISABLE/TSX_CPUID_CLEAR, confirm (best-effort) that the host
+    # actually has TSX disabled -- otherwise XBEGIN #UD parity does NOT hold and
+    # we record the gate as INCOMPLETE (never a silent OK), matching SV-058.
+    local prof="${STEALTHVM_PROFILE_TSX_CTRL:-}"
+    if [[ -z "${prof}" ]]; then
+        co_incomplete "tsx check: STEALTHVM_PROFILE_TSX_CTRL absent in ${PROFILE_ENV_FILE} (cannot verify TSX/CPUID coherence)"
+        return 0
+    fi
+    # Pull the sidechan-side values written by modules/28.
+    local sc_tsx sc_eff
+    sc_tsx=$(set +u; . "${SIDECHAN_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_SIDECHAN_TSX_CTRL:-}")
+    sc_eff=$(set +u; . "${SIDECHAN_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_SIDECHAN_TSX_CTRL_EFFECTIVE:-${STEALTHVM_SIDECHAN_TSX_CTRL:-}}")
+    # Numeric comparison via the shared resolver when present (0x3 == 3 etc.).
+    local pn sn en
+    if declare -F stealthvm_tsx_ctrl_to_int >/dev/null 2>&1; then
+        pn=$(stealthvm_tsx_ctrl_to_int "${prof}" 2>/dev/null || echo NaN)
+        sn=$(stealthvm_tsx_ctrl_to_int "${sc_tsx:-}" 2>/dev/null || echo NaN)
+        en=$(stealthvm_tsx_ctrl_to_int "${sc_eff:-}" 2>/dev/null || echo NaN)
+        [[ "${pn}" == "${sn}" ]] || die_m "m28 sidechan TSX_CTRL=${sc_tsx} != m00 profile TSX_CTRL=${prof}"
+        [[ "${pn}" == "${en}" ]] || die_m "m28 effective TSX_CTRL=${sc_eff} != m00 profile TSX_CTRL=${prof}"
+    else
+        [[ "${sc_tsx}" == "${prof}" ]] || die_m "m28 sidechan TSX_CTRL=${sc_tsx} != m00 profile TSX_CTRL=${prof} (no resolver for numeric compare)"
+    fi
+    log "m28/m00 effective TSX_CTRL=${prof} ok"
+
+    # Does the effective value require the guest CPUID to hide RTM/HLE?
+    if declare -F stealthvm_tsx_clears_guest_cpuid >/dev/null 2>&1 \
+       && stealthvm_tsx_clears_guest_cpuid "${prof}"; then
+        local hs="unknown"
+        declare -F stealthvm_tsx_host_state >/dev/null 2>&1 && hs="$(stealthvm_tsx_host_state)"
+        log "tsx: effective ${prof} => guest CPUID must hide RTM/HLE (modules/06 feature policy=disable)"
+        case "${hs}" in
+            disabled)
+                log "tsx: host TSX disabled => XBEGIN #UD parity holds" ;;
+            active)
+                co_incomplete "tsx XBEGIN parity: profile requests RTM_DISABLE/TSX_CPUID_CLEAR (TSX_CTRL=${prof}) but host TSX is ACTIVE; KVM cannot make XBEGIN #UD per guest -> CPUID(RTM=0) while XBEGIN works. Needs host tsx=off." ;;
+            *)
+                co_incomplete "tsx XBEGIN parity: profile requests RTM_DISABLE/TSX_CPUID_CLEAR (TSX_CTRL=${prof}) but host TSX state is UNKNOWN; cannot confirm XBEGIN #UD parity (needs host tsx=off / verify rdmsr 0x122)." ;;
+        esac
+    else
+        log "tsx: effective ${prof} keeps guest CPUID RTM/HLE as host/model (no XBEGIN dependency)"
+    fi
+}
 co_check_corpora() {
     [[ -r "${PROFILE_CORPUS}" ]] || die_m "missing ${PROFILE_CORPUS}"
     [[ -r "${PROCBASED_CORPUS}" ]] || die_m "missing ${PROCBASED_CORPUS}"
@@ -279,6 +327,7 @@ main() {
     co_preflight
     co_check_fastpath_env
     co_check_sidechan_env
+    co_check_tsx_coherence
     co_check_smbios_chipset
     co_check_corpora
     co_check_sysfs_live

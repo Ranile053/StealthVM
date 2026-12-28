@@ -75,6 +75,19 @@
 #       0/1: whether module 28 should enable side-channel MSR shaping
 #       for this row. Off=0 rows disable the shim entirely.
 #
+#   STEALTHVM_PROFILE_PMU_FIXED_COUNTERS
+#       Architectural fixed-counter count, CPUID.0xA:EDX[4:0]. Module 15
+#       hands it to kvm.ko as stealthvm_pmu_fixed_counters. 0 = the model
+#       does not determine the count: keep what KVM/QEMU report.
+#       Checked against Linux v6.6 arch/x86/events/intel/core.c (QEMU's
+#       CPU models carry no leaf 0xA data):
+#         SKX/CLX 3  intel_skl_event_constraints: counters 0..2
+#         ICX     4  intel_icl_event_constraints: adds 3 (TOPDOWN.SLOTS)
+#         SPR     4  intel_spr_event_constraints: adds 3 (TOPDOWN.SLOTS)
+#         ADL/RPL 0  hybrid: the leaf reads 3 with E-cores enabled but can
+#                    read 4 with all of them disabled (intel_pmu_init()),
+#                    and KVM turns the vPMU off on hybrid hosts.
+#
 # AMD rows (ints 5..8) use a DIFFERENT field set, published by the
 # profile_amd_<sku>() helpers below (STEALTHVM_PROFILE_{VENDOR,SOCKET,
 # FAMILY,MODEL,STEPPING,CORES,THREADS,CCDS,...} plus the SMBIOS envelope
@@ -95,20 +108,20 @@ set -u
 
 # -------------------------------------------------------------------
 # Intel corpus. Each row is a |-separated record:
-#   NAME|INT|CPUID_SIG|ARCH_CAP|MISC_RATE|CTLS2_CLEAR|SIDECHAN
+#   NAME|INT|CPUID_SIG|ARCH_CAP|MISC_RATE|CTLS2_CLEAR|SIDECHAN|FIXED_CTRS
 # Associative arrays keep lookup O(1) and let the writer grep for
 # "which profile owns value X" when running the validator.
 # -------------------------------------------------------------------
 
 declare -gA STEALTHVM_PROFILE_ROWS=(
-    # NAME       INT CPUID.1.EAX ARCH_CAP           MISC CTLS2_CLEAR         SC
-    [off]='off|0|0x00000000|0x0000000000000000|0|0x00000000|0'
-    [adl-p]='adl-p|1|0x000906A3|0x00000000100027EB|5|0x80018800|1'
-    [rpl-s]='rpl-s|1|0x000B06F2|0x00000000100027EB|5|0x80018800|1'
-    [skx-sp]='skx-sp|2|0x00050654|0x00000000000000EA|5|0xC0018800|1'
-    [clx-sp]='clx-sp|2|0x00050657|0x00000000000000EA|5|0xC0018800|1'
-    [icx-sp]='icx-sp|3|0x000606A6|0x00000000000001EB|5|0x80018800|1'
-    [spr-sp]='spr-sp|4|0x000806F8|0x00000000010827EB|5|0x00018800|1'
+    # NAME       INT CPUID.1.EAX ARCH_CAP           MISC CTLS2_CLEAR         SC FIXED
+    [off]='off|0|0x00000000|0x0000000000000000|0|0x00000000|0|0'
+    [adl-p]='adl-p|1|0x000906A3|0x00000000100027EB|5|0x80018800|1|0'
+    [rpl-s]='rpl-s|1|0x000B06F2|0x00000000100027EB|5|0x80018800|1|0'
+    [skx-sp]='skx-sp|2|0x00050654|0x00000000000000EA|5|0xC0018800|1|3'
+    [clx-sp]='clx-sp|2|0x00050657|0x00000000000000EA|5|0xC0018800|1|3'
+    [icx-sp]='icx-sp|3|0x000606A6|0x00000000000001EB|5|0x80018800|1|4'
+    [spr-sp]='spr-sp|4|0x000806F8|0x00000000010827EB|5|0x00018800|1|4'
 )
 
 # -------------------------------------------------------------------
@@ -419,7 +432,7 @@ profile_resolve() {
     return 1
 }
 
-# profile_field <canonical-name> <field-index 1..7>
+# profile_field <canonical-name> <field-index 1..8>
 # Returns one field from the row; field names are documented at the top.
 profile_field() {
     local name="${1:?profile name}" idx="${2:?field index}"
@@ -438,6 +451,17 @@ profile_misc_rate() { profile_field "$1" 5; }
 profile_ctls2()     { profile_field "$1" 6; }
 profile_sidechan()  { profile_field "$1" 7; }
 
+# profile_pmu_fixed <canonical-name>
+#   Fixed-counter count for the row, 0 = keep the reported count. AMD
+#   profiles answer 0: leaf 0xA is Intel-only.
+profile_pmu_fixed() {
+    if profile_amd_int "$1" >/dev/null; then
+        printf '0\n'
+    else
+        profile_field "$1" 8
+    fi
+}
+
 # profile_tsx_ctrl <canonical-name>
 #   Derive IA32_TSX_CTRL (MSR 0x122) from existing corpus data: the
 #   canonical profile integer is exactly the selector used by
@@ -447,6 +471,13 @@ profile_sidechan()  { profile_field "$1" 7; }
 #     0 off / others   : 0x0 (shaping is a NO-OP for off)
 #   Emitting a value from the same selector (rather than a second table)
 #   keeps profile-env and the kernel-side shaper in lockstep.
+#
+#   This is the SINGLE effective IA32_TSX_CTRL value. Besides the KVM shaper
+#   it also drives the guest-visible CPUID RTM/HLE policy: lib/tsx-policy.sh
+#   maps bit0(RTM_DISABLE)/bit1(TSX_CPUID_CLEAR) here to <feature disable
+#   name='rtm'|'hle'/> in modules/06, so a guest can never see RTM/HLE=1 while
+#   RDMSR(0x122) reports them disabled. 0x3 rows (int 2/3) clear RTM/HLE; 0x0
+#   rows (off/int 1/4) leave them to host-passthrough.
 profile_tsx_ctrl() {
     local name="${1:?profile name}"
     local int
@@ -490,6 +521,7 @@ STEALTHVM_PROFILE_TSX_CTRL=${tsx_ctrl}
 STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
 STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
 STEALTHVM_PROFILE_SIDECHAN=${p[6]}
+STEALTHVM_PROFILE_PMU_FIXED_COUNTERS=${p[7]}
 EOF
 }
 
@@ -642,24 +674,24 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     cmd="${1:-list}"; shift || true
     case "${cmd}" in
         list|--list)
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                NAME INT CPUID ARCH_CAP RATE CTLS2 SC
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                NAME INT CPUID ARCH_CAP RATE CTLS2 SC FIXED
             for k in off adl-p rpl-s skx-sp clx-sp icx-sp spr-sp; do
                 IFS='|' read -r -a r <<<"${STEALTHVM_PROFILE_ROWS[${k}]}"
-                printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
+                printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
                     "${r[0]}" "${r[1]}" "${r[2]}" "${r[3]}" \
-                    "${r[4]}" "${r[5]}" "${r[6]}"
+                    "${r[4]}" "${r[5]}" "${r[6]}" "${r[7]}"
             done
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                genoa-9654   5 '-' '-' '-' '-' '-'
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                genoa-9354   5 '-' '-' '-' '-' '-'
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                bergamo-9754 6 '-' '-' '-' '-' '-'
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                siena-8534pn 7 '-' '-' '-' '-' '-'
-            printf '%-14s %-3s %-12s %-20s %-4s %-12s %s\n' \
-                turin-9755   8 '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                genoa-9654   5 '-' '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                genoa-9354   5 '-' '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                bergamo-9754 6 '-' '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                siena-8534pn 7 '-' '-' '-' '-' '-' '-'
+            printf '%-14s %-3s %-12s %-20s %-4s %-12s %-2s %s\n' \
+                turin-9755   8 '-' '-' '-' '-' '-' '-'
             ;;
         show)
             name=$(profile_resolve "${1:-}") || exit 1
