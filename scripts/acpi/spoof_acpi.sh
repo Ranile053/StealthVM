@@ -27,6 +27,25 @@
 #   - DSL file layout: .dsl.tmpl is the committed source; .dsl is a
 #         build artifact.  gitignore flipped to patches/QEMU/*.dsl.
 
+# ── fmtr::* logging shims (R24 integration fix) ─────────────────────────────
+# AutoVirt's spoof_acpi() calls fmtr::info / fmtr::warn / fmtr::error, which do
+# not exist anywhere in the StealthVM tree.  Map them to lib/common.sh's log_*
+# (the diagnostics sink module 09 sources BEFORE this file).  Guarded with
+# `declare -F` so a real fmtr:: namespace, if ever provided upstream, is not
+# overridden; falls back to a plain stderr printer when log_* is unavailable
+# (e.g. this file sourced standalone, without lib/common.sh).
+if ! declare -F 'fmtr::info' >/dev/null 2>&1; then
+  if declare -F log_info >/dev/null 2>&1; then
+    fmtr::info()  { log_info  "$@"; }
+    fmtr::warn()  { log_warn  "$@"; }
+    fmtr::error() { log_err   "$@"; }
+  else
+    fmtr::info()  { printf '[INFO]  %s\n' "$*" >&2; }
+    fmtr::warn()  { printf '[WARN]  %s\n' "$*" >&2; }
+    fmtr::error() { printf '[ERROR] %s\n' "$*" >&2; }
+  fi
+fi
+
 spoof_acpi() {
   # AutoVirt R3 ACPI spoof.  See file header for the delta over v2.
   (
@@ -96,8 +115,13 @@ spoof_acpi() {
     local fwcfg_c=hw/nvram/fw_cfg.c
     # R3: these are the GENERATED .dsl paths; the committed sources
     # live at ${batt_dsl}.tmpl and ${dev_dsl}.tmpl.
-    local batt_dsl="${ROOT_DIR}/patches/QEMU/fake_battery.dsl"
-    local dev_dsl="${ROOT_DIR}/patches/QEMU/spoofed_devices.dsl"
+    # R24 integration fix: the DSL templates are staged by module 09
+    # (apply_stealthvm_acpi) into the QEMU working source tree at
+    # "$qemu_src/patches/QEMU/", NOT under the repo root.  Key them off
+    # QEMU_SRC (same base the state dir below already uses), which module 09
+    # exports as the QEMU source tree; falls back to cwd (".") when unset.
+    local batt_dsl="${QEMU_SRC:-.}/patches/QEMU/fake_battery.dsl"
+    local dev_dsl="${QEMU_SRC:-.}/patches/QEMU/spoofed_devices.dsl"
     local state_dir="${QEMU_SRC:-.}/.spoof_acpi.state"
     local stamp="${state_dir}/stamp"
     local pool_file="${ROOT_DIR}/model_oem_pool.txt"
@@ -164,7 +188,7 @@ spoof_acpi() {
       [[ -f "$aml" ]] || {
         fmtr::error "strip_iasl_banner: '$aml' missing"; return 1;
       }
-      local helper="${ROOT_DIR}/acpi-fixes-v3/strip_iasl_banner.py"
+      local helper="${ROOT_DIR}/scripts/acpi/strip_iasl_banner.py"
       [[ -f "$helper" ]] || {
         fmtr::error "strip_iasl_banner: helper '$helper' missing"; return 1;
       }
@@ -556,7 +580,7 @@ spoof_acpi() {
     # source each build.  Local7 is reserved as scratch -- templates
     # must not use it; the randomizer fails closed with a clear
     # message if it finds a live Local7 use.
-    local aml_rand="${ROOT_DIR}/acpi-fixes-v3/aml_randomizer.py"
+    local aml_rand="${ROOT_DIR}/scripts/acpi/aml_randomizer.py"
     if [[ ! -r "$aml_rand" ]]; then
       fmtr::warn "spoof_acpi: aml_randomizer.py missing at '$aml_rand' -- skipping R3-D1 randomization"
     else

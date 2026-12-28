@@ -204,7 +204,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  
 +	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
 +	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
-+		stealthvm_hv_fill_tlfs_v8(entries, &cpuid->nent, cpuid->nent + 6);
++		stealthvm_hv_fill_tlfs_v8(cpuid_entries, &nent, ARRAY_SIZE(cpuid_entries));
 +
  	if (copy_to_user(entries, cpuid_entries,
  			 nent * sizeof(struct kvm_cpuid_entry2)))

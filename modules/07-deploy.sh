@@ -117,6 +117,14 @@ setup_hook() {
         fi
     fi
 
+    # The name for (b) is baked in here, where stealthvm.conf is already
+    # resolved. The hook used to source /opt/stealthvm/stealthvm.conf for it, but
+    # nothing installs that file, so the name stayed empty and the gate let every
+    # guest through. %q keeps any name a single literal word in the hook.
+    local vm_name_q
+    printf -v vm_name_q '%q' "$VM_NAME"
+    [[ -n "$VM_NAME" ]] || log_warn "VM_NAME 이 비어 있음 — 훅은 기존 관리자 훅만 호출하고 StealthVM 동작은 어떤 VM 에도 하지 않습니다. stealthvm.conf 의 VM_NAME 설정 후 다시 실행하세요."
+
     cat <<HOOKSCRIPT | sudo tee "$hook" >/dev/null
 #!/usr/bin/env bash
 # StealthVM libvirt QEMU 훅
@@ -125,8 +133,8 @@ setup_hook() {
 GUEST_NAME="\$1"
 ACTION="\$2"
 
-CONF="/opt/stealthvm/stealthvm.conf"
-[[ -f "\$CONF" ]] && source "\$CONF"
+# 대상 VM: 훅 생성 시점의 VM_NAME. 이름을 바꾸면 '07-deploy.sh hook' 재실행.
+VM_NAME=${vm_name_q}
 
 # 보존된 기존 관리자 훅을 먼저, 모든 게스트 대상으로 원래대로 호출.
 PRESERVED="${preserved}"
@@ -135,7 +143,8 @@ if [[ -x "\$PRESERVED" ]]; then
 fi
 
 # StealthVM 동작은 이 도구가 관리하는 VM 에 한정 (이웃 VM 부작용 방지).
-if [[ -n "\${VM_NAME:-}" && "\$GUEST_NAME" != "\$VM_NAME" ]]; then
+# 대상 이름이 비어 있으면 어떤 게스트도 대상이 아니다 (fail closed).
+if [[ -z "\$VM_NAME" || "\$GUEST_NAME" != "\$VM_NAME" ]]; then
     exit 0
 fi
 

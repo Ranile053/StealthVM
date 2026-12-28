@@ -49,7 +49,8 @@ fp_profile_to_int() {
         adl|ADL|1)   printf '1' ;;
         skx|SKX|2)   printf '2' ;;
         icx|ICX|3)   printf '3' ;;
-        *)           die_m "unknown STEALTHVM_NESTED_VMX_MASK_PROFILE='$1' (adl|skx|icx|off)" ;;
+        spr|SPR|4)   printf '4' ;;
+        *)           die_m "unknown STEALTHVM_NESTED_VMX_MASK_PROFILE='$1' (adl|skx|icx|spr|off)" ;;
     esac
 }
 
@@ -193,9 +194,9 @@ source "${FASTPATH_ENV_FILE}"
 : "${STEALTHVM_NESTED_VMX_MASK_PROFILE:?}"
 [[ -d /sys/module/kvm       ]] || modprobe kvm       || true
 [[ -d /sys/module/kvm_intel ]] || modprobe kvm_intel || true
-if [[ -w /sys/module/kvm/parameters/stealthvm_fastpath_shape_enabled ]]; then
+if [[ -w /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled ]]; then
     printf '%s' "${STEALTHVM_FASTPATH_SHAPE_ENABLED}" \
-        > /sys/module/kvm/parameters/stealthvm_fastpath_shape_enabled
+        > /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled
 fi
 if [[ -w /sys/module/kvm_intel/parameters/stealthvm_nested_vmx_mask_profile ]]; then
     printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE}" \

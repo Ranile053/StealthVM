@@ -211,13 +211,18 @@ apply_stealthvm_acpi() {
         ["v10-oem-uniformity.patch"]="$prefix/acpi-deep-env"
         ["v11-dmar-cap-mask.patch"]="$prefix/acpi-deep-env"
         ["v12-bert-pptt.patch"]="$prefix/acpi-deep-env"
-        # AR-61 / AR-37: v12a supplies the shared env + ACPI helper TU
-        # (hw/acpi/stealthvm.{c,h}) that the v13/v14/v15/v17 AMD patches
-        # reference. It was in the glob but UNMAPPED, so it hit the old
-        # warn-and-try path. Gate it with the SAME m35 sentinel as its
-        # dependents; its filename sorts before v13 (R24 F1 rename) so it
-        # always lands first when the AMD-ACPI set is selected.
-        ["v12a-env-helpers.patch"]="$prefix/.amd-acpi-apply"
+        # AR-61 / AR-37 / R24 F7: v12a creates the shared env + ACPI helper TU
+        # (hw/acpi/stealthvm.{c,h}) consumed by BOTH the acpi-deep v12b edit
+        # (stealthvm_mcfg_base chipset extension, gated acpi-deep-env) AND the
+        # v13/v14/v15/v17 AMD patches (gated .amd-acpi-apply).  It MUST land
+        # whenever EITHER consumer set is selected -- otherwise v12b (or v13..)
+        # hit "can't find file to patch" on the not-yet-created stealthvm.c and
+        # the run hard-fails.  Gate it on EITHER sentinel ("|"-separated = OR):
+        # if the operator ran m31 (acpi-deep-env) and/or m35 (.amd-acpi-apply),
+        # v12a applies; if BOTH orchestrators were disabled, nothing needs it and
+        # it is skipped.  Its filename sorts before v12b/v13 (R24 F1 rename) under
+        # both bash glob and `sort -V`, so it always lands first.
+        ["v12a-env-helpers.patch"]="$prefix/acpi-deep-env|$prefix/.amd-acpi-apply"
         # v13..v17: m35 AMD ACPI deep (SRAT-CCD, HMAT-CCD, PPTT,
         # IVRS cap-mask, AMD MCFG+IVRS)
         ["v13-amd-srat-ccd.patch"]="$prefix/.amd-acpi-apply"
@@ -237,7 +242,8 @@ apply_stealthvm_acpi() {
 
     local -a applied=() idempotent=() gated=() skipped=()
     local -a dirs=(qemu-acpi qemu-smbios qemu-amd-pci qemu-memory)
-    local d pdir p base gate patch_out patch_rc
+    local d pdir p base gate patch_out patch_rc gate_ok _sent
+    local -a _sentinels=()
 
     for d in "${dirs[@]}"; do
         pdir="$SCRIPT_DIR/patches/$d"
@@ -268,11 +274,25 @@ apply_stealthvm_acpi() {
             if [[ -z "$gate" ]]; then
                 die "미등록 패치 $d/$base — gate_for 매핑에 없음(승인되지 않은 입력). patches/$d 에서 제거하거나 gate_for 에 센티넬과 함께 등록하십시오."
             fi
-            # Gate check: a non-"-" sentinel path must exist on disk.
-            if [[ "$gate" != "-" && ! -e "$gate" ]]; then
-                log_info "  gated:  $d/$base (sentinel absent: $gate)"
-                gated+=("$d/$base")
-                continue
+            # Gate check: "-" = always apply; otherwise the gate is one or more
+            # "|"-separated sentinel paths and the patch applies when AT LEAST
+            # ONE of them exists on disk (OR semantics).  Single-sentinel gates
+            # (no "|") are the common case and parse as a one-element list.  The
+            # OR form lets a shared-prerequisite patch (v12a, whose stealthvm.c
+            # is consumed by BOTH the acpi-deep-env v12b edit and the
+            # .amd-acpi-apply v13..v17 set) land whenever ANY consumer gate is
+            # active, while still being skipped when every consumer is disabled.
+            if [[ "$gate" != "-" ]]; then
+                gate_ok=0
+                IFS='|' read -r -a _sentinels <<< "$gate"
+                for _sent in "${_sentinels[@]}"; do
+                    [[ -e "$_sent" ]] && { gate_ok=1; break; }
+                done
+                if (( ! gate_ok )); then
+                    log_info "  gated:  $d/$base (sentinel(s) absent: $gate)"
+                    gated+=("$d/$base")
+                    continue
+                fi
             fi
 
             log_info "  적용: $d/$base"
@@ -347,10 +367,34 @@ apply_stealthvm_acpi() {
 
 run_spoof_acpi() {
     log_step "spoof_acpi 실행 (호스트 OEM 이식 + DSL 랜덤화 + iasl 컴파일)"
-    cd "$QEMU_DIR"
+    # Resolve the QEMU source tree the SAME way apply_stealthvm_acpi() does so
+    # spoof_acpi runs in — and reads its staged DSL templates from — the tree
+    # the patches were applied to (default: $QEMU_DIR).
+    local qemu_src="${STEALTHVM_QEMU_SRC:-$QEMU_DIR}"
+    cd "$qemu_src"
 
-    # scripts/acpi/ 를 ROOT_DIR 로 노출
+    # ── AutoVirt helper integration globals (R24 fix) ───────────────────────
+    # scripts/acpi/spoof_acpi.sh (lifted from AutoVirt modules/qemu.sh)
+    # references these globals; StealthVM must supply them coherently:
+    #   ROOT_DIR : repo root  → Python helpers at $ROOT_DIR/scripts/acpi/*.py
+    #   QEMU_SRC : QEMU tree   → DSL templates at $QEMU_SRC/patches/QEMU/*.dsl.tmpl
+    #              (staged by apply_stealthvm_acpi) + $QEMU_SRC/.spoof_acpi.state
+    #   OUT_DIR  : install root for generated .aml SSDT/payload ($OUT_DIR/firmware)
+    #   LOG_FILE : sink for the iasl banner-strip / AML randomizer helper output
+    #   ROOT_ESC : privilege-escalation prefix (empty as root, else sudo)
     export ROOT_DIR="$SCRIPT_DIR"
+    export QEMU_SRC="$qemu_src"
+    export OUT_DIR="$OUTPUT_DIR"
+    export LOG_FILE="${LOG_FILE:-$BUILD_DIR/spoof_acpi.log}"
+    if [[ $EUID -eq 0 ]]; then export ROOT_ESC=""; else export ROOT_ESC="sudo"; fi
+    # Virtualization extension → Creator ID / fallback-OEM skew.  The helper
+    # tolerates an unset value (uses ${CPU_VIRTUALIZATION:-}); set it so AMD
+    # hosts get the AMD persona rather than the Intel default.
+    if grep -qm1 '\bvmx\b' /proc/cpuinfo 2>/dev/null; then
+        export CPU_VIRTUALIZATION="vmx"
+    elif grep -qm1 '\bsvm\b' /proc/cpuinfo 2>/dev/null; then
+        export CPU_VIRTUALIZATION="svm"
+    fi
     export AUTOVIRT_STRIP_IASL=1   # iasl Creator ID/Rev 재기입 (기본 켬)
 
     # bash 함수 import

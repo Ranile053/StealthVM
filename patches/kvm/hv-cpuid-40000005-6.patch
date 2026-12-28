@@ -76,15 +76,15 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  
 +	/* R10 D3 (d): canonicalize 0x40000005 / 0x40000006. */
 +	if (stealthvm_hv_is_active() && READ_ONCE(stealthvm_hv_cpuid_40000005))
-+		stealthvm_hv_fill_cpuid_impl_limits(vcpu->kvm, entries,
-+			&cpuid->nent, cpuid->nent + 2);
++		stealthvm_hv_fill_cpuid_impl_limits(vcpu->kvm, cpuid_entries,
++			&nent, ARRAY_SIZE(cpuid_entries));
 +	if (stealthvm_hv_is_active() && READ_ONCE(stealthvm_hv_cpuid_40000006))
-+		stealthvm_hv_fill_cpuid_impl_features(entries,
-+			&cpuid->nent, cpuid->nent + 2);
++		stealthvm_hv_fill_cpuid_impl_features(cpuid_entries,
++			&nent, ARRAY_SIZE(cpuid_entries));
 +
  	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
  	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
- 		stealthvm_hv_fill_tlfs_v8(entries, &cpuid->nent, cpuid->nent + 6);
+ 		stealthvm_hv_fill_tlfs_v8(cpuid_entries, &nent, ARRAY_SIZE(cpuid_entries));
 @@ -2820,3 +2846,64 @@ static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data)
  	}
  	return 0;

@@ -74,10 +74,10 @@ diff --git a/hw/i386/intel_iommu.c b/hw/i386/intel_iommu.c
      uint64_t hi, lo;
  
      assert(fault < VTD_FR_MAX);
-@@ -5100,6 +5120,116 @@
+@@ -5046,6 +5066,116 @@
+     }
+ }
  
-     vtd_fpte_rsvd_large[2] = VTD_FPTE_LPAGE_L2_RSVD_MASK(s->aw_bits);
-     vtd_fpte_rsvd_large[3] = VTD_FPTE_LPAGE_L3_RSVD_MASK(s->aw_bits);
 +/*
 + * StealthVM R10 D4 v11 / R23 SV-070: CAP_REG / ECAP_REG shaping.
 + *
@@ -188,9 +188,9 @@ diff --git a/hw/i386/intel_iommu.c b/hw/i386/intel_iommu.c
 +    return (uint64_t)-1;
 +}
 +
- 
-     if (s->scalable_mode || s->snoop_control) {
-         vtd_spte_rsvd[1] &= ~VTD_SPTE_SNP;
+ /*
+  * Do the initialization. It will also be called when reset, so pay
+  * attention when adding new initialization stuff.
 @@ -5112,6 +5242,14 @@
      }
  

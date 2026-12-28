@@ -11,7 +11,7 @@
 # When 1, enforces #GP on: 0x345 (post-lock), 0xCE (RO), 0x38E (RO),
 # 0x38F reserved bits (DYNAMIC per kvm_pmu->nr_arch_gp_counters +
 # nr_arch_fixed_counters), 0x38D reserved bits (DYNAMIC per
-# nr_arch_fixed_counters), 0x1A0 locked-bit flip, 0x3A post-LOCK,
+# nr_arch_fixed_counters), 0x1A0 locked-bit flip,
 # 0x8B guest write, 0x1AD RO, 0x199 ratio-lock cross check against
 # PLATFORM_INFO[29].
 #
@@ -71,7 +71,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  int __read_mostly pi_inject_timer = -1;
  module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
  
-@@ -1696,6 +1719,131 @@
+@@ -1696,6 +1719,127 @@
  	return 0;
  }
  
@@ -146,7 +146,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	switch (m->index) {
 +	case MSR_IA32_PERF_CAPABILITIES:
 +		misc = vcpu->arch.ia32_misc_enable_msr;
-+		if (misc & MSR_IA32_MISC_ENABLE_PERF_AVAIL_INV)
++		if (misc & MSR_IA32_MISC_ENABLE_EMON)
 +			return true;
 +		return false;
 +	case MSR_CORE_PERF_GLOBAL_STATUS:
@@ -173,14 +173,10 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		u64 changed;
 +		cur = vcpu->arch.ia32_misc_enable_msr;
 +		changed = (cur ^ data) & STEALTHVM_MISC_ENABLE_LOCKABLE_MASK;
-+		if (changed && (cur & MSR_IA32_MISC_ENABLE_PERF_AVAIL_INV))
++		if (changed && (cur & MSR_IA32_MISC_ENABLE_EMON))
 +			return true;
 +		return false;
 +	}
-+	case MSR_IA32_FEATURE_CONTROL:
-+		if (vcpu->arch.msr_ia32_feature_control & FEAT_CTL_LOCKED)
-+			return true;
-+		return false;
 +	case MSR_IA32_PERF_CTL:
 +		if ((vcpu->arch.msr_platform_info &
 +		     STEALTHVM_PLATFORM_INFO_PROG_RATIO_LOCK) &&

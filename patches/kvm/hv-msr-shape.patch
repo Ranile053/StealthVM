@@ -182,17 +182,6 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		hv->hv_tsc_page = data;
  		if (hv->hv_tsc_page & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
  			if (!host)
-@@ -1809,6 +1916,10 @@
- 	case HV_X64_MSR_STIMER2_COUNT:
- 	case HV_X64_MSR_STIMER3_COUNT: {
- 		int timer_index = (msr - HV_X64_MSR_STIMER0_COUNT)/2;
-+        if (stealthvm_hv_is_active() && stealthvm_hv_vp_index_crc) {
-+            data = stealthvm_hv_vpindex(vcpu->kvm, vcpu->vcpu_idx);
-+            break;
-+        }
- 
- 		return stimer_set_count(to_hv_stimer(vcpu, timer_index),
- 					data, host);
 @@ -1934,9 +2045,17 @@
  					pdata);
  	}

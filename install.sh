@@ -372,7 +372,7 @@ self_check() {
         log_info "running: tests/check-kvm-cpuid16-forward.sh"
         bash "$cpuid16_checker" || cpuid16_rc=$?
     else
-        log_warn "missing: $cpuid16_checker (skipping R23 CPUID16 gate)"
+        log_err "missing: $cpuid16_checker (NOT_RUN)"; cpuid16_rc=200   # AR-52
     fi
 
     # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
