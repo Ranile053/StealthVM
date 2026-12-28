@@ -352,7 +352,6 @@ apply_r1_r12_patches() {
         patches/kvm/hv-stimer-defaults.patch
         patches/kvm/hv-synic-simp-siefp.patch
         patches/kvm/preempt-timer-latency.patch
-        patches/kvm/tsc-adjust-multisocket.patch
         patches/kvm/stealthvm-uuid-ioctl.patch
         patches/kvm/msr-gp-shaping.patch
         patches/kvm/amd-rapl.patch
@@ -371,6 +370,8 @@ apply_r1_r12_patches() {
         patches/kvm/mcu-opt-ctrl-shadow.patch
         patches/kvm/cpuid-timing-passthrough.patch
         patches/kvm/invd-wbinvd-fidelity.patch
+        patches/kvm/vmcall-fallback-ud.patch
+        patches/kvm/svm-msr-fidelity.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -850,10 +851,167 @@ MODPROBE
     log_info "  적용: 패치된 kvm.ko 재장전 후 유효 (modprobe -r kvm_intel kvm_amd kvm && modprobe ...)"
 }
 
+# -----------------------------------------------------------------------------
+# R23 VMCALL-UD — modprobe.d fragment for stealthvm_vmcall_fallback_ud
+#
+#   The fragment loads kvm.ko with stealthvm_vmcall_fallback_ud=1, which makes an
+#   unrecognized VMCALL/VMMCALL raise #UD (bare-metal fidelity) instead of
+#   returning -ENOSYS -- but ONLY for a guest with no hypercall backend
+#   advertised (the patched kvm.ko additionally gates on kvm_cpuid.base==0, i.e.
+#   no KVM PV signature; the standard hardened profile hides it via -cpu
+#   kvm=off). Only a kvm.ko built with patches/kvm/vmcall-fallback-ud.patch has
+#   the parameter, so the fragment must not exist alongside a stock kvm.ko.
+#
+#   This fragment file carries ONLY this one parameter, so it cannot disturb the
+#   merge order of the ignore_msrs (kvm-stealthvm.conf) / rdtsc+cache_fidelity
+#   (kvm-stealthvm-r7.conf) / cpuid16 (kvm-stealthvm-cpuid16.conf) fragments: no
+#   shared key, so modprobe's lexical merge has nothing to resolve.
+#   Contract (pinned by tests/check-vmcall-fallback-ud.sh), mirrors cpuid16:
+#     * STEALTHVM_VMCALL_FALLBACK_UD!=true — an existing fragment is removed and
+#       none is written, whether or not this run builds.
+#     * STEALTHVM_KVM_BUILD!=1 (patch-only) — none is written. An existing one
+#       stays only if the installed kvm.ko has the parameter.
+#     * STEALTHVM_KVM_BUILD=1 — removed before the build and written again only
+#       after build and install both succeeded, so a failed or interrupted run
+#       leaves none behind.
+# -----------------------------------------------------------------------------
+VMCALL_UD_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-vmcall.conf"
+
+# True if the kvm.ko that modprobe would load for $KERNEL_VERSION has the
+# parameter (same depmod-index lookup as cpuid16_param_supported).
+vmcall_ud_param_supported() {
+    local parms
+    parms="$(sudo modinfo -k "$KERNEL_VERSION" -F parm kvm 2>/dev/null)" || return 1
+    grep -q '^stealthvm_vmcall_fallback_ud:' <<<"$parms"
+}
+
+remove_vmcall_ud_modprobe() {
+    local reason="$1"
+    [[ -e "$VMCALL_UD_MODPROBE_CONF" ]] || return 0
+    sudo rm -f "$VMCALL_UD_MODPROBE_CONF" || die "제거 실패: $VMCALL_UD_MODPROBE_CONF"
+    log_info "removed $VMCALL_UD_MODPROBE_CONF — $reason"
+}
+
+prune_vmcall_ud_modprobe() {
+    if [[ "${STEALTHVM_VMCALL_FALLBACK_UD:-true}" != "true" ]]; then
+        log_info "STEALTHVM_VMCALL_FALLBACK_UD=false — VMCALL/VMMCALL fallback #UD 비활성(upstream -ENOSYS 반환)"
+        remove_vmcall_ud_modprobe "STEALTHVM_VMCALL_FALLBACK_UD=false"
+    elif [[ -e "$VMCALL_UD_MODPROBE_CONF" ]] && ! vmcall_ud_param_supported; then
+        remove_vmcall_ud_modprobe "적재될 kvm.ko 에 stealthvm_vmcall_fallback_ud 파라미터 없음"
+    fi
+}
+
+# The only writer. main() calls it only after build + install succeeded.
+write_vmcall_ud_modprobe() {
+    [[ "${STEALTHVM_VMCALL_FALLBACK_UD:-true}" == "true" ]] || return 0
+    if ! vmcall_ud_param_supported; then
+        log_warn "설치된 kvm.ko 에 stealthvm_vmcall_fallback_ud 파라미터 없음 — $VMCALL_UD_MODPROBE_CONF 미작성"
+        log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 vmcall-fallback-ud.patch 를 적용하지 않음)"
+        return 0
+    fi
+    sudo install -d -m 755 "$(dirname "$VMCALL_UD_MODPROBE_CONF")"
+    sudo tee "$VMCALL_UD_MODPROBE_CONF" >/dev/null <<'MODPROBE'
+# StealthVM R23 VMCALL-UD — VMCALL/VMMCALL fallback #UD fidelity.
+# Makes an unrecognized VMCALL (Intel) / VMMCALL (AMD) raise #UD, as on bare
+# metal, instead of returning -ENOSYS and advancing RIP. The patched kvm.ko
+# applies this ONLY to a guest with no hypercall backend advertised (not Xen,
+# not Hyper-V, and no KVM PV CPUID signature -- kvm_cpuid.base==0); the standard
+# hardened profile hides the KVM signature via -cpu kvm=off, so this is active
+# there and a strict no-op for any guest that is shown a KVM PV interface.
+# Consumed by the patched kvm.ko (patches/kvm/vmcall-fallback-ud.patch). Kernel
+# default is 0 (upstream); this line opts in. This file sets ONLY this one
+# parameter, so it does not affect any other kvm-stealthvm*.conf merge order.
+options kvm stealthvm_vmcall_fallback_ud=1
+MODPROBE
+    log_ok "  $VMCALL_UD_MODPROBE_CONF (options kvm stealthvm_vmcall_fallback_ud=1)"
+    log_info "  적용: 패치된 kvm.ko 재장전 후 유효 (modprobe -r kvm_intel kvm_amd kvm && modprobe ...)"
+    log_info "  끄기: STEALTHVM_VMCALL_FALLBACK_UD=false 로 재실행, 또는 echo 0 > /sys/module/kvm/parameters/stealthvm_vmcall_fallback_ud"
+}
+
+# -----------------------------------------------------------------------------
+# R23 SVM-MSR fidelity — modprobe.d fragment for vm_cr_fidelity + debugctl_fidelity
+#
+#   Loads kvm_amd.ko with vm_cr_fidelity=1 debugctl_fidelity=1 (both default 0 in
+#   the module). They make an AMD guest observe (a) VM_CR (0xC0010114) reads that
+#   match its CPUID SVM exposure -- SVM_DIS|SVM_LOCK when SVM is hidden, SVM_LOCK
+#   when present -- instead of the bare 0 KVM returns from nested.vm_cr_msr; and
+#   (b) IA32_DEBUGCTL (0x1D9) read/write round-trip via a per-vCPU shadow when LBR
+#   virtualization is unavailable (!lbrv), instead of silently dropping the write.
+#   Only a kvm_amd.ko built with patches/kvm/svm-msr-fidelity.patch has the params,
+#   so the fragment must not exist alongside a stock kvm_amd.ko. These are kvm_amd
+#   (svm.c) knobs, so the fragment targets `options kvm_amd`, like modules/01
+#   (nested=0) and modules/15 (enable_lbrv); it carries ONLY these two keys, so it
+#   cannot perturb any other kvm_amd fragment's merge order. On an Intel host
+#   kvm_amd is never loaded, so the fragment is inert there (correct: VM_CR and the
+#   AMD DEBUGCTL path do not exist on Intel).
+#   Contract (pinned by tests/check-msr-arch-fidelity.sh), mirrors cpuid16/vmcall:
+#     * STEALTHVM_SVM_MSR_FIDELITY!=true — an existing fragment is removed and none
+#       is written, whether or not this run builds.
+#     * STEALTHVM_KVM_BUILD!=1 (patch-only) — none is written. An existing one stays
+#       only if the installed kvm_amd.ko has the params.
+#     * STEALTHVM_KVM_BUILD=1 — removed before the build and written again only after
+#       build + install both succeeded, so a failed/interrupted run leaves none.
+# -----------------------------------------------------------------------------
+SVM_MSR_FIDELITY_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-svm-msr.conf"
+
+# True if the kvm_amd.ko that modprobe would load for $KERNEL_VERSION has BOTH
+# params (same depmod-index lookup as cpuid16/vmcall, but on kvm_amd).
+svm_msr_fidelity_param_supported() {
+    local parms
+    parms="$(sudo modinfo -k "$KERNEL_VERSION" -F parm kvm_amd 2>/dev/null)" || return 1
+    grep -q '^vm_cr_fidelity:' <<<"$parms" && grep -q '^debugctl_fidelity:' <<<"$parms"
+}
+
+remove_svm_msr_fidelity_modprobe() {
+    local reason="$1"
+    [[ -e "$SVM_MSR_FIDELITY_MODPROBE_CONF" ]] || return 0
+    sudo rm -f "$SVM_MSR_FIDELITY_MODPROBE_CONF" || die "제거 실패: $SVM_MSR_FIDELITY_MODPROBE_CONF"
+    log_info "removed $SVM_MSR_FIDELITY_MODPROBE_CONF — $reason"
+}
+
+prune_svm_msr_fidelity_modprobe() {
+    if [[ "${STEALTHVM_SVM_MSR_FIDELITY:-true}" != "true" ]]; then
+        log_info "STEALTHVM_SVM_MSR_FIDELITY=false — AMD VM_CR/DEBUGCTL fidelity 비활성(upstream 동작)"
+        remove_svm_msr_fidelity_modprobe "STEALTHVM_SVM_MSR_FIDELITY=false"
+    elif [[ -e "$SVM_MSR_FIDELITY_MODPROBE_CONF" ]] && ! svm_msr_fidelity_param_supported; then
+        remove_svm_msr_fidelity_modprobe "적재될 kvm_amd.ko 에 vm_cr_fidelity/debugctl_fidelity 파라미터 없음"
+    fi
+}
+
+# The only writer. main() calls it only after build + install succeeded.
+write_svm_msr_fidelity_modprobe() {
+    [[ "${STEALTHVM_SVM_MSR_FIDELITY:-true}" == "true" ]] || return 0
+    if ! svm_msr_fidelity_param_supported; then
+        log_warn "설치된 kvm_amd.ko 에 vm_cr_fidelity/debugctl_fidelity 파라미터 없음 — $SVM_MSR_FIDELITY_MODPROBE_CONF 미작성"
+        log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 svm-msr-fidelity.patch 를 적용하지 않음)"
+        return 0
+    fi
+    sudo install -d -m 755 "$(dirname "$SVM_MSR_FIDELITY_MODPROBE_CONF")"
+    sudo tee "$SVM_MSR_FIDELITY_MODPROBE_CONF" >/dev/null <<'MODPROBE'
+# StealthVM R23 SVM-MSR — AMD VM_CR (0xC0010114) + IA32_DEBUGCTL (0x1D9) fidelity.
+# vm_cr_fidelity: a guest VM_CR read reflects its CPUID SVM exposure (SVM_DIS|
+#   SVM_LOCK when SVM is hidden, SVM_LOCK when present) instead of the bare 0
+#   KVM returns from nested.vm_cr_msr. debugctl_fidelity: IA32_DEBUGCTL read/
+#   write round-trips through a per-vCPU shadow when LBR virtualization is off
+#   (!lbrv), still #GP-ing reserved bits, instead of dropping the write.
+# Consumed by the patched kvm_amd.ko (patches/kvm/svm-msr-fidelity.patch); both
+# kernel defaults are 0 (upstream). This file sets ONLY these two kvm_amd keys,
+# so it does not affect any other kvm_amd fragment merge order. Inert on an
+# Intel host (kvm_amd not loaded).
+options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1
+MODPROBE
+    log_ok "  $SVM_MSR_FIDELITY_MODPROBE_CONF (options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1)"
+    log_info "  적용: 패치된 kvm_amd.ko 재장전 후 유효 (modprobe -r kvm_amd && modprobe kvm_amd)"
+    log_info "  끄기: STEALTHVM_SVM_MSR_FIDELITY=false 로 재실행, 또는 echo 0 > /sys/module/kvm_amd/parameters/vm_cr_fidelity 등"
+}
+
 main() {
     # Before the KVM_PATCH gate and before anything that can die, so that a
-    # switched-off or stale cpuid16 fragment is gone however this run ends.
+    # switched-off or stale cpuid16 / vmcall-ud / svm-msr fragment is gone however
+    # this run ends.
     prune_cpuid16_modprobe
+    prune_vmcall_ud_modprobe
+    prune_svm_msr_fidelity_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
         log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
@@ -885,17 +1043,29 @@ main() {
     # build/install/depmod chain.
     if [[ "${STEALTHVM_KVM_BUILD:-0}" == "1" ]]; then
         remove_cpuid16_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
+        remove_vmcall_ud_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
+        remove_svm_msr_fidelity_modprobe "kvm_amd.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         # AR-29: propagate build failure. The pre-R23 `build && install` made a
         # failed build short-circuit silently; main then fell through to the
         # completion banner and returned 0, reporting success on a broken build.
         build_kvm_module || die "KVM 모듈 빌드 실패 — 설치/완료 보고 중단 (위 make 오류 확인)"
         install_and_reload
         write_cpuid16_modprobe
+        write_vmcall_ud_modprobe
+        write_svm_msr_fidelity_modprobe
     else
         log_info "STEALTHVM_KVM_BUILD=0 (review-only; 표준 프로필 기본값은 1) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
         if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" && ! -e "$CPUID16_MODPROBE_CONF" ]]; then
             log_info "CPUID 0x15/0x16 forwarding: 이번 실행은 $CPUID16_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm cpuid_timing_passthrough=1' 을 직접 기록"
+        fi
+        if [[ "${STEALTHVM_VMCALL_FALLBACK_UD:-true}" == "true" && ! -e "$VMCALL_UD_MODPROBE_CONF" ]]; then
+            log_info "VMCALL/VMMCALL fallback #UD: 이번 실행은 $VMCALL_UD_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
+            log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm stealthvm_vmcall_fallback_ud=1' 을 직접 기록"
+        fi
+        if [[ "${STEALTHVM_SVM_MSR_FIDELITY:-true}" == "true" && ! -e "$SVM_MSR_FIDELITY_MODPROBE_CONF" ]]; then
+            log_info "AMD VM_CR/DEBUGCTL fidelity: 이번 실행은 $SVM_MSR_FIDELITY_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm_amd.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
+            log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1' 을 직접 기록"
         fi
     fi
 

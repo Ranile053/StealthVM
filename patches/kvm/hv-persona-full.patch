@@ -5,8 +5,12 @@
 #    stealthvm_hv_vpindex() (R6.1 symbol, hv-msr-shape) when crc knob is set
 #  - HvCallSendSyntheticClusterIpi(Ex) latency + recipient unshape
 #  - HV_X64_MSR_VP_ASSIST_PAGE full layout + shaped VpIndex at 0x08
+#    (RESERVED: helper stealthvm_hv_fill_vp_assist_page() is DEFINED but has no
+#    active call site; the stealthvm_hv_vp_assist_full knob is currently a no-op)
 #  - HV_X64_MSR_TIME_REF_COUNT rebased on sha256(seed|uuid|boot_id) anchor
 #  - HV_X64_MSR_GUEST_OS_ID cross-check against CPUID 0x40000000
+#    (RESERVED: helper stealthvm_hv_guest_os_id_vendor_match() is DEFINED but has
+#    no active call site; the stealthvm_hv_guest_os_id_vendor_check knob is a no-op)
 #  - CPUID 0x40000080..0x40000085 REPLACE-IN-PLACE (default off; R6.1 wins)
 #  - HV_X64_MSR_CRASH_P0..P4 + CRASH_CTL partition-reset simulation
 #
@@ -76,7 +80,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static bool stealthvm_hv_vp_assist_full __read_mostly = true;
 +module_param_named(stealthvm_hv_vp_assist_full, stealthvm_hv_vp_assist_full, bool, 0444);
 +MODULE_PARM_DESC(stealthvm_hv_vp_assist_full,
-+	"R7.1 D3: fill HV_X64_MSR_VP_ASSIST_PAGE full Hyper-V layout (SNCX marker + shaped VpIndex at 0x08).");
++	"R7.1 D3 (RESERVED/NO-OP): stealthvm_hv_fill_vp_assist_page() is defined but has no call site; this knob currently does nothing.");
 +
 +static bool stealthvm_hv_time_ref_partition __read_mostly = true;
 +module_param_named(stealthvm_hv_time_ref_partition, stealthvm_hv_time_ref_partition, bool, 0444);
@@ -86,7 +90,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static bool stealthvm_hv_guest_os_id_vendor_check __read_mostly = true;
 +module_param_named(stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_guest_os_id_vendor_check, bool, 0444);
 +MODULE_PARM_DESC(stealthvm_hv_guest_os_id_vendor_check,
-+	"R7.1 D3: cross-check HV_X64_MSR_GUEST_OS_ID writes against CPUID 0x40000000 Hyper-V signature.");
++	"R7.1 D3 (RESERVED/NO-OP): stealthvm_hv_guest_os_id_vendor_match() is defined but has no call site; this knob currently does nothing.");
 +
 +/* CROSS-GROUP FIX: default FALSE so R6.1 TLFS v5 wins unless module 17
 + * explicitly flips this to 1. When set, fill_tlfs_v8 REPLACES v5 entries. */
@@ -267,7 +271,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +}
 +
 +/* CROSS-GROUP FIX: VP-assist-page VpIndex at 0x08 shaped via R6.1 helper.
-+ * __maybe_unused: write-path wiring (stealthvm_hv_vp_assist_full) is deferred. */
++ * NOT WIRED (R23): no caller exists; stealthvm_hv_vp_assist_full is a documented no-op. */
 +static int __maybe_unused stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
 +{
 +	u8  page[STEALTHVM_HV_VP_ASSIST_LEN];
@@ -290,8 +294,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	return kvm_vcpu_write_guest(vcpu, gpa, page, sizeof(page));
 +}
 +
-+/* __maybe_unused: GUEST_OS_ID vendor cross-check wiring
-+ * (stealthvm_hv_guest_os_id_vendor_check) is deferred. */
++/* NOT WIRED (R23): no caller exists; the stealthvm_hv_guest_os_id_vendor_check
++ * knob is a documented no-op. __maybe_unused keeps the build clean. */
 +static bool __maybe_unused stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
 +{
 +	struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0x40000000);

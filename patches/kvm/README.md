@@ -46,14 +46,22 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                                      where R7.1 fire-shaping only ran on apic_timer_fn
                                      path (which is bypassed when VMX preempt-timer is
                                      primary). Per-vcpu split L1/L2 slack slots.
-- `tsc-adjust-multisocket.patch`  - Per-socket MSR_IA32_TSC_ADJUST (0x3B) seeding from
-                                     stealthvm_tsc_adjust_socket_N module params
-                                     (mode 0600 explicit — seeds not world-readable).
-                                     Consumes modules/16 tsc-adjust.env (previously orphan).
-                                     Kicked at first kvm_arch_vcpu_load, keyed on
-                                     topology_physical_package_id. Multi-socket guest
-                                     observes non-zero TSC_ADJUST per socket (matches
-                                     real 2S+ HW post-firmware TSC sync).
+- `tsc-adjust-multisocket.patch`  - REMOVED in R23. The per-socket
+                                     IA32_TSC_ADJUST (0x3B) seed was dead and unsound:
+                                     (1) no install path ever passed the seeds to the
+                                     kvm.ko module param stealthvm_tsc_adjust_socket (the
+                                     modules/16 tsc-adjust.env was produced but never
+                                     consumed by the kernel), so the default single
+                                     socket always read 0; and (2) it assigned the
+                                     ia32_tsc_adjust_msr SHADOW at first vcpu_load without
+                                     the matching TSC-offset adjustment, so RDMSR(0x3B)
+                                     and RDTSC would disagree -- the opposite of the
+                                     architectural invariant. Upstream TSC_ADJUST is
+                                     already faithful (a guest WRMSR calls
+                                     adjust_tsc_offset_guest() and stores the written
+                                     value; RDMSR returns it; a single-socket KVM guest
+                                     reads 0) and is preserved as-is. See
+                                     tests/msr-arch-fidelity-model.py (tsc_adjust model).
 - `stealthvm-uuid-ioctl.patch`    - KVM_SET_STEALTHVM_VM_UUID (per-VM, one-shot EBUSY) +
                                      KVM_QUEUE_STEALTHVM_VM_UUID (/dev/kvm level, 32-slot
                                      pending queue, 60s TTL, keyed by {euid, session_vnr}).
@@ -119,6 +127,62 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                               STEALTHVM_CACHE_FIDELITY=true).  Apply AFTER
                               rdtsc-flatten (needs its struct field + the
                               <linux/moduleparam.h> include).
+- `vmcall-fallback-ud.patch` - make an unrecognized VMCALL (Intel) / VMMCALL
+                              (AMD) raise #UD -- as on bare metal, where the
+                              instruction #UDs unless the CPU runs as a VMX/SVM
+                              guest -- instead of upstream's -ENOSYS + RIP
+                              advance, BUT only on the -ENOSYS fallback and only
+                              when the guest has no hypercall backend advertised:
+                              Xen and Hyper-V are excluded by kvm_emulate_hypercall()'s
+                              early returns, and the KVM PV path is gated on
+                              vcpu->arch.kvm_cpuid.base==0 (no KVMKVMKVM CPUID
+                              signature). A guest that IS shown a KVM PV interface
+                              keeps the upstream -ENOSYS contract (strict no-op).
+                              Vendor-neutral: the one common handler serves both
+                              EXIT_REASON_VMCALL and SVM_EXIT_VMMCALL. Delivers the
+                              fault with kvm_queue_exception(UD_VECTOR)+return 1
+                              (no RIP advance, not counted as a hypercall), exactly
+                              like kvm_handle_invalid_op(). Gated on the kvm.ko
+                              param stealthvm_vmcall_fallback_ud (default 0 = strict
+                              upstream); file-static in arch/x86/kvm/x86.c (sibling
+                              rdtsc-flatten / invd-wbinvd convention). No apply-order
+                              dependency (x86.c already includes <linux/moduleparam.h>
+                              and the hypercall region is untouched by other patches).
+                              Activated via module 08's modprobe.d path
+                              (/etc/modprobe.d/kvm-stealthvm-vmcall.conf, KVM_PATCH +
+                              STEALTHVM_KVM_BUILD=1 gate, STEALTHVM_VMCALL_FALLBACK_UD=true).
+- `svm-msr-fidelity.patch`   - AMD (kvm_amd.ko / svm.c) guest MSR read/write
+                              fidelity for two architectural MSRs, each behind a
+                              file-static knob defaulting to 0 (upstream when off):
+                              * VM_CR (0xC0010114): svm_get_msr() returns the raw
+                                nested.vm_cr_msr (0 at reset = "SVM present,
+                                unlocked"), which contradicts a guest shown NO SVM
+                                in CPUID (default nested=0). With vm_cr_fidelity=1 a
+                                GUEST read OR-s in SVM_LOCK (SVM present) or
+                                SVM_LOCK|SVM_DIS (SVM hidden) so VM_CR never
+                                advertises a capability the guest CPUID denies;
+                                host-initiated reads (migration) keep the raw value,
+                                and svm_set_vm_cr() lock semantics are untouched.
+                              * IA32_DEBUGCTL (0x1D9): when LBR virtualization is
+                                off (!lbrv) upstream svm_set_msr() silently drops the
+                                write so RDMSR no longer round-trips. With
+                                debugctl_fidelity=1 the !lbrv path validates reserved
+                                bits (DEBUGCTL_RESERVED_BITS -> #GP) and keeps the
+                                written value in a per-vCPU shadow that RDMSR returns,
+                                WITHOUT touching save.dbgctl (no real LBR hw enable).
+                                lbrv=on path unchanged; Intel already round-trips via
+                                the VMCS, so this patch is AMD-only.
+                              File-static knobs in svm.c (single-TU convention, like
+                              vmcall/invd); no stealthvm_params.c/header entry. Applies
+                              to pristine svm.c/svm.h regions (not touched by other
+                              patches). Activated via module 08's modprobe.d path
+                              (/etc/modprobe.d/kvm-stealthvm-svm-msr.conf, options
+                              kvm_amd; KVM_PATCH + STEALTHVM_KVM_BUILD=1 gate,
+                              STEALTHVM_SVM_MSR_FIDELITY=true). Inert on an Intel host
+                              (kvm_amd not loaded). NB: the amd-msr-corpus shim does
+                              NOT handle VM_CR despite its 0xC001xxxx range comment --
+                              VM_CR is handled by svm_{set,get}_msr upstream and never
+                              reaches that shim.
 
 ## Apply order
 `modules/08-kvm-patch.sh` applies the full series in this explicit
@@ -148,25 +212,27 @@ before its base `-mask.patch`) against pristine linux-6.6.
 18. hv-stimer-defaults            (after hv-msr-shape)
 19. hv-synic-simp-siefp           (after hv-persona-full)
 20. preempt-timer-latency
-21. tsc-adjust-multisocket
-22. stealthvm-uuid-ioctl
-23. msr-gp-shaping
-24. amd-rapl                      (depends on msr-gp-shaping)
-25. amd-cppc                      (after amd-rapl)
-26. amd-microcode-version         (after hv-persona-full)
-27. amd-cpuid-persona
-28. amd-msr-corpus
-29. anchor-migration
-30. fastpath-preempt-timer
-31. nested-vmx-msr-mask           (R9 D1 base)
-32. nested-vmx-msr-mask-spr       (after nested-vmx-msr-mask)
-33. nested-vmx-preempt-disable    (after nested-vmx-msr-mask)
-34. perf-msrs-gp-shaping
-35. sidechan-msrs
-36. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
-37. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
-38. cpuid-timing-passthrough      (R23; extends 00-stealthvm-params-def TU, pristine cpuid.c)
-39. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
+    (tsc-adjust-multisocket REMOVED in R23 — was #21; dead + unsound, see entry above)
+21. stealthvm-uuid-ioctl
+22. msr-gp-shaping
+23. amd-rapl                      (depends on msr-gp-shaping)
+24. amd-cppc                      (after amd-rapl)
+25. amd-microcode-version         (after hv-persona-full)
+26. amd-cpuid-persona
+27. amd-msr-corpus
+28. anchor-migration
+29. fastpath-preempt-timer
+30. nested-vmx-msr-mask           (R9 D1 base)
+31. nested-vmx-msr-mask-spr       (after nested-vmx-msr-mask)
+32. nested-vmx-preempt-disable    (after nested-vmx-msr-mask)
+33. perf-msrs-gp-shaping          (R23: dead/non-compiling FEATURE_CONTROL 0x3A case removed)
+34. sidechan-msrs
+35. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
+36. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
+37. cpuid-timing-passthrough      (R23; extends 00-stealthvm-params-def TU, pristine cpuid.c)
+38. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
+39. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
+40. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
 
 ## Build
 The standard shipped profile (`KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"` in

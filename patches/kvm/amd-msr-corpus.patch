@@ -11,6 +11,17 @@ MSRs 0xC001029C/D/E (R14 M22: only these three cases; the broader CPPC range
 duplicate with amd-cppc's dedicated stealthvm_amd_cppc_req_shadow handler
 -- R14 F6 M23).
 
+R23 CLARIFICATION (VM_CR) -- despite the [0xC001_0000, 0xC001_FFFF] range
+above, this shim does NOT handle VM_CR (0xC0010114): the switch has no case
+for it, and it never reaches the shim anyway. svm_set_msr()/svm_get_msr()
+handle VM_CR directly (svm_set_vm_cr(); nested.vm_cr_msr) and return before
+the kvm_{set,get}_msr_common dispatch that invokes this shim, so the shim's
+write path and its three RAPL-only read cases are never consulted for VM_CR.
+Earlier docs that read the range comment as "the corpus handles VM_CR" were
+wrong. VM_CR guest-read fidelity (consistency with CPUID SVM exposure) is
+provided separately by patches/kvm/svm-msr-fidelity.patch, which shapes the
+svm_get_msr() VM_CR case itself.
+
 R12.1 G6 (B8 fix) -- stealthvm_amd_persona storage + EXPORT_SYMBOL_GPL
 + stealthvm_amd_persona_enabled() are NOT defined here. They live in
 arch/x86/kvm/stealthvm_params.c (unified single storage per R11.1 C1 +

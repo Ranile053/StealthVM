@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000043 Mon Sep 17 00:00:00 2001
+From: StealthVM R23 SVM-MSR <stealthvm@local>
+Subject: [PATCH] KVM: SVM: VM_CR (0xC0010114) + IA32_DEBUGCTL (0x1D9) guest
+ read/write fidelity (gated, default off)
+
+Two AMD-side (kvm-amd.ko / svm.c) MSR fidelity fixes, each behind its own
+file-static knob that defaults to 0 (byte-for-byte upstream when off).
+
+1. VM_CR (0xC0010114) -- svm_get_msr() returns svm->nested.vm_cr_msr, which
+   is 0 at reset: "SVM present, unlocked". On a guest that was shown NO SVM in
+   CPUID (the default nested=0 profile) this contradicts real AMD, where
+   firmware locks VM_CR and, with SVM disabled, sets SVMDIS. With
+   vm_cr_fidelity=1 a GUEST read OR-s in SVM_LOCK (SVM present) or
+   SVM_LOCK|SVM_DIS (SVM hidden), so VM_CR never advertises a capability the
+   guest's own CPUID denies. Host-initiated reads (migration) keep the raw
+   stored value, and the writable path (svm_set_vm_cr) is untouched -- the
+   shaped lock/dis bits are applied at read time only, so migration state and
+   the upstream lock semantics are preserved.
+
+2. IA32_DEBUGCTL (0x1D9) -- when LBR virtualization is unavailable (!lbrv),
+   svm_set_msr() silently drops the WRMSR (kvm_pr_unimpl_wrmsr + break) and a
+   subsequent RDMSR returns the stale save.dbgctl (0): the read/write no longer
+   round-trips, unlike real AMD where DEBUGCTL[5:0] are writable and read back.
+   With debugctl_fidelity=1 the !lbrv path instead validates reserved bits
+   (DEBUGCTL_RESERVED_BITS -> #GP, same mask upstream uses with lbrv) and keeps
+   the written value in a per-vCPU shadow that RDMSR returns, WITHOUT writing
+   save.dbgctl (so no real host LBR hardware is enabled). The lbrv=on path is
+   unchanged. Intel (vmx) already round-trips DEBUGCTL via the VMCS, so no vmx
+   change is needed; this patch is AMD-only.
+
+Both knobs are file-static in svm.c (single consuming TU), matching the
+rdtsc-flatten / invd-wbinvd / vmcall-fallback-ud convention; no
+stealthvm_params.c or header entry. Applies to pristine linux-6.6 svm.c/svm.h
+with patch -p1 -F3; the VM_CR / DEBUGCTL case bodies and the struct tail are
+not touched by any other patch in the series. Apply AFTER amd-msr-corpus.patch
+is not required (independent regions), but the series lists it in the R23
+cluster for determinism.
+----
+ arch/x86/kvm/svm/svm.c | 46 ++++++++++++++++++++++++
+ arch/x86/kvm/svm/svm.h | 6 ++++++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -291,3 +291,9 @@
+ 	/* Guest GIF value, used when vGIF is not enabled */
+ 	bool guest_gif;
++
++	/* R23: IA32_DEBUGCTL (0x1D9) read/write round-trip shadow, consulted only
++	 * when LBR virtualization is unavailable (!lbrv) and the debugctl_fidelity
++	 * knob is set, so a guest WRMSR(0x1D9) is read back verbatim instead of
++	 * being silently dropped. See svm-msr-fidelity.patch. */
++	u64 stealthvm_dbgctl_shadow;
+ };
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -216,5 +216,26 @@
+ /* enable/disable LBR virtualization */
+ static int lbrv = true;
+ module_param(lbrv, int, 0444);
++
++/*
++ * R23 SVM MSR-fidelity knobs (file-static, sibling of lbrv). Both default 0
++ * (strict upstream). Consumed only in this translation unit, so -- per the
++ * rdtsc-flatten / invd-wbinvd / vmcall-fallback-ud convention for single-TU
++ * knobs -- they are NOT added to arch/x86/kvm/stealthvm_params.c or the shared
++ * header. sysfs: /sys/module/kvm_amd/parameters/{vm_cr_fidelity,debugctl_fidelity}.
++ */
++static bool stealthvm_vm_cr_fidelity;
++module_param_named(vm_cr_fidelity, stealthvm_vm_cr_fidelity, bool, 0644);
++MODULE_PARM_DESC(vm_cr_fidelity,
++	"R23: shape VM_CR (0xC0010114) guest reads to match guest CPUID SVM "
++	"exposure -- SVM_DIS|SVM_LOCK when SVM is hidden, SVM_LOCK when SVM is "
++	"present (0=off, strict upstream returns the raw nested.vm_cr_msr).");
++
++static bool stealthvm_debugctl_fidelity;
++module_param_named(debugctl_fidelity, stealthvm_debugctl_fidelity, bool, 0644);
++MODULE_PARM_DESC(debugctl_fidelity,
++	"R23: make IA32_DEBUGCTL (0x1D9) read/write round-trip via a per-vCPU "
++	"shadow when LBR virtualization is unavailable (!lbrv), still raising "
++	"#GP on reserved bits, instead of silently dropping the write (0=off).");
+ 
+ static int tsc_scaling = true;
+@@ -2886,3 +2907,7 @@
+ 	case MSR_IA32_DEBUGCTLMSR:
++		if (stealthvm_debugctl_fidelity && !lbrv) {
++			msr_info->data = svm->stealthvm_dbgctl_shadow;
++			break;
++		}
+ 		msr_info->data = svm_get_lbr_vmcb(svm)->save.dbgctl;
+ 		break;
+@@ -2904,3 +2929,18 @@
+ 	case MSR_VM_CR:
+ 		msr_info->data = svm->nested.vm_cr_msr;
++		if (stealthvm_vm_cr_fidelity && !msr_info->host_initiated) {
++			/*
++			 * Make the guest-observed VM_CR consistent with whether the
++			 * guest CPUID exposes SVM. Real EPYC firmware locks VM_CR and,
++			 * when SVM is disabled in setup, sets SVMDIS; KVM otherwise
++			 * returns a bare 0 (SVM available, unlocked), which contradicts
++			 * a guest that was shown no SVM (nested=0). Host-initiated reads
++			 * (migration) keep the raw stored value.
++			 */
++			if (guest_cpuid_has(vcpu, X86_FEATURE_SVM))
++				msr_info->data |= SVM_VM_CR_SVM_LOCK_MASK;
++			else
++				msr_info->data |= SVM_VM_CR_SVM_LOCK_MASK |
++						  SVM_VM_CR_SVM_DIS_MASK;
++		}
+ 		break;
+@@ -3133,3 +3173,9 @@
+ 	case MSR_IA32_DEBUGCTLMSR:
+ 		if (!lbrv) {
++			if (stealthvm_debugctl_fidelity) {
++				if (data & DEBUGCTL_RESERVED_BITS)
++					return 1;
++				svm->stealthvm_dbgctl_shadow = data;
++				break;
++			}
+ 			kvm_pr_unimpl_wrmsr(vcpu, ecx, data);
+-- 
+2.44.0

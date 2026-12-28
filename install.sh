@@ -265,6 +265,16 @@ self_check() {
     # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate (resolves
     # reference/linux by default; self-skips 77 only if no pristine tree).
     local cpuid16_checker="$SCRIPT_DIR/tests/check-kvm-cpuid16-forward.sh"
+    # R23 VMCALL-UD: VMCALL/VMMCALL fallback-#UD gate (resolves reference/linux
+    # by default; self-skips 77 only if no pristine tree).
+    local vmcall_ud_checker="$SCRIPT_DIR/tests/check-vmcall-fallback-ud.sh"
+    # R23 MSR-arch-fidelity: 0x3A/0x3B/0x1D9/0xC0000082/0xC0010114 + HV hidden +
+    # STIMER count. Pins the SVM VM_CR/DEBUGCTL fidelity patch wiring+apply+logic,
+    # the tsc-adjust-multisocket removal, the perf FEATURE_CONTROL dead-case
+    # removal, the STIMER-count-swallow fix, and the persona no-op honesty; also
+    # runs the behavioural model. Resolves reference/linux by default; self-skips
+    # 77 only if no pristine tree.
+    local msr_arch_checker="$SCRIPT_DIR/tests/check-msr-arch-fidelity.sh"
     # R23 remaining-11 regression gates (pure static, never self-skip).
     local r23_profile_tsx_checker="$SCRIPT_DIR/tests/check-profile-tsx-ctrl.sh"
     local r23_amd_persona_checker="$SCRIPT_DIR/tests/check-amd-persona-coverage.sh"
@@ -286,6 +296,7 @@ self_check() {
     # STEALTHVM_BUILD_VERIFIED_RECORD; the AR-35 cross-mm helper is decoupled
     # (opt-in via STEALTHVM_UUID_HELPER_DEPLOY), never blocking the default alone.
     local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
+    local msr_policy_checker="$SCRIPT_DIR/tests/check-msr-ignore-policy.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -294,6 +305,8 @@ self_check() {
     local apply_order_rc=0
     local struct_anchor_rc=0
     local cpuid16_rc=0
+    local vmcall_ud_rc=0
+    local msr_arch_rc=0
     local r23_profile_tsx_rc=0
     local r23_amd_persona_rc=0
     local r23_anchor_rc=0
@@ -301,6 +314,7 @@ self_check() {
     local r23_qemu_acpi_rc=0
     local r23_shell_safety_rc=0
     local r23_build_unverified_rc=0
+    local msr_policy_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -375,6 +389,36 @@ self_check() {
         log_err "missing: $cpuid16_checker (NOT_RUN)"; cpuid16_rc=200   # AR-52
     fi
 
+    # R23 VMCALL-UD: unrecognized VMCALL/VMMCALL -> #UD when no hypercall
+    # backend is advertised. Verifies wiring, the modprobe-fragment order /
+    # merge-contract, the patch apply (pristine x86.c), the applied #UD logic,
+    # vendor-neutral dispatch, and the behavioural model. Self-skips 77 only if
+    # no pristine Linux tree is reachable (reference/linux is the default).
+    # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
+    if [[ -f "$vmcall_ud_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-vmcall-fallback-ud.sh"
+        bash "$vmcall_ud_checker" || vmcall_ud_rc=$?
+    else
+        log_err "missing: $vmcall_ud_checker (NOT_RUN)"; vmcall_ud_rc=200
+    fi
+
+    # R23 MSR-arch-fidelity: architectural MSR state consistency gate. Verifies
+    # the SVM VM_CR (0xC0010114) + IA32_DEBUGCTL (0x1D9) fidelity patch wiring /
+    # modprobe order / apply / applied logic, the IA32_TSC_ADJUST (0x3B) dead-
+    # patch removal, the IA32_FEATURE_CONTROL (0x3A) perf dead-case removal, the
+    # STIMER-count-swallow fix, the IA32_LSTAR + HV-hidden contracts, and the
+    # persona no-op honesty, then runs the behavioural model. Self-skips 77 only
+    # if no pristine Linux tree is reachable (reference/linux is the default).
+    # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
+    if [[ -f "$msr_arch_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-msr-arch-fidelity.sh"
+        bash "$msr_arch_checker" || msr_arch_rc=$?
+    else
+        log_err "missing: $msr_arch_checker (NOT_RUN)"; msr_arch_rc=200
+    fi
+
     # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
     # SV-037, SV-044, SV-052/053/054/069/070.  All pure-static.
     for g in \
@@ -384,7 +428,8 @@ self_check() {
         "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
         "check-shell-safety.sh=$r23_shell_safety_checker" \
-        "check-build-unverified-artifacts.sh=$r23_build_unverified_checker"; do
+        "check-build-unverified-artifacts.sh=$r23_build_unverified_checker" \
+        "check-msr-ignore-policy.sh=$msr_policy_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -401,6 +446,7 @@ self_check() {
                 check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
                 check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
+                check-msr-ignore-policy.sh)       msr_policy_rc=$grc ;;
             esac
         else
             log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
@@ -412,6 +458,7 @@ self_check() {
                 check-qemu-acpi-r23-fixes.sh)       r23_qemu_acpi_rc=200 ;;
                 check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
+                check-msr-ignore-policy.sh)       msr_policy_rc=200 ;;
             esac
         fi
     done
@@ -460,6 +507,8 @@ self_check() {
         "check-qemu-apply-order.sh=$apply_order_rc" \
         "check-kvm-struct-anchor-apply.sh=$struct_anchor_rc" \
         "check-kvm-cpuid16-forward.sh=$cpuid16_rc" \
+        "check-vmcall-fallback-ud.sh=$vmcall_ud_rc" \
+        "check-msr-arch-fidelity.sh=$msr_arch_rc" \
         "check-profile-tsx-ctrl.sh=$r23_profile_tsx_rc" \
         "check-amd-persona-coverage.sh=$r23_amd_persona_rc" \
         "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \
@@ -467,6 +516,7 @@ self_check() {
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
         "check-shell-safety.sh=$r23_shell_safety_rc" \
         "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
+        "check-msr-ignore-policy.sh=$msr_policy_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in
@@ -605,7 +655,7 @@ main() {
                 run_module "22-pcihp-hardening.sh"
                 run_module "23-vm-uuid-plumbing.sh"
                 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
-                    log_info "KVM 패치 (preempt-timer-latency/tsc-adjust-multisocket/stealthvm-uuid-ioctl/msr-gp-shaping) 는 모듈 08 실행 시 적용 (option 9)"
+                    log_info "KVM 패치 (preempt-timer-latency/stealthvm-uuid-ioctl/msr-gp-shaping) 는 모듈 08 실행 시 적용 (option 9)"
                 fi
                 if [[ "${QEMU_PATCH:-false}" == "true" ]]; then
                     log_info "QEMU 패치 (v6-pcihp-cleanup) 는 모듈 09 재실행 필요 (option a)"

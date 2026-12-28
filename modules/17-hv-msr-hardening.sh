@@ -117,8 +117,8 @@ hv_preflight() {
         || die "kvm module not loaded; load it (module 01) before running module 17"
     local ignore
     ignore=$(cat /sys/module/kvm/parameters/ignore_msrs)
-    [[ "${ignore}" == "Y" || "${ignore}" == "1" ]] \
-        || warn "ignore_msrs is '${ignore}', expected 1/Y"
+    [[ "${ignore}" == "N" || "${ignore}" == "0" ]] \
+        || warn "ignore_msrs is '${ignore}', expected 0/N (architecture #GP default)"
 
     modprobe -n crc32c_generic >/dev/null 2>&1 || modprobe -n crc32c-intel >/dev/null 2>&1 \
         || die "crc32c kernel module not available; VP_INDEX shaping requires it"
@@ -174,6 +174,14 @@ hv_write_modprobe_conf() {
     local ipi_latency ipi_lat_ns_min ipi_lat_ns_max
     local ref_tsc_v9 stimer_persona synic_simp_v9
     local time_ref_partition vp_assist_full
+
+    # NOTE (R23): vp_assist_full (stealthvm_hv_vp_assist_full) and
+    # guest_os_id_vendor_check (stealthvm_hv_guest_os_id_vendor_check) are passed
+    # through to the modprobe line for forward-compat, but both are currently
+    # NO-OP kernel params -- their helpers in hv-persona-full.patch
+    # (stealthvm_hv_fill_vp_assist_page / stealthvm_hv_guest_os_id_vendor_match)
+    # are defined but have no call site. GUEST_OS_ID validity is still enforced
+    # by the wired stealthvm_hv_guest_os_id_strict knob (guest_strict below).
 
     tsc_hz=$(hv_resolve_tsc_freq_hz)
     apic_hz=$(hv_resolve_apic_freq_hz)

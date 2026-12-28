@@ -381,7 +381,7 @@ write_modprobe_conf() {
 # ═══════════════════════════════════════════════════════════════
 
 # ── 공통 KVM 옵션 (ABI 안정) ──
-options kvm ignore_msrs=1 report_ignored_msrs=0 enable_pmu=1
+options kvm ignore_msrs=0 enable_pmu=1
 EOF
         # SV-R23: the stealthvm_* params below exist only in the KVM-patched
         # kvm.ko (KVM_PATCH=true builds it via modules/08-kvm-patch.sh). On a

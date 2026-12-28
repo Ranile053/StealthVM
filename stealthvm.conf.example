@@ -441,6 +441,57 @@ CPUID_TIMING_PASSTHROUGH="true"
 #         가 modprobe/sysfs 로 stealthvm_cache_fidelity=1 을 적용(KVM_PATCH gate).
 STEALTHVM_CACHE_FIDELITY="true"
 
+# ── R23 VMCALL-UD: VMCALL/VMMCALL fallback #UD 충실도 ─────────
+# STEALTHVM_VMCALL_FALLBACK_UD — 패치된 kvm.ko(patches/kvm/vmcall-fallback-ud.patch)
+# 에서 '백엔드 없는' 게스트의 미인식 VMCALL/VMMCALL 가 실제 하드웨어처럼 #UD 를
+# 받도록 활성화.
+#   배경: upstream v6.6 의 kvm_emulate_hypercall() 는 Xen/Hyper-V early-return
+#         이후 미인식 하이퍼콜을 RAX=-ENOSYS 로 쓰고 RIP 를 전진시킨다. 실제
+#         x86 에서 VMCALL/VMMCALL 은 VMX/SVM 게스트 실행이 아닌 한 #UD 다. PV
+#         인터페이스를 숨긴(기본 프로필 -cpu kvm=off) 게스트에서 이 -ENOSYS+skip
+#         은 베어메탈과 구분되는 동작 차이가 된다.
+#   동작(true): 커널 param 기본값 0(=strict upstream)인 stealthvm_vmcall_fallback_ud
+#         를 1 로 켠다. 패치된 kvm.ko 는 (a) -ENOSYS fallback 이고 (b) Xen/HV 가
+#         아니며 (c) KVM PV CPUID 시그니처(KVMKVMKVM)가 없는(kvm_cpuid.base==0)
+#         경우에만 #UD 를 전달한다. KVM PV 를 광고받은 게스트(base!=0)는 upstream
+#         -ENOSYS 를 그대로 유지(strict no-op). Intel(VMCALL)·AMD(VMMCALL) 공통
+#         핸들러라 vendor-neutral.
+#   범위: 이 수정은 KVM PV 하이퍼콜을 "광고"하도록 요구하지 않는다. 오히려 PV 가
+#         광고된 상태에서는 no-op 이며, 기본 하드닝 프로필이 PV 를 숨기므로
+#         (modules/06 <kvm><hidden state='on'/>, kvmclock off, kvm-pv-enforce-cpuid=on)
+#         기본 프로필에서 활성 상태가 된다.
+#   true  → 08-kvm-patch.sh 가 패치된 kvm.ko 의 빌드·설치에 성공한 뒤에만
+#          (STEALTHVM_KVM_BUILD=1) /etc/modprobe.d/kvm-stealthvm-vmcall.conf 에
+#          'options kvm stealthvm_vmcall_fallback_ud=1' 기록(kvm.ko 재장전 시 ON).
+#          이 조각은 이 파라미터 하나만 설정하므로 다른 kvm-stealthvm*.conf 조각의
+#          병합 순서에 영향을 주지 않는다.
+#   false → 조각 미작성/제거 + 커널 param 기본값 0 → upstream 과 동일(OFF).
+#          런타임으로 끄려면: echo 0 > /sys/module/kvm/parameters/stealthvm_vmcall_fallback_ud
+STEALTHVM_VMCALL_FALLBACK_UD="true"
+
+# STEALTHVM_SVM_MSR_FIDELITY — 패치된 kvm_amd.ko(patches/kvm/svm-msr-fidelity.patch)
+# 에서 AMD 게스트의 두 아키텍처 MSR 관찰값을 물리 x86 과 일관되게 보강.
+#   VM_CR(0xC0010114): upstream svm_get_msr() 는 nested.vm_cr_msr(리셋 0 = "SVM
+#         있음·미잠금")를 그대로 반환해, SVM 을 CPUID 에 노출하지 않은 게스트
+#         (기본 nested=0)와 모순된다. vm_cr_fidelity=1 이면 게스트 read 에
+#         SVM_LOCK(SVM 노출 시) 또는 SVM_LOCK|SVM_DIS(SVM 숨김 시)를 OR 해, VM_CR
+#         이 게스트 CPUID 가 부정하는 능력을 광고하지 않게 한다. host-initiated
+#         read(마이그레이션)는 원시값 유지, svm_set_vm_cr() 잠금 의미는 불변.
+#   IA32_DEBUGCTL(0x1D9): LBR 가상화가 꺼진(!lbrv) 경우 upstream 은 WRMSR 를 조용히
+#         버려 read/write round-trip 이 깨진다. debugctl_fidelity=1 이면 !lbrv 경로가
+#         예약비트(DEBUGCTL_RESERVED_BITS)에는 #GP 를 유지하면서 쓴 값을 per-vCPU
+#         shadow 에 보관해 RDMSR 가 그대로 돌려준다(save.dbgctl 미변경 → 실제 LBR
+#         하드웨어 미활성). lbrv=on 경로·Intel(VMCS round-trip)은 불변.
+#   true  → 08-kvm-patch.sh 가 패치된 kvm_amd.ko 빌드·설치 성공 후에만
+#          (STEALTHVM_KVM_BUILD=1) /etc/modprobe.d/kvm-stealthvm-svm-msr.conf 에
+#          'options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1' 기록. 이 조각은
+#          이 두 kvm_amd 키만 설정하므로 다른 kvm_amd 조각 병합 순서에 영향 없음.
+#          Intel 호스트에서는 kvm_amd 미적재라 무영향(올바름: Intel 에 VM_CR·AMD
+#          DEBUGCTL 경로 없음). AMD 프로필에서 실제 활성.
+#   false → 조각 미작성/제거 + 커널 param 기본값 0 → upstream 과 동일(OFF).
+#          런타임으로 끄려면: echo 0 > /sys/module/kvm_amd/parameters/vm_cr_fidelity 등
+STEALTHVM_SVM_MSR_FIDELITY="true"
+
 # ── 다운로드 소스 무결성 + 패치 적용 안전 (SV-031 / SV-062) ─
 # 모듈 08(커널)·09(QEMU)는 wget 로 받은 소스 tarball 을 압축 해제 전에
 # pinned SHA-256 으로 검증합니다(공급망 변조 대비 fail-closed). pin 은
@@ -698,8 +749,18 @@ STEALTHVM_HV_IPI_LATENCY=1
 # (release note: docs/r22-release-notes.md).
 STEALTHVM_HV_IPI_LAT_NS_MIN=500
 STEALTHVM_HV_IPI_LAT_NS_MAX=2000
+# NOTE (R23): STEALTHVM_HV_VP_ASSIST_FULL maps to the kvm param
+# stealthvm_hv_vp_assist_full, which is currently a NO-OP -- its helper
+# (stealthvm_hv_fill_vp_assist_page) is defined in hv-persona-full.patch but has
+# no call site yet. The knob is kept for forward-compat; setting it has no
+# guest-visible effect in this kvm.ko.
 STEALTHVM_HV_VP_ASSIST_FULL=1
 STEALTHVM_HV_TIME_REF_PARTITION=1
+# NOTE (R23): STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK maps to the kvm param
+# stealthvm_hv_guest_os_id_vendor_check, which is currently a NO-OP -- its helper
+# (stealthvm_hv_guest_os_id_vendor_match) is defined in hv-persona-full.patch but
+# has no call site yet. GUEST_OS_ID validity is still enforced by the separate,
+# wired stealthvm_hv_guest_os_id_strict knob (STEALTHVM_HV_GUEST_OS_ID_STRICT).
 STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
 # CROSS-GROUP: default 1 enables v8 replace-in-place at CPUID
 # 0x40000080..0x40000085. Set 0 to preserve R6.1 TLFS v5 bits verbatim.
@@ -733,14 +794,21 @@ STEALTHVM_HV_SYNIC_SIMP_V9=1
 # ═══════════════════════════════════════════════════════════════
 
 # =============================================================================
-# R8.1 D1 — VMX preempt-timer fire-latency + TSC_ADJUST multisocket
+# R8.1 D1 — VMX preempt-timer fire-latency
 # =============================================================================
-# Reuses TSC_DEADLINE_FIRE_NS from rdtsc-env (m19) + tsc-adjust.env (m16).
+# Reuses TSC_DEADLINE_FIRE_NS from rdtsc-env (m19).
 # Strict NO-OP until TSC_DEADLINE_FIRE_NS > 0 and KVM_PATCH=true.
+#
+# R23: the TSC_ADJUST multisocket knobs (STEALTHVM_TSC_ADJUST_APPLY /
+# STEALTHVM_TSC_ADJUST_MAX_SOCKETS) and patches/kvm/tsc-adjust-multisocket.patch
+# were removed. That patch's per-socket seed path was dead (no consumer passed
+# the seeds to the kvm.ko param stealthvm_tsc_adjust_socket) and semantically
+# unsound (it assigned the IA32_TSC_ADJUST shadow without the matching TSC
+# offset). Upstream IA32_TSC_ADJUST (0x3B) is already architecturally faithful
+# -- a guest WRMSR shifts the TSC offset and RDMSR returns the written value;
+# a single-socket KVM guest reads 0 -- and is preserved unchanged.
 STEALTHVM_PREEMPT_TIMER_ENABLE="1"
 STEALTHVM_PREEMPT_TIMER_REQUIRE="strict"  # strict | warn
-STEALTHVM_TSC_ADJUST_APPLY="1"
-STEALTHVM_TSC_ADJUST_MAX_SOCKETS="8"
 
 # =============================================================================
 # R8.1 D2b — PCI hotplug eradication + Intel PCH topology emission
@@ -760,9 +828,12 @@ STEALTHVM_VM_UUID_ENABLE="1"
 STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
 
 # =============================================================================
-# R8.1 D4 — KVM MSR #GP shaping (replaces ignore_msrs silent-zero)
+# R8.1 D4 — KVM MSR #GP shaping (ignore_msrs=0 #GP baseline + allowlisted plausible values)
 # =============================================================================
 # Strict NO-OP until KVM_PATCH=true and patched kvm.ko loaded.
+# 01-base-setup.sh writes ignore_msrs=0 (architecture #GP baseline) into
+# kvm-stealthvm.conf; on a patched kvm.ko it also emits stealthvm_msr_gp_shaping/
+# stealthvm_msr_model/stealthvm_msr_energy_rate_mj_s from the knobs below.
 # Model: 0=auto (resolved via CPUID family/model), 1=SKX/CLX, 2=ICX,
 #        3=ADL/RPL, 4=SPR, 5=generic-CFL.
 STEALTHVM_MSR_GP_SHAPING_ENABLE="1"

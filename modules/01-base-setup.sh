@@ -5,6 +5,53 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 
+# KVM 모듈 옵션 작성.
+#  - 구현되지 않은 MSR 접근은 아키텍처 기본 예외 동작(#GP)을 따른다: ignore_msrs=0.
+#    (ignore_msrs 는 모든 kvm.ko 가 지원하는 표준 param 이라 항상 안전하게 기록 가능.)
+#  - 패치된 kvm.ko(KVM_PATCH)에서는 선택적 MSR #GP shaping
+#    (patches/kvm/msr-gp-shaping.patch 의 stealthvm_msr_gp_shaping)을 켠다. 이 param 은
+#    패치된 kvm.ko 에만 존재하므로, 실제 설치/적재된 kvm.ko 가 지원할 때만 기록해
+#    insmod 거부로 적재가 깨지지 않게 한다 (기존 probe 패턴 유지).
+configure_kvm_module_options() {
+    log_step "KVM 모듈 옵션 설정"
+
+    cat <<'MODCONF' | sudo tee /etc/modprobe.d/kvm-stealthvm.conf >/dev/null
+# StealthVM — KVM 가상화 구성 QA 옵션
+# 구현되지 않은 MSR 접근은 아키텍처 기본 예외 동작(#GP)을 따른다.
+options kvm ignore_msrs=0
+
+# 중첩 가상화 비활성 (불필요한 구성 점검 항목 제거)
+options kvm_intel nested=0
+options kvm_amd nested=0
+MODCONF
+
+    if [[ "${KVM_PATCH:-false}" == "true" && "${STEALTHVM_MSR_GP_SHAPING_ENABLE:-1}" == "1" ]]; then
+        local krel supported="false"
+        krel="$(uname -r)"
+        if [[ -r "/sys/module/kvm/parameters/stealthvm_msr_gp_shaping" ]]; then
+            supported="true"
+        elif grep -q stealthvm_msr_gp_shaping "/lib/modules/${krel}/updates/kvm.ko" 2>/dev/null; then
+            supported="true"
+        elif grep -q stealthvm_msr_gp_shaping "/lib/modules/${krel}/kernel/arch/x86/kvm/kvm.ko" 2>/dev/null; then
+            supported="true"
+        fi
+        if [[ "${supported}" == "true" ]]; then
+            local model="${STEALTHVM_MSR_MODEL:-0}" energy="${STEALTHVM_MSR_ENERGY_RATE_MJ_S:-15000}"
+            local opts="stealthvm_msr_gp_shaping=1"
+            [[ "${model}" =~ ^[0-5]$ ]] && opts+=" stealthvm_msr_model=${model}"
+            [[ "${energy}" =~ ^[0-9]+$ ]] && opts+=" stealthvm_msr_energy_rate_mj_s=${energy}"
+            # 위 heredoc 이 매 실행마다 파일을 새로 쓰므로(truncate) 여기서 한 번
+            # append 해도 재실행 시 중복 라인이 쌓이지 않는다.
+            echo "options kvm ${opts}" | sudo tee -a /etc/modprobe.d/kvm-stealthvm.conf >/dev/null
+            log_info "선택적 MSR #GP shaping 활성 (KVM_PATCH=true): options kvm ${opts}"
+        else
+            log_warn "stealthvm_msr_gp_shaping 미지원 kvm.ko — 모듈 08 KVM 재빌드·적재 후 재실행 시 활성화"
+        fi
+    fi
+
+    log_ok "KVM 모듈 옵션 설정 완료"
+}
+
 main() {
     log_step "기본 가상화 패키지 설치"
     detect_distro
@@ -73,19 +120,7 @@ main() {
         sudo modprobe "kvm_${CPU_TYPE}" 2>/dev/null || true
     fi
 
-    # KVM 모듈 옵션: ignore_msrs
-    log_step "KVM 모듈 옵션 설정"
-    cat <<'MODCONF' | sudo tee /etc/modprobe.d/kvm-stealthvm.conf >/dev/null
-# StealthVM — KVM 안티디텍트 옵션
-# 알 수 없는 MSR 접근 시 #GP 대신 0 반환
-options kvm ignore_msrs=1
-options kvm report_ignored_msrs=0
-
-# 중첩 가상화 비활성 (불필요한 탐지 벡터 제거)
-options kvm_intel nested=0
-options kvm_amd nested=0
-MODCONF
-    log_ok "KVM 모듈 옵션 설정 완료"
+    configure_kvm_module_options
 
     log_step "완료"
     log_info "재부팅 후 'groups' 명령으로 libvirt/kvm 그룹 확인"
@@ -93,21 +128,3 @@ MODCONF
 }
 
 main "$@"
-
-# R8.1 D4: MSR #GP shaping (KVM_PATCH=true only — unknown param aborts kvm.ko load)
-if [[ "${KVM_PATCH:-false}" == "true" ]]; then
-    # Probe if the patched kvm.ko supports the param
-    if [[ -r /sys/module/kvm/parameters/stealthvm_msr_gp_shaping ]] || grep -q stealthvm_msr_gp_shaping /lib/modules/$(uname -r)/kernel/arch/x86/kvm/kvm.ko 2>/dev/null; then
-        # SV-064: /etc/modprobe.d needs root (the old bare '>>' failed without
-        # sudo) and must not accumulate duplicate lines across re-runs.
-        _kvmconf="/etc/modprobe.d/stealthvm-kvm.conf"
-        _kvmline="options kvm stealthvm_msr_gp_shaping=1"
-        if ! grep -qxF "$_kvmline" "$_kvmconf" 2>/dev/null; then
-            echo "$_kvmline" | sudo tee -a "$_kvmconf" >/dev/null
-        fi
-        log_info "stealthvm_msr_gp_shaping=1 설정 (KVM_PATCH=true)"
-    else
-        log_warn "stealthvm_msr_gp_shaping 미지원 — 모듈 08 KVM 재빌드 필요"
-    fi
-fi
-
