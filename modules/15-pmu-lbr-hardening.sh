@@ -205,6 +205,8 @@ _r5_derive_smrr() {
 # 우선순위: STEALTHVM_PMU_FIXED_COUNTERS > STEALTHVM_PROFILE 의 코퍼스 행.
 # 0 = 재정의 없음 (KVM/QEMU 가 보고한 수 유지). 모델별 값과 프로필 미지정 시의
 # 처리는 templates/profile-corpus.sh 에만 둔다. 여기에 기본값을 추가하지 말 것.
+# 4 이상은 fixed counter 3 (TOPDOWN.SLOTS) 요청이다. 패치된 KVM 은 host 가 Intel
+# PMU v5+ 이고 그 카운터가 있을 때만 구현하며, 아니면 3 으로 클램프한다.
 _r5_resolve_pmu_fixed() {
     local vendor_is_amd="$1"
     local val="${STEALTHVM_PMU_FIXED_COUNTERS:-}" src="STEALTHVM_PMU_FIXED_COUNTERS"
@@ -222,6 +224,9 @@ _r5_resolve_pmu_fixed() {
     if [[ "$vendor_is_amd" == "true" ]] && (( val )); then
         log_warn "$src=$val 무시 — AMD guest 에는 CPUID 0xA fixed counter 가 없음"
         val=0
+    fi
+    if (( val > 3 && (R5_PERF_CAPS_RESOLVED >> 15 & 1) )); then
+        log_warn "PERF_CAPS=$R5_PERF_CAPS_RESOLVED 의 비트 15 (PERF_METRICS) 는 KVM 이 구현하지 않음 — Linux guest 는 GLOBAL_CTRL[48] 쓰기에서 #GP 를 받아 카운터를 켜지 못함. STEALTHVM_PERF_CAPS 를 비우거나 비트 15 를 끌 것"
     fi
     R5_PMU_FIXED_COUNTERS_RESOLVED="$val"
 }
@@ -302,13 +307,18 @@ apply_r5_kvm_patches() {
     [[ -d "$kvm_src" ]] || { log_err "apply_r5: '$kvm_src' not a dir"; return 1; }
     [[ -d "$R5_PATCH_DIR" ]] || { log_err "apply_r5: 패치 디렉토리 없음: $R5_PATCH_DIR"; return 1; }
 
-    local parent shim
+    # pmu-lbr.patch 는 arch/x86/kvm 밖의 이 헤더도 고친다.
+    local parent shim hdr="include/asm/kvm_host.h"
     parent="$(dirname "$kvm_src")"
+    [[ -f "$parent/$hdr" ]] \
+        || { log_err "apply_r5: $parent/$hdr 없음 — 커널 트리 안의 arch/x86/kvm 을 지정해야 함"; return 1; }
     shim="$(mktemp -d -p "$parent" .r5-kvm-shim.XXXXXX 2>/dev/null)" \
         || shim="$(mktemp -d -t r5-kvm-shim.XXXXXX)" \
         || { log_err "apply_r5: mktemp -d 실패"; return 1; }
 
-    mkdir -p "$shim/arch/x86"
+    mkdir -p "$shim/arch/x86/include/asm"
+    cp -a "$parent/$hdr" "$shim/arch/x86/$hdr" \
+        || { log_err "apply_r5: shim 준비 실패"; rm -rf "$shim"; return 1; }
 
     local copy_mode="hardlink"
     if ! cp -al "$kvm_src" "$shim/arch/x86/kvm" 2>/dev/null; then
@@ -360,7 +370,8 @@ apply_r5_kvm_patches() {
         return 1
     fi
     if (( applied > 0 )); then
-        if ! cp -a "$shim/arch/x86/kvm/." "$kvm_src/"; then
+        if ! cp -a "$shim/arch/x86/kvm/." "$kvm_src/" \
+            || ! cp -a "$shim/arch/x86/$hdr" "$parent/$hdr"; then
             log_err "apply_r5: shim → '$kvm_src' 동기화 실패 (로그: $r5_logdir)"
             rm -rf "$shim"; return 1
         fi
@@ -444,7 +455,8 @@ options kvm   stealthvm_perf_caps=${R5_PERF_CAPS_RESOLVED}
 options kvm   stealthvm_platform_info=${R5_PLATFORM_INFO_RESOLVED}
 options kvm   stealthvm_turbo_ratio=${R5_TURBO_RATIO_RESOLVED}
 options kvm   stealthvm_pmu_version=${R5_PMU_VERSION_RESOLVED}
-# 0 = KVM/QEMU 가 보고한 fixed counter 수 유지. vPMU 지원 수를 넘으면 클램프 + dmesg 경고.
+# 0 = KVM/QEMU 가 보고한 fixed counter 수 유지. 4 이상 = host 에 있으면 fixed counter 3 도 구현.
+# vPMU 지원 수를 넘으면 클램프 + dmesg 경고.
 options kvm   stealthvm_pmu_fixed_counters=${R5_PMU_FIXED_COUNTERS_RESOLVED}
 options kvm   stealthvm_hide_ds_without_lbr=$([[ "${STEALTHVM_HIDE_DS_WITHOUT_LBR:-true}" == "true" ]] && echo 1 || echo 0)
 options kvm   stealthvm_lock_perf_msrs=$([[ "${STEALTHVM_LOCK_PERF_MSRS:-true}" == "true" ]] && echo 1 || echo 0)

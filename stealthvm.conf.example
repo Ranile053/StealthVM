@@ -614,7 +614,13 @@ STEALTHVM_PMU_VERSION="3"
 #   0     = 재정의 없음 — KVM/QEMU 가 보고한 host 수를 그대로 둔다
 #   1..31 = 프로필보다 우선하는 명시 값. 범위를 벗어나면 15 가 중단한다.
 # kvm.ko 는 vPMU 가 지원하는 수까지만 노출하고, 넘으면 dmesg 에 경고를 남긴다.
-# Linux v6.6..v6.12 KVM 은 3개까지 지원하므로 4 를 지정해도 guest 에는 3 이 보인다.
+# Linux v6.6 KVM 은 3개까지 지원한다. 4 이상이면 (icx-sp, spr-sp 프로필 포함) 패치된
+# KVM 이 fixed counter 3 (TOPDOWN.SLOTS) 도 구현한다. host 가 Intel PMU v5+ 이고 그
+# 카운터가 있어야 하며, 아니면 guest 에는 3 이 보인다.
+#   - 위 STEALTHVM_PERF_CAPS 의 비트 15 (PERF_METRICS) 는 KVM 이 구현하지 않는다. 켜져
+#     있으면 카운터 수와 관계없이 Linux guest 가 카운터를 켜지 못하므로, 값을 비우거나
+#     비트 15 를 끈다 (예: 0x6C77A83).
+#   - VM 을 서로 마이그레이션하는 host 에는 같은 값을 쓴다.
 STEALTHVM_PMU_FIXED_COUNTERS=""
 
 # LBR 광고. "on" → kvm_intel.enable_lbrv=1 + -cpu lbr=on.
