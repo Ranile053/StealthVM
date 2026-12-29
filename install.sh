@@ -87,6 +87,10 @@ show_menu() {
     echo -e "         D1e AMD NESTED_ENLIGHTENED_TLB BIT(22) — R11 D2 AMD persona build-dep."
     echo -e "         기본값 전부 OFF. sysfs: /sys/module/kvm/parameters/hv_* (stealthvm_ prefix 제거)."
     echo ""
+    echo -e "  ${BOLD}═══ R23 B-1 — VM별 HDMI 더미 EDID 디스플레이 프로파일 ═══${NC}"
+    echo -e "  ${GREEN}n)${NC}  EDID 프로파일 생성 — HDMI 더미 기저 EDID + GPU 시리얼 시드로"
+    echo -e "         VM별 결정적 모니터 신원(EDID 1.4/CTA-861) 재작성 (opt-in, 모듈 40)"
+    echo ""
     echo -e "  ${YELLOW}T)${NC}  IOMMU 그룹 확인"
     echo -e "  ${YELLOW}C)${NC}  CPU 토폴로지 확인"
     echo -e "  ${YELLOW}D)${NC}  현재 SMBIOS/DMI 덤프 (물리 머신 값 확인용)"
@@ -299,6 +303,11 @@ self_check() {
     local msr_policy_checker="$SCRIPT_DIR/tests/check-msr-ignore-policy.sh"
     # R23: QA guest-image finalization pipeline gate (pure static; never self-skips).
     local r23_finalize_checker="$SCRIPT_DIR/tests/check-guest-finalize-pipeline.sh"
+    # R23 ws2b: host MMIO read-emulation gate. Model + control-tool round-trip are
+    # pure-static (never self-skip); the pristine-anchor/git-apply portion
+    # self-skips 77 when no pristine Linux 6.6 tree is reachable (set
+    # STEALTHVM_PRISTINE_LINUX=<path>, or drop one at reference/linux).
+    local r23_host_mmio_checker="$SCRIPT_DIR/tests/check-host-mmio-emulation.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -318,6 +327,7 @@ self_check() {
     local r23_build_unverified_rc=0
     local msr_policy_rc=0
     local r23_finalize_rc=0
+    local r23_host_mmio_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -469,6 +479,17 @@ self_check() {
         fi
     done
 
+    # R23 ws2b: host MMIO read-emulation gate (model + control tool always run;
+    # pristine-anchor/git-apply self-skips 77 without a Linux tree). AR-52: fail
+    # closed (NOT_RUN=200) if the gate file is missing.
+    if [[ -f "$r23_host_mmio_checker" ]]; then
+        echo ""
+        log_info "running: tests/check-host-mmio-emulation.sh"
+        bash "$r23_host_mmio_checker" || r23_host_mmio_rc=$?
+    else
+        log_err "missing: $r23_host_mmio_checker (NOT_RUN)"; r23_host_mmio_rc=200
+    fi
+
     # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
     # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
     # (the static gates above need no tree, so default --self-check stays
@@ -524,6 +545,7 @@ self_check() {
         "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
         "check-msr-ignore-policy.sh=$msr_policy_rc" \
         "check-guest-finalize-pipeline.sh=$r23_finalize_rc" \
+        "check-host-mmio-emulation.sh=$r23_host_mmio_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in
@@ -592,7 +614,7 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-m/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-n/T/C/D/q]: " choice
         echo ""
 
         case "$choice" in
@@ -768,6 +790,7 @@ main() {
                 fi
                 log_ok "R12 번들 완료 — Hyper-V nested enlightenments (D1a..D1e, sysfs=hv_*, UAPI=KVM_GET_HV_*, Kconfig=KVM_HYPERV_STEALTH, default all OFF)"
                 ;;
+            n|N) run_module "40-edid-profile.sh" ;;
             T) detect_cpu; list_iommu_groups ;;
             C) lscpu -e 2>/dev/null || lscpu ;;
             D) dump_smbios ;;
@@ -796,7 +819,16 @@ if [[ $# -gt 0 ]]; then
             ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
         --dump)     dump_smbios ;;
-        --self-check)
+        --consistency)
+            # Documented invocation: `$0 --consistency check` (two tokens; see
+            # --help). The trimmed tree shipped `--consistency check)` as a single
+            # case pattern, but an unquoted space in a case pattern is a bash
+            # syntax error, so install.sh failed `bash -n` in its entirety (and
+            # `case "$1"` could never match a two-token value anyway). Match $1 and
+            # require the `check` sub-token, preserving the documented CLI.
+            if [[ "${2:-}" != "check" ]]; then
+                log_err "사용법: $0 --consistency check"; exit 1
+            fi
             # Run the static patch-invariant checkers (and, when
             # QEMU_ACPI_VERIFY_TREE is set, the R21 chain-apply smoke) and
             # exit with the combined result.

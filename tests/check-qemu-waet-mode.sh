@@ -69,6 +69,16 @@ grep -q 'fail-closed' "$MOD09" \
     || err "B: module 09 native path is not documented/implemented fail-closed"
 grep -q 'STEALTHVM_ACPI_WAET_MODE=' "$MOD09" \
     || err "B: module 09 does not persist STEALTHVM_ACPI_WAET_MODE"
+# R23 F8 (WP3 fix): the canonical hardware_profile.py manifest records WAET
+# presence at acpi.present.WAET, NOT the legacy hand-authored
+# hardware_profile.acpi.waet the R23 F7 resolver read exclusively (which no
+# in-repo producer emits -> native ALWAYS fail-closed on a real manifest).
+# Assert module 09 now consults the canonical path (legacy kept as fallback)
+# via the shared acpi_native_decide resolver.
+grep -q 'acpi\.present\.WAET' "$MOD09" \
+    || err "B: module 09 native path does not consult canonical acpi.present.WAET (R23 F8 WP3 fix)"
+grep -q 'acpi_native_decide WAET ACPI_WAET_MODE' "$MOD09" \
+    || err "B: module 09 WAET native does not route through the shared acpi_native_decide resolver"
 grep -q 'acpi-waet-env' "$MOD06" \
     || err "B: module 06 does not source the WAET env file"
 grep -q "qemu:env name='STEALTHVM_ACPI_WAET_MODE'" "$MOD06" \

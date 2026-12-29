@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# tests/check-host-mmio-emulation.sh -- StealthVM R23 ws2b
+#
+# Regression gate for the opt-in in-kernel MMIO read-emulation facility
+# (patches/host-mmio/, scripts/host/mmio_emulation_ctl.py, module 39). It
+# verifies everything that is checkable WITHOUT a kernel build or /dev/kvm:
+#
+#   A) the behavioural model self-test (tests/mmio_emulation_model.py):
+#      1/2/4/8-byte reads, boundary-crossing fall-through, zero-fill/REPEAT
+#      overflow policy, write drop/passthrough, multi non-overlap, and the
+#      overlap / zero-length / over-cap / misalignment / post-unregister /
+#      passthrough rejection rules.
+#   B) the control tool round-trip (register/list/get/unregister) and its
+#      fail-closed rejection of bad input (overlap, misalignment, over-cap,
+#      unknown flag, sha256 mismatch, blob-len mismatch, unknown handle).
+#   C) blob-transform fidelity: the bytes the tool records match the fixture
+#      file and the model's fill() for assorted offsets.
+#   D) the shipped patch names the real symbols it adds/anchors on.
+#   E) (if a pristine Linux 6.6 tree + git are reachable) the anchor symbols
+#      the patch relies on exist in pristine AND the patch applies cleanly
+#      with `git apply --check -p1`. Point at a tree with STEALTHVM_PRISTINE_LINUX
+#      (or drop one at reference/linux); otherwise this portion self-skips.
+#
+# Exit codes:  0 all verifiable checks passed
+#              1 a hard failure
+#              2 setup error (no python, tool/model/patch missing)
+#             77 passed what it could, but the pristine-tree anchor/apply
+#                portion could NOT be verified (prerequisite unavailable) --
+#                NOT a full pass (house convention, mirrors the KVM gates).
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+
+MODEL="${REPO_ROOT}/tests/mmio_emulation_model.py"
+TOOL="${REPO_ROOT}/scripts/host/mmio_emulation_ctl.py"
+PATCH="${REPO_ROOT}/patches/host-mmio/0001-kvm-vfio-mmio-read-emulation.patch"
+
+info() { printf 'info: %s\n' "$*"; }
+ok()   { printf 'ok  : %s\n' "$*"; }
+err()  { printf 'FAIL: %s\n' "$*" >&2; fail=$(( fail + 1 )); }
+setup_err() { printf 'FAIL: setup: %s\n' "$*" >&2; exit 2; }
+
+fail=0
+anchor_skipped=0
+
+# ── interpreter + inputs ─────────────────────────────────────────────────────
+PY=""
+for cand in python python3; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -I -c 'import sys' >/dev/null 2>&1; then
+        PY="$cand"; break
+    fi
+done
+[[ -n "$PY" ]]      || setup_err "no working python interpreter on PATH"
+[[ -r "$MODEL" ]]   || setup_err "missing model: $MODEL"
+[[ -r "$TOOL" ]]    || setup_err "missing control tool: $TOOL"
+[[ -r "$PATCH" ]]   || setup_err "missing patch: $PATCH"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/host-mmio-emu.XXXXXX")" || setup_err "mktemp failed"
+trap 'rm -rf -- "$WORK"' EXIT
+
+# A positive run must succeed; a negative run must fail (fail-closed).
+run_pos() { local d="$1"; shift; if "$PY" -I "$TOOL" "$@" >"$WORK/out" 2>"$WORK/eout"; then ok "$d"; else err "$d (unexpected failure: $(cat "$WORK/eout"))"; fi; }
+run_neg() { local d="$1"; shift; if "$PY" -I "$TOOL" "$@" >/dev/null 2>"$WORK/eout"; then err "$d (unexpectedly accepted)"; else ok "$d rejected"; fi; }
+
+echo "== A. behavioural model =="
+if "$PY" -I "$MODEL" >"$WORK/model.out" 2>&1; then
+    ok "mmio_emulation_model self-test ($(tail -n1 "$WORK/model.out"))"
+else
+    sed 's/^/    /' "$WORK/model.out" >&2
+    err "mmio_emulation_model self-test reported a mismatch"
+fi
+
+echo ""
+echo "== B. control tool round-trip + fail-closed =="
+ID="$WORK/iface"
+# Deterministic fixtures: 128 bytes of byte==index, and an 8-byte blob.
+"$PY" -I -c "import sys;open(sys.argv[1],'wb').write(bytes(range(128)))" "$WORK/b128.bin"
+"$PY" -I -c "import sys;open(sys.argv[1],'wb').write(bytes([0xDE,0xAD,0xBE,0xEF,0x01,0x02,0x03,0x04]))" "$WORK/b8.bin"
+B128_SHA="$("$PY" -I -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "$WORK/b128.bin")"
+
+run_pos "register rule 1 (128B, repeat, vfio-fd/bdf/bar metadata)" \
+    --interface-dir "$ID" register --gpa 0x10000000 --size 128 --blob "$WORK/b128.bin" \
+    --sha256 "$B128_SHA" --blob-len 128 --vfio-fd 7 --bdf 0000:01:00.0 --bar 2 --flags repeat
+run_pos "register rule 2 (adjacent, no overlap)" \
+    --interface-dir "$ID" register --gpa 0x10000080 --size 8 --blob "$WORK/b8.bin"
+run_pos "list" --interface-dir "$ID" list
+run_pos "get handle 1" --interface-dir "$ID" get --handle 1
+run_pos "manifest" --interface-dir "$ID" manifest --out "$WORK/manifest.json"
+
+# manifest sanity
+mcount="$("$PY" -I -c "import json,sys;print(json.load(open(sys.argv[1]))['rule_count'])" "$WORK/manifest.json" 2>/dev/null || true)"
+mcount="${mcount//[^0-9]/}"
+if [[ "${mcount:-0}" == "2" ]]; then ok "manifest records 2 rules"; else err "manifest rule_count != 2 (got '${mcount:-}')"; fi
+
+# fail-closed rejections
+run_neg "overlap"            --interface-dir "$ID" register --gpa 0x10000040 --size 128 --blob "$WORK/b128.bin"
+run_neg "misaligned gpa"     --interface-dir "$ID" register --gpa 0x20000004 --size 8   --blob "$WORK/b8.bin"
+run_neg "misaligned size"    --interface-dir "$ID" register --gpa 0x20000000 --size 12  --blob "$WORK/b8.bin"
+run_neg "blob>size"          --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b128.bin"
+run_neg "size over 16MiB cap" --interface-dir "$ID" register --gpa 0x20000000 --size 0x1000008 --blob "$WORK/b8.bin"
+run_neg "unknown flag"       --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --flags bogus
+run_neg "sha256 mismatch"    --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --sha256 deadbeef
+run_neg "blob-len mismatch"  --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --blob-len 999
+run_neg "get missing handle" --interface-dir "$ID" get --handle 4242
+run_neg "unregister missing" --interface-dir "$ID" unregister --handle 4242
+
+# unregister round-trip: rule 1 gone, rule 2 remains
+run_pos "unregister handle 1" --interface-dir "$ID" unregister --handle 1
+if "$PY" -I "$TOOL" --interface-dir "$ID" get --handle 1 >/dev/null 2>&1; then
+    err "handle 1 still present after unregister"
+else
+    ok "handle 1 no longer matched after unregister"
+fi
+run_pos "handle 2 still present" --interface-dir "$ID" get --handle 2
+
+echo ""
+echo "== C. blob-transform fidelity (tool bytes == fixture == model) =="
+"$PY" -I "$TOOL" --interface-dir "$ID" get --handle 2 --show-blob >"$WORK/r2.json"
+if "$PY" -I - "$WORK/r2.json" "$WORK/b8.bin" "$MODEL" <<'PYEOF'
+import json, sys
+sys.path.insert(0, __import__("os").path.dirname(sys.argv[3]))
+import mmio_emulation_model as m
+rule = json.load(open(sys.argv[1]))
+blob = open(sys.argv[2], "rb").read()
+assert bytes.fromhex(rule["blob_hex"]) == blob, "recorded blob_hex != fixture file"
+assert rule["blob_sha256"] == __import__("hashlib").sha256(blob).hexdigest()
+# Model read of the recorded rule must reproduce the fixture bytes exactly.
+mr = m.Rule(rule["gpa"], rule["size"], blob, flags=rule["flags_mask"])
+for off, n in [(0, 1), (0, 4), (4, 4), (0, 8)]:
+    served, val = m.read(mr, rule["gpa"] + off, n)
+    assert served and val == blob[off:off + n], (off, n, val)
+print("blob-transform fidelity OK")
+PYEOF
+then ok "recorded blob matches fixture and model fill()"; else err "blob-transform fidelity mismatch"; fi
+
+echo ""
+echo "== D. shipped patch names the real symbols =="
+for sym in \
+    'CONFIG_KVM_VFIO_MMIO_EMU' \
+    'struct kvm_mmio_read_emu' \
+    'KVM_REGISTER_MMIO_READ_EMU' \
+    'KVM_UNREGISTER_MMIO_READ_EMU' \
+    'KVM_GET_MMIO_READ_EMU' \
+    'kvm_io_bus_register_dev' \
+    'kvm_io_bus_unregister_dev' \
+    'KVM_MMIO_BUS' \
+    'kvm_vm_ioctl_register_mmio_read_emu' \
+    'mmio_emu_read' ; do
+    if grep -qF -- "$sym" "$PATCH"; then ok "patch references: $sym"; else err "patch missing symbol: $sym"; fi
+done
+
+echo ""
+echo "== E. pristine v6.6 anchor + git-apply =="
+LINUX=""
+for cand in "${STEALTHVM_PRISTINE_LINUX:-}" "${REPO_ROOT}/reference/linux"; do
+    [[ -n "$cand" && -f "$cand/virt/kvm/kvm_main.c" && -f "$cand/include/linux/kvm_host.h" ]] && { LINUX="$cand"; break; }
+done
+if [[ -z "$LINUX" ]]; then
+    info "no pristine Linux 6.6 tree (set STEALTHVM_PRISTINE_LINUX=<path> or drop one at reference/linux)"
+    anchor_skipped=1
+elif ! command -v git >/dev/null 2>&1; then
+    info "git not found -- cannot verify patch apply against pristine"
+    anchor_skipped=1
+else
+    info "pristine tree: $LINUX"
+    # Anchor symbols the patch RELIES ON must exist in pristine.
+    declare -a anchors=(
+        "include/kvm/iodev.h=struct kvm_io_device"
+        "include/kvm/iodev.h=kvm_iodevice_init"
+        "include/linux/kvm_host.h=KVM_MMIO_BUS"
+        "include/linux/kvm_host.h=kvm_io_bus_register_dev"
+        "include/linux/kvm_host.h=kvm_io_bus_unregister_dev"
+        "virt/kvm/kvm_main.c=kvm_coalesced_mmio_init"
+        "virt/kvm/kvm_main.c=KVM_UNREGISTER_COALESCED_MMIO"
+        "virt/kvm/coalesced_mmio.c=coalesced_mmio_destructor"
+        "arch/x86/kvm/x86.c=kvm_io_bus_read"
+    )
+    for a in "${anchors[@]}"; do
+        f="${a%%=*}"; s="${a#*=}"
+        if [[ -f "$LINUX/$f" ]] && grep -qF -- "$s" "$LINUX/$f"; then
+            ok "anchor present: $s ($f)"
+        else
+            err "anchor MISSING in pristine: $s ($f)"
+        fi
+    done
+    # git apply --check against a fresh copy of just the modified files.
+    AT="$WORK/applytree"
+    mkdir -p "$AT/virt/kvm" "$AT/include/linux" "$AT/include/uapi/linux"
+    copied=1
+    for f in virt/kvm/kvm_main.c virt/kvm/Kconfig virt/kvm/Makefile.kvm \
+             include/linux/kvm_host.h include/uapi/linux/kvm.h; do
+        if [[ -f "$LINUX/$f" ]]; then cp "$LINUX/$f" "$AT/$f"; else copied=0; err "cannot copy $f from pristine"; fi
+    done
+    if (( copied == 1 )); then
+        ( cd "$AT" && git init -q . && git config core.autocrlf false && git add -A ) >/dev/null 2>&1
+        if ( cd "$AT" && git apply -p1 --check "$PATCH" ) 2>"$WORK/ga.err"; then
+            ok "git apply --check -p1 applies against pristine v6.6"
+        else
+            sed 's/^/    /' "$WORK/ga.err" >&2
+            err "git apply --check failed against pristine"
+        fi
+    fi
+fi
+
+echo ""
+if (( fail > 0 )); then
+    printf 'FAIL: host-mmio-emulation gate: %d issue(s)\n' "$fail" >&2
+    exit 1
+fi
+if (( anchor_skipped == 1 )); then
+    printf 'SKIP: model+tool+patch-symbol checks PASSED, but the pristine v6.6 anchor/apply portion could NOT be verified (no tree/git). exit 77 = prerequisite unavailable, NOT a full pass.\n' >&2
+    exit 77
+fi
+ok "host-mmio-emulation gate PASS (model + tool + patch anchors + git-apply; kernel build/boot NOT exercised)"
+exit 0
+

@@ -9,9 +9,13 @@
 # are self-contained here so the MSR path can be trusted immediately.
 #
 # Closes the TLFS v9 reference-TSC-page detection vectors:
-#   * tsc_sequence semantics (0xFFFFFFFF = INVALID, even = valid,
-#     odd = updating) - the R6.1 one-shot write left seq=1 (odd)
-#     forever, which is impossible for a real Hyper-V root to produce.
+#   * tsc_sequence semantics per TLFS 7.8.4 / upstream kvm_hv_setup_tsc_page:
+#     seq == 0 is the "updating / invalid" marker (guest falls back to
+#     HV_X64_MSR_TIME_REF_COUNT); any NON-ZERO value is a valid snapshot id.
+#     The reader validates by re-reading seq across the body (equal and
+#     non-zero) - there is NO even/odd rule. The R6.1 one-shot write left
+#     seq=1 forever, which a real Hyper-V root never does; this patch bumps
+#     the published sequence on every write while keeping 0 as the marker.
 #   * TSC discontinuity signaling: real Hyper-V bumps tsc_sequence
 #     on partition save/restore, pause/resume, and live migration.
 #     stealthvm_hv_ref_tsc_vm_pause/resume are exported so the pause/
@@ -128,12 +132,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +}
 +
 +/*
-+ * Writer sequence per TLFS v9:
-+ *   1. Publish seq = INVALID (0xFFFFFFFF) so any concurrent reader
-+ *      knows to fall back to RDMSR(TIME_REF_COUNT).
++ * Writer sequence per TLFS 7.8.4 (mirrors upstream kvm_hv_setup_tsc_page):
++ *   1. Publish seq = 0 so any concurrent reader sees "updating / invalid"
++ *      and falls back to RDMSR(HV_X64_MSR_TIME_REF_COUNT).
 + *   2. Write the new tsc_scale / tsc_offset / reserved.
-+ *   3. Publish next even seq (reader validates by reading seq twice
-+ *      across the body - must be equal AND even AND != INVALID).
++ *   3. Publish the next NON-ZERO seq (reader validates by reading seq
++ *      twice across the body - equal AND non-zero; there is no even/odd).
 + */
 +static int stealthvm_hv_write_ref_tsc_v9(struct kvm *kvm, bool recompute_scale)
 +{
@@ -152,24 +156,24 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		WRITE_ONCE(hv->stealthvm_hv_ref_tsc_scale, scale);
 +	}
 +
-+	/* Phase 1: publish INVALID. */
-+	page.tsc_sequence = STEALTHVM_HV_REF_TSC_SEQ_INVALID;
++	/* Phase 1: publish the updating marker (seq 0 => guest falls back). */
++	page.tsc_sequence = 0u;
 +	if (kvm_write_guest(kvm, gpa, &page, sizeof(page))) return -EFAULT;
 +
 +	/* Phase 2: write body (reserved stays 0; offset stays 0 so
 +	 * guest_tsc = host_tsc * scale >> 64; a nonzero offset would
 +	 * leak a QEMU-managed kvmclock bias). */
-+	page.tsc_sequence = STEALTHVM_HV_REF_TSC_SEQ_INVALID;
++	page.tsc_sequence = 0u;
 +	page.tsc_scale    = scale;
 +	page.tsc_offset   = READ_ONCE(hv->stealthvm_hv_ref_tsc_offset);
 +	if (kvm_write_guest(kvm, gpa, &page, sizeof(page))) return -EFAULT;
 +
-+	/* Phase 3: publish next even seq. Real Hyper-V starts at 2 on
-+	 * partition creation and bumps by +2 on every TSC discontinuity. */
++	/* Phase 3: publish the next non-zero sequence, bumped on every write
++	 * (enable / discontinuity / pause-resume); skip 0 and 0xFFFFFFFF. */
 +	seq = READ_ONCE(hv->stealthvm_hv_ref_tsc_seq);
-+	seq = (seq == STEALTHVM_HV_REF_TSC_SEQ_INVALID || seq == 0) ? 2u
-+		: (seq + 2u);
-+	if (seq == STEALTHVM_HV_REF_TSC_SEQ_INVALID) seq = 2u;
++	seq++;
++	if (seq == 0u || seq == STEALTHVM_HV_REF_TSC_SEQ_INVALID)
++		seq = 1u;
 +	WRITE_ONCE(hv->stealthvm_hv_ref_tsc_seq, seq);
 +	page.tsc_sequence = seq;
 +	return kvm_write_guest(kvm, gpa, &page, sizeof(page));

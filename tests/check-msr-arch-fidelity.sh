@@ -26,8 +26,11 @@
 #   S. STIMER         hv-msr-shape.patch no longer swallows STIMER COUNT writes:
 #                     the applied hyperv.c COUNT case reaches stimer_set_count()
 #                     with no stealthvm_hv_vpindex()/data= rewrite before it.
-#   H. HONESTY        hv-persona-full.patch's uncalled helpers/knobs are marked
-#                     RESERVED/NO-OP; module 17 and conf say so too.
+#   H. HONESTY        R23 follow-up C WIRED the two formerly-dormant knobs
+#                     (vp_assist_full, guest_os_id_vendor_check): hv-persona-full
+#                     .patch gives both helpers a live call site, their
+#                     MODULE_PARM_DESCs describe real behaviour (no stale
+#                     RESERVED/NO-OP claim), and module 17 + conf say the same.
 #   A. APPLY / L. LOGIC
 #                     against a PRISTINE tree, svm-msr-fidelity.patch applies with
 #                     the project's tool/flags (patch -p1 -F3 -N) and the applied
@@ -229,26 +232,35 @@ fi
 (( fail == s0 )) && ok "stimer: no STIMER-COUNT swallow hunk in hv-msr-shape.patch body"
 
 # =====================================================================
-# H. HONESTY (hv-persona-full uncalled helpers/knobs documented)
+# H. HONESTY (hv-persona-full WP1/WP2 knobs wired; no stale NO-OP claims)
 # =====================================================================
 h0=$fail
-grep -Eq 'NO-?OP|NOT WIRED|RESERVED' "$PERSONA_PATCH" \
-    || err "hv-persona-full.patch does not mark its uncalled helpers/knobs as RESERVED/NO-OP"
+# R23 follow-up C wired both knobs; their MODULE_PARM_DESCs must now describe
+# real behaviour and must NOT carry a stale RESERVED/NO-OP claim.
 for knob in stealthvm_hv_vp_assist_full stealthvm_hv_guest_os_id_vendor_check; do
     desc="$(awk -v k="MODULE_PARM_DESC($knob," 'index($0,k){grab=1} grab{print} grab&&/\);/{exit}' "$PERSONA_PATCH")"
-    printf '%s\n' "$desc" | grep -Eqi 'no-?op|not wired|reserved' \
-        || err "hv-persona-full.patch MODULE_PARM_DESC($knob) does not say it is a no-op"
+    if printf '%s\n' "$desc" | grep -Eqi 'no-?op|not wired|reserved'; then
+        err "hv-persona-full.patch MODULE_PARM_DESC($knob) still claims RESERVED/NO-OP after wiring"
+    fi
 done
-grep -q 'NO-OP kernel params' "$MOD17" \
-    || grep -qi 'no-op' "$MOD17" \
-    || err "modules/17 does not note the vp_assist_full / guest_os_id_vendor_check no-ops"
-# conf marks both HV knobs as kernel no-ops.
+# vp_assist_full is WIRED: the fill helper is called from the VP_ASSIST_PAGE
+# enable path, and guest_os_id_vendor_check from the GUEST_OS_ID write path.
+grep -q 'stealthvm_hv_fill_vp_assist_page(vcpu, gfn_to_gpa(gfn))' "$PERSONA_PATCH" \
+    || err "hv-persona-full.patch: vp_assist_full not wired (no stealthvm_hv_fill_vp_assist_page call site)"
+grep -q '!stealthvm_hv_guest_os_id_vendor_match(vcpu)' "$PERSONA_PATCH" \
+    || err "hv-persona-full.patch: guest_os_id_vendor_check not wired (no stealthvm_hv_guest_os_id_vendor_match call site)"
+# module 17 must NOT still call these kernel params NO-OP.
+if grep -q 'NO-OP kernel params' "$MOD17"; then
+    err "modules/17 still describes vp_assist_full / guest_os_id_vendor_check as NO-OP kernel params"
+fi
+# conf carries both knobs, and must no longer claim they are "currently a NO-OP".
 for knob in STEALTHVM_HV_VP_ASSIST_FULL STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK; do
     grep -q "$knob" "$CONF" || err "stealthvm.conf.example lacks $knob"
 done
-grep -qi 'no-op' "$CONF" \
-    || err "stealthvm.conf.example does not mark the HV persona no-op knobs"
-(( fail == h0 )) && ok "honesty: persona no-op helpers/knobs documented in patch, module 17, conf"
+if grep -q 'currently a NO-OP' "$CONF"; then
+    err "stealthvm.conf.example still marks an HV profile knob as 'currently a NO-OP'"
+fi
+(( fail == h0 )) && ok "honesty: both HV knobs WIRED; patch descs/module 17/conf carry no stale NO-OP claim"
 
 # =====================================================================
 # Resolve a pristine Linux tree for the APPLY / LOGIC sections.
