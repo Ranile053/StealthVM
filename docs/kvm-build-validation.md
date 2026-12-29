@@ -7,16 +7,13 @@ outcomes. None compiles or links the Linux 6.6 kernel modules or QEMU
 11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
 in the Windows review environment.
 
-| Check | Result in the reviewed sources | Limit |
-| --- | --- | --- |
-| KVM symbols | 38 patches, no S1–S6 findings | Selected C targets only. No C scope or type analysis. |
-| QEMU hunk counts | 22 patches, 81 hunks, no mismatches | Checks line counts, not upstream context. |
-| ACPI identifiers | 17 patches, 746 candidate occurrences, 146 distinct AutoVirt identifiers, 0 `STALE_SYMBOL` | Snapshot-dependent name lookup. No header resolution. |
-| ACPI environment names | 16 distinct names, 0 default collisions, 0 undocumented | Checks references in patch text and documentation. |
+The current inventory covers 42 KVM patches and 25 QEMU patches (20 ACPI,
+two AMD PCI, two memory, one SMBIOS) with 92 QEMU hunks. The host-MMIO
+patch is separate. Earlier audit counts below are historical.
 
 ## How self-check reports coverage
 
-`install.sh --self-check` schedules 13 gates unconditionally, including
+`install.sh --self-check` schedules 20 gates unconditionally, including
 pristine-symbols, apply-order, the KVM struct-anchor check and the
 build-unverified gate. Only the ACPI chain smoke is optional. It runs
 when `QEMU_ACPI_VERIFY_TREE` is nonempty. The installer passes that value
@@ -31,9 +28,13 @@ own prerequisites independently.
 | Chain not requested (internal 201) | Excluded from the tally |
 
 The full-install preflight stops on 1. On 2 it warns and continues
-with base modules 01–07. The CLI `--self-check` returns the aggregate
+with modules 01–03 and 05–07. It skips 04 and never invokes 08, 09, 16 or 19. The CLI `--self-check` returns the aggregate
 status unchanged. A standalone chain skip with no tree returns 0, unlike
 pristine-symbols, apply-order and the KVM struct-anchor check.
+The QEMU symbol snapshot, QEMU source tree and Linux source tree are
+independent prerequisites. The CPUID, VMCALL and MSR checks return 77
+when their behavioral model or interpreter is unavailable. A prior
+failure takes precedence. The alias `--consistency check` uses the same tally.
 
 ## Deployment gate and outstanding build evidence
 
@@ -46,25 +47,41 @@ independently selected lanes: `KVM_PATCH=true` (AR-34 kernel patch),
 
 | Finding | What the gate checks | Review status |
 | --- | --- | --- |
-| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | PR #30 repaired it (function/file-scope constructs moved out of `kvm_vm_ioctl()`); `detect_ar34` no longer fires on the shipped patch. The 39-patch module-08 sequence applies in order on a temporary Linux 6.6 subset (`applied=39 reject=0`), including the UUID patch. C scope, linkage and compile remain unverified (judged by module 08's real `make`). |
+| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | PR #30 repaired it (function/file-scope constructs moved out of `kvm_vm_ioctl()`); `detect_ar34` no longer fires on the shipped patch. Module 08 has 42 priority entries. Application, linkage and compilation require separate evidence. |
 | AR-35 | The two userspace helpers (opt-in lane) | Cross-process ioctl behavior (`-EIO`) remains an UNRESOLVED, separate design issue, now **decoupled** from the KVM kernel-build lane: it never blocks the default install. Surfaced as a non-blocking note unless `STEALTHVM_UUID_HELPER_DEPLOY=true`, which then requires an isolated build+boot attestation record. The gate performs no runtime test. |
 | AR-37 | Added includes using four known obsolete paths across `patches/qemu-*/*.patch` | PR #30 repaired all to the actual QEMU 11.0.3 headers. The gate reports no obsolete include paths in the shipped QEMU patches. `QEMU_ACPI_BUILD` ships `false`; when selected, AR-37 findings still block. Compile and Meson execution remain unverified. |
 
-Per-lane decision: a static defect (AR-34/AR-37) in a **selected** lane and
-an unreadable input ALWAYS block (rc 1/2) and can **never** be bypassed by a
-`STEALTHVM_BUILD_VERIFIED_RECORD`. With no static defect: the KVM lane passes
-when `STEALTHVM_KVM_BUILD=1` (the shipped default — the patched kvm.ko is
-built in-install and module 08's real `make` judges success, fail-closed),
-and requires a readable record only in review-only mode (`STEALTHVM_KVM_BUILD=0`);
-the QEMU lane (when selected) is record-gated; the AR-35 helper lane (when
-opted in) is record-gated. With no lane selected the gate is non-blocking.
-The gate only checks record readability and does not authenticate its contents
-or run a build. Input or detector errors return 2.
-`tests/build-unverified-artifacts-test.sh` exercises every path (22 synthetic
-scenarios: static-defect-blocks-even-with-build=1, build=1-passes, review-only-
-needs-record, helper opt-in record-gated, unreadable-input/parser errors).
-See `docs/r23-cpuid-tsc-fidelity-notes.md` and `docs/DETECTION-VECTORS.md`
-("패치된 kvm.ko 빌드 (표준 프로필 기본)") for the full standard-default build flow.
+Selected static defects and unreadable inputs block preflight. With
+`STEALTHVM_KVM_BUILD=1`, the KVM check allows preflight without a prior record.
+This does not execute module 08. Review-only KVM, selected QEMU and the
+opt-in helper require evidence for the corresponding target.
+
+Set `STEALTHVM_BUILD_VERIFIED_RECORD` to a UTF-8 JSON file with `commit`
+equal to the full Git HEAD and a `targets` object indexed by `kvm`, `qemu`
+or `helper`. Each required record needs `result` equal to `pass`,
+`completed_at` in ISO 8601 with a timezone between the commit time and now,
+and `artifact_sha256` equal to the lowercase digest of the supplied file.
+The helper additionally requires `boot` equal to `pass`. Supply the actual
+artifact through `STEALTHVM_KVM_ARTIFACT`, `STEALTHVM_QEMU_ARTIFACT` or
+`STEALTHVM_HELPER_ARTIFACT` as appropriate. Duplicate fields are rejected.
+The check requires a Git root with unchanged tracked files. Untracked inputs
+and the operator's statement are unauthenticated. Build, installation,
+loaded binary, boot ID and guest results each need independent evidence.
+`tests/build-unverified-artifacts-test.sh` exercises synthetic fixtures.
+
+For module 08, index failure triggers reverse file recovery and a second
+`depmod` only after successful file recovery. Failure of either recovery
+step requires manual reconciliation with the logged backup.
+
+An anchor SET response can fail after state has changed. An ambiguous
+helper outcome leaves a private pending copy under the receive directory
+and blocks automatic SET retries for that UUID. The hook logs
+`OUTCOME_UNKNOWN`. Reconcile the destination with authoritative external
+evidence before clearing pending state. GET alone does not include the
+generation. This does not resolve the kernel ABI ambiguity. The pending
+copy is volatile and may be lost on restart.
+
+### Historical inventory
 
 The separate source inventory counted 38 added include directives across
 22 patches. Of these, 29 reference existing QEMU 11.0.3 headers, three

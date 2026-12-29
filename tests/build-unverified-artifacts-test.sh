@@ -4,7 +4,7 @@
 #   * static defects (AR-34/AR-37) in a selected lane ALWAYS block and can
 #     never be bypassed by a build-evidence record;
 #   * KVM lane with no static defect + STEALTHVM_KVM_BUILD=1 (shipped default)
-#     PASSES preflight without a pre-build record (module 08's make judges);
+#     PASSES preflight without a pre-build record (no build is observed);
 #   * KVM lane review-only (STEALTHVM_KVM_BUILD=0) needs an evidence record;
 #   * AR-35 cross-mm helper is DECOUPLED: non-blocking informational note unless
 #     opted in via STEALTHVM_UUID_HELPER_DEPLOY=true (then record-gated).
@@ -23,9 +23,28 @@ helper_a="$work/templates/stealthvm-anchor-helper.c"
 helper_b="$work/templates/stealthvm-set-vm-uuid.c"
 printf '/* synthetic helper */\nint main(void){return 0;}\n' > "$helper_a"
 printf '/* synthetic helper */\nint main(void){return 0;}\n' > "$helper_b"
-# A readable record file must never override a detected static defect.
+# Synthetic revision and artifact. No real Git metadata or build is needed.
+git() {
+    case "$1 $2" in
+        'rev-parse --show-prefix') return 0 ;;
+        'rev-parse --verify') printf '%040d\n' 1 ;;
+        'show -s') echo 1577836800 ;;
+        'diff --no-ext-diff') return "${DIRTY:-0}" ;;
+        *) return 2 ;;
+    esac
+}
+export -f git
+export STEALTHVM_KVM_ARTIFACT="$work/artifact"
+export STEALTHVM_QEMU_ARTIFACT="$work/artifact" STEALTHVM_HELPER_ARTIFACT="$work/artifact"
+printf 'synthetic' > "$work/artifact"
+digest=$(sha256sum "$work/artifact")
+digest=${digest%% *}
 record="$work/dummy"
-: > "$record"
+evidence() {
+    printf '{"commit":"%040d","targets":{"%s":{"result":"%s","completed_at":"%s","artifact_sha256":"%s","boot":"%s"}}}\n' \
+        "${2:-1}" "$1" "${3:-pass}" "${4:-2021-01-01T00:00:00Z}" "${5:-$digest}" "${6:-pass}" > "$record"
+}
+evidence kvm
 
 # expect <rc> <msg> <KVM_PATCH> <QEMU_ACPI_BUILD> <record> [KVM_BUILD=0] [HELPER=false]
 expect() {
@@ -68,11 +87,28 @@ expect 0 'no static defect detected' false false ''
 
 # ---- clean KVM patch: the R23 default-on lane ------------------------------
 # shipped default: KVM_PATCH=true + STEALTHVM_KVM_BUILD=1, no record -> PASS
-expect 0 'built in-install' true false '' 1
+expect 0 'build/link success are unverified' true false '' 1
 # review-only (build=0), no record -> refused (needs evidence)
 expect 1 'no approved isolated-build evidence' true false '' 0
 # review-only (build=0) + record -> allowed on attestation
 expect 0 'deploy allowed on operator isolated-build attestation' true false "$record" 0
+DIRTY=1 expect 1 'clean tracked revision' true false "$record"
+: > "$record"
+expect 1 'no approved isolated-build evidence' true false "$record"
+printf '%s\n' 'invalid json' > "$record"
+expect 1 'unmatched operator evidence' true false "$record"
+evidence kvm 2
+expect 1 'commit or result mismatch' true false "$record"
+evidence kvm 1 fail
+expect 1 'commit or result mismatch' true false "$record"
+evidence kvm 1 pass 2019-01-01T00:00:00Z
+expect 1 'time outside revision interval' true false "$record"
+evidence kvm 1 pass 2099-01-01T00:00:00Z
+expect 1 'time outside revision interval' true false "$record"
+evidence kvm 1 pass '' wrong
+expect 1 'artifact mismatch' true false "$record"
+evidence kvm
+expect 1 'no approved isolated-build evidence' true true "$record"
 # AR-35 stays a visible, UNRESOLVED, NON-blocking note on the default lane
 expect 0 'NOTE: AR-35 unresolved' true false '' 1
 
@@ -91,6 +127,7 @@ printf '%s\n' '@@ -0,0 +1,4 @@' \
     '+#include "system/memory.h"' > "$qemu"
 expect 0 'no static defect detected' false false ''
 # QEMU lane (out of scope default): selected + record -> allowed; no record -> refused
+evidence qemu
 expect 0 'deploy allowed on operator isolated-build attestation' false true "$record"
 expect 1 'no approved isolated-build evidence' false true ''
 
@@ -98,6 +135,9 @@ expect 1 'no approved isolated-build evidence' false true ''
 # opt-in + no record -> refused, AR-35 unresolved
 expect 1 'AR-35 is unresolved' false false '' 0 true
 # opt-in + record -> allowed on build+boot attestation
+evidence helper 1 pass '' '' fail
+expect 1 'commit or result mismatch' false false "$record" 0 true
+evidence helper
 expect 0 'Helper lane allowed on operator isolated build+boot attestation' false false "$record" 0 true
 
 # ---- error paths -----------------------------------------------------------

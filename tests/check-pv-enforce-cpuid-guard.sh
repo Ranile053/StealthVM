@@ -89,6 +89,7 @@ CMD="$(qargs -nodefaults -global "$ON" -global host-x86_64-cpu.enforce=on)"
 domain() {
     printf '%s\n' "<domain type='kvm' $1>" "  <name>pvguard</name>" \
         "  <uuid>11111111-2222-3333-4444-555555555555</uuid>" "  $2" \
+        "  <devices><tpm><backend type='emulator'/></tpm></devices>" \
         "  <features>" "    <acpi/>" "    $3" "  </features>" \
         "  <qemu:commandline>" "$4" "  </qemu:commandline>" "</domain>"
 }
@@ -250,6 +251,7 @@ prepare_modules() {
 VM_NAME="pvguard"
 SMBIOS_SYS_UUID="11111111-2222-3333-4444-555555555555"
 OVMF_VARS="$SB/vars.fd"
+NVME_PCI="0000:04:00.0"
 USB_DEVICES=()
 HV_POLICY="hidden"
 STEALTHVM_QA_FINALIZE_GATE="0"
@@ -285,6 +287,7 @@ EOF
     printf '#!/usr/bin/env bash\necho disk >> "$PVG_SB/side.log"\n' > "$SB/bin/qemu-img"
     printf '#!/usr/bin/env bash\necho tpm >> "$PVG_SB/side.log"\n' > "$SB/opt/start-swtpm.sh"
     printf '#!/usr/bin/env bash\nexit 0\n' > "$SB/bin/systemctl"
+    printf '#!/usr/bin/env bash\n[[ -s "$1" && "$2" == domain && "${SCHEMA_FAIL:-0}" == 0 ]]\n' >"$SB/bin/virt-xml-validate"
     chmod +x "$SB/bin/"* "$SB/opt/start-swtpm.sh"
 }
 # $1=module file, rest=arguments. Stubs come first on PATH.
@@ -330,7 +333,7 @@ section_module06() {
 
     l_body="$(line_of "$M06" '^XMLEOF$')"
     l_guard="$(line_of "$M06" '^[[:space:]]*if ! stealthvm_pv_enforce_check_xml "\$tmp_xml"')"
-    l_install="$(line_of "$M06" '^[[:space:]]*sudo install .*"\$OUTPUT_XML"')"
+    l_install="$(line_of "$M06" 'sudo mv .*"\$OUTPUT_XML"')"
     l_success="$(line_of "$M06" 'log_ok "XML 생성 완료')"
     if [[ -n "$l_body" && -n "$l_guard" && -n "$l_install" && -n "$l_success" ]] \
        && (( l_body < l_guard && l_guard < l_install && l_install < l_success )); then
@@ -355,9 +358,17 @@ section_module06() {
     expect_damaged_template_refused "template with enforce=off" \
         "s/value='$ON'/value='${ON%on}off'/" "kvm-pv-enforce-cpuid=off"
 
+    SCHEMA_FAIL=1 expect_06_refuses "schema rejection" "스키마 검증 실패"
     qargs -global "${ON%on}off" > "$SB/opt/smbios-extra-args.xml"
+    expect_06_refuses "orphan SMBIOS args" "산출물 쌍 누락"
+    printf 'STEALTHVM_OVERRIDES_VM="other"\nSMBIOS_SYS_UUID="11111111-2222-3333-4444-555555555555"\nSTEALTHVM_ARGS_SHA256="bad"\n' >"$SB/opt/smbios-overrides.env"
+    expect_06_refuses "foreign SMBIOS args" "조각 불일치"
+    sed -i 's/"other"/"pvguard"/' "$SB/opt/smbios-overrides.env"
+    expect_06_refuses "stale SMBIOS args" "조각 불일치"
+    digest="$(printf '%s' "$(cat "$SB/opt/smbios-extra-args.xml")" | sha256sum | cut -d' ' -f1)"
+    sed -i "s/bad/$digest/" "$SB/opt/smbios-overrides.env"
     expect_06_refuses "injected fragment overriding =on with =off" "kvm-pv-enforce-cpuid=off"
-    rm -f "$SB/opt/smbios-extra-args.xml"
+    rm -f "$SB/opt/smbios-extra-args.xml" "$SB/opt/smbios-overrides.env"
 
     export PVG_KNOB=off
     expect_06_refuses "KVM_PV_ENFORCE_CPUID=off" "KVM_PV_ENFORCE_CPUID='off'"

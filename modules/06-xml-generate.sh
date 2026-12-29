@@ -14,23 +14,22 @@ source "$SCRIPT_DIR/lib/common.sh"
 # R23 APIC 토폴로지: SKU 레지스트리(단일 진실 원천). module 11 preflight 와 동일 판단.
 source "$SCRIPT_DIR/lib/sku-topology.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
+source "$SCRIPT_DIR/lib/resource-checks.sh"
+check_cpu_placement
+check_page_size
+[[ "${VM_NAME:-}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "안전하지 않은 VM_NAME"
 
 # ── R6 D1: TSC/ARAT/HPET env (모듈 16 산출물) ───────────────
-# NOTE: must come AFTER lib/common.sh so die/log_warn exist
-# guest TSC 주파수(<timer name='tsc' frequency=>)로 쓰는 값은 모듈 16 이 host 에서
-# 유도한 HOST_TSC_HZ 다. CPUID_TSC_FREQ 는 모듈 16 이 HOST_TSC_HZ 와 대조하는
-# 설정값이며, 여기서는 tsc-env 에 HOST_TSC_HZ 가 없을 때만 대신 쓰인다.
+# 출처를 증명할 수 없는 주파수는 XML에 지정하지 않는다.
 TSC_ENV_FILE="${TSC_ENV_FILE:-/opt/stealthvm/tsc-env}"
-if [[ -r "$TSC_ENV_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$TSC_ENV_FILE"
-    log_info "TSC env 로드: HOST_TSC_HZ=${HOST_TSC_HZ:-?}, ARAT_PRESENT=${ARAT_PRESENT:-?}, HPET_PRESENT=${HPET_PRESENT:-?}"
+tsc_frequency=""
+if read_tsc_record "$TSC_ENV_FILE"; then
+    tsc_frequency=" frequency='$HOST_TSC_HZ'"
 else
-    log_warn "TSC env 없음 — 16-timing-hardening.sh 를 먼저 실행하세요"
+    log_warn "TSC 증빙 누락·만료·불일치 — 주파수 미지정, 정밀도 미검증"
+    ARAT_PRESENT=1
+    HPET_PRESENT=no
 fi
-: "${HOST_TSC_HZ:=${CPUID_TSC_FREQ:-2304000000}}"
-: "${ARAT_PRESENT:=1}"
-: "${HPET_PRESENT:=no}"
 
 # ── TSX 정책: profile-env 의 effective IA32_TSX_CTRL 로 guest CPUID 정렬 ──
 # /opt/stealthvm/profile-env (모듈 00 산출물, 코퍼스 유래) 의
@@ -127,25 +126,22 @@ fi
 SMBIOS_ENV="/opt/stealthvm/smbios-overrides.env"
 SMBIOS_EXTRA_ARGS="/opt/stealthvm/smbios-extra-args.xml"
 # AR-69: the overrides file is a single GLOBAL path with no VM in its name.
-# Before sourcing it (which would overwrite SMBIOS_SYS_UUID/serials/profile),
-# confirm it was generated for THIS VM. A file stamped for a different VM is
-# REFUSED (we keep the config's own persisted identity, preventing UUID reuse
-# across VMs); an unstamped legacy file is used with a warning (no regression).
-if [[ -r "$SMBIOS_ENV" ]]; then
-    _ov_vm="$(sed -n 's/^STEALTHVM_OVERRIDES_VM=//p' "$SMBIOS_ENV" | head -1 | tr -d '"')"
-    if [[ -n "$_ov_vm" && "$_ov_vm" != "${VM_NAME:-}" ]]; then
-        log_warn "SMBIOS overrides 가 다른 VM('$_ov_vm')용 — 현재 VM('${VM_NAME:-?}')에 적용하지 않음 (AR-69). 현재 VM 으로 10-smbios-hardening.sh 재실행 필요"
-    else
-        # shellcheck disable=SC1090
-        source "$SMBIOS_ENV"
-        [[ -z "$_ov_vm" ]] && log_warn "SMBIOS overrides 에 VM 스탬프 없음(legacy) — 현재 VM 용으로 간주 (정확성 위해 10-smbios-hardening.sh 재실행 권장, AR-69)"
-        log_info "SMBIOS overrides 로드: ${SMBIOS_PROFILE_ACTIVE:-?}"
-    fi
-else
-    log_warn "SMBIOS overrides 없음 — 10-smbios-hardening.sh 를 먼저 실행하세요"
+# 두 파일을 한 번씩만 읽는다. 교체 도중의 불완전한 쌍도 거부한다.
+smbios_extra=""
+if [[ -e "$SMBIOS_ENV" || -e "$SMBIOS_EXTRA_ARGS" ]]; then
+    [[ -s "$SMBIOS_ENV" && -s "$SMBIOS_EXTRA_ARGS" ]] || die "SMBIOS 산출물 쌍 누락"
+    _env="$(cat "$SMBIOS_ENV")" || die "SMBIOS env 읽기 실패"
+    smbios_extra="$(cat "$SMBIOS_EXTRA_ARGS")" || die "SMBIOS 조각 읽기 실패"
+    _digest="$(printf '%s' "$smbios_extra" | sha256sum | cut -d' ' -f1)"
+    for _field in "STEALTHVM_OVERRIDES_VM=\"$VM_NAME\"" "SMBIOS_SYS_UUID=\"${SMBIOS_SYS_UUID:?}\"" \
+                  "STEALTHVM_ARGS_SHA256=\"$_digest\""; do
+        [[ "$(grep "^${_field%%=*}=" <<<"$_env")" == "$_field" ]] || die "SMBIOS 소유자/UUID/조각 불일치"
+    done
+    # shellcheck disable=SC1091
+    source /dev/stdin <<<"$_env"
+    unset _digest _field _env
 fi
 
-# ── R4 D3: NIC hardening overrides (모듈 12 산출물) ─────────
 NIC_HARDENING_CONF="/opt/stealthvm/nic-hardening.conf"
 # AR-69: same VM-ownership guard as the SMBIOS overrides — don't apply another
 # VM's MAC / interface mode through this shared global file.
@@ -461,16 +457,8 @@ generate_xml() {
     local vm_uuid
     vm_uuid="${SMBIOS_SYS_UUID:-$(gen_uuid)}"
 
-    # OVMF VARS 복사 (존재하지 않으면)
-    if [[ ! -f "$ovmf_vars" ]]; then
-        if [[ -n "$ovmf_vars_template" ]]; then
-            sudo mkdir -p "$(dirname "$ovmf_vars")"
-            sudo cp "$ovmf_vars_template" "$ovmf_vars"
-            log_ok "OVMF VARS 복사: $ovmf_vars_template -> $ovmf_vars"
-        else
-            log_warn "OVMF_VARS 템플릿을 찾을 수 없음 — nvram 초기화 실패 가능 (OVMF_VARS_TEMPLATE 로 지정)"
-        fi
-    fi
+    # 도메인 검증 전에는 VARS를 만들지 않는다. 초기화는 libvirt가 담당한다.
+    log_warn "Secure Boot 요청만 기록 — 키 등록·부팅 미검증"
 
     # ── CPU 핀닝 XML ───────────────────────────────────────
     local cpupin_xml=""
@@ -522,12 +510,6 @@ generate_xml() {
         local _tsx_pf=""
         _tsx_pf="$(stealthvm_tsx_preflight "$tsx_ctrl_eff")" || true
         [[ -n "$_tsx_pf" ]] && log_info "$_tsx_pf"
-    fi
-
-    # ── R4 D1: SMBIOS extra qemu:arg 라인 (Types 0/1/2/3/4/11/17/22) ─
-    local smbios_extra=""
-    if [[ -r "$SMBIOS_EXTRA_ARGS" ]]; then
-        smbios_extra="$(cat "$SMBIOS_EXTRA_ARGS")"
     fi
 
     # ── Passthrough 디바이스 XML ─────────────────────────────
@@ -690,27 +672,19 @@ generate_xml() {
         nvram_xml="<nvram>$(xml_escape "$ovmf_vars")</nvram>"
     fi
 
-    # ── AR-06: make the vTPM lifecycle OWNER explicit ──────────────────────
-    # The pre-R23 XML always emitted a libvirt-managed `emulator` backend, so
-    # the custom state dir / EK / PCR that module 04 set up under $tpm_dir were
-    # silently ignored (libvirt picks its own state). `tpm_dir` was even a dead
-    # local here. We keep emulator as the DEFAULT (guest starts reliably; the
-    # manufacturer spoof still reaches the guest via the system patched
-    # libtpms), but log the ownership plainly, and offer an opt-in `external`
-    # backend that points the guest at the swtpm module 04 launched (same state
-    # dir + EK/PCR + latency injector), so deploy and 04 reference ONE vTPM.
+    # 기본 백엔드의 유일한 소유자는 libvirt다. external은 07 배포 대상이 아니다.
     local tpm_sock="$tpm_dir/swtpm-sock"
     local tpm_backend_block=""
     if [[ "${TPM_TYPE:-swtpm}" == "swtpm" ]]; then
         if [[ "${STEALTHVM_TPM_EXTERNAL:-0}" == "1" ]]; then
-            log_info "TPM 백엔드=external — 04 가 준비한 상태/소켓 사용: $tpm_sock (deploy·04 가 동일 vTPM 참조)"
+            log_info "TPM 백엔드=external — 소켓 요청: $tpm_sock (07 자동 배포 차단)"
             tpm_backend_block="    <tpm model='tpm-tis'>
       <backend type='external' version='2.0'>
         <source type='unix' mode='connect' path='$(xml_escape "$tpm_sock")'/>
       </backend>
     </tpm>"
         else
-            log_info "TPM 백엔드=emulator — libvirt 가 vTPM 상태 관리(04 의 커스텀 상태 디렉터리는 게스트에 직접 연결 안 됨). 제조사 위조는 patched libtpms(전역)로 적용. 04 상태를 직접 쓰려면 STEALTHVM_TPM_EXTERNAL=1"
+            log_info "TPM 백엔드=emulator — libvirt 가 vTPM 상태 관리(04 의 커스텀 상태 디렉터리는 게스트에 직접 연결 안 됨). 제조사 위조는 patched libtpms(전역)로 적용. 외부 TPM 자동 배포 미지원"
             tpm_backend_block="    <tpm model='tpm-tis'>
       <backend type='emulator' version='2.0'>
         <active_pcr_banks>
@@ -897,7 +871,7 @@ fi )
     <timer name='pit' tickpolicy='delay'/>
     <timer name='hpet' present='${HPET_PRESENT:-no}'/>
     <timer name='hypervclock' present='${hypervclock_present}'/>
-    <timer name='tsc' present='yes' mode='native' frequency='${HOST_TSC_HZ}'/>
+    <timer name='tsc' present='yes' mode='native'${tsc_frequency}/>
     <timer name='kvmclock' present='no'/>
   </clock>
 
@@ -1015,9 +989,7 @@ XMLEOF
         die "XML 생성 실패: 후보가 비었거나 <domain> 루트 없음 — 기존 $OUTPUT_XML 유지"
     fi
 
-    # AR-23: well-formedness is the HARD gate (catches unescaped '&' and other
-    # assembly breakage). Schema validity stays advisory (validate_xml) because
-    # the qemu:commandline namespace legitimately trips the RNG schema.
+    # 구문 오류는 즉시 거부한다. 최종 스키마 검증은 아래에서 별도로 수행한다.
     if command -v xmllint >/dev/null 2>&1; then
         local xmlerr
         if ! xmlerr="$(xmllint --noout "$tmp_xml" 2>&1)"; then
@@ -1050,9 +1022,24 @@ XMLEOF
         die "virtio 블랙리스트 위반 — 배포 차단"
     fi
 
-    # Atomic replace of the live definition only after all hard gates pass.
-    sudo mkdir -p /opt/stealthvm
-    sudo install -D -m 0644 "$tmp_xml" "$OUTPUT_XML" || { rm -f "$tmp_xml"; die "XML 설치 실패: $OUTPUT_XML"; }
+    if ! command -v virt-xml-validate >/dev/null; then
+        rm -f "$tmp_xml"
+        die "virt-xml-validate 없음 — 스키마 미검증, 기존 XML 유지"
+    fi
+    if ! virt-xml-validate "$tmp_xml" domain; then
+        rm -f "$tmp_xml"
+        die "도메인 스키마 검증 실패 — 기존 XML 유지"
+    fi
+    local stage
+    if ! sudo mkdir -p /opt/stealthvm || ! stage="$(sudo mktemp "${OUTPUT_XML}.XXXXXXXX")"; then
+        rm -f "$tmp_xml"
+        die "XML 설치 준비 실패"
+    fi
+    if ! sudo install -m 0644 "$tmp_xml" "$stage" || ! sudo mv -fT -- "$stage" "$OUTPUT_XML"; then
+        sudo rm -f -- "$stage"
+        rm -f "$tmp_xml"
+        die "XML 설치 실패: $OUTPUT_XML"
+    fi
     rm -f "$tmp_xml"
 
     log_ok "XML 생성 완료: $OUTPUT_XML"
@@ -1061,16 +1048,6 @@ XMLEOF
 
 validate_xml() {
     log_step "XML 검증"
-    if command -v virt-xml-validate &>/dev/null; then
-        if virt-xml-validate "$OUTPUT_XML" domain 2>/dev/null; then
-            log_ok "libvirt XML 유효성 검증 통과"
-        else
-            log_warn "XML 유효성 경고 — qemu:commandline 네임스페이스 때문일 수 있음 (정상)"
-        fi
-    else
-        log_info "virt-xml-validate 미설치 — 검증 건너뜀"
-    fi
-
     # ── R4 D3: virtio-* 디바이스 블랙리스트 (XML 전수 검사) ─
     # AR-23: generate_xml already blocks virtio on the candidate BEFORE replacing
     # the live file. This is a defensive re-check on the installed file; on a

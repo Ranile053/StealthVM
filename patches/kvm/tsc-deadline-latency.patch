@@ -267,8 +267,8 @@ index 9cd1a2f..7b4e32a 100644
 +	 * forthcoming preemption-timer VMEXIT drops it back in
 +	 * handle_preemption_timer().  If KVM already had the bit set for
 +	 * its own hv-timer accounting we OR without masking - the slack
-+	 * value is the lower of the two timers, which is exactly the
-+	 * conservative behavior the Intel SDM specifies.
++	 * write below does not compare deadlines. Preservation of earlier
++	 * deadlines and immediate-exit requests remains unverified.
 +	 *
 +	 * Explicitly clear req_immediate_exit: an in-flight slack must
 +	 * not be undercut by KVM's own request for a 0-tick exit.

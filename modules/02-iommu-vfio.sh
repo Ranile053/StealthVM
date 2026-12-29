@@ -39,6 +39,50 @@ force_drivers+=" vfio vfio_iommu_type1 vfio_pci "
 DRACUT_CONF
 }
 
+# 모델 ID는 같은 모델의 다른 카드까지 묶는다. 부팅 시 ID를 등록하지 않고,
+# 명시한 GPU/오디오 주소가 동일 호스트에서 안전한 후보인지 먼저 확인한다.
+check_vfio_devices() {
+    python3 -I - /sys/bus/pci/devices "${GPU_PCI:-}" "${GPU_VENDOR_ID:-}" "${GPU_DEVICE_ID:-}" \
+        "${GPU_AUDIO_PCI:-}" "${GPU_AUDIO_DEVICE_ID:-}" "${NVME_PCI:-}" "${NIC_PCI:-}" "${USB_PCI:-}" <<'PY'
+from pathlib import Path
+import re, sys
+
+root, gpu, vendor, device, audio, audio_id, *others = sys.argv[1:]
+root = Path(root)
+
+def bdf(addr):
+    m = re.fullmatch(r"(?:([\da-f]{1,4}):)?([\da-f]{1,2}):([\da-f]{1,2})\.([0-7])", addr.lower(), re.ASCII)
+    if not m or int(m[3], 16) > 31:
+        sys.exit(f"invalid PCI address: {addr}")
+    return f"{(m[1] or '0'):0>4}:{m[2]:0>2}:{m[3]:0>2}.{m[4]}"
+
+requested = [bdf(a) for a in (gpu, audio, *others) if a]
+if len(set(requested)) != len(requested):
+    sys.exit("duplicate PCI assignment")
+if not gpu:
+    if vendor or device or audio or audio_id:
+        sys.exit("GPU_PCI missing for GPU ID or audio configuration")
+    sys.exit(0)
+if bool(audio) != bool(audio_id):
+    sys.exit("GPU_AUDIO_PCI and GPU_AUDIO_DEVICE_ID must be set together")
+selected = {bdf(gpu): device}
+if audio:
+    selected[bdf(audio)] = audio_id
+for addr, dev_id in selected.items():
+    if not re.fullmatch(r"[\da-fA-F]{4}:[\da-fA-F]{4}", f"{vendor}:{dev_id}", re.ASCII):
+        sys.exit(f"missing or invalid GPU vendor/device ID: {addr}")
+    pci = root / addr
+    ids = [(pci / field).read_text().strip().lower() for field in ("vendor", "device")]
+    if ids != ["0x" + vendor.lower(), "0x" + dev_id.lower()]:
+        sys.exit(f"GPU ID mismatch: {addr}")
+    if (addr == bdf(gpu) or (pci / "boot_vga").exists()) and (pci / "boot_vga").read_text().strip() != "0":
+        sys.exit(f"refusing host boot GPU: {addr}")
+    group = {p.name for p in (pci / "iommu_group/devices").iterdir()}
+    if addr not in group or not group <= selected.keys():
+        sys.exit(f"unconfirmed IOMMU group ownership: {addr}")
+PY
+}
+
 main() {
     require_root
     detect_distro
@@ -49,47 +93,24 @@ main() {
         arch|debian|fedora) ;;
         *) die "initramfs VFIO 설정을 지원하지 않는 배포판: ${DISTRO} — 호스트를 변경하지 않고 중단합니다." ;;
     esac
+    check_vfio_devices || die "VFIO 주소·ID·그룹 확인 실패 — 호스트 변경 중단"
+    source "$SCRIPT_DIR/lib/resource-checks.sh"
+    check_page_size
 
-    # ── IOMMU 커널 파라미터 ──────────────────────────────────
     log_step "IOMMU 커널 파라미터 설정"
-
-    if [[ "$CPU_TYPE" == "amd" ]]; then
-        add_grub_param "amd_iommu=on"
-        add_grub_param "iommu=pt"
-    else
-        add_grub_param "intel_iommu=on"
-        add_grub_param "iommu=pt"
+    local -a params=("${CPU_TYPE}_iommu=on" "iommu=pt")
+    if [[ "${ISOLATE_CPUS:-false}" == "true" ]]; then
+        [[ -n "${GUEST_CPUS:-}" ]] || die "CPU 격리에는 명시적인 GUEST_CPUS 필요"
+        check_cpu_placement
+        params+=("isolcpus=$GUEST_CPUS" "nohz_full=$GUEST_CPUS" "rcu_nocbs=$GUEST_CPUS")
     fi
-
-    # GPU isolation (부팅 시 호스트 드라이버가 잡지 않도록)
-    if [[ -n "${GPU_PCI:-}" ]]; then
-        # AR-04: GPU_PCI 를 지정했으면 vfio-pci.ids 에 쓸 vendor:device 도
-        # 반드시 함께 지정해야 한다. 비어 있으면 'vfio-pci.ids=:' 같은
-        # 잘못된 커널 파라미터가 GRUB 에 들어가므로 fail-closed 로 중단한다.
-        if [[ -z "${GPU_VENDOR_ID:-}" || -z "${GPU_DEVICE_ID:-}" ]]; then
-            die "GPU_PCI='${GPU_PCI}' 를 지정했으나 GPU_VENDOR_ID/GPU_DEVICE_ID 가 비어 있습니다. 'lspci -nn' 의 [vendor:device] 값을 stealthvm.conf 에 설정하세요."
-        fi
-        local gpu_ids="${GPU_VENDOR_ID}:${GPU_DEVICE_ID}"
-        [[ -n "${GPU_AUDIO_DEVICE_ID:-}" ]] && gpu_ids+=",${GPU_VENDOR_ID}:${GPU_AUDIO_DEVICE_ID}"
-        add_grub_param "vfio-pci.ids=${gpu_ids}"
-    fi
-
-    # CPU 격리 (선택)
-    if [[ "${ISOLATE_CPUS:-false}" == "true" && -n "${GUEST_CPUS:-}" ]]; then
-        add_grub_param "isolcpus=${GUEST_CPUS}"
-        add_grub_param "nohz_full=${GUEST_CPUS}"
-        add_grub_param "rcu_nocbs=${GUEST_CPUS}"
-        log_ok "CPU 격리: cores ${GUEST_CPUS}"
-    fi
-
-    # hugepages (커널 부팅 시 사전 할당)
     if [[ "${HUGEPAGE_SIZE:-}" == "1G" ]]; then
-        add_grub_param "hugepagesz=1G"
-        add_grub_param "hugepages=${HUGEPAGE_COUNT:-16}"
-        add_grub_param "default_hugepagesz=1G"
+        grep -qw pdpe1gb /proc/cpuinfo || die "1G hugepages 미지원 — 자동 폴백 없음"
+        [[ "${VM_RAM:-16}" =~ ^[1-9][0-9]{0,6}$ && "${HUGEPAGE_COUNT:-16}" =~ ^[1-9][0-9]{0,9}$ ]] &&
+            (( ${HUGEPAGE_COUNT:-16} >= ${VM_RAM:-16} )) || die "VM_RAM 또는 1G HUGEPAGE_COUNT 오류"
+        params+=("hugepagesz=1G" "hugepages=${HUGEPAGE_COUNT:-16}" "default_hugepagesz=1G")
     fi
-
-    update_grub
+    apply_grub_params "${params[@]}" || die "GRUB 설정 실패 — 후속 쓰기 중단"
 
     # ── VFIO 모듈 설정 ──────────────────────────────────────
     log_step "VFIO 모듈 로드 설정"

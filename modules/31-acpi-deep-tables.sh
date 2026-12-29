@@ -19,7 +19,7 @@ die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2
 : "${STEALTHVM_ACPI_DEEP_MCFG_BASE:=1}"
 : "${STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY:=1}"
 : "${STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK:=1}"
-: "${STEALTHVM_ACPI_DEEP_BERT_PPTT:=1}"
+: "${STEALTHVM_ACPI_DEEP_BERT_PPTT:=0}"
 : "${QEMU_PATCH:=false}"
 : "${QEMU_SRC_DIR:=/usr/src/qemu-stealthvm}"
 ENV_FILE="${STEALTHVM_PREFIX}/acpi-deep-env"

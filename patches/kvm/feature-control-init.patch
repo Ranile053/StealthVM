@@ -41,7 +41,7 @@
 # in arch/x86/kvm/stealthvm_params.c, R13 G4 single source of truth), default 0
 # => strict upstream (byte-for-byte). modules/08-kvm-patch.sh opts in via
 # /etc/modprobe.d/ only after a STEALTHVM_KVM_BUILD=1 build+install succeeded and
-# FEATURE_CONTROL_INIT=true (default), mirroring CPUID16/VMCALL-UD/SVM-MSR.
+# FEATURE_CONTROL_INIT=true (opt-in). A host restore of zero can be re-seeded.
 #
 # Apply AFTER 00-stealthvm-params-def.patch (defines stealthvm_params.c) and
 # cpuid-timing-passthrough.patch (this appends after that file's tail block).
@@ -108,7 +108,7 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 +/*
 + * Seed the firmware-like default on a vCPU whose 0x3A is still at the VMX
 + * power-on reset value (0).  Idempotent, gated, and fail-closed, so it never
-+ * overrides a value the guest or a migration restore already established.
++ * overrides a nonzero value. A restored zero is indistinguishable from reset.
 + */
 +static void stealthvm_feature_control_apply_default(struct vcpu_vmx *vmx)
 +{
@@ -177,7 +177,7 @@ diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
 + * byte-for-byte upstream.  On: a guest's initial RDMSR(0x3A) reads at least
 + * FEAT_CTL_LOCKED, plus FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX iff nested VMX is
 + * exposed (so nested VMXON still works); guest post-lock writes keep upstream
-+ * #GP semantics and host-initiated migration writes are preserved.  AMD has no
++ * #GP semantics apply. Host writes of zero can be re-seeded.  AMD has no
 + * 0x3A and is unaffected (kvm-amd never reads this knob).
 + * sysfs: /sys/module/kvm/parameters/feature_control_init
 + * ----------------------------------------------------------------- */

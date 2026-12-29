@@ -110,7 +110,7 @@ need "$MOD" "^[[:space:]]*<kvm>"                                        "B[kvm b
 need "$MOD" "^[[:space:]]*<hidden state='on'/>"                         "B[kvm=off via <hidden>]"
 need "$MOD" "^[[:space:]]*<feature policy='disable' name='hypervisor'/>" "B[-hypervisor]"
 need "$MOD" "^[[:space:]]*<timer name='kvmclock' present='no'/>"        "B[kvmclock=off]"
-need "$MOD" "^[[:space:]]*<timer name='tsc'[^>]*frequency="            "B[tsc-frequency]"
+need "$MOD" "^[[:space:]]*<timer name='tsc'[^>]*tsc_frequency"            "B[tsc-frequency]"
 need "$MOD" "^[[:space:]]*<cache mode='passthrough'/>"                  "B[host-cache-info=on]"
 need "$MOD" "^[[:space:]]*<hyperv mode='custom'>"                       "B[hyperv custom]"
 need "$MOD" "^[[:space:]]*<vendor_id state='on'"                         "B[hv-vendor-id]"
@@ -153,7 +153,7 @@ trap 'rm -f "$RENDER"' EXIT
     printf '%s\n' 'ovmf_code=/usr/share/OVMF/OVMF_CODE.fd'
     printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""'
-    printf '%s\n' 'hp_num=1; hp_unit=GiB; HOST_TSC_HZ=2304000000'
+    printf '%s\n' 'hp_num=1; hp_unit=GiB; tsc_frequency=" frequency=\"2304000000\""'
     printf '%s\n' 'STEALTHVM_IOMMU_MODEL=""'
     # Extract the real policy resolver from the module; invalid values must
     # fail before the template writes anything.

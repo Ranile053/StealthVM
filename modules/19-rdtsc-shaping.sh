@@ -34,7 +34,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 # stealthvm_cache_fidelity, patches/kvm/invd-wbinvd-fidelity.patch). Plumbed
 # alongside the RDTSC master gate because both live in the same patched kvm.ko
 # and share the KVM_PATCH / sysfs-service activation path.
-: "${STEALTHVM_CACHE_FIDELITY:=true}"
+: "${STEALTHVM_CACHE_FIDELITY:=false}"
 : "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
 MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-r7.conf"
@@ -92,6 +92,11 @@ rdtsc_resolve() {
     (( R7_SIGMA       >= R7_SIGMA_MIN       && R7_SIGMA       <= R7_SIGMA_MAX       )) || die "sigma OOR"
     (( R7_ARM_CYCLES  >= R7_ARM_CYCLES_MIN  && R7_ARM_CYCLES  <= R7_ARM_CYCLES_MAX  )) || die "arm OOR"
     (( R7_FIRE_NS     >= R7_FIRE_NS_MIN     && R7_FIRE_NS     <= R7_FIRE_NS_MAX     )) || die "fire OOR"
+    # 기존 기한과 즉시 종료 요청의 보존이 확인되기 전에는 지연을 적용하지 않는다.
+    if [[ "${STEALTHVM_PREEMPT_TIMER_ENABLE:-0}" != 1 ]]; then
+        R7_ARM_CYCLES=0
+        R7_FIRE_NS=0
+    fi
     export R7_SIGMA R7_ARM_CYCLES R7_FIRE_NS R7_VMEXIT_BUDGET_CYCLES R7_MAX_SUBTRACT_CYCLES
     log "resolved: sigma=<redacted> arm_cyc=<redacted> fire_ns=<redacted>"
 }

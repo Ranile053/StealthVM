@@ -75,7 +75,7 @@ cat > "$SBX/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
     virsh|qemu-img) exec "$@" ;;
-    mkdir|cp|install|tee) [[ "${!#}" != "$SBX"/* ]] || exec "$@" ;;
+    mkdir|cp|install|tee|mktemp|mv|rm) [[ "${!#}" != "$SBX"/* ]] || exec "$@" ;;
 esac
 printf 'sudo refused: %s\n' "$*" >> "$SBX_OPT/calls.log"
 exit 1
@@ -97,6 +97,8 @@ cat > "$SBX/bin/qemu-img" <<'EOF'
 #!/usr/bin/env bash
 printf 'qemu-img %s\n' "$*" >> "$SBX_OPT/calls.log"
 EOF
+# 이 시험의 스키마 대역은 배포 순서만 검사한다. 실제 RNG 검사는 아래에서 별도 집계한다.
+printf '#!/usr/bin/env bash\n[[ -s "$1" && "$2" == domain ]]\n' >"$SBX/bin/virt-xml-validate"
 chmod +x "$SBX"/bin/*
 export PATH="$SBX/bin:$PATH"
 

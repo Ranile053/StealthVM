@@ -39,57 +39,26 @@ PY
 setup_hugepages() {
     log_step "Hugepages 설정"
 
-    local size="${HUGEPAGE_SIZE:-1G}"
-    local count="${HUGEPAGE_COUNT:-16}"
-
-    if [[ "$size" == "1G" ]]; then
-        local available
-        # SV-035: `grep -c` prints "0" AND exits 1 when there is no match, so
-        # `|| echo 0` appended a second line -> available=$'0\n0', which makes
-        # the `-eq 0` arithmetic test error out (and, under set -e, abort)
-        # exactly on the no-1G-page CPUs the 2M fallback below exists to serve.
-        # Swallow grep's non-match exit and normalize to a single integer.
-        available=$(grep -c 'pdpe1gb' /proc/cpuinfo 2>/dev/null || true)
-        available=${available//[^0-9]/}
-        available=${available:-0}
-        if [[ "$available" -eq 0 ]]; then
-            log_warn "CPU 가 1G hugepages 미지원 — 2M 으로 전환"
-            size="2M"
-        else
-            local allocated
-            allocated=$(cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages 2>/dev/null || echo 0)
-            log_info "1G Hugepages 할당: ${allocated}/${count}"
-            if [[ "$allocated" -lt "$count" ]]; then
-                log_warn "1G hugepages 부족 — 재부팅 후 GRUB 파라미터 적용 필요"
-            fi
-        fi
+    check_page_size
+    local size="${HUGEPAGE_SIZE:-1G}" ram="${VM_RAM:-16}" kb needed pool free reserved
+    [[ "$ram" =~ ^[1-9][0-9]{0,6}$ ]] || die "잘못된 VM_RAM"
+    if [[ "$size" == 1G ]]; then
+        grep -qw pdpe1gb /proc/cpuinfo || die "1G hugepages 미지원 — 자동 폴백 없음"
+        kb=1048576
+    else
+        kb=2048
     fi
-
-    if [[ "$size" == "2M" ]]; then
-        # AR-25: `echo needed > nr_hugepages` SETS the global 2M pool to exactly
-        # `needed`, which SHRINKS it when another VM already reserved more --
-        # stealing those pages. Never reduce the existing pool: only grow it when
-        # the current count is below this VM's need, and abort (without touching
-        # it) if the host cannot satisfy the request.
-        local hp_path=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-        local needed cur
-        needed=$((${VM_RAM:-16} * 512))
-        cur=$(cat "$hp_path" 2>/dev/null || echo 0); cur=${cur//[^0-9]/}; cur=${cur:-0}
-        if (( cur >= needed )); then
-            log_info "2M hugepages 기존 예약 유지: cur=${cur} >= needed=${needed} (축소하지 않음)"
-        else
-            log_info "2M hugepages 증가: ${cur} -> ${needed} (기존 예약 보존)"
-            echo "$needed" | sudo tee "$hp_path" >/dev/null
-            local got; got=$(cat "$hp_path" 2>/dev/null || echo 0); got=${got//[^0-9]/}; got=${got:-0}
-            (( got >= needed )) || die "2M hugepages 확보 실패: 요청=${needed}, 확보=${got} — 호스트 용량 부족(기존 예약 미축소)"
-        fi
-        log_ok "2M Hugepages: $(cat "$hp_path" 2>/dev/null)"
-        # AR-25: a 1G->2M fallback diverges from an XML generated for 1G pages.
-        if [[ "${HUGEPAGE_SIZE:-1G}" == "1G" ]]; then
-            log_warn "HUGEPAGE_SIZE=1G 요청이 2M 으로 폴백됨 — 06-xml-generate 가 1G 페이지를 요구하면 VM 이 시작되지 않습니다."
-            log_warn "  stealthvm.conf 에서 HUGEPAGE_SIZE=2M 로 명시하고 06 을 재생성하세요(크기 불일치 방지)."
-        fi
+    needed=$((ram * 1048576 / kb))
+    pool="/sys/kernel/mm/hugepages/hugepages-${kb}kB"
+    free="$(cat "$pool/free_hugepages")" || die "hugepages 여유량 조회 실패"
+    reserved="$(cat "$pool/resv_hugepages")" || die "hugepages 예약량 조회 실패"
+    [[ "$free" =~ ^[0-9]+$ && "$reserved" =~ ^[0-9]+$ ]] || die "hugepages 카운터 오류"
+    (( free - reserved >= needed )) || die "$size 미예약 hugepages 부족: free=$free reserved=$reserved need=$needed"
+    if [[ "${KERNEL_CMDLINE_PATCH:-false}" == true ]]; then
+        [[ "${HUGEPAGE_COUNT:-16}" =~ ^[1-9][0-9]{0,9}$ ]] &&
+            (( ${HUGEPAGE_COUNT:-16} >= needed )) || die "부팅 시 HUGEPAGE_COUNT 부족"
     fi
+    log_info "${size} hugepages 미예약분 확인 — 전역 풀 유지"
 
     if ! mountpoint -q /dev/hugepages 2>/dev/null; then
         sudo mkdir -p /dev/hugepages
@@ -165,34 +134,94 @@ setup_irq_affinity() {
         return 0
     fi
 
-    if [[ -n "${HOST_CPUS:-}" ]]; then
-        # R4-D4: 다중-word (CPU idx >= 64 안전)
-        local host_mask
-        host_mask="$(cpuset_to_affinity_mask "${HOST_CPUS}")"
-        [[ -n "$host_mask" ]] || { log_warn "cpuset_to_affinity_mask 실패 — IRQ 조정 건너뜀"; return 0; }
+    [[ -n "${HOST_CPUS:-}" ]] || { log_warn "HOST_CPUS 미설정 — IRQ 조정 건너뜀"; return 0; }
+    local host_mask
+    host_mask="$(cpuset_to_affinity_mask "$HOST_CPUS")" || die "HOST_CPUS 마스크 변환 실패"
 
-        local restore_dir="${STEALTHVM_PREFIX:-/opt/stealthvm}/perf-restore"
-        local irq_bak="${restore_dir}/irq-affinity.bak"
-        sudo mkdir -p "$restore_dir"
+    # IRQ 번호는 재사용된다. 매번 새 사본을 만들고, 쓰기·복원 직전에 세대와
+    # 장치 정보를 다시 대조한다. 옛 irq-affinity.bak 행은 재사용하지 않는다.
+    sudo python3 - "$host_mask" "${STEALTHVM_PREFIX:-/opt/stealthvm}/perf-restore" \
+        /proc/irq /sys/kernel/irq /proc/sys/kernel/random/boot_id <<'PY' || die "IRQ 변경 실패 — 복원 로그 확인"
+from pathlib import Path
+import json, os, re, sys, tempfile
 
-        local applied=0 skipped=0
-        for irq_dir in /proc/irq/*/; do
-            [[ -f "${irq_dir}smp_affinity" ]] || continue
-            # AR-68: record the prior mask (append-once per irq) before change.
-            if [[ ! -e "$irq_bak" ]] || ! grep -qF "${irq_dir}smp_affinity " "$irq_bak" 2>/dev/null; then
-                printf '%s %s\n' "${irq_dir}smp_affinity" "$(cat "${irq_dir}smp_affinity" 2>/dev/null)" \
-                    | sudo tee -a "$irq_bak" >/dev/null || true
-            fi
-            if echo "$host_mask" | sudo tee "${irq_dir}smp_affinity" >/dev/null 2>&1; then
-                applied=$((applied+1))
-            else
-                skipped=$((skipped+1))
-            fi
-        done
-        log_ok "IRQ 어피니티 -> 호스트 코어 (mask=${host_mask}, applied=${applied}, skipped=${skipped}, 백업=${irq_bak})"
-    else
-        log_warn "HOST_CPUS 미설정 — IRQ 어피니티 조정 건너뜀"
-    fi
+target, directory, proc, devices, boot_path = sys.argv[1:]
+directory, proc, devices, boot_path = map(Path, (directory, proc, devices, boot_path))
+boot = boot_path.read_text().strip()
+
+def mask(value):
+    if not re.fullmatch(r"[0-9a-fA-F]{1,8}(,[0-9a-fA-F]{8})*", value):
+        raise ValueError(f"invalid affinity: {value!r}")
+    return int(value.replace(",", ""), 16)
+
+def identity(n):
+    irq = devices / n
+    fields = [(irq / k).read_text().strip() for k in ("chip_name", "hwirq", "actions")]
+    if not all(fields) or boot_path.read_text().strip() != boot:
+        raise ValueError(f"unknown IRQ identity: {n}")
+    return fields + [irq.stat().st_ino]
+
+if not boot or not mask(target):
+    sys.exit("empty boot ID or host mask")
+records = {}
+skipped = 0
+for entry in sorted(proc.iterdir()):
+    if not entry.name.isdecimal():
+        continue
+    try:
+        ident = identity(entry.name)
+        old = (entry / "smp_affinity").read_text().strip()
+        if not mask(old):
+            raise ValueError("empty affinity mask")
+        if mask(old) == mask(target):
+            continue
+        records[entry.name] = {"identity": ident, "mask": old}
+    except (OSError, ValueError) as exc:
+        print(f"IRQ {entry.name} skipped: {exc}", file=sys.stderr)
+        skipped += 1
+
+if not records:
+    print(f"IRQ applied=0 skipped={skipped}", file=sys.stderr)
+    sys.exit(1 if skipped else 0)
+directory.mkdir(parents=True, exist_ok=True)
+snapshot = {"boot_id": boot, "target": target, "irqs": records}
+with tempfile.NamedTemporaryFile("w", dir=directory, prefix="irq-affinity.", suffix=".json", delete=False) as f:
+    json.dump(snapshot, f)
+    f.flush()
+    os.fsync(f.fileno())
+if json.loads(Path(f.name).read_text()) != snapshot:
+    sys.exit("IRQ backup verification failed")
+print(f"IRQ backup: {f.name}", file=sys.stderr)
+
+attempted = []
+
+def apply(n, expected, replacement, restoring=False):
+    path = proc / n / "smp_affinity"
+    if identity(n) != records[n]["identity"]:
+        raise ValueError(f"IRQ {n} identity changed")
+    current = mask(path.read_text().strip())
+    if restoring and current == mask(replacement):
+        return
+    if current != mask(expected):
+        raise ValueError(f"IRQ {n} affinity changed")
+    if not restoring:
+        attempted.append(n)
+    path.write_text(replacement + "\n")
+    if mask(path.read_text().strip()) != mask(replacement):
+        raise ValueError(f"IRQ {n} write verification failed")
+
+try:
+    for n, record in records.items():
+        apply(n, record["mask"], target)
+except (OSError, ValueError, KeyboardInterrupt) as exc:
+    for n in reversed(attempted):
+        try:
+            apply(n, target, records[n]["mask"], restoring=True)
+        except (OSError, ValueError) as error:
+            print(f"IRQ {n} rollback unconfirmed: {error}", file=sys.stderr)
+    sys.exit(f"IRQ update aborted: {exc}")
+print(f"IRQ applied={len(attempted)} skipped={skipped}", file=sys.stderr)
+PY
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -319,6 +348,9 @@ verify_emulator_pinning() {
 }
 
 main() {
+    source "$SCRIPT_DIR/lib/resource-checks.sh"
+    [[ -n "${GUEST_CPUS:-}" ]] || die "05 실행에는 명시적인 GUEST_CPUS 필요"
+    check_cpu_placement
     show_cpu_topology
     setup_hugepages
     setup_cpu_governor

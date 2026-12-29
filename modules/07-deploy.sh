@@ -15,7 +15,7 @@ DOMAIN_XML="/opt/stealthvm/${VM_NAME}.xml"
 # clean, or bound to a DIFFERENT VM/host — so a report from another VM can never
 # be silently accepted. Opt-out for legacy/manual images is explicit and
 # documented (STEALTHVM_QA_FINALIZE_GATE=0 or STEALTHVM_ALLOW_UNFINALIZED_IMAGE=1);
-# when disabled, deploy behaves exactly as before this gate existed.
+# disabling the report never disables the independent domain checks.
 #
 # Knobs (see stealthvm.conf.example):
 #   STEALTHVM_QA_FINALIZE_GATE           default 1 (on)
@@ -61,7 +61,7 @@ except Exception:
 }
 
 require_finalization_report() {
-    # Opt-out (legacy/manual images): behave exactly as pre-gate.
+    # Opt-out covers only the report. Domain ownership checks still apply.
     if [[ "${STEALTHVM_QA_FINALIZE_GATE:-1}" == "0" || "${STEALTHVM_ALLOW_UNFINALIZED_IMAGE:-0}" == "1" ]]; then
         log_warn "QA finalization 게이트 비활성 — 클린 이미지 검증 없이 배포합니다 (legacy/manual opt-out)."
         return 0
@@ -157,6 +157,7 @@ require_pv_enforce_defined() {
     live="$(mktemp "${TMPDIR:-/tmp}/stealthvm-pv-enforce.XXXXXX")" || die "임시 파일 생성 실패 — PV enforce 검증 불가"
     if sudo virsh "${dump[@]}" > "$live"; then
         stealthvm_pv_enforce_check_xml "$live" "$label" || rc=$?
+        if (( rc == 0 )); then check_domain_xml "$live" active || rc=$?; fi
     else
         rc=2
         log_err "PV enforce 가드: XML 을 읽지 못해 검증 불가 — ${label}"
@@ -165,39 +166,153 @@ require_pv_enforce_defined() {
     (( rc == 0 )) || die "hidden KVM PV enforcement 가드 실패 — '$VM_NAME' 을 시작하지 않음 (검사 대상: ${label}). 복구 절차: docs/pv-msr-enforce-checklist.md"
 }
 
-create_disk() {
-    if [[ -n "${NVME_PCI:-}" ]]; then
-        log_info "NVMe passthrough 사용 — 가상 디스크 생성 불필요"
-        return 0
-    fi
-
-    local disk_path="/var/lib/libvirt/images/${VM_NAME}.qcow2"
-    local disk_size="${1:-128G}"
-
-    if [[ -f "$disk_path" ]]; then
-        log_info "디스크 이미 존재: $disk_path"
-        return 0
-    fi
-
-    log_step "가상 디스크 생성: $disk_path ($disk_size)"
-    sudo qemu-img create -f qcow2 -o preallocation=metadata "$disk_path" "$disk_size"
-    sudo chown libvirt-qemu:kvm "$disk_path" 2>/dev/null || true
-    log_ok "디스크 생성 완료"
+# 이름 조회 실패를 "도메인 없음"으로 해석하지 않는다. 기존 도메인은
+# 비활성 정의와 실제 파일 기반 NVRAM을 모두 확보한 뒤에만 재정의한다.
+check_domain_xml() {
+    local xml="$1" role="$2"
+    [[ "${SMBIOS_SYS_UUID:-}" =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]] || return 1
+    python3 -I - "$xml" "$role" "$VM_NAME" "${SMBIOS_SYS_UUID:-}" "${NVME_PCI:-}" \
+        "${TPM_TYPE:-swtpm}" "${STEALTHVM_TPM_EXTERNAL:-0}" "${STEALTHVM_ALLOW_TPM_PASSTHROUGH:-0}" <<'PY'
+import sys, uuid, xml.etree.ElementTree as ET
+path, role, name, expected, nvme, tpm, external, allow = sys.argv[1:]
+root = ET.parse(path).getroot()
+if root.tag != "domain" or len(root.findall("name")) != 1 or root.findtext("name") != name:
+    sys.exit("domain name mismatch")
+if len(root.findall("uuid")) != 1 or uuid.UUID(root.findtext("uuid")) != uuid.UUID(expected):
+    sys.exit("domain UUID mismatch")
+if role == "candidate" and not nvme:
+    disks = root.findall("devices/disk[@device='disk']/source")
+    if len(disks) != 1 or not disks[0].get("file"):
+        sys.exit("configured disk path mismatch")
+    print(disks[0].get("file"))
+if role == "backup":
+    stores = root.findall("os/nvram")
+    if stores:
+        node = stores[0]
+        value = node.text or ""
+        if (len(stores) != 1 or node.get("type", "file") != "file" or len(node)
+                or not value.startswith("/") or any(ord(c) < 32 for c in value)):
+            sys.exit("unsupported NVRAM storage")
+        print(value)
+    sys.exit(0)
+devices = root.findall("devices/tpm")
+backends = root.findall("devices/tpm/backend")
+if tpm == "swtpm" and external == "0":
+    owner = "emulator"
+elif tpm == "passthrough" and allow == "1":
+    owner = "passthrough"
+else:
+    sys.exit("TPM owner unverified: external or unauthorized backend")
+if len(devices) != 1 or len(backends) != 1 or backends[0].get("type") != owner:
+    sys.exit("TPM backend mismatch")
+if owner == "passthrough" and backends[0].find("device[@path='/dev/tpm0']") is None:
+    sys.exit("TPM device mismatch")
+PY
 }
 
-start_tpm() {
-    if [[ "${TPM_TYPE:-swtpm}" != "swtpm" ]]; then
+check_candidate() {
+    local image
+    image="$(check_domain_xml "$DOMAIN_XML" candidate)" || die "후보 XML 식별자 또는 TPM 소유권 오류"
+    [[ -n "${NVME_PCI:-}" || "$image" == "/var/lib/libvirt/images/${VM_NAME}.qcow2" ]] || die "디스크 경로 불일치"
+}
+
+existing_domain() {
+    local names ids state current
+    names="$(sudo virsh list --all --name)" || die "도메인 목록 조회 실패"
+    ids="$(sudo virsh list --all --uuid)" || die "UUID 목록 조회 실패"
+    if [[ $'\n'"$names"$'\n' == *$'\n'"$VM_NAME"$'\n'* ]]; then
+        current="$(sudo virsh domuuid "$VM_NAME")" || die "도메인 UUID 조회 실패"
+        [[ "${current,,}" == "${SMBIOS_SYS_UUID,,}" ]] || die "동명 도메인 UUID 충돌"
+        state="$(sudo env LC_ALL=C virsh domstate "$VM_NAME")" || die "도메인 상태 조회 실패"
+        [[ "$state" == "shut off" ]] || die "비활성 도메인만 허용: $state"
         return 0
     fi
-
-    log_step "swtpm 시작"
-    local tpm_script="/opt/stealthvm/start-swtpm.sh"
-    if [[ -x "$tpm_script" ]]; then
-        sudo bash "$tpm_script"
-        log_ok "swtpm 시작 완료"
-    else
-        log_warn "swtpm 런처 없음 — 04-tpm-setup.sh 먼저 실행"
+    if [[ $'\n'"${ids,,}"$'\n' == *$'\n'"${SMBIOS_SYS_UUID,,}"$'\n'* ]]; then
+        die "다른 도메인에서 UUID 사용 중"
     fi
+    return 1
+}
+
+backup_domain() {
+    local bdir vars_fd
+    sudo mkdir -p /opt/stealthvm/backups || die "백업 루트 생성 실패"
+    bdir="$(sudo mktemp -d "/opt/stealthvm/backups/${VM_NAME}.XXXXXXXX")" || die "백업 디렉터리 생성 실패"
+    if ! sudo virsh dumpxml --inactive "$VM_NAME" | sudo tee "$bdir/domain.xml" >/dev/null; then
+        die "비활성 정의 백업 실패: $bdir"
+    fi
+    local copy
+    copy="$(mktemp)" || die "백업 확인용 파일 생성 실패"
+    if ! sudo cat "$bdir/domain.xml" >"$copy" || ! check_domain_xml "$copy" active || ! vars_fd="$(check_domain_xml "$copy" backup)"; then
+        rm -f "$copy"
+        die "기존 정의/저장소 확인 실패: $bdir"
+    fi
+    rm -f "$copy"
+    local requested
+    requested="$(check_domain_xml "$DOMAIN_XML" backup)" || die "후보 NVRAM 경로 확인 실패"
+    [[ "$vars_fd" == "$requested" ]] || die "기존 NVRAM 경로 변경 거부"
+    if [[ -n "$vars_fd" ]]; then
+        sudo test -s "$vars_fd" && sudo test -f "$vars_fd" &&
+            sudo cp -p -- "$vars_fd" "$bdir/nvram.fd" &&
+            sudo cmp -s -- "$vars_fd" "$bdir/nvram.fd" || die "NVRAM 사본 확인 실패: $bdir"
+    fi
+    log_info "비활성 정의 백업 완료: $bdir"
+}
+
+was_defined=0
+preflight_domain() {
+    [[ "$VM_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "안전하지 않은 VM_NAME"
+    [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML"
+    require_sgx_ready
+    require_pv_enforce_file
+    check_candidate
+    virt-xml-validate "$DOMAIN_XML" domain || die "후보 XML 스키마 확인 실패"
+    if existing_domain; then
+        was_defined=1
+        local saved
+        saved="$(sudo virsh list --all --name --with-managed-save)" || die "managed save 조회 실패"
+        if grep -Fxq -- "$VM_NAME" <<<"$saved"; then die "managed save 보유 도메인 재정의 거부"; fi
+        [[ "$1" == disk ]] || backup_domain
+    fi
+}
+
+# 새 디스크는 같은 디렉터리에 완성하고 기존 경로를 덮어쓰지 않는다.
+# 정의가 존재하거나 조회가 불확실하면 참조 중일 수 있으므로 삭제하지 않는다.
+disk_stage=""
+disk_path=""
+disk_committed=0
+cleanup_disk() {
+    local rc=$? names ids
+    trap - EXIT
+    if [[ -n "$disk_stage" ]]; then
+        if (( rc != 0 && disk_committed == 0 )) && sudo test "$disk_stage" -ef "$disk_path"; then
+            if names="$(sudo virsh list --all --name)" && ids="$(sudo virsh list --all --uuid)" &&
+               [[ $'\n'"$names"$'\n' != *$'\n'"$VM_NAME"$'\n'* &&
+                  $'\n'"${ids,,}"$'\n' != *$'\n'"${SMBIOS_SYS_UUID,,}"$'\n'* ]]; then
+                sudo rm -f -- "$disk_path" || log_err "신규 디스크 회수 실패: $disk_path"
+            else
+                log_warn "도메인 정의 확인 필요 — 디스크 보존: $disk_path"
+            fi
+        fi
+        sudo rm -f -- "$disk_stage" || { log_err "임시 디스크 회수 실패"; rc=1; }
+    fi
+    exit "$rc"
+}
+
+create_disk() {
+    [[ -z "${NVME_PCI:-}" ]] || return 0
+    disk_path="/var/lib/libvirt/images/${VM_NAME}.qcow2"
+    if sudo test -L "$disk_path"; then die "디스크 심볼릭 링크 거부"; fi
+    if sudo test -f "$disk_path"; then
+        log_info "기존 디스크 유지: $disk_path"
+        return 0
+    fi
+    (( was_defined == 0 )) || die "기존 도메인의 디스크 누락 — 자동 재생성 거부"
+    trap cleanup_disk EXIT
+    disk_stage="$(sudo mktemp "${disk_path}.XXXXXXXX")" || die "임시 디스크 생성 실패"
+    sudo qemu-img create -f qcow2 -o preallocation=metadata "$disk_stage" "${1:-128G}" || die "이미지 생성 실패"
+    sudo chown libvirt-qemu:kvm "$disk_stage" || die "이미지 소유자 설정 실패"
+    sudo ln -T -- "$disk_stage" "$disk_path" || die "이미지 경로 충돌"
+    log_ok "디스크 생성 완료"
 }
 
 # ── R23: SGX 배포 게이트 ────────────────────────────────────
@@ -245,56 +360,14 @@ require_sgx_ready() {
 }
 
 define_vm() {
-    log_step "VM 도메인 정의"
-
-    if [[ ! -f "$DOMAIN_XML" ]]; then
-        die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 먼저 실행"
-    fi
     require_pv_enforce_file
-    require_sgx_ready
-
-    # AR-01: validate the candidate XML and protect any existing domain BEFORE
-    # touching it. The pre-R23 path force-`destroy`+`undefine --nvram`'d a
-    # same-named domain (DELETING its NVRAM/vTPM firmware identity) ignoring all
-    # errors, then defined the new XML — so a rejected new definition left the
-    # old VM destroyed with its identity gone, and a *different* owner's
-    # same-named VM was clobbered too. We now (a) refuse a name collision whose
-    # UUID differs from ours, (b) back up the current definition + NVRAM, and
-    # (c) redefine in place WITHOUT undefining, so NVRAM/vTPM/UUID persist and a
-    # bad XML leaves the original domain intact.
-    local xml_uuid
-    xml_uuid="$(grep -oE '<uuid>[0-9a-fA-F-]+</uuid>' "$DOMAIN_XML" | head -1 | sed -E 's|</?uuid>||g')"
-
-    if sudo virsh dominfo "$VM_NAME" &>/dev/null; then
-        local cur_uuid
-        cur_uuid="$(sudo virsh domuuid "$VM_NAME" 2>/dev/null | tr -d '[:space:]')"
-        if [[ -n "$cur_uuid" && -n "$xml_uuid" && "${cur_uuid,,}" != "${xml_uuid,,}" ]]; then
-            if [[ "${STEALTHVM_ALLOW_VM_REPLACE:-0}" != "1" ]]; then
-                die "동명 도메인 '$VM_NAME' 의 UUID($cur_uuid)가 새 정의($xml_uuid)와 다릅니다 — 다른 VM 일 수 있어 중단합니다. 의도한 교체면 STEALTHVM_ALLOW_VM_REPLACE=1 로 재실행하세요."
-            fi
-            log_warn "동명 도메인 UUID 불일치 — STEALTHVM_ALLOW_VM_REPLACE=1 로 교체 진행"
-        fi
-
-        local bdir="/opt/stealthvm/backups/${VM_NAME}-$(date +%Y%m%d-%H%M%S)-$$"
-        sudo mkdir -p "$bdir"
-        if sudo virsh dumpxml --inactive "$VM_NAME" 2>/dev/null | sudo tee "$bdir/domain.xml" >/dev/null; then
-            log_info "기존 정의 백업: $bdir/domain.xml"
-        fi
-        local vars_fd="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
-        [[ -f "$vars_fd" ]] && sudo cp -p "$vars_fd" "$bdir/$(basename "$vars_fd")" 2>/dev/null \
-            && log_info "기존 NVRAM 백업: $bdir/$(basename "$vars_fd")" || true
-
-        if sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -qi 'running'; then
-            log_warn "VM 실행 중 — 정의는 갱신되지만 변경 적용에는 재시작이 필요합니다 (강제 종료하지 않음)"
-        fi
-    fi
-
-    # --validate fails on a bad XML WITHOUT removing the existing domain, so the
-    # original definition survives a rejected redefine.
-    if ! sudo virsh define --validate "$DOMAIN_XML"; then
-        die "VM 정의 실패 (XML 검증) — 기존 정의는 유지됩니다: $VM_NAME. 백업에서 복구 가능."
-    fi
-    log_ok "VM 정의 완료: $VM_NAME (NVRAM/vTPM/UUID 보존)"
+    check_candidate
+    local present=0
+    if existing_domain; then present=1; fi
+    (( present == was_defined )) || die "검사 중 도메인 변경 감지"
+    sudo virsh define --validate "$DOMAIN_XML" || die "VM 정의 실패 — 기존 정의 및 백업 확인 필요"
+    disk_committed=1
+    log_ok "VM 정의 완료: $VM_NAME"
 }
 
 setup_hook() {
@@ -304,6 +377,7 @@ setup_hook() {
     local hook="$hook_dir/qemu"
     local preserved="$hook_dir/qemu.stealthvm-preserved"
     sudo mkdir -p "$hook_dir"
+    [[ ! -L "$hook" && ! -L "$preserved" ]] || die "훅 심볼릭 링크 교체 거부"
 
     # AR-05: the pre-R23 code `tee`'d a monolithic hook over $hook_dir/qemu,
     # TRUNCATING any administrator hook already there, and the body ran its
@@ -313,7 +387,9 @@ setup_hook() {
     # (b) gate the StealthVM actions on GUEST_NAME == our VM_NAME so neighbour
     # VMs are unaffected. Re-running replaces only our own hook (idempotent).
     if [[ -f "$hook" ]] && ! grep -q 'StealthVM libvirt QEMU 훅' "$hook" 2>/dev/null; then
-        if [[ ! -e "$preserved" ]]; then
+        if [[ -e "$preserved" ]]; then
+            sudo cmp -s -- "$hook" "$preserved" || die "기존 관리자 훅이 보존본과 다름 — 덮어쓰기 거부"
+        else
             sudo cp -p "$hook" "$preserved"
             sudo chmod +x "$preserved" 2>/dev/null || true
             log_warn "기존 관리자 훅 보존: $preserved (새 훅이 그대로 체인 호출)"
@@ -351,20 +427,7 @@ if [[ -z "\$VM_NAME" || "\$GUEST_NAME" != "\$VM_NAME" ]]; then
     exit 0
 fi
 
-case "\$ACTION" in
-    prepare)
-        [[ -x /opt/stealthvm/start-swtpm.sh ]] && /opt/stealthvm/start-swtpm.sh
-        ;;
-    started)
-        if command -v cpupower &>/dev/null; then
-            cpupower frequency-set -g performance 2>/dev/null || true
-        fi
-        ;;
-    stopped)
-        pkill -f "swtpm.*\${GUEST_NAME}" 2>/dev/null || true
-        ;;
-esac
-
+# TPM 수명주기는 libvirt가 관리한다. 훅은 호스트 정책이나 프로세스를 변경하지 않는다.
 exit 0
 HOOKSCRIPT
 
@@ -390,13 +453,22 @@ attach_windows_iso() {
     fi
 }
 
+check_legacy_hook() {
+    local hook=/etc/libvirt/hooks/qemu
+    if sudo test -f "$hook" && sudo grep -q 'StealthVM' "$hook" &&
+       sudo grep -Eq 'start-swtpm|pkill|cpupower' "$hook"; then
+        die "기존 전역 변경 훅 감지 — 관리자 검토 전 시작 금지"
+    fi
+}
+
 start_vm() {
+    check_legacy_hook
     require_sgx_ready
     log_step "VM 시작: $VM_NAME"
     require_pv_enforce_defined
-    sudo virsh start "$VM_NAME"
+    sudo virsh start "$VM_NAME" || die "VM 시작 실패 — 정의와 디스크 보존"
 
-    if sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "running"; then
+    if LC_ALL=C sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "running"; then
         log_ok "VM 실행 중!"
         echo ""
         log_info "virt-manager 로 콘솔 연결: virt-manager"
@@ -413,28 +485,20 @@ main() {
 
     case "$action" in
         all)
-            # AR-01/AR-03: confirm the domain XML exists up front, so a missing
-            # or identity-mismatched XML fails before we create disk/TPM state
-            # (which would otherwise be orphaned under the wrong name).
-            [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 먼저 실행"
-            require_sgx_ready
-            # R23: fail-closed QA finalization gate (before any disk/TPM state).
+            [[ -z "$iso" || -f "$iso" ]] || die "ISO 파일 없음: $iso"
             require_finalization_report
-            # R23: 위반 XML 도 디스크/TPM 을 만들기 전에 거부한다. define_vm 과
-            # start_vm 은 virsh 직전에 각자 다시 검사한다.
-            require_pv_enforce_file
+            preflight_domain all
+            check_legacy_hook
             create_disk
-            start_tpm
             define_vm
-            setup_hook
             [[ -n "$iso" ]] && attach_windows_iso "$iso"
             start_vm
             ;;
-        disk)    create_disk ;;
-        define)  require_finalization_report; define_vm ;;
+        disk)    require_finalization_report; preflight_domain disk; create_disk ;;
+        define)  require_finalization_report; preflight_domain define; define_vm ;;
         hook)    setup_hook ;;
-        start)   require_finalization_report; require_pv_enforce_defined; start_tpm; start_vm ;;
-        iso)     attach_windows_iso "$iso" ;;
+        start)   require_finalization_report; start_vm ;;
+        iso)     require_finalization_report; require_pv_enforce_defined; attach_windows_iso "$iso" ;;
         *)
             echo "사용법: $0 [all|disk|define|hook|start|iso] [iso_path]"
             ;;

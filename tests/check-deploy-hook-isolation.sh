@@ -6,7 +6,7 @@
 # to point into the sandbox, and sudo, systemctl, cpupower and pkill are stubs,
 # so no host file, service or process is touched.
 #
-#   target  StealthVM actions run for the selected VM and for no other guest,
+#   target  no TPM or governor changes for the target or another guest,
 #           whatever characters the name contains and whatever a stray
 #           /opt/stealthvm/stealthvm.conf says
 #   empty   an empty VM_NAME selects no guest, and the hook still succeeds
@@ -69,12 +69,6 @@ event() {
     printf "guest '%s' %s: exit %s, did [%s]; want exit %s, [%s]\n" "$1" "$2" "$rc" "$did" "$3" "$4" >>"$S/log"
     return 1
 }
-# acts_for VM -- each event for VM takes its own action
-acts_for() {
-    event "$1" prepare 0 "start-swtpm.sh" \
-        && event "$1" started 0 "cpupower frequency-set -g performance" \
-        && event "$1" stopped 0 "pkill -f swtpm.*$1"
-}
 # idle_for GUEST... -- no event for any GUEST takes an action
 idle_for() {
     local g a
@@ -94,23 +88,23 @@ expect() {
 t_target() {
     sandbox target
     generate 'VM_NAME="lab-vm"'
-    expect "target: every action runs for the selected VM" acts_for lab-vm
+    expect "target: no TPM or governor action for the selected VM" idle_for lab-vm
     expect "target: no action runs for other guests" idle_for neighbour lab-vm-2 lab ""
     echo 'VM_NAME=neighbour' >"$S/opt/stealthvm/stealthvm.conf"
     expect "target: a stray deployed config does not redirect the hook" idle_for neighbour
-    expect "target: ... nor disable it" acts_for lab-vm
+    expect "target: target remains idle" idle_for lab-vm
     rm "$S/opt/stealthvm/stealthvm.conf"
 
     # The shipped default is a command substitution only the module can resolve.
     generate "$(grep '^VM_NAME=' "$REPO_ROOT/stealthvm.conf.example" | tr -d '\r')"
     local name odd
     name="$(sed -n 's/^VM_NAME=//p' "$S/repo/.stealthvm-identity.env")"
-    expect "target: shipped default selects the persisted name" acts_for "${name:?not persisted}"
+    expect "target: persisted default is safe" idle_for "${name:?not persisted}"
     expect "target: a rerun drops the previous name" idle_for lab-vm
 
     odd="a b\"c'd \$(touch $S/ran) \`touch $S/ran\` \\ *"
     generate "$(printf 'VM_NAME=%q' "$odd")"
-    expect "target: a name full of shell syntax is matched literally" acts_for "$odd"
+    expect "target: a name full of shell syntax is matched literally" idle_for "$odd"
     expect "target: ... not as a pattern or a prefix" idle_for "${odd%\*}x" a "a b"
     expect "target: ... and is never executed" test ! -e "$S/ran"
 }
@@ -134,12 +128,15 @@ ADMIN
     expect "chain: administrator hook is preserved" cmp -s "$S/original" "$H.stealthvm-preserved"
     expect "chain: it runs for other guests" event neighbour prepare 0 "admin neighbour prepare begin - <domain/>"
     expect "chain: it runs first for the selected VM" \
-        event lab-vm prepare 0 $'admin lab-vm prepare begin - <domain/>\nstart-swtpm.sh'
+        event lab-vm prepare 0 $'admin lab-vm prepare begin - <domain/>'
     expect "chain: its failure is returned, before any action" event lab-vm started 7 "admin lab-vm started begin - <domain/>"
     expect "chain: ... for other guests too" event neighbour started 7 "admin neighbour started begin - <domain/>"
     generate 'VM_NAME=""'
     expect "chain: it runs even when VM_NAME is empty" event neighbour prepare 0 "admin neighbour prepare begin - <domain/>"
     expect "chain: reruns leave the preserved copy alone" cmp -s "$S/original" "$H.stealthvm-preserved"
+    echo '# changed by administrator' >"$H"
+    if generate 'VM_NAME=lab-vm' >/dev/null; then echo "FAIL: changed administrator hook overwritten"; fi
+    expect "chain: later admin edits are preserved" grep -qx '# changed by administrator' "$H"
 }
 
 # Each scenario has its own sandbox, so they run side by side.

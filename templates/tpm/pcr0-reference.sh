@@ -31,17 +31,18 @@ command -v tpm2_pcrread  >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_pcrr
 [[ -f "$REF" ]] || die "reference 파일 없음: $REF"
 
 SOCK="$TPM_DIR/pcr0-seed-sock"
-sudo pkill -f "swtpm.*${TPM_DIR}.*pcr0-seed-sock" 2>/dev/null || true
-sudo swtpm socket \
-    --tpmstate dir="$TPM_DIR" \
-    --tpm2 \
-    --ctrl type=unixio,path="$SOCK" \
-    --flags startup-clear \
-    --daemon
+[[ ! -e "$SOCK" && ! -L "$SOCK" ]] || die "기존 TPM 소켓 인수 거부"
+swtpm socket --tpmstate dir="$TPM_DIR" --tpm2 \
+    --ctrl type=unixio,path="$SOCK" --flags startup-clear &
+child=$!
+cleanup_swtpm() {
+    kill -- "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+}
+trap 'cleanup_swtpm' EXIT
 sleep 0.5
+kill -0 "$child" && [[ -S "$SOCK" ]] || die "임시 TPM 시작 실패"
 export TPM2TOOLS_TCTI="swtpm:path=$SOCK"
-
-trap 'sudo pkill -f "swtpm.*${TPM_DIR}.*pcr0-seed-sock" 2>/dev/null || true' EXIT
 
 FIRST_LINE="$(head -n1 "$REF" | tr -d '[:space:]')"
 if [[ "$FIRST_LINE" =~ ^(sha256:)?[0-9a-fA-F]{64}$ ]]; then

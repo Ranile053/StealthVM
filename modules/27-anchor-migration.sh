@@ -56,8 +56,6 @@ COOKIE_DIR="/run/stealthvm/anchor-cookies"
 PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
 PATCH_FILE="anchor-migration.patch"
 
-mkdir -p "${STEALTHVM_RUN_DIR}"
-
 am_preflight() {
     [[ "${STEALTHVM_ANCHOR_MIGRATION_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
@@ -79,10 +77,34 @@ am_preflight() {
 }
 
 am_uninstall() {
-    rm -f "${HELPER_DST}" "${ENV_FILE}" "${HOOK_DIR}/${HOOK_FILE_NAME}"
-    rm -f "${TMPFILES_DST}" "${GC_SERVICE_DST}" "${GC_TIMER_DST}"
-    have systemctl && systemctl disable --now stealthvm-anchor-cookie-gc.timer >/dev/null 2>&1 || true
-    rm -rf "${COOKIE_DIR}/send" "${COOKIE_DIR}/recv" 2>/dev/null || true
+    local file unit fragment state dir
+    have systemctl || die_m "cannot verify GC shutdown without systemctl"
+    # Stop scheduling before waiting for the current oneshot. Refuse units
+    # supplied by another installation, and distinguish absence from a bus error.
+    for file in "$GC_TIMER_DST" "$GC_SERVICE_DST"; do
+        unit="${file##*/}"
+        fragment=$(systemctl show --property=FragmentPath --value "$unit") \
+            || die_m "cannot identify $unit"
+        [[ -z "$fragment" || "$fragment" == "$file" ]] || die_m "unexpected unit: $fragment"
+        if [[ "$file" == "$GC_TIMER_DST" && -e "$file" ]]; then
+            systemctl disable --now "$unit" || die_m "cannot disable $unit"
+        elif [[ -n "$fragment" ]]; then
+            systemctl stop "$unit" || die_m "cannot stop $unit"
+        fi
+        state=$(systemctl show --property=ActiveState --value "$unit") \
+            || die_m "cannot verify $unit"
+        [[ "$state" == inactive ]] || die_m "$unit still $state"
+    done
+
+    # Block new hook dispatch. Never recursively delete pending migration data.
+    rm -f "${HOOK_DIR}/${HOOK_FILE_NAME}" || die_m "cannot remove anchor hook"
+    for dir in "$COOKIE_DIR/send" "$COOKIE_DIR/recv"; do
+        [[ -e "$dir" || -L "$dir" ]] || continue
+        rmdir "$dir" || die_m "cookie directory busy, nonempty or inaccessible: $dir"
+    done
+    rm -f "$HELPER_DST" "$ENV_FILE" "$TMPFILES_DST" || die_m "cannot remove anchor files"
+    rm -f "$GC_SERVICE_DST" "$GC_TIMER_DST" || die_m "cannot remove GC unit files"
+    systemctl daemon-reload || die_m "GC unit files removed but daemon-reload failed"
     log "uninstalled"
     exit 0
 }
@@ -189,6 +211,7 @@ main() {
     # AR-62: am_preflight rejects an unsupported STEALTHVM_ANCHOR_SET_POLICY
     # (strict|force|lazy) BEFORE anything is installed.
     am_preflight
+    mkdir -p "${STEALTHVM_RUN_DIR}"
     am_build_helper
     am_cookie_dirs
     am_apply_patch

@@ -149,20 +149,18 @@ fi
 
 # ── 임시 swtpm 기동 ────────────────────────────────────────
 SOCK="$TPM_DIR/ek-inject-sock"
-sudo pkill -f "swtpm.*${TPM_DIR}.*ek-inject-sock" 2>/dev/null || true
-sudo swtpm socket \
-    --tpmstate dir="$TPM_DIR" \
-    --tpm2 \
-    --ctrl type=unixio,path="$SOCK" \
-    --flags startup-clear \
-    --daemon
-sleep 0.5
-export TPM2TOOLS_TCTI="swtpm:path=$SOCK"
-
+[[ ! -e "$SOCK" && ! -L "$SOCK" ]] || die "기존 TPM 소켓 인수 거부"
+swtpm socket --tpmstate dir="$TPM_DIR" --tpm2 \
+    --ctrl type=unixio,path="$SOCK" --flags startup-clear &
+child=$!
 cleanup_swtpm() {
-    sudo pkill -f "swtpm.*${TPM_DIR}.*ek-inject-sock" 2>/dev/null || true
+    kill -- "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
 }
 trap 'cleanup_swtpm; rm -rf "$TMPDIR"' EXIT
+sleep 0.5
+kill -0 "$child" && [[ -S "$SOCK" ]] || die "임시 TPM 시작 실패"
+export TPM2TOOLS_TCTI="swtpm:path=$SOCK"
 
 # ── NV 0x01C00002 — RSA 2048 EK cert (트랜잭션) ────────────
 NV_RSA_EK="0x01C00002"

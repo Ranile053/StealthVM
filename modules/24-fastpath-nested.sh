@@ -29,7 +29,7 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${TSC_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-env}"
 : "${FASTPATH_ENV_FILE:=${STEALTHVM_PREFIX}/fastpath-env}"
 : "${STEALTHVM_FASTPATH_ENABLE:=1}"
-: "${STEALTHVM_FASTPATH_SHAPE_ENABLED:=1}"
+: "${STEALTHVM_FASTPATH_SHAPE_ENABLED:=0}"
 : "${STEALTHVM_NESTED_VMX_MASK_PROFILE:=adl}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"

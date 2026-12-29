@@ -5,7 +5,7 @@
 # Astra2 audit flagged. Compile, ASL and boot results cannot be observed in
 # this toolkit environment, so this gate reasons about what IS statically
 # decidable (structural C defects, unreadable inputs) and defers the rest to
-# the real build step that runs during install.
+# an explicit build or a matching operator record.
 #
 #   AR-34  patches/kvm/stealthvm-uuid-ioctl.patch
 #          Look for the original nested-definition pattern in an ioctl
@@ -47,21 +47,19 @@
 #   * A static finding (AR-34 / AR-37) for a SELECTED lane ALWAYS blocks
 #     deployment and can NEVER be bypassed by an evidence record.
 #   * KVM lane, no static defect:
-#       - STEALTHVM_KVM_BUILD=1 (the shipped default): the patched kvm.ko is
-#         built DURING install by module 08. Preflight PASSES here WITHOUT a
-#         pre-build evidence record; build/link success is judged by module
-#         08's real `make`, which is fail-closed (dies on failure, AR-29).
+#       - STEALTHVM_KVM_BUILD=1 (the shipped default): preflight needs no
+#         evidence. This says nothing about whether module 08 ran or succeeded.
 #       - STEALTHVM_KVM_BUILD=0 (review-only, patch-apply but no build): a
-#         readable STEALTHVM_BUILD_VERIFIED_RECORD is required, else refused.
-#   * QEMU lane (QEMU_ACPI_BUILD=true), no static defect: a readable evidence
+#         matching STEALTHVM_BUILD_VERIFIED_RECORD is required, else refused.
+#   * QEMU lane (QEMU_ACPI_BUILD=true), no static defect: a matching evidence
 #     record is required, else refused (no in-install QEMU build path here).
 #   * Helper lane (AR-35, opt-in), unreadable helper source -> error (2); else
-#     a readable evidence record is required, else refused (unresolved design).
+#     a matching evidence record is required, else refused (unresolved design).
 #   * An input or detector error always returns 2.
 #
 # Exit
 #   0 - no selected lane is refused (not opted in; or opted in with no static
-#       defect AND [in-install build for KVM] OR [evidence record present]).
+#       defect AND [build requested for KVM] OR [matching operator record]).
 #   1 - a selected lane is refused: a static defect was detected, OR a lane
 #       that needs build-evidence has none -> deployment refused (fail-closed).
 #   2 - a present patch/helper could not be read or a detector failed. An
@@ -195,11 +193,59 @@ if (( ! kvm_intent && ! qemu_intent && ! helper_intent )); then
 fi
 
 RECORD="${STEALTHVM_BUILD_VERIFIED_RECORD:-}"
-record_ok=0
-if [[ -n "$RECORD" && -r "$RECORD" ]]; then
-    record_ok=1
-    log "operator build-evidence record present: $RECORD"
-fi
+# Bind an operator statement to this revision and the explicitly supplied
+# artifact. Never take a file path from the statement itself. Only record-
+# gated lanes need Python, Git metadata and a clean tracked checkout.
+record_matches() {
+    local lane="$1" key="STEALTHVM_${1^^}_ARTIFACT" artifact head timestamp prefix py
+    artifact="${!key:-}"
+    [[ -f "$RECORD" && -r "$RECORD" && -s "$RECORD" ]] || return 1
+    if [[ ! -f "$artifact" || ! -r "$artifact" || ! -s "$artifact" ]]; then
+        log "$lane: missing or empty artifact ($key)"
+        return 1
+    fi
+    prefix=$(git rev-parse --show-prefix) && [[ -z "$prefix" ]] &&
+        head=$(git rev-parse --verify HEAD) &&
+        timestamp=$(git show -s --format=%ct "$head") &&
+        git diff --no-ext-diff --quiet "$head" -- || {
+            log "$lane: cannot attribute evidence to a clean tracked revision"
+            return 1
+        }
+    for py in python python3; do
+        command -v "$py" >/dev/null 2>&1 || continue
+        "$py" -I - "$RECORD" "$head" "$timestamp" "$lane" "$artifact" <<'PY'
+import datetime, hashlib, json, sys, time
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field")
+    return obj
+
+record, head, timestamp, lane, artifact = sys.argv[1:]
+try:
+    with open(record, encoding="utf-8") as f:
+        doc = json.load(f, object_pairs_hook=unique)
+    row = doc["targets"][lane]
+    if doc["commit"] != head or row["result"] != "pass" or (lane == "helper" and row["boot"] != "pass"):
+        raise ValueError("commit or result mismatch")
+    when = datetime.datetime.fromisoformat(row["completed_at"].replace("Z", "+00:00"))
+    if when.tzinfo is None or not int(timestamp) <= when.timestamp() <= time.time():
+        raise ValueError("time outside revision interval")
+    digest = hashlib.sha256()
+    with open(artifact, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != row["artifact_sha256"]:
+        raise ValueError("artifact mismatch")
+except (KeyError, ValueError, TypeError, AttributeError, OSError, OverflowError) as exc:
+    sys.exit(f"{lane}: unmatched operator evidence ({exc})")
+PY
+        return $?
+    done
+    log "$lane: Python unavailable for evidence validation"
+    return 1
+}
 
 # AR-35 is always surfaced for visibility whenever the helper sources ship but
 # the operator did NOT opt into deploying them -- it stays an unresolved,
@@ -221,11 +267,11 @@ if (( kvm_intent )); then
         refused=1
     elif (( build_now )); then
         log "selected: KVM_PATCH=true selects ${KVM_PATCH_FILE} (AR-34, no static defect)"
-        okln "KVM lane allowed: no static defect AND STEALTHVM_KVM_BUILD=1 -- the patched kvm.ko is built in-install by module 08; build/link success is judged by its real make (fail-closed on failure, AR-29). No pre-build evidence record required for this path."
-    elif (( record_ok )); then
+        okln "KVM preflight allowed: no static defect AND STEALTHVM_KVM_BUILD=1. Module 08 execution and build/link success are unverified."
+    elif record_matches kvm; then
         okln "KVM lane allowed (review-only, STEALTHVM_KVM_BUILD=0): no static defect; deploy allowed on operator isolated-build attestation (STEALTHVM_BUILD_VERIFIED_RECORD)."
     else
-        errln "KVM lane: deploy opted in review-only (STEALTHVM_KVM_BUILD=0) but no approved isolated-build evidence. Either set STEALTHVM_KVM_BUILD=1 to build during install (module 08 judges, fail-closed), or verify in an approved isolated build and point STEALTHVM_BUILD_VERIFIED_RECORD at the evidence file."
+        errln "KVM lane: review-only (STEALTHVM_KVM_BUILD=0) but no approved isolated-build evidence matching HEAD and STEALTHVM_KVM_ARTIFACT."
         refused=1
     fi
 fi
@@ -236,10 +282,10 @@ if (( qemu_intent )); then
     if [[ -n "$AR37_HIT" ]]; then
         errln "QEMU lane: a static defect was detected in the AR-37 bundle -- deployment refused (fail-closed). A static structural defect can NEVER be bypassed by a build-evidence record."
         refused=1
-    elif (( record_ok )); then
+    elif record_matches qemu; then
         okln "QEMU lane allowed: no static defect; deploy allowed on operator isolated-build attestation (STEALTHVM_BUILD_VERIFIED_RECORD)."
     else
-        errln "QEMU lane: deploy opted in but no approved isolated-build evidence. compile/ASL cannot be observed here; once verified in an approved isolated build, point STEALTHVM_BUILD_VERIFIED_RECORD at the evidence file."
+        errln "QEMU lane: no approved isolated-build evidence matching HEAD and STEALTHVM_QEMU_ARTIFACT."
         refused=1
     fi
 fi
@@ -253,10 +299,10 @@ if (( helper_intent )); then
         fi
     done
     log "selected: STEALTHVM_UUID_HELPER_DEPLOY=true selects ${HELPER_FILES[*]} (AR-35, cross-mm -EIO, unresolved design issue)"
-    if (( record_ok )); then
+    if record_matches helper; then
         okln "Helper lane allowed on operator isolated build+boot attestation (STEALTHVM_BUILD_VERIFIED_RECORD). AR-35 remains an UNRESOLVED design limitation -- the cross-mm ioctl path cannot be certified here."
     else
-        errln "Helper lane: STEALTHVM_UUID_HELPER_DEPLOY=true but AR-35 is unresolved and no isolated build+boot attestation is present. The cross-process helper ioctl returns -EIO (verified only in an approved build+boot); point STEALTHVM_BUILD_VERIFIED_RECORD at the evidence file. deployment refused (fail-closed)."
+        errln "Helper lane: AR-35 is unresolved and no build+boot attestation matches HEAD and STEALTHVM_HELPER_ARTIFACT. Deployment refused."
         refused=1
     fi
 fi
@@ -265,5 +311,5 @@ if (( refused )); then
     errln "one or more selected lanes were refused (fail-closed). Review the findings above."
     exit 1
 fi
-okln "all selected build-dependent lanes allowed (static-clean; in-install build and/or operator attestation as noted)"
+okln "selected lanes passed preflight only. Operator statements are unauthenticated. This check did not build or boot anything."
 exit 0

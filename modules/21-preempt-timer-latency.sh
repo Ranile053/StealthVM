@@ -27,7 +27,7 @@ have()  { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || retur
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
 : "${RDTSC_ENV_FILE:=${STEALTHVM_PREFIX}/rdtsc-env}"
-: "${STEALTHVM_PREEMPT_TIMER_ENABLE:=1}"
+: "${STEALTHVM_PREEMPT_TIMER_ENABLE:=0}"
 : "${STEALTHVM_PREEMPT_TIMER_REQUIRE:=strict}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"

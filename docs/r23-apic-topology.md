@@ -1,5 +1,11 @@
 # R23 — 게스트 APIC ID 토폴로지 모델 정합성 (CPUID 0x0B / 0x1F, 하이브리드 SKU, VM_THREADS)
 
+> **검증 범위** · 모듈 06은 지정된 단일 연속 CPU 범위의 수량·온라인 상태·HOST_CPUS 중복을 검사한다.
+> 렌더 시험은 BSP/AP의 INIT·SIPI, CPU별 시작·종료, 실패 후 정리나 재시작을 실행하지 않는다.
+> 이 전이들의 순서와 결과를 기록한 게스트 증빙이 없으면 SMP 기동은 미검증으로 남긴다.
+> Intel v12 PPTT의 코어 leaf 표시와 자식 관계는 모순되므로 기본값에서 BERT/PPTT를 함께 끈다.
+> AMD v15는 Core까지만 만들며 v7은 MADT의 CPU별 방출 방식을 바꾸지 않는다.
+
 StealthVM R23 후속 유지보수. host-passthrough QA 게스트의 "게스트가 보는" CPU
 토폴로지(CPUID leaf 0x0B / 0x1F, per-core SMT, 하이브리드 P/E 구성)를 SKU
 레지스트리 하나로 통일하고, preflight 검증과 도메인 XML 생성이 같은 판단을

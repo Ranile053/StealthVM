@@ -1,5 +1,11 @@
 # R23 Release Notes -- qemu-acpi pristine rewrites + apply-clean/compile-broken static gate
 
+> **Scope of this release record** · The test counts and apply results below
+> belong to the original R23 audit. Current counts, evidence requirements and
+> defaults are in [the README](../README.md#r23-후속-변경과-검증-범위).
+> v7 retains upstream MADT emission. v15 ends at Core. The Intel v12
+> core/leaf inconsistency remains unresolved and BERT/PPTT defaults off.
+
 R22 cleared the two "small-rescue" patches off the near-term backlog but
 explicitly deferred the v3 / v7 / v8 / v12 / v15 rewrites, and the
 independent-verifier note that closed the R21/R22 cycle recorded the

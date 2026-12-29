@@ -8,7 +8,7 @@
 #    - libtpms 재빌드 시 silent-success (2>/dev/null) 전부 제거
 #    - 설치 직후 TPM_PT_MANUFACTURER readback 검증
 #    - EK 인증서 주입 + PCR0 reference seed 호출
-#    - swtpm 런처: 영속 PCR 상태 감지 시 startup-state, latency injector LD_PRELOAD
+#    - 배포용 swtpm 런처는 설치하지 않음
 # ═══════════════════════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
@@ -57,8 +57,7 @@ setup_swtpm() {
     # re-running swtpm_setup --overwrite) on every run destroys those secrets
     # irrecoverably. Initialize only when state is absent; preserve an existing
     # vTPM unless the operator explicitly opts into a destructive re-init via
-    # STEALTHVM_TPM_REINIT=1. On the preserve path the idempotent launcher is
-    # still regenerated and the manufacturer re-verified so re-runs keep working.
+    # STEALTHVM_TPM_REINIT=1. No runtime launcher is installed.
     local reinit="${STEALTHVM_TPM_REINIT:-0}"
     local complete_marker="$tpm_dir/.stealthvm-tpm-complete"
     if [[ -e "$tpm_dir/tpm2-00.permall" && "$reinit" != "1" ]]; then
@@ -69,7 +68,6 @@ setup_swtpm() {
         # in-progress/unverified, resume the non-destructive finishing steps when
         # incomplete, and NEVER delete state on this path (EK/SRK/sealed secrets
         # live in permall).
-        create_swtpm_launch_script "$tpm_dir"
         local vrc=0
         verify_tpm_manufacturer "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
         if [[ -f "$complete_marker" && "$vrc" -eq 0 ]]; then
@@ -128,7 +126,6 @@ setup_swtpm() {
 
     log_ok "swtpm 초기화 완료: $tpm_dir"
 
-    create_swtpm_launch_script "$tpm_dir"
 
     # R4-D4: EK-cert 주입 (사용자가 TPM_EK_CERT_PATH 제공 시)
     if [[ -n "${TPM_EK_CERT_PATH:-}" ]]; then
@@ -158,52 +155,6 @@ setup_swtpm() {
             log_err "  해결: sudo bash $SCRIPT_DIR/modules/04-tpm-setup.sh --patch-source"
             return 1 ;;
     esac
-}
-
-create_swtpm_launch_script() {
-    local tpm_dir="$1"
-    local script_path="/opt/stealthvm/start-swtpm.sh"
-
-    sudo mkdir -p /opt/stealthvm
-
-    cat <<SCRIPT | sudo tee "$script_path" >/dev/null
-#!/usr/bin/env bash
-# StealthVM swtpm 런처
-# VM 시작 전에 실행하거나 libvirt hook 에서 호출
-
-TPM_DIR="$tpm_dir"
-LATENCY_INJECT="${TPM_LATENCY_INJECT:-true}"
-LATENCY_PRELOAD="/opt/stealthvm/lib/libtpm-latency.so"
-
-# 기존 프로세스 종료
-pkill -f "swtpm.*\$TPM_DIR" 2>/dev/null || true
-sleep 0.5
-
-# R4-D4: 영속 PCR 상태가 있으면 startup-state, 없으면 startup-clear
-FLAGS="startup-clear"
-if [[ -f "\$TPM_DIR/tpm2-00.pcr-state" ]]; then
-    FLAGS="startup-state"
-fi
-
-# R4-D4: 응답 지연 주입 (LD_PRELOAD 로 Infineon SLB9670 지연 흉내)
-PRELOAD_ENV=""
-if [[ "\$LATENCY_INJECT" == "true" && -f "\$LATENCY_PRELOAD" ]]; then
-    PRELOAD_ENV="LD_PRELOAD=\$LATENCY_PRELOAD"
-fi
-
-env \$PRELOAD_ENV swtpm socket \\
-    --tpmstate dir="\$TPM_DIR" \\
-    --tpm2 \\
-    --ctrl type=unixio,path="\$TPM_DIR/swtpm-sock" \\
-    --log level=0,file="\$TPM_DIR/swtpm.log" \\
-    --flags "\$FLAGS" \\
-    --daemon
-
-echo "swtpm 시작: PID \$(pgrep -f "swtpm.*\$TPM_DIR") flags=\$FLAGS preload=\${PRELOAD_ENV:-<none>}"
-SCRIPT
-
-    sudo chmod +x "$script_path"
-    log_ok "swtpm 런처: $script_path"
 }
 
 patch_swtpm_source() {
@@ -313,16 +264,17 @@ verify_tpm_manufacturer() {
         return 77
     }
 
-    # 임시 swtpm 기동
-    local sock="$tpm_dir/verify-sock"
-    sudo pkill -f "swtpm.*${tpm_dir}.*verify-sock" 2>/dev/null || true
-    sudo swtpm socket --tpmstate dir="$tpm_dir" --tpm2 \
-        --ctrl type=unixio,path="$sock" --flags startup-clear --daemon
-    sleep 0.3
-
-    local out mfr_hex
-    out="$(sudo TPM2TOOLS_TCTI="swtpm:path=$sock" tpm2_getcap properties-fixed 2>&1)" || out=""
-    sudo pkill -f "swtpm.*${tpm_dir}.*verify-sock" 2>/dev/null || true
+    # 기존 소켓·데몬을 인수하지 않는다. 임시 프로세스는 시작한 셸만 정리한다.
+    local sock="$tpm_dir/verify-sock" out mfr_hex
+    out="$(sudo bash -euc '
+        [[ ! -e "$2" && ! -L "$2" ]] || exit 1
+        swtpm socket --tpmstate dir="$1" --tpm2 --ctrl type=unixio,path="$2" --flags startup-clear &
+        child=$!
+        trap "kill -- $child 2>/dev/null || true; wait $child 2>/dev/null || true" EXIT
+        sleep 0.3
+        kill -0 "$child" && [[ -S "$2" ]] || exit 1
+        TPM2TOOLS_TCTI="swtpm:path=$2" tpm2_getcap properties-fixed
+    ' bash "$tpm_dir" "$sock")" || { log_err "임시 TPM 검증 실패"; return 1; }
 
     mfr_hex="$(echo "$out" | awk '/TPM2_PT_MANUFACTURER/{getline; print $NF}')"
     # strip 0x prefix if present

@@ -88,6 +88,44 @@ class Runner(unittest.TestCase):
             r = self.run_script(*args)
             self.assertEqual((r.returncode, r.stdout), (2, ""), args)
 
+    def test_module_ownership_and_cleanup(self):
+        # A private script copy uses local files and shell functions exclusively.
+        runner = read("tools", "run-x86-state-probe.sh").replace(
+            "proc_file=/proc/$module", "proc_file=$PWD/proc").replace(
+            "EUID != 0", "0").replace('"$user_bin" --cpu', 'fake_collect --cpu')
+        mocks = """
+uname() { case $1 in -s) echo Linux;; -m) echo x86_64;; -r) echo test;; esac; }
+insmod() { echo load >> calls; }
+rmmod() { echo unload >> calls; return "$UNLOAD_RC"; }
+fake_collect() { if (( $# > 2 )); then return "$READ_RC"; fi; }
+"""
+        for preloaded, read_rc, unload_rc, expected, cleanup in (
+                (True, 0, 0, 0, "preexisting"), (False, 0, 0, 0, "unloaded"),
+                (False, 0, 1, 4, "failed"), (False, 1, 0, 1, None),
+                (False, 1, 1, 4, None), (True, 1, 0, 1, None)):
+            with self.subTest(preloaded=preloaded, read=read_rc, unload=unload_rc), \
+                    tempfile.TemporaryDirectory() as d:
+                for name in ["x86_state_probe.ko"] + (["proc"] if preloaded else []):
+                    open(os.path.join(d, name), "w").close()
+                with open(os.path.join(d, "run.sh"), "w", newline="\n", encoding="utf-8") as f:
+                    f.write(mocks + runner.replace("user_bin=$here/x86_state_probe_user", "user_bin=$BASH"))
+                env = dict(os.environ, READ_RC=str(read_rc), UNLOAD_RC=str(unload_rc))
+                r = subprocess.run([BASH, "run.sh", "--no-build"], cwd=d, env=env,
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, expected, r.stderr)
+                if cleanup:
+                    rec = json.loads(r.stdout)
+                    self.assertEqual(rec["kernel_module.status"], "ok")
+                    self.assertEqual(rec["kernel_module.cleanup"], cleanup)
+                else:
+                    self.assertEqual(r.stdout, "")
+                calls = os.path.join(d, "calls")
+                if preloaded:
+                    self.assertFalse(os.path.exists(calls))
+                else:
+                    with open(calls, encoding="utf-8") as f:
+                        self.assertEqual(f.read().splitlines(), ["load", "unload"])
+
 
 @unittest.skipUnless(CC, "C compiler not found")
 class SharedLogic(unittest.TestCase):
@@ -109,7 +147,7 @@ class SharedLogic(unittest.TestCase):
         args = [rtm, arch_cap, tsx_ctrl, aborts, abort_eax, vmx, *pmu, fault]
         out = subprocess.run([self.exe, *map(str, args)], check=True, capture_output=True,
                              text=True).stdout
-        problems, records = vo.validate(out.splitlines() + [json.dumps(RUNNER_OK)])
+        problems, records = vo.validate_records(out.splitlines())
         self.assertEqual(problems, [])
         merged = {}
         for r in records:
@@ -177,10 +215,8 @@ class Validator(unittest.TestCase):
 
     def problems(self, **changes):
         rec = {**self.RECORD, **{k.replace("__", "."): v for k, v in changes.items()}}
-        found, _ = vo.validate([json.dumps({k: v for k, v in rec.items() if v != "DROP"}),
-                                json.dumps({**RUNNER_OK, "kernel_module.status": "unavailable",
-                                            "kernel_module.reason": "not_root"})])
-        return [p for p in found if not p.startswith("user records lack")]
+        found, _ = vo.validate_records([json.dumps({k: v for k, v in rec.items() if v != "DROP"})])
+        return found
 
     def test_accepts_good_record(self):
         self.assertEqual(self.problems(), [])
@@ -201,6 +237,61 @@ class Validator(unittest.TestCase):
         self.assertTrue(any("not a probe record" in p for p in found))
         self.assertTrue(any("incomplete run" in p for p in found))
         self.assertTrue(any("user records lack" in p for p in found))
+
+    def test_complete_files(self):
+        # Construct schema-valid synthetic measurements without executing a probe.
+        def placeholder(kind):
+            if kind.endswith("?"):
+                return None
+            if kind.startswith("h"):
+                return "0x" + "0" * int(kind[1:])
+            return {"s": "fixture", "u": 0, "b": False}[kind]
+
+        user = []
+        for name, fields in vo.FIELDS.items():
+            if name == "kernel_module":
+                continue
+            user.append(dict(probe=name, **{k: placeholder(t) for k, t in fields.items()}))
+        for target in ("gp0", "invalid", "fixed0", "fixed3", "event"):
+            fields = vo.RDPMC_EVENT if target == "event" else vo.RDPMC_RAW
+            rec = {k: placeholder(t) for k, t in fields.items()}
+            rec.update({"probe": "rdpmc", "rdpmc.target": target})
+            user.append(rec)
+        for rec in user:
+            rec.update(schema=vo.SCHEMA, source="user", cpl=3, cpu=0)
+            if rec["probe"] == "pmu":
+                rec["pmu.fixed_counter_mask"] = "0x00000009"
+            if rec["probe"] == "xbegin":
+                rec["rtm.cpuid_matches_execution"] = True
+            for name in ([rec["probe"], "xend", "xend_outside"]
+                         if rec["probe"] == "xbegin" else [rec["probe"]]):
+                if name in vo.STATUSES:
+                    rec.update({f"{name}.status": "fault", f"{name}.fault": "#UD",
+                                f"{name}.vector": 6, f"{name}.signal": "SIGILL", f"{name}.reason": None})
+        kernel = [dict({k: None if k.endswith(".signal") else v for k, v in rec.items()},
+                       source="kernel", cpl=0) for rec in user]
+        unavailable = {**RUNNER_OK, "kernel_module.status": "unavailable",
+                       "kernel_module.reason": "not_root", "kernel_module.cleanup": "not_loaded"}
+
+        def check(rows):
+            return vo.validate(map(json.dumps, rows))[0]
+
+        self.assertEqual(check(user + [unavailable]), [])
+        self.assertEqual(check(user + kernel + [RUNNER_OK]), [])
+        for records, message in (
+                ([unavailable], "user records lack"),
+                (kernel + [RUNNER_OK], "user records lack"),
+                (user + [RUNNER_OK], "kernel records lack"),
+                (user + kernel + [unavailable], "does not match"),
+                (user + [unavailable, unavailable], "exactly one"),
+                (user + [dict(unavailable, cpu=1)], "mixed CPU"),
+                (user[:-2] + [user[-1], unavailable], "lack: rdpmc.fixed3"),
+                (user + [user[-1], unavailable], "duplicate: rdpmc.event"),
+                (user + [user[0], unavailable], "duplicate: meta"),
+                (user + [{**unavailable, "kernel_module.status": "other"}], "invalid kernel_module.status"),
+                (user + [{**unavailable, "kernel_module.cleanup": "unloaded"}], "invalid kernel_module.cleanup")):
+            with self.subTest(message):
+                self.assertIn(message, "\n".join(check(records)))
 
 
 if __name__ == "__main__":

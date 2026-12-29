@@ -210,7 +210,7 @@ RENDER="$tmp/render.sh"
     printf '%s\n' 'ovmf_code=/usr/share/OVMF/OVMF_CODE.fd'
     printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""; tpm_backend_block=""'
-    printf '%s\n' 'hp_num=1; hp_unit=GiB; HOST_TSC_HZ=2304000000; STEALTHVM_IOMMU_MODEL=""'
+    printf '%s\n' 'hp_num=1; hp_unit=GiB; tsc_frequency=""; STEALTHVM_IOMMU_MODEL=""'
     printf '%s\n' 'hv_policy=hidden; hypervclock_present=no'
     # cpuid_1f decision via the REAL shared lib function (as module 06 does).
     printf '%s\n' 'cpuid_1f_decision="$(sku_cpuid_1f_decision "${CPUID_1F_MODE:-auto}" "${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}" "${CPUID_VENDOR:-GenuineIntel}")" || { echo "DECISION_FAIL rc=$?" >&2; exit 9; }'
