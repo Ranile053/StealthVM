@@ -179,9 +179,17 @@ def strip_banner(aml_path, creator_id, creator_rev, verbose=False):
     hits = _scan_banners(buf, length)
     for off, nbytes, pat, in_table in hits:
         if in_table:
+            # L6 (documented limitation): a banner match INSIDE the table body
+            # is left in place on purpose -- it may be a legitimate AML StringOp
+            # (zeroing it would corrupt a real string). The trade-off is that a
+            # genuine iasl fingerprint that landed in-table is NOT scrubbed, so
+            # the .aml may still carry it. This is a deliberate fail-safe
+            # (preserve valid AML over aggressive scrubbing); decompile the table
+            # (iasl -d) to confirm whether the hit is a real string before ship.
             print(f"strip_iasl_banner: {aml_path} WARN banner {pat!r} "
-                  f"at 0x{off:X} in-table (NOT zeroed -- could be a "
-                  f"legitimate string literal)", file=sys.stderr)
+                  f"at 0x{off:X} in-table (NOT zeroed -- could be a legitimate "
+                  f"string literal; fingerprint may persist, verify with iasl -d)",
+                  file=sys.stderr)
         else:
             for i in range(off, off + nbytes):
                 buf[i] = 0

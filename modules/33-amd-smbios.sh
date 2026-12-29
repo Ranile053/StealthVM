@@ -100,15 +100,30 @@ SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 amd_persona_gate() {
     [[ "${STEALTHVM_AMD_SMBIOS_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
-    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/11-cpuid-hardening.sh first"
+    # L1: profile-env is produced by modules/00-profile-env.sh (module 11 only
+    # writes the CPUID/TOPOEXT fragment); name the real producer.
+    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
-    : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME; rerun m11}"
-    : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT; rerun m11}"
+    : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME; rerun modules/00-profile-env.sh}"
+    : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT; rerun modules/00-profile-env.sh}"
 
+    # C2: STEALTHVM_PERSONA has a SINGLE authority -- derive it from the
+    # profile name via lib/profile-env.sh when it is not already set, instead of
+    # dying on an unset fourth selector that no conf/module/default ever
+    # produced (the pre-fix die aborted the whole AMD bundle at m33 under
+    # install.sh's `set -e`). An explicit STEALTHVM_PERSONA still wins.
     local persona="${STEALTHVM_PERSONA:-}"
-    [[ -n "${persona}" ]] || die_m "STEALTHVM_PERSONA unset; must be one of: amd-genoa, amd-siena, amd-bergamo, amd-turin, intel-*"
+    if [[ -z "${persona}" ]]; then
+        if persona="$(stealthvm_persona_from_profile "${STEALTHVM_PROFILE_NAME}" 2>/dev/null)"; then
+            STEALTHVM_PERSONA="${persona}"; export STEALTHVM_PERSONA
+            log "derived STEALTHVM_PERSONA=${persona} from STEALTHVM_PROFILE_NAME=${STEALTHVM_PROFILE_NAME} (single authority: lib/profile-env.sh)"
+        else
+            log "STEALTHVM_PROFILE_NAME='${STEALTHVM_PROFILE_NAME}' maps to no persona (off/unknown); m33 is AMD-only, nothing to do"
+            exit 0
+        fi
+    fi
 
     case "${persona}" in
         amd-genoa|amd-siena|amd-bergamo|amd-turin)

@@ -2,12 +2,17 @@
 # 호스트 명령을 전부 대역으로 바꾼 뒤 실제 07의 all 경로를 검증한다.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+PY=""
+for c in python3 python; do   # Windows 의 python3 은 실행되지 않는 Store 대역일 수 있다
+    if "$c" -I -c '' >/dev/null 2>&1; then PY="$(command -v "$c")"; break; fi
+done
+[[ -n "$PY" ]] || { echo "SKIP: python3 이 필요합니다" >&2; exit 77; }
 S="$(mktemp -d)"
 trap 'rm -rf -- "$S"' EXIT
-export S
+export S PY
 mkdir -p "$S"/{images,opt,modules,lib}
-sed -e "s#/opt/stealthvm#$S/opt#g" -e "s#/etc/libvirt#$S/etc#g" \
-    -e "s#/var/lib/libvirt/images#$S/images#g" "$root/modules/07-deploy.sh" >"$S/modules/07.sh"
+tr -d '\r' <"$root/modules/07-deploy.sh" | sed -e "s#/opt/stealthvm#$S/opt#g" -e "s#/etc/libvirt#$S/etc#g" \
+    -e "s#/var/lib/libvirt/images#$S/images#g" >"$S/modules/07.sh"
 cat >"$S/lib/common.sh" <<'LIB'
 set -euo pipefail
 load_config() { VM_NAME=lab; SMBIOS_SYS_UUID=11111111-2222-4333-8444-555555555555; STEALTHVM_QA_FINALIZE_GATE=0; }
@@ -19,6 +24,7 @@ log_err() { echo "$*" >&2; }
 die() { log_err "$*"; exit 1; }
 stealthvm_pv_enforce_require_knob() { :; }
 stealthvm_pv_enforce_check_xml() { :; }
+python3() { "$PY" "$@" | tr -d '\r'; }
 virt-xml-validate() { [[ "$CASE" != schema ]]; }
 sudo() {
     local arg
@@ -29,7 +35,7 @@ sudo() {
         env) shift 2; [[ "$1" == virsh ]] || exit 98; fake_virsh "${@:2}" ;;
         virsh) fake_virsh "${@:2}" ;;
         qemu-img) echo create >>"$S/actions"; echo new >"${@: -2:1}"; [[ "$CASE" != create ]] ;;
-        chown) : ;;
+        chown) [[ "$2" == 107:108 && "$CASE" != chown ]] ;;
         cp) [[ "$CASE" != copy ]] && command cp "${@:2}" ;;
         test|grep|cmp|cat|mkdir|mktemp|tee|ln|rm) "$@" ;;
         *) echo "unknown sudo: $*" >&2; exit 98 ;;
@@ -50,6 +56,7 @@ fake_virsh() {
         define) echo define >>"$S/actions"; [[ "$CASE" != define ]] && cp "$3" "$S/defined" ;;
         start) echo start >>"$S/actions"; [[ "$CASE" != start ]] ;;
         dominfo) echo running ;;
+        capabilities) printf '%s\n' '<model>dac</model>' "<baselabel type='kvm'>+107:+108</baselabel>" ;;
         *) exit 98 ;;
     esac
 }
@@ -60,12 +67,16 @@ cat >"$S/domain" <<EOF
 <devices><tpm><backend type='emulator'/></tpm><disk type='file' device='disk'><source file='$S/images/lab.qcow2'/></disk></devices></domain>
 EOF
 echo preserved >"$S/original.fd"
-for c in list othername wrongname wronguuid wrongdisk external schema conflict active saved drift dump copy create define start ok; do
+for c in list othername wrongname wronguuid wrongdisk external schema conflict active saved drift dump copy create chown define start nonvram ok; do
     rm -f "$S/defined" "$S/images/lab.qcow2"
     cp "$S/domain" "$S/opt/lab.xml"
     : >"$S/actions"
     case "$c" in
         conflict|active|saved|dump|copy|ok) cp "$S/domain" "$S/defined"; echo old >"$S/images/lab.qcow2" ;;
+        nonvram)
+            # 한 번도 시작하지 않은 도메인에는 NVRAM 파일이 없다.
+            sed -i 's/original.fd/never.fd/' "$S/opt/lab.xml"
+            cp "$S/opt/lab.xml" "$S/defined"; echo old >"$S/images/lab.qcow2" ;;
         drift) cp "$S/domain" "$S/defined"; sed -i 's/original.fd/different.fd/' "$S/opt/lab.xml" ;;
         wrongdisk) sed -i 's/lab.qcow2/other.qcow2/' "$S/opt/lab.xml" ;;
         wrongname) sed -i 's/>lab</>other</' "$S/opt/lab.xml" ;;
@@ -77,21 +88,22 @@ for c in list othername wrongname wronguuid wrongdisk external schema conflict a
     actual="$(paste -sd, "$S/actions")"
     expected=""
     case "$c" in
-        create) expected=create ;;
+        create|chown) expected=create ;;
         define) expected=create,define ;;
         start) expected=create,define,start ;;
-        ok) expected=define,start ;;
+        nonvram|ok) expected=define,start ;;
     esac
-    if [[ "$actual" != "$expected" || ( "$c" == ok && "$rc" != 0 ) || ( "$c" != ok && "$rc" == 0 ) || "$rc" -ge 97 ]]; then
+    case "$c" in nonvram|ok) want=0 ;; *) want=1 ;; esac
+    if [[ "$actual" != "$expected" || "$rc" != "$want" ]]; then
         cat "$S/log"; echo "FAIL $c: rc=$rc actions=$actual"; exit 1
     fi
     case "$c" in
-        conflict|active|saved|dump|copy|ok) grep -qx old "$S/images/lab.qcow2" ;;
+        conflict|active|saved|dump|copy|nonvram|ok) grep -qx old "$S/images/lab.qcow2" ;;
         start) grep -qx new "$S/images/lab.qcow2" ;;
         *) [[ ! -e "$S/images/lab.qcow2" ]] ;;
     esac
     if compgen -G "$S/images/lab.qcow2.*" >/dev/null; then echo "staging leak: $c"; exit 1; fi
     echo "ok: $c"
 done
-cmp "$S/original.fd" "$S"/opt/backups/*/nvram.fd
+cmp "$S/original.fd" "$S"/opt/backups/*/nvram.fd   # 사본은 ok 하나뿐이어야 한다
 echo "ok: previous domain NVRAM backed up"

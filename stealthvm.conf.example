@@ -4,29 +4,20 @@
 #  이 파일을 stealthvm.conf 로 복사한 뒤 환경에 맞게 수정
 #  cp stealthvm.conf.example stealthvm.conf
 #
-#  ── 설정 로딩 실제 동작 (SV-041 교정) ─────────────────────
-#  이 파일(stealthvm.conf)이 유일한 1차 설정 소스입니다.
-#    • install.sh 는 stealthvm.conf 를 `set -a` 로 소싱하여 모든
-#      STEALTHVM_*/VM_*/SMBIOS_* 키를 export 하므로, 자식 프로세스로
-#      실행되는 모듈들이 이를 그대로 상속합니다 (SV-005).
-#    • 모듈을 단독 실행할 때는 load_config(lib/common.sh) 가
-#      stealthvm.conf 를 소싱합니다.
+#  ── 설정을 읽는 순서 ──────────────────────────────────────
+#  install.sh 와 모든 모듈이 load_config(lib/common.sh) 하나로 읽는다. 뒤에 읽은
+#  값이 이긴다.
+#    1. 이 파일 (stealthvm.conf)
+#    2. conf/stealthvm.conf.d/*.conf — 이름순
+#    3. STEALTHVM_HW_PROFILE_JSON 의 하드웨어 매니페스트 (지정한 경우)
 #
-#  ⚠ conf.d 자동 오버레이는 **구현되어 있지 않습니다.**
-#    과거 주석은 "install.sh 와 모듈들이 conf/stealthvm.conf.d/*.conf 를
-#    lexical 글로브 순서로 자동 오버레이한다"고 적었으나, 그런 글로브
-#    루프는 존재하지 않습니다. 실제로 conf.d 조각은 특정 경로에서만
-#    읽힙니다:
-#      conf/stealthvm.conf.d/32-hv-nested.conf — R12(Hyper-V nested) 메뉴
-#        경로에서 modules/32-hv-nested.sh 실행 직전에 1회 소싱됨
-#        (install.sh, "R12" 분기). 그 외 경로에서는 로드되지 않음.
-#      conf/stealthvm.conf.d/30-r11-amd.conf  — R11 AMD 번들 knob의
-#        **참고 문서**. modules/34/37/38 주석이 이 파일의 의미를 인용하나
-#        자동 소싱되지는 않습니다. 적용하려면 해당 knob 을 이 파일
-#        (stealthvm.conf) 에 직접 설정하거나, 조각을 수동으로 소싱하세요.
+#  함께 배포하는 조각은 `: "${이름=값}"` 형식의 기본값이라 이 파일에 있는 값을 바꾸지
+#  않는다. 조각에서 이 파일의 값을 덮어쓰려면 90-local.conf 처럼 뒤에 오는 파일을
+#  만들고 `이름=값` 으로 적는다.
+#    30-r11-amd.conf     R11 AMD 번들(메뉴 l)의 값. AMD 프로필일 때만 적용된다.
+#    32-hv-nested.conf   R12 Hyper-V nested 번들(메뉴 m)의 값. 기본은 모두 끔이다.
 #
-#  릴리스/플랫폼 전용 키를 조각 파일로 분리하고 싶다면, 위 두 경로처럼
-#  해당 조각을 소싱하는 코드를 명시적으로 추가해야 합니다(자동 아님).
+#  install.sh 는 읽은 값을 export 하므로 자식 프로세스인 모듈도 같은 값을 본다.
 # ═══════════════════════════════════════════════════════════════
 
 # ── VM 기본 설정 ────────────────────────────────────────────
@@ -36,7 +27,8 @@
 # state, domain XML and deploy step disagreed on the VM's identity. The values
 # are still realistic-random — only pinned after first generation. To rotate,
 # delete the store ($STEALTHVM_IDENTITY_FILE, default <repo>/.stealthvm-identity.env)
-# or set a field to a fixed value here.
+# or set a field to a fixed value here. If the store cannot be read or written, loading
+# this file stops with an error instead of inventing a new identity.
 VM_NAME="$(sv_persist_id VM_NAME sv_gen_vmname)"
 VM_RAM="16"          # GiB
 # R23: 아래 4개는 양의 정수여야 하며(빈 값/공백/0/음수/비숫자 거부), 11-cpuid-
@@ -109,14 +101,17 @@ STEALTHVM_SEED=""
 # ── GPU Passthrough ─────────────────────────────────────────
 # AR-04: 물리 장치 기본값은 비워 둔다. 예시 BDF/ID 를 그대로 수락하면
 # 동일 모델의 "관리용" GPU 나 호스트가 쓰는 장치가 vfio 로 묶이거나
-# 게스트에 선언될 수 있다 (이 도구는 지정 장치의 소유권을 검증하지 않음).
+# guest에 선언될 수 있다.
 # 반드시 본인 호스트에서 값을 확인해 채운다:
 #   lspci -nn | grep -i vga      (BDF 와 [vendor:device] 를 함께 보여줌)
 # 비워 두면 02-iommu-vfio / 06-xml-generate 는 GPU passthrough 를 건너뛴다.
 # GPU_PCI 를 지정하면 GPU_VENDOR_ID/GPU_DEVICE_ID 도 함께 지정해야 한다(02 가 강제).
 # ⚠ 호스트 부팅 GPU·루트 디스크·사용 중 장치를 지정하지 않도록 직접 확인할 것.
-# 모듈 02는 BDF, vendor/device ID, boot_vga, IOMMU 그룹을 확인한다.
+# 모듈 02는 BDF, vendor/device ID, boot_vga, IOMMU 그룹을 확인한다. 아무것도 바꾸지 않고
+# 확인만 하려면 `02-iommu-vfio.sh check` 를 쓴다. install.sh 는 배포 직전에도 실행한다.
 # vfio-pci.ids를 생성하지 않는다. GRUB에 이미 있으면 수동 검토 전 변경을 거부한다.
+# M3: 모듈 40(EDID)은 GPU_PCI 가 설정되면 nvidia-smi 시리얼 조회를 이 BDF 로
+# 한정(--id)한다 — 다중 GPU 호스트에서 호스트 GPU 시리얼을 잘못 집지 않도록.
 GPU_PCI=""
 GPU_AUDIO_PCI=""
 GPU_VBIOS=""
@@ -169,8 +164,9 @@ EDID_SEED_FILE=""
 #STEALTHVM_EDID_SEED="edid-build-secret"
 
 # ── NVMe Passthrough ───────────────────────────────────────
-# AR-04: 비워 두면 passthrough 생략. 지정 시 해당 NVMe 가 호스트에서
-# 마운트/부팅에 쓰이지 않는지 반드시 직접 확인할 것 (도구는 검증하지 않음).
+# AR-04: 비워 두면 passthrough 생략. 모듈 02 는 NVME_PCI, NIC_PCI, USB_PCI 의 장치 종류와
+# IOMMU 그룹을 확인하고, host가 마운트·스왑·RAID·LVM 으로 쓰는 디스크나 기본 경로인 NIC 이면
+# 중단한다. 지금 쓰이지 않는 디스크의 데이터까지 지켜 주지는 않으므로 직접도 확인할 것.
 #   lspci -nn | grep -i nvme
 NVME_PCI=""
 
@@ -227,13 +223,19 @@ STEALTHVM_PERF_HOST_TUNING="false"
 # ── Hugepages ───────────────────────────────────────────────
 # 1G와 2M만 지원. 05는 free_hugepages - resv_hugepages를 확인하며
 # 크기 전환이나 풀 조정을 하지 않는다. 16 GiB에 2M을 쓰면 8192장이 필요하다.
+# 페이지는 부팅할 때 예약한다. 1G는 모듈 02가 커널 매개변수에 넣는다. 2M은
+# KERNEL_CMDLINE_PATCH="true" 로 `05-performance.sh boot` 를 실행하거나 직접 예약한다.
 HUGEPAGE_SIZE="1G"
 HUGEPAGE_COUNT="16"
 
 # ── TPM (R4 D4-tpm-timing-deep) ────────────────────────────
-# libvirt emulator가 기본 소유자다. 07은 외부 TPM의 시작·종료를 하지 않으며
-# 소유권이 확인되지 않는 external을 거부한다. 04는 별도 수동 작업이다.
+# 기본 guest 의 TPM 은 libvirt emulator 가 만들고 관리한다. 04 와 아래 값은 swtpm 을 직접
+# 운용할 때만 쓰는 별도 수동 작업이며, 04 가 만든 상태는 기본 guest 에 연결되지 않는다.
+# 07은 외부 TPM의 시작·종료를 하지 않으며 소유권이 확인되지 않는 external을 거부한다.
 TPM_TYPE="swtpm"             # "swtpm" 또는 "passthrough"
+# VM 전용 절대 경로. 여기에 상태가 있으면 04 는 보존하고, 있는지 확인할 수 없으면 중단한다.
+# 다시 초기화하려면 그 실행에만 지정한다 (EK/SRK 와 guest 가 봉인한 비밀을 되돌릴 수 없다):
+#   sudo STEALTHVM_TPM_REINIT=1 bash modules/04-tpm-setup.sh
 TPM_DIR="/var/lib/swtpm/${VM_NAME}"
 TPM_MANUFACTURER="IFX"       # IFX=Infineon, STM=STMicro, INTC=Intel, AMD=AMD, NTC=Nuvoton
 TPM_MANUFACTURER_FULL="Infineon"
@@ -241,7 +243,11 @@ TPM_MODEL="SLB9670"
 TPM_FIRMWARE_VERSION="7.85"
 
 # R4-D4: libtpms 소스 패치 자동 수행 (true 시 13-tpm-timing-deep.sh 가 --patch-source)
+# 고정 리비전을 /opt/stealthvm/libtpms 에만 설치하며 시스템 libtpms 는 바꾸지 않는다. 소스에
+# 바꿀 정의가 모두 있을 때만 진행한다. 기본 리비전 v0.9.6 에는 없는 정의가 있어 중단된다.
 TPM_PATCH_SOURCE="false"
+#LIBTPMS_REV="v0.9.6"        # 태그 또는 브랜치
+#LIBTPMS_COMMIT=""           # 40자 커밋. 지정하면 HEAD 와 대조한다 (v0.9.6 은 내장값과 대조)
 
 # R4-D4: TPM 응답 지연 주입기 (templates/tpm/latency-inject.rs 빌드 필요)
 TPM_LATENCY_INJECT="true"
@@ -254,18 +260,32 @@ TPM_EK_CA_CERT_PATH=""       # ex: /opt/stealthvm/pki/infineon-ca-014.pem
 TPM_PCR0_REFERENCE_PATH=""
 
 # ── OVMF ────────────────────────────────────────────────────
+# true  = 모듈 03 이 edk2 를 빌드해 CODE 와 VARS 를 한 쌍으로 설치한다.
+# false = 배포판의 Secure Boot 용 CODE/VARS 한 쌍을 찾아 쓴다. 아래 OVMF_CODE 의 기본 경로는
+#         무시된다. 다른 파일을 쓰려면 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 함께 지정한다.
 OVMF_BUILD_CUSTOM="true"
 OVMF_CODE="/opt/stealthvm/ovmf/OVMF_CODE.fd"
 # secure-boot/enrolled-keys 요청은 실제 VARS 키 등록·게스트 부팅 검증과 별개다.
 OVMF_VARS="/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd"
+# M-06: OVMF_BUILD_CUSTOM=false 일 때 OVMF_CODE 와 같은 빌드의 VARS 템플릿.
+# 비우면 06 이 배포판 Secure Boot OVMF 쌍을 CODE 와 함께 고른다.
+OVMF_VARS_TEMPLATE=""
+# M-10: 버전이 붙은 q35 머신 타입. 비우면 06 이 실행 중 QEMU 가 지원하는
+# 최신 q35 를 자동 선택한다(예: "pc-q35-8.2").
+STEALTHVM_MACHINE_TYPE=""
+# L-02: 새로 만드는 VM 디스크 크기(정수 + M/G/T). 기존 디스크는 바꾸지 않는다.
+STEALTHVM_DISK_SIZE="128G"
 # AR-26: module 03 builds edk2 from a PINNED, immutable revision (never a
 # moving branch). EDK2_REV is a tag or branch name checked out at --depth 1;
-# a prior worktree at a different revision is discarded and re-cloned. Set
+# a prior worktree at a different revision is discarded and re-cloned, and every
+# run starts by undoing the previous run's patches and build output. Set
 # EDK2_COMMIT to an exact 40-char SHA to additionally assert the resolved
 # HEAD (strongest reproducibility; the build aborts on mismatch). Adjust
 # EDK2_REV to a tag your patches/toolchain are known to build.
 EDK2_REV="edk2-stable202405"
 EDK2_COMMIT=""
+# 6/8/4바이트까지의 ASCII. 03 은 바꾼 파일 수를 알리며, 바꿀 문자열이 없는 리비전이면
+# 펌웨어에 반영되지 않는다고 경고한다.
 ACPI_OEM_ID="DELL  "
 ACPI_OEM_TABLE_ID="XPS1596"
 ACPI_CREATOR_ID="AMI "
@@ -301,8 +321,13 @@ ACPI_AML_SEED=""
 #   재교정/재확인(타이밍 경로 변경)을 유발할 수 있어 실제 Windows 부팅/부하
 #   테스트로 검증해야 한다. omit 는 QEMU_ACPI_BUILD=true 패치 빌드에서만 동작한다.
 ACPI_WAET_MODE="keep"
-# ACPI_*_MODE="native" 일 때만 필요: 하드웨어 프로파일 JSON 경로. WAET/DMAR/IVRS
-# 의 native 해석이 공유한다(모듈 09 acpi_native_decide).
+# 하드웨어 프로파일 JSON 경로. 두 곳에서 쓴다.
+#   1) ACPI_*_MODE="native": WAET/DMAR/IVRS 의 native 해석 (모듈 09 acpi_native_decide)
+#   2) 신원 매니페스트: CPU·토폴로지·SMBIOS·NIC·TPM 값을 덮어쓴다 (이 파일 끝의 설명)
+# STEALTHVM_HW_PROFILE_SCOPE 로 2)를 정한다.
+#   auto     = acpi 값만 든 파일이면 1)에만, 그 밖이면 2)에도 쓴다. 기본값.
+#   identity = 항상 2)에도 쓴다. ACPI 값만 있으면 중단한다.
+#   acpi     = 전체 덤프라도 1)에만 쓴다.
 # 권장(정식) 스키마 — scripts/hardware_profile.py 가 방출하는 형식:
 #   {"acpi":{"present":{"WAET":true,"DMAR":true,"IVRS":false},
 #            "iommu_table_present":true}}
@@ -312,6 +337,7 @@ ACPI_WAET_MODE="keep"
 #           IVRS→acpi.present.IVRS, acpi.iommu_table_present, (레거시)...acpi.ivrs.
 # 모든 후보가 없거나 boolean 이 아니면 fail-closed(모듈 09 가 중단).
 STEALTHVM_HW_PROFILE_JSON=""
+STEALTHVM_HW_PROFILE_SCOPE="auto"
 
 # ── R23 F8: DMAR(Intel VT-d) / IVRS(AMD-Vi) IOMMU ACPI 방출 정책 ──────────
 # 물리 머신에서 IOMMU 리매핑 유닛(그리고 그 DMAR/IVRS ACPI 테이블)의 존재는
@@ -402,7 +428,6 @@ HV_IPI="on"
 HV_VENDOR_ID="GenuineIntel"
 # R4-D2: Intel Enhanced VMCS + Hyper-V 비-아키텍처 코어 공유 끄기
 HV_EVMCS="on"
-HV_NO_NONARCH_CORESHARING="on"
 
 # ── R4 D2-cpuid-deep: CPUID 심화 은닉 ──────────────────────
 # 11-cpuid-hardening.sh 가 아래 값을 preflight 교차검증 후 사용.
@@ -683,6 +708,12 @@ STEALTHVM_INTEL_DEBUGCTL_FIDELITY="true"
 #   (KVM_REGISTER_MMIO_READ_EMU ioctl)은 VM fd 를 쥔 특권 applier 가 수행한다.
 #   전제: CONFIG_KVM_VFIO_MMIO_EMU=y 커널 + 대상 구간이 KVM 으로 트랩되는 MMIO
 #   (예: vfio-pci x-no-mmap=on). 상세: docs/r23-host-mmio-emulation.md
+# L4: 모듈 39 는 전용 메뉴 항목이 없고 자동 번들에도 없습니다. 다음으로 실행:
+#       sudo ./install.sh --module 39-host-mmio-emulation.sh
+#   (HOST_MMIO_EMULATION="true" 일 때만 스테이징; false 로 두면 이 모듈이 관리하던
+#   rule-*.json·manifest.json 을 정리합니다 — M2.)
+# M2: 스테이징은 임시 디렉터리에서 전 규칙 검증 후 원자적으로 교체하므로, 규칙
+#   하나가 거부돼도 활성 규칙 집합은 보존됩니다.
 HOST_MMIO_EMULATION="false"
 # 규칙 스테이징/매니페스트가 쌓이는 interface 디렉터리 (특권 applier 가 소비).
 HOST_MMIO_EMULATION_INTERFACE_DIR="/run/stealthvm/mmio-emu"
@@ -714,16 +745,20 @@ HOST_MMIO_EMULATION_RULES=(
 #STEALTHVM_KVM_BACKUP_DIR=""  # 기본 /opt/stealthvm/build/kvm-patched/kvm-src-backup
 
 # ── R4 D4-tpm-timing-deep: 커널 커맨드라인 (tsc + isolcpus + hugepages) ─
-# true 시 05-performance.sh 가 /etc/default/grub 을 anchor-block 으로 수정.
-# 재부팅 필요 — 비활성화 상태에서는 수동 적용 안내만 출력.
+# true 시 05-performance.sh 가 /etc/default/grub 에 커널 매개변수를 넣는다. 재부팅 필요.
+# 02 와 같은 함수를 쓴다. 넣은 값은 같은 파일의 `# stealthvm-managed` 주석에 기록하고 그 값만
+# 바꾸거나 지우므로, 이 파일의 값을 바꾸고 다시 실행하면 된다. false 로 되돌리고 05 를
+# 실행하면 05 가 넣은 값이 사라진다. 직접 넣은 매개변수와 값이 다르면 고치지 않고 중단한다.
 KERNEL_CMDLINE_PATCH="false"
-KERNEL_CMDLINE_EXTRA=""      # ex: "mitigations=off transparent_hugepage=never"
+KERNEL_CMDLINE_EXTRA=""      # ex: "mitigations=off transparent_hugepage=never" (같은 이름은 한 번만)
+#STEALTHVM_GRUB_KEY="GRUB_CMDLINE_LINUX"   # 또는 GRUB_CMDLINE_LINUX_DEFAULT (02·05 공용)
 
 # R4-D4: QEMU VM-exit 제거 플래그 (문서화 목적 — 06-xml-generate.sh 가 자동 적용)
 #   -overcommit cpu-pm=on           -> KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE
 #   -global host-x86_64-cpu.kvm-pv-enforce-cpuid=on
 #                                   -> PV MSR (0x4B564D00-07) 광고 안 된 접근 #GP
-#   -global kvm.halt-poll-ns=200000 -> vCPU 응답성 증가
+#   (kvm.halt-poll-ns 은 제거됨 — 종료 경로가 항상 KVM halt-poll 을 쓰지 않아 효과 없음)
+# on 고정. 06 이 이 값을 읽지 않고 항상 cpu-pm=on 을 넣으므로, 다른 값은 효과 없이 경고만 낸다.
 OVERCOMMIT_CPU_PM="on"
 # on 고정. 끄는 옵션이 아니며 off/0/false 등은 모듈 06/07/11 이 오류로 거부한다.
 # 도메인 XML 의 <kvm><hidden state='on'/></kvm> 와 위 -global 인자는 06(생성),
@@ -799,10 +834,16 @@ STEALTHVM_MTRR_PROBE="false"
 # 덮여써져(shadowed) 아무 효과가 없었으므로 삭제했습니다. 값을 바꾸려면
 # 아래 R5.1 블록의 두 줄을 수정하세요.
 
-# MSR_IA32_PERF_CAPABILITIES (0x345) 상수.
-# 0x6C7FA83 = SKL+ 기본 (LBR_FMT=3, PEBS_TRAP/SAVE_ARCH_REGS, SMM_FREEZE,
-#                         FULL_WIDTH_WRITES, PEBS_BASELINE).
-STEALTHVM_PERF_CAPS="0x6C7FA83"
+# MSR_IA32_PERF_CAPABILITIES (0x345).
+# F-06: 비워 두면(권장) 모듈 15 가 CPUID_BRAND 로 per-brand 값을 자동 선택한다
+# (r5_perf_caps_for_brand): SKL/KBL/CFL/CML → 0x6C70405, ICL/TGL/RKL → 0x6C70485,
+# ADL/RPL/MTL → 0x6870517. 이 셋은 모두 비트 15(PERF_METRICS)가 0 이다.
+# 과거 고정 기본값 0x6C7FA83 은 (a) 이 per-brand 자동 선택을 무력화했고,
+# (b) 비트 15(PERF_METRICS)가 1 이라 — KVM 이 미구현 — fixed counter 가 3 을
+# 넘으면 Linux guest 가 GLOBAL_CTRL[48] 쓰기에서 #GP 를 받아 카운터를 켜지 못했다
+# (아래 STEALTHVM_PMU_FIXED_COUNTERS 참조). override 하려면 아래 per-brand 예시를
+# 주석 해제하되 비트 15 가 꺼진 값을 쓸 것 (예: 0x6C77A83, 0x6C7FA83 아님).
+STEALTHVM_PERF_CAPS=""
 
 # MSR_PLATFORM_INFO (0xCE). 비우면 CPUID_BRAND → SKU 표에서 유도.
 #   bits 15:8  = Max Non-Turbo Ratio, 47:40 = Max Eff, 55:48 = Min Op.
@@ -961,7 +1002,8 @@ STEALTHVM_OEM_ID=
 STEALTHVM_OEM_TABLE_ID=
 STEALTHVM_CREATOR_ID=
 STEALTHVM_CREATOR_REV=
-STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu/bin/qemu-system-x86_64
+# 모듈 09 의 설치 경로. 없으면 06 이 경고하고 배포판 QEMU 를 쓴다.
+STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
 QEMU_PATCH=false
 
 # ═══════════════════════════════════════════════════════════════
@@ -1100,6 +1142,10 @@ STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
 # stealthvm_msr_model/stealthvm_msr_energy_rate_mj_s from the knobs below.
 # Model: 0=auto (resolved via CPUID family/model), 1=SKX/CLX, 2=ICX,
 #        3=ADL/RPL, 4=SPR, 5=generic-CFL.
+# 01 은 같은 파일에 중첩 가상화 설정도 쓴다. host 의 모든 VM 에 적용된다.
+#   0 = 끔 (기본), 1 = 켬, keep = 쓰지 않음 (host 의 기존 설정 유지)
+# 메뉴 j, m 의 중첩 VMX/SVM 기능은 1 이거나 host 가 이미 켜 둔 경우에만 효과가 있다.
+STEALTHVM_KVM_NESTED="0"
 STEALTHVM_MSR_GP_SHAPING_ENABLE="1"
 STEALTHVM_MSR_MODEL="0"
 STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000
@@ -1115,8 +1161,17 @@ STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000
 # shaping stacks source this via /opt/stealthvm/profile-env (0600).
 # Mismatch is itself a fingerprint - keep in lockstep.
 #
-#   STEALTHVM_PROFILE_NAME        adl | skx | icx | spr
-#   STEALTHVM_PROFILE_INT         1=adl 2=skx 3=icx 4=spr (uint mirror)
+#   STEALTHVM_PROFILE_NAME        adl | skx | icx | spr  (Intel)
+#                                genoa-9654 | genoa-9354 | bergamo-9754 |
+#                                siena-8534pn | turin-9755  (AMD Zen4/Zen5)
+#   NOTE (C2): this name is the SINGLE profile authority. For the AMD stack
+#   (modules 33..38), STEALTHVM_PERSONA (amd-genoa/…) and STEALTHVM_AMD_PROFILE
+#   are DERIVED from it automatically (lib/profile-env.sh + modules 35/36) --
+#   do not hand-set a second/third selector. To drive an AMD persona either set
+#   an AMD name here, or uncomment STEALTHVM_PROFILE_NAME in
+#   conf/stealthvm.conf.d/30-r11-amd.conf (sourced after this file; see the
+#   "CONF.D 자동 로드" note below). Default stays Intel 'adl'.
+#   STEALTHVM_PROFILE_INT         1=adl 2=skx 3=icx 4=spr; 5=genoa 6=bergamo 7=siena 8=turin
 #   STEALTHVM_PROFILE_ARCH_CAP    u64 for IA32_ARCH_CAPABILITIES
 #   STEALTHVM_PROFILE_TSX_CTRL    u64 for IA32_TSX_CTRL (MSR 0x122). This is the
 #                                SINGLE effective value: it drives both the
@@ -1185,7 +1240,7 @@ STEALTHVM_ANCHOR_SET_WAIT_MS="3000"
 # ─── R9.1 D4 - Side-channel MSR shaping (module 28) ────────────
 # Sources STEALTHVM_PROFILE_NAME from /opt/stealthvm/profile-env;
 # the explicit STEALTHVM_SIDECHAN_PROFILE below is a no-op fallback
-# kept for operators who have not run modules/11 yet.
+# kept for operators who have not run modules/00 yet.
 STEALTHVM_SIDECHAN_ENABLE="1"
 STEALTHVM_SIDECHAN_PROFILE="adl"
 
@@ -1194,7 +1249,7 @@ STEALTHVM_SIDECHAN_PROFILE="adl"
 # ===============================================================
 # R10 D1 - Unified profile (single source of truth) + anchor hardening
 # ===============================================================
-# modules/11-cpuid-hardening.sh writes /opt/stealthvm/profile-env (0600
+# modules/00-profile-env.sh writes /opt/stealthvm/profile-env (0600
 # root:root) from STEALTHVM_PROFILE below via templates/profile-corpus.sh
 # -> all downstream shaping modules (24 fastpath, 25 perf-MSR, 27 anchor,
 # 28 sidechan, 29 coherence, 30 HV v9, 31 ACPI deep) source it at runtime.
@@ -1202,7 +1257,10 @@ STEALTHVM_SIDECHAN_PROFILE="adl"
 # If STEALTHVM_PROFILE is set here, the individual R9.1 knobs
 # (STEALTHVM_PROFILE_NAME, _INT, _ARCH_CAP, _TSX_CTRL, _VMX_MISC_RATE,
 # STEALTHVM_NESTED_VMX_MASK_PROFILE, STEALTHVM_SIDECHAN_PROFILE) are
-# IGNORED and OVERWRITTEN at install time to match.
+# IGNORED and OVERWRITTEN at install time to match. install.sh regenerates
+# the file and checks its profile before --full, menu 7 and bundles g-m, so a
+# profile change here takes effect on the next run. When running a module by
+# itself (--module), run 00-profile-env.sh first.
 #
 # Accepted values (resolved via templates/profile-corpus.sh profile_resolve):
 #   off     -> strict upstream (NO-OP for every shaping stack)
@@ -1289,14 +1347,23 @@ STEALTHVM_MCU_OPT_CTRL_RESET_VALUE="0x0"
 # config, SYNIC SIMP/SIEFP placement at profile-stable GPAs, CPUID leaves
 # 0x40000005 / 0x40000006 (implementation limits + hardware features),
 # and CRASH_CTL trap. Strict NO-OP until KVM_PATCH=true.
+# M6: this module defaults ENABLE=1 (here AND in modules/30-hv-v9-persona.sh).
+# It is NOT "default OFF" -- it is default ON but a strict NO-OP unless
+# KVM_PATCH=true (stock kvm.ko lacks the v9 params). To fully opt out, set this
+# to 0 (the module then logs "disabled" and exits 0). README reflects this.
 STEALTHVM_HV_V9_ENABLE="1"
 STEALTHVM_HV_V9_REFERENCE_TSC="1"
 STEALTHVM_HV_V9_STIMER_DEFAULTS="1"
 STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP="1"
 STEALTHVM_HV_V9_CPUID_40000005_6="1"
 STEALTHVM_HV_V9_CRASH_CTL="1"
-# Pin SIMP/SIEFP GPA bases (profile-stable, host-neutral). 0 = kernel
-# default; non-zero = exact placement (requires KVM_PATCH=true).
+# SIMP/SIEFP GPA bases. M7: Hyper-V SIMP/SIEFP/REF_TSC pages are GUEST-RAM
+# pages the guest kernel allocates (TLFS 11/12/7.8.4); pinning a GPA here would
+# collide with the x86 MMIO hole or fight the guest allocator. The shipped
+# corpus (templates/hv-v9/reference-tsc-corpus.sh) therefore returns 0x0
+# ("dynamic") for every profile, and these knobs are an ENV/summary record
+# only -- the real KVM parameters live in module 17. Leave at 0x0 (recommended);
+# a non-zero value is an advanced override the corpus does not emit.
 STEALTHVM_HV_V9_SIMP_GPA="0x0"
 STEALTHVM_HV_V9_SIEFP_GPA="0x0"
 
@@ -1352,19 +1419,22 @@ STEALTHVM_ACPI_DEEP_BERT_PPTT="0"
 #                 to 1 so there is no risk of writing IBS MSRs on a CPU
 #                 that does not advertise them.
 #
-# CONF.D (참고용 — 자동 로드 아님; SV-041)
-#   conf/stealthvm.conf.d/30-r11-amd.conf 는 이 knob 을 1 로 두는 R11+ AMD
-#   번들의 **참고 값**입니다. 단, 그 조각 파일은 자동으로 소싱되지 않으므로
-#   (파일 상단 "설정 로딩 실제 동작" 주석 참조), 1 을 원하면 아래 값을 직접
-#   1 로 설정하거나 해당 조각을 수동으로 소싱하세요. Intel 빌드는 0 유지.
+# CONF.D 자동 로드 (C1 수정됨)
+#   conf/stealthvm.conf.d/*.conf 는 이제 install.sh(check_config →
+#   stealthvm_load_conf_d)가 이 파일 뒤에 사전순으로 자동 소싱합니다(메뉴·
+#   --full·--module 동일). 따라서 conf/stealthvm.conf.d/30-r11-amd.conf 에서
+#   STEALTHVM_AMD_IBS_SHADOW_RESET=1 로 두면 그 값이 아래 기본값을 덮어씁니다.
+#   M5: 이 knob=1 은 "로그만"이 아니라 modules/37 이 호스트 전 CPU 의 IBS MSR
+#   10개(0xC0011030..39)에 `wrmsr -a 0x0` 을 수행합니다(삼중 opt-in: AMD 프로파일
+#   + vendor_rewrite + AuthenticAMD/IBS 플래그). Intel 빌드는 0 유지.
 STEALTHVM_AMD_IBS_SHADOW_RESET="0"
 
 # ===============================================================
 # R20 - AMD RAPL operator overrides (modules/38-amd-rapl.sh)
 # ===============================================================
 # AMD RAPL emulation (patches/kvm/amd-rapl.patch +
-# patches/kvm/00-stealthvm-params-def.patch) exposes three operator-time
-# knobs under /sys/module/kvm/parameters/ once the patched kvm.ko is
+# patches/kvm/00-stealthvm-params-def.patch) exposes one operator-time
+# knob under /sys/module/kvm/parameters/ once the patched kvm.ko is
 # loaded. modules/36-amd-platform.sh writes the initial values to
 # /etc/modprobe.d/stealthvm-amd.conf so kvm.ko picks them up at insmod
 # (R19 F6 wired the per-profile STEALTHVM_PROFILE_TDP_UW into the m36
@@ -1397,24 +1467,13 @@ STEALTHVM_AMD_IBS_SHADOW_RESET="0"
 #                                   280000000   # Milan 7763
 #                                   400000000   # Bergamo 9754 OEM lift
 #                                   500000000   # Turin 9755 flagship
-#   STEALTHVM_AMD_RAPL_TASKSPEC   Default 0 (off). "1" enables per-task
-#                                 energy accounting in kvm.ko
-#                                 (independent of the master amd_rapl
-#                                 toggle); handy when debugging RAPL
-#                                 leaks per guest task. Written to
-#                                 /sys/module/kvm/parameters/amd_rapl_
-#                                 taskspec.
-#   STEALTHVM_AMD_RAPL_CANONICAL  Default 1 (on). "1" keeps the
-#                                 canonical AMD Milan RAPL UNIT values
-#                                 (0x000A1003); "0" falls back to host
-#                                 passthrough (what amd_energy /
-#                                 powercap-userspace would expect only
-#                                 on a Rome/Milan host). Written to
-#                                 /sys/module/kvm/parameters/amd_rapl_
-#                                 canonical.
+#   (F1: STEALTHVM_AMD_RAPL_TASKSPEC and STEALTHVM_AMD_RAPL_CANONICAL were
+#    removed. Their kvm.ko params amd_rapl_taskspec / amd_rapl_canonical
+#    were declared + module_param'd + EXPORTed but implemented nowhere, so
+#    the sysfs nodes never existed on a real patched kvm.ko. The sole
+#    operator layer modules/38-amd-rapl.sh, out of this remediation subset,
+#    must drop any write-logic for them.)
 STEALTHVM_AMD_RAPL_TDP_UW=""
-STEALTHVM_AMD_RAPL_TASKSPEC="0"
-STEALTHVM_AMD_RAPL_CANONICAL="1"
 
 # STEALTHVM_HMAT master switch -- v12a-env-helpers.patch
 # "1" / "yes" / "on" enables HMAT emission; empty / "0" / "no" leaves it off.
@@ -1452,11 +1511,19 @@ STEALTHVM_AMD_HMAT_CROSS_SOCKET_BW_MBS=""
 # ── Hardware identity manifest (host dump → QA guest identity) ──────────────
 # `scripts/hardware_profile.py dump --output /path/host.json`로 실제 호스트의
 # CPU/SMBIOS/ACPI/NIC/TPM/disk를 수집·검증한 뒤 그 경로를 지정한다. 값이 있으면
-# load_config가 설정 파일을 읽은 **뒤** 매니페스트 값을 authoritative하게 export하고,
-# module 29가 최종 일관성을 다시 검증한다. 빈 값이면 기존 프로필 전용 동작 그대로.
+# load_config가 설정 파일과 conf.d를 읽은 **뒤** 매니페스트 값을 적용하고, module 29가 최종
+# 일관성을 다시 검증한다. 빈 값이면 기존 프로필 전용 동작 그대로.
 # 매니페스트에는 시리얼/UUID가 포함되므로 0600 권한으로 보관할 것.
+#
+# 덤프가 알 수 없어 null 로 남긴 값(root 없이 읽은 시리얼, 없는 TPM 등)은 이름을 알리고
+# 이 파일의 값을 유지한다. SMBIOS_SYS_FAMILY 와 SMBIOS_SYS_SKU 는 매니페스트에 없으므로
+# 직접 맞춘다. VM_CORES 는 소켓당 코어 수로 바꾸고 VM_VCPUS 와 SMBIOS_CPU_* 도 함께
+# 정한다. host 가 하이브리드(P+E)이거나 꺼진 CPU 가 있으면 중단한다. GUEST_CPUS 와
+# HOST_CPUS 는 host 배치라 바뀌지 않으므로 새 VM_VCPUS 에 맞춰 고친다.
+#
 # STEALTHVM_HW_PROFILE_JSON은 위 ACPI_WAET_MODE / ACPI_DMAR_MODE / ACPI_IVRS_MODE
-# 의 native 해석에서도 사용한다(acpi.present.{WAET,DMAR,IVRS}).
-# STEALTHVM_HW_PROFILE_MAP=""  # 비우면 templates/hardware-profile.map.json 사용
-# STEALTHVM_HW_PROFILE_ENV=""  # 비우면 /opt/stealthvm/hardware-profile.env (0600)
+# 의 native 해석에서도 사용한다(acpi.present.{WAET,DMAR,IVRS}). 이 용도로만 쓰려면
+# 위의 STEALTHVM_HW_PROFILE_SCOPE 를 "acpi" 로 둔다.
+# STEALTHVM_HW_PROFILE_MAP=""  # 비우면 이 저장소의 templates/hardware-profile.map.json 사용
+# STEALTHVM_HW_PROFILE_ENV=""  # 모듈 00 이 쓰는 파일. 비우면 /opt/stealthvm/hardware-profile.env (0600)
 # STEALTHVM_HW_PROFILE_STRICT="true"

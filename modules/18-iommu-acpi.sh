@@ -373,6 +373,7 @@ write_env_file() {
         printf '# R7.1 D2: DSDT ACPI0030/AMDI0030 HID (consumed by module 06 + patches/qemu-acpi/v5-dsdt-iommu.patch)\n'
         emit_env_kv STEALTHVM_DSDT_IOMMU_HID      "${dsdt_hid}"
         emit_env_kv STEALTHVM_DSDT_IOMMU_SEGMENT  "${STEALTHVM_DSDT_IOMMU_SEGMENT:-0}"
+        emit_env_kv STEALTHVM_ENV_VM               "${VM_NAME:-}"
     } >"${tmp}"
     chmod 0644 "${tmp}"
 

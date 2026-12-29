@@ -1,25 +1,20 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
-#  StealthVM libvirt QEMU 훅
-#  /etc/libvirt/hooks/qemu 에 복사하여 사용
+#  StealthVM 이벤트 기록 훅 예시 (수동 설치용)
 #
-#  수동 설치용 이벤트 기록 예시. 전역 정책과 프로세스는 변경하지 않는다.
+#  VM_NAME 을 채운 뒤 /etc/libvirt/hooks/qemu 로 복사하고 실행 권한을 준다. 그 자리에
+#  이미 훅이 있으면 덮어쓰지 말고 합친다. libvirt 는 데몬을 시작할 때 훅을 찾는다.
+#  전역 정책과 프로세스는 변경하지 않는다.
 # ═══════════════════════════════════════════════════════════════
+
+# 기록할 VM. 비어 있으면 아무 것도 하지 않는다.
+VM_NAME=""
 
 GUEST_NAME="$1"
 ACTION="$2"
 SUB_ACTION="$3"
 
-# StealthVM 설정 로드
-CONF="/opt/stealthvm/stealthvm.conf"
-if [[ -f "$CONF" ]]; then
-    source "$CONF"
-else
-    exit 0
-fi
-
-# 대상 VM 이 아니면 무시
-[[ -n "${VM_NAME:-}" && "$GUEST_NAME" == "$VM_NAME" ]] || exit 0
+[[ -n "$VM_NAME" && "$GUEST_NAME" == "$VM_NAME" ]] || exit 0
 
 LOG="/var/log/stealthvm-hook.log"
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $GUEST_NAME/$ACTION: $*" >> "$LOG"; }

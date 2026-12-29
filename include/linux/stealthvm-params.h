@@ -10,16 +10,32 @@
  * 'static' or in a sibling definition. Every symbol is EXPORT_SYMBOL_GPL
  * so kvm-intel.ko and kvm-amd.ko can READ_ONCE() the knobs cleanly.
  *
- * R12.1 rename rule (B9-N1..N5 adversarial validation fix):
- *   - Kernel symbol names stay stealthvm_hv_* / stealthvm_amd_* /
- *     stealthvm_persona_* (internal only, never escape as
- *     userspace-visible identifiers).
- *   - module_param_named() renames each to drop the stealthvm_ prefix:
+ * R12.1 sysfs naming policy (B9-N1..N5 adversarial validation fix), stated
+ * as it ACTUALLY stands after the F2 remediation -- enforced by
+ * tests/check-kvm-param-naming-policy.sh:
+ *   - Kernel symbol names always stay stealthvm_hv_* / stealthvm_amd_* /
+ *     stealthvm_persona_* (internal C identifiers, never userspace-visible).
+ *   - Knobs OWNED BY THIS SSOT TU (arch/x86/kvm/stealthvm_params.c) plus the
+ *     R23-era standalone knobs (cpuid_timing_passthrough, feature_control_init,
+ *     vm_cr_fidelity, debugctl_fidelity) rename via module_param_named() to
+ *     DROP the stealthvm_ prefix, e.g.
  *       stealthvm_hv_fastpath_xmm   -> /sys/module/kvm/parameters/hv_fastpath_xmm
  *       stealthvm_amd_persona       -> /sys/module/kvm/parameters/amd_persona
- *       stealthvm_persona_family    -> /sys/module/kvm/parameters/persona_family
- *     so a userspace probe cannot fingerprint the project by listing
- *     /sys/module/kvm/parameters/stealthvm_*.
+ *       stealthvm_amd_rapl_tdp_uw   -> /sys/module/kvm/parameters/amd_rapl_tdp_uw
+ *   - HONEST LIMITATION (do not over-claim the anti-fingerprint property):
+ *     the legacy per-feature knobs that predate R12.1 (hv-msr-shape,
+ *     hv-persona-full, rdtsc-flatten, mtrr-shaping, pmu-lbr, sidechan-msrs,
+ *     tsx-ctrl-write-shadow, smm-latency, nested-vmx-*, tsc-deadline-latency,
+ *     fastpath-preempt-timer, invd-wbinvd-fidelity, mcu-opt-ctrl-shadow,
+ *     vmcall-fallback-ud, and the amd-rapl/amd-cppc file-static knobs) STILL
+ *     expose the stealthvm_ prefix. They are consumed BY NAME by module
+ *     08/17/19 lookups, modprobe.d fragments, tests and stealthvm.conf.example,
+ *     so a blanket rename is a separate tracked workstream and is NOT done
+ *     here. Consequently `ls /sys/module/kvm/parameters/stealthvm_*` still
+ *     reveals the legacy set: the fingerprint carve-out is PARTIAL, not total.
+ *     The frozen legacy inventory lives in
+ *     tests/kvm-legacy-prefixed-params.txt; the gate fails any NEW prefixed
+ *     knob and the inventory may only shrink, never grow.
  *   - UAPI ioctls and struct names drop the 'stealthvm' token entirely
  *     (see include/uapi/linux/kvm.h for KVM_GET_HV_EVMCS_STATS and
  *     KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE).
@@ -86,25 +102,19 @@ u64 stealthvm_derive_salt(const struct kvm *kvm, const char *info_tag);
 u64 stealthvm_get_vp_index_salt(struct kvm *kvm);
 
 /*
- * ---- R11 D1: Hyper-V nested enlightenments (kvm.ko) ----
+ * ---- R11 D1: Hyper-V nested enlightenments / Enlightened VMCS v2 ----
+ *
+ * F5 cleanup: the five phantom externs stealthvm_hv_nested_hypercalls,
+ * stealthvm_hv_nested_debug, stealthvm_hv_direct_synic,
+ * stealthvm_hv_vp_assist_nested_ctrl and stealthvm_hv_evmcs_v2 -- together with
+ * their now-orphan STEALTHVM_HV_DIRECT_SYNIC_BIT / HV_VP_ASSIST_NESTED_CTRL_OFFSET
+ * defines -- were EXPORT-only zero-initialised storage with no consumer in any
+ * patch (verified: zero references outside this header and
+ * 00-stealthvm-params-def.patch). The long-promised "R12 cleanup sweep" never
+ * ran, so they were removed here and from stealthvm_params.c. If a future TLFS
+ * re-read needs nested-enlightenment knobs they must land as real, consumed
+ * parameters (and pass tests/check-kvm-symbol-collisions.sh S7).
  */
-extern bool stealthvm_hv_nested_hypercalls;
-extern bool stealthvm_hv_nested_debug;
-extern bool stealthvm_hv_direct_synic;
-extern bool stealthvm_hv_vp_assist_nested_ctrl;
-
-/* Isolated so a later TLFS re-read can re-point from 19 without rebuilds. */
-#ifndef STEALTHVM_HV_DIRECT_SYNIC_BIT
-#define STEALTHVM_HV_DIRECT_SYNIC_BIT 19
-#endif
-#ifndef HV_VP_ASSIST_NESTED_CTRL_OFFSET
-#define HV_VP_ASSIST_NESTED_CTRL_OFFSET 0x20
-#endif
-
-/*
- * ---- R11 D1: Enlightened VMCS v2 (kvm_intel.ko) ----
- */
-extern bool stealthvm_hv_evmcs_v2;
 
 /*
  * ---- R12.1 D1 externs (five knobs) ----
@@ -156,7 +166,9 @@ extern unsigned int stealthvm_persona_model;
 extern unsigned int stealthvm_persona_stepping;
 extern unsigned int stealthvm_persona_cores;
 extern unsigned int stealthvm_persona_threads;
-extern unsigned int stealthvm_persona_ccds;
+/* F1: stealthvm_persona_ccds removed -- it was a module_param with zero
+ * consumers (the cpuid.c persona synthesis reads cores_per_ccd/cores/threads,
+ * never a CCD count). The QEMU-ACPI side has its own STEALTHVM_AMD_CCD_COUNT. */
 extern unsigned int stealthvm_persona_cores_per_ccd;
 extern unsigned int stealthvm_persona_l3_per_ccd_mb;
 extern unsigned int stealthvm_persona_cbit;
@@ -164,20 +176,38 @@ extern unsigned int stealthvm_persona_pa_reduction;
 
 /*
  * ---- R11 D3: AMD MSR shaping (kvm.ko + kvm_amd.ko) ----
+ *
+ * F1: the dead watt-unit knob stealthvm_amd_rapl_tdp_w (declared + module_param'd
+ * + EXPORTed with ZERO consumers) was removed from this header and the SSOT TU.
+ *
+ * AMD RAPL package TDP is the single knob stealthvm_amd_rapl_tdp_uw, in
+ * MICROWATTS (uW) -- one name, one unit, no W-vs-uW 10^6 drift. It stays a
+ * file-static knob defined and consumed inside amd-rapl.patch (arch/x86/kvm/
+ * x86.c); it is deliberately NOT re-homed to this SSOT TU and NOT declared
+ * extern here, because its existing prefixed sysfs node
+ *   /sys/module/kvm/parameters/stealthvm_amd_rapl_tdp_uw
+ * is written BY NAME by the operator path (stealthvm.conf.example
+ * STEALTHVM_AMD_RAPL_TDP_UW -> module 38). Re-homing would drop the prefix and
+ * break that contract. It is therefore a legacy prefixed knob tracked in
+ * tests/kvm-legacy-prefixed-params.txt (F2), not a header extern.
  */
 extern u64          stealthvm_amd_patch_level;
-extern unsigned int stealthvm_amd_rapl_tdp_w;
-extern bool         stealthvm_intel_msr_ignore;
 
 /*
  * ---- R11 D5: AMD microcode / RAPL / CPPC (kvm.ko) ----
+ *
+ * stealthvm_amd_microcode is the live enable gate for MSR_AMD64_PATCH_LEVEL
+ * (0x8B) revision shaping; F1 rewired amd-microcode-version.patch (x86.c) to
+ * consume THIS header knob instead of its former file-static
+ * stealthvm_amd_microcode_enable, so the header symbol is no longer a dead
+ * no-op. The three unimplemented knobs stealthvm_intel_msr_ignore,
+ * stealthvm_amd_rapl_taskspec and stealthvm_amd_rapl_canonical were removed:
+ * they were declared + module_param'd + EXPORTed but implemented nowhere.
  */
 extern bool         stealthvm_amd_microcode;
 extern unsigned int stealthvm_amd_microcode_revision;
 
 extern bool         stealthvm_amd_rapl;
-extern bool         stealthvm_amd_rapl_taskspec;
-extern bool         stealthvm_amd_rapl_canonical;
 
 extern bool         stealthvm_amd_cppc;
 extern unsigned int stealthvm_amd_cppc_lowest;

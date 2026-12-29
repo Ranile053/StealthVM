@@ -52,6 +52,17 @@ edid_mask() {
     if have sha256sum; then
         h=$(printf '%s' "${secret}" | sha256sum | awk '{print $1}')
         printf 'sha256:%s' "${h:0:12}"
+    elif have openssl; then
+        h=$(printf '%s' "${secret}" | openssl dgst -sha256 2>/dev/null | awk '{print $NF}')
+        printf 'sha256:%s' "${h:0:12}"
+    elif have cksum; then
+        # L2: last-resort deterministic provenance tag when no SHA-256 tool is
+        # present. NOT cryptographic (CRC32), but a stable non-secret fingerprint
+        # so logs/manifests can still correlate runs instead of collapsing to an
+        # opaque "<masked>" that loses all provenance. The prefix makes the
+        # weaker algorithm explicit.
+        h=$(printf '%s' "${secret}" | cksum | awk '{print $1}')
+        printf 'cksum:%s' "${h}"
     else
         printf '<masked>'
     fi
@@ -128,7 +139,19 @@ edid_resolve_base() {
 edid_gpu_serial_from_nvidia_smi() {
     local out
     have nvidia-smi || return 1
-    out="$(nvidia-smi --query-gpu=serial --format=csv,noheader 2>/dev/null | head -n1 || true)"
+    # M3: scope the query to the VM's assigned GPU (GPU_PCI) instead of blindly
+    # taking GPU #0's serial. On a multi-GPU host the passthrough GPU is usually
+    # vfio-bound and invisible to nvidia-smi, so an unscoped `head -n1` could
+    # return the HOST GPU's serial -- the opposite of stealthvm.conf's intent
+    # ("VM에 할당된 GPU 시리얼"). nvidia-smi --id accepts a PCI bus id. When
+    # GPU_PCI is set the query is scoped; if it then yields nothing (the GPU is
+    # vfio-bound / not an nvidia device) this returns 1 so the caller falls
+    # through to sysfs/override rather than silently using the wrong GPU.
+    if [[ -n "${GPU_PCI:-}" ]]; then
+        out="$(nvidia-smi --id="${GPU_PCI}" --query-gpu=serial --format=csv,noheader 2>/dev/null | head -n1 || true)"
+    else
+        out="$(nvidia-smi --query-gpu=serial --format=csv,noheader 2>/dev/null | head -n1 || true)"
+    fi
     out="${out#"${out%%[![:space:]]*}"}"   # ltrim
     out="${out%"${out##*[![:space:]]}"}"    # rtrim
     case "${out}" in
@@ -179,12 +202,20 @@ edid_resolve_gpu_serial() {
 }
 
 # resolved source LABEL for the manifest (no secret).
+# M3: the label must reflect the source that ACTUALLY produced the serial, not
+# merely which tool is installed. edid_resolve_gpu_serial runs inside a command
+# substitution (subshell), so it cannot hand a variable back; instead the label
+# re-walks the SAME auto priority with the SAME success predicate (a source
+# "wins" only if it really yields a serial). Because edid_gpu_serial_from_nvidia_smi
+# now returns non-zero when the GPU_PCI-scoped query is empty, auto correctly
+# labels the run auto:sysfs when nvidia-smi cannot serve the assigned GPU.
 edid_gpu_serial_source_label() {
     local src="${GPU_SERIAL_SOURCE:-auto}"
     if [[ "${src}" == "auto" ]]; then
         if [[ -n "${GPU_SERIAL_OVERRIDE:-}" ]]; then printf 'auto:override'
-        elif have nvidia-smi;            then printf 'auto:nvidia-smi'
-        else printf 'auto:sysfs'; fi
+        elif edid_gpu_serial_from_nvidia_smi >/dev/null 2>&1; then printf 'auto:nvidia-smi'
+        elif edid_gpu_serial_from_sysfs      >/dev/null 2>&1; then printf 'auto:sysfs'
+        else printf 'auto:none'; fi
     else
         printf '%s' "${src}"
     fi

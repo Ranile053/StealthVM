@@ -6,6 +6,13 @@
 # is not run (or stealthvm_perf_msr_gp_shaping is unset), R5.1's
 # silent-drop path in pmu-lbr.patch remains authoritative.
 #
+# F-09 OWNERSHIP (0x345/0xCE/0x1AD): module 15's stealthvm_lock_perf_msrs OWNS
+# the guest write-lock + value-shaped RDMSR of these three MSRs; this #GP gate
+# owns only the module-25-exclusive set (0x38D/0x38E/0x38F/0x1A0/0x3A/0x8B/
+# 0x199). The sets are annotated in /opt/stealthvm/perf-msrs-env
+# (STEALTHVM_PERF_MSR_GP_MSRS_{M15_LOCKED,EXCLUSIVE}) and cross-checked in
+# pg_verify_all so the two mechanisms compose without a double owner.
+#
 # AUDIT HARDENING (R9.1 reshape fix)
 # ----------------------------------
 # The R9 draft of this module unconditionally wrote
@@ -126,6 +133,14 @@ pg_write_env() {
 STEALTHVM_PERF_MSR_GP_VALUE=${STEALTHVM_PERF_MSR_GP_VALUE}
 STEALTHVM_PERF_MSR_GP_VERSION=r9.1-d2
 STEALTHVM_PERF_MSR_GP_MSRS=0x345,0xCE,0x1AD,0x38D,0x38E,0x38F,0x1A0,0x3A,0x8B,0x199
+# F-09 ownership split with module 15 (stealthvm_lock_perf_msrs):
+#   _M15_LOCKED  -- ALSO guest-write-locked by module 15 (BIOS-lock emulation).
+#                   module 15 OWNS their WRITE semantics + value-shaped RDMSR;
+#                   this #GP gate must NOT #GP reads of these three.
+#   _EXCLUSIVE   -- owned solely by this gate's #GP (GP_MSRS minus _M15_LOCKED).
+#   The two mechanisms compose; no MSR has two conflicting owners.
+STEALTHVM_PERF_MSR_GP_MSRS_M15_LOCKED=0x345,0xCE,0x1AD
+STEALTHVM_PERF_MSR_GP_MSRS_EXCLUSIVE=0x38D,0x38E,0x38F,0x1A0,0x3A,0x8B,0x199
 STEALTHVM_PERF_MSR_GP_BACKCOMPAT=r5.1-silent-drop-when-param-off
 EOF
     install -m 0600 -o root -g root "${tmp}" "${ENV_FILE}"
@@ -165,7 +180,8 @@ else
 fi
 
 unset STEALTHVM_PERF_MSR_GP_VALUE STEALTHVM_PERF_MSR_GP_VERSION \
-      STEALTHVM_PERF_MSR_GP_MSRS STEALTHVM_PERF_MSR_GP_BACKCOMPAT
+      STEALTHVM_PERF_MSR_GP_MSRS STEALTHVM_PERF_MSR_GP_MSRS_M15_LOCKED \
+      STEALTHVM_PERF_MSR_GP_MSRS_EXCLUSIVE STEALTHVM_PERF_MSR_GP_BACKCOMPAT
 exit 0
 EOT
     install -m 0750 -o root -g root "${tmp}" "${APPLY_DST}"
@@ -262,7 +278,16 @@ pg_verify_all() {
         [[ "${actual}" == "${want}" ]] \
             || warn "${SYSFS_PARAM}=${actual}, expected ${want}"
     fi
-    [[ -r "${SYSFS_BASE}/stealthvm_lock_perf_msrs"  ]] || warn "R5.1 lock-perf-msrs param missing"
+    # F-09: the #GP gate (this module) and module 15's write-lock co-govern
+    # 0x345/0xCE/0x1AD. module 15 OWNS the write-lock + value-shaped RDMSR of
+    # those three; this gate only adds #GP for the module-25-exclusive set.
+    # Confirm module 15's lock param is present so the ownership split holds;
+    # if it is missing the split is unverified (never silently assumed OK).
+    if [[ -r "${SYSFS_BASE}/stealthvm_lock_perf_msrs" ]]; then
+        log "F-09: module 15 stealthvm_lock_perf_msrs present; write-lock owns 0x345/0xCE/0x1AD, this #GP gate owns 0x38D/0x38E/0x38F/0x1A0/0x3A/0x8B/0x199"
+    else
+        warn "R5.1 lock-perf-msrs param missing: module 15 write-lock for 0x345/0xCE/0x1AD not active (F-09 ownership split unverified)"
+    fi
 }
 
 pg_summary() {

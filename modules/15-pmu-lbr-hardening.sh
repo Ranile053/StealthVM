@@ -13,16 +13,21 @@
 #   • SMI 지터 기본값 5/2000 us (smm-latency.patch 의 heavy-tail mixture)
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# F-15: use the shared convention -- STEALTHVM_ROOT is the repo root, resolved
+# the same way as modules 16-29 and overridable by the caller. The old
+# SCRIPT_DIR here held the REPO ROOT (dirname/..), the opposite of lib/common.sh
+# where SCRIPT_DIR is the running script's own directory; that inversion was a
+# maintenance trap. All repo-root-relative paths below now use STEALTHVM_ROOT.
+STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=lib/common.sh
-source "$SCRIPT_DIR/lib/common.sh"
+source "$STEALTHVM_ROOT/lib/common.sh"
 
 R5_OUT_DIR="/opt/stealthvm/r5"
 R5_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-r5.conf"
 R5_CPU_FRAGMENT="$R5_OUT_DIR/qemu-cpu-props.xml"
 R5_ENV_FILE="$R5_OUT_DIR/env"
-R5_PATCH_DIR="$SCRIPT_DIR/patches/kvm"
-R5_PROFILE_CORPUS="$SCRIPT_DIR/templates/profile-corpus.sh"
+R5_PATCH_DIR="$STEALTHVM_ROOT/patches/kvm"
+R5_PROFILE_CORPUS="$STEALTHVM_ROOT/templates/profile-corpus.sh"
 
 r5_sku_lookup() {
     local brand="$1"
@@ -459,6 +464,14 @@ options kvm   stealthvm_pmu_version=${R5_PMU_VERSION_RESOLVED}
 # vPMU 지원 수를 넘으면 클램프 + dmesg 경고.
 options kvm   stealthvm_pmu_fixed_counters=${R5_PMU_FIXED_COUNTERS_RESOLVED}
 options kvm   stealthvm_hide_ds_without_lbr=$([[ "${STEALTHVM_HIDE_DS_WITHOUT_LBR:-true}" == "true" ]] && echo 1 || echo 0)
+# F-09 ownership (0x345 PERF_CAPS / 0xCE PLATFORM_INFO / 0x1AD TURBO):
+#   module 15 (this file) OWNS the guest WRITE-LOCK of these three MSRs
+#   (stealthvm_lock_perf_msrs = BIOS-lock emulation: guest WRMSR denied, the
+#   value-shaped RDMSR above is preserved). module 25
+#   (stealthvm_perf_msr_gp_shaping) owns the pre-dispatch #GP gate for the WIDER
+#   set and must NOT #GP RDMSR of these three (they are value-shaped here). The
+#   two compose: for 0x345/0xCE/0x1AD the lock is authoritative for writes; the
+#   gate adds #GP only for the module-25-exclusive MSRs. See modules/25.
 options kvm   stealthvm_lock_perf_msrs=$([[ "${STEALTHVM_LOCK_PERF_MSRS:-true}" == "true" ]] && echo 1 || echo 0)
 EOF
         fi
@@ -552,7 +565,7 @@ show_summary() {
 }
 
 main() {
-    load_config "$SCRIPT_DIR/stealthvm.conf"
+    load_config "$STEALTHVM_ROOT/stealthvm.conf"
     if [[ "${PMU_LBR_HARDENING:-false}" != "true" ]]; then
         log_info "R5 PMU/LBR 하드닝 비활성 (PMU_LBR_HARDENING=true)"
         return 0

@@ -154,7 +154,7 @@ trap 'rm -f "$RENDER"' EXIT
     printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""'
     printf '%s\n' 'hp_num=1; hp_unit=GiB; tsc_frequency=" frequency=\"2304000000\""'
-    printf '%s\n' 'STEALTHVM_IOMMU_MODEL=""'
+    printf '%s\n' 'machine_type=pc-q35-8.2; iommu_xml=""'
     # Extract the real policy resolver from the module; invalid values must
     # fail before the template writes anything.
     printf '%s\n' 'resolve_hv_policy() {'
@@ -324,8 +324,6 @@ cat >"$ERROR_LOG.cmdline-expected" <<'EXPECTED'
     <qemu:arg value='host-x86_64-cpu.model-id=Intel(R) Core(TM) i7-11800H @ 2.30GHz'/>
     <qemu:arg value='-overcommit'/>
     <qemu:arg value='cpu-pm=on'/>
-    <qemu:arg value='-global'/>
-    <qemu:arg value='kvm.halt-poll-ns=200000'/>
     <qemu:arg value='-rtc'/>
     <qemu:arg value='base=localtime,clock=host,driftfix=slew'/>
     <qemu:arg value='-global'/>

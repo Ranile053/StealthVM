@@ -194,6 +194,7 @@ resolve_waet_policy() {
         printf 'STEALTHVM_ACPI_WAET_MODE=%s\n'   "$resolved"
         printf 'STEALTHVM_ACPI_WAET_POLICY=%s\n' "$policy"
         printf 'STEALTHVM_ACPI_WAET_SOURCE=%s\n' "$source"
+        printf 'STEALTHVM_ENV_VM=%q\n' "${VM_NAME:-}"
     } > "$tmp"
     if ! install -m 0600 "$tmp" "$WAET_ENV_FILE" 2>/dev/null; then
         sudo install -m 0600 "$tmp" "$WAET_ENV_FILE" || die "WAET env 설치 실패: $WAET_ENV_FILE"
@@ -644,6 +645,22 @@ apply_stealthvm_acpi() {
         local -a patches=("$pdir"/*.patch)
         shopt -u nullglob
         (( ${#patches[@]} > 0 )) || continue
+
+        # F3: apply in version-sorted (`sort -V`) order, NOT bare bash glob
+        # (lexicographic) order. Lexicographic glob places v3-delta AFTER
+        # v18/v19/v20 ('v1' < 'v3'), which contradicts the documented order in
+        # patches/qemu-acpi/README.md ("v3-delta is the first patch on the base,
+        # everything stacks on it") and leaves correct application of the three
+        # acpi-build.c patches (v3-delta/v18/v19) to depend entirely on fuzz-3
+        # anchor non-overlap. `sort -V` gives v3 < v4 < ... < v18 < v19 < v20 so
+        # the runtime order matches the README and the `sort -V` collation that
+        # tests/check-qemu-apply-order.sh already verifies clean.
+        local -a sorted_patches=()
+        local _sp
+        while IFS= read -r _sp; do
+            [[ -n "$_sp" ]] && sorted_patches+=("$_sp")
+        done < <(printf '%s\n' "${patches[@]}" | sort -V)
+        patches=("${sorted_patches[@]}")
 
         for p in "${patches[@]}"; do
             base="$(basename "$p")"

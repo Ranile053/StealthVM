@@ -51,6 +51,16 @@
 #       00-stealthvm-params-def.patch but a DESC stub left behind
 #       would otherwise go unnoticed).
 #
+#   S7. (R-F1) A storage symbol that is BOTH declared `extern` in
+#       include/linux/stealthvm-params.h (the single source of truth) AND
+#       registered as a module_param*() in some patch, yet READ by no patch,
+#       is a silent no-op knob: sysfs exposes it but setting it does nothing.
+#       This is the F1 drift class (amd_rapl_tdp_w / amd_microcode /
+#       amd_rapl_taskspec / amd_rapl_canonical / intel_msr_ignore /
+#       persona_ccds). Non-module_param exported symbols (phantom externs,
+#       helper functions) are out of scope; a deliberately-unconsumed knob
+#       must be listed with a reason in kvm-unconsumed-param-allowlist.txt.
+#
 # Scope: +target files matching arch/x86/kvm/*.c (including the vmx/
 # and svm/ subdirs). Headers (.h) and files outside arch/x86/kvm/ are
 # intentionally out of scope -- their collision class is different
@@ -70,6 +80,7 @@
 #
 # R19 F7: initial drop.
 # R20 F6: added S6 (orphan MODULE_PARM_DESC).
+# R-F1:   added S7 (header-exported module_param with zero consumers).
 # AR-54: accept BOTH unified-diff header formats (git "diff --git" AND plain
 #        "--- / +++"); if an expected in-scope C file is parsed as 0 occurrences
 #        the gate reports INCOMPLETE (exit 2) instead of silently passing a
@@ -669,6 +680,73 @@ while IFS=$'\t' read -r file name patch lineno; do
 done < "$orphan_desc_report"
 
 # ---------------------------------------------------------------------
+# Step 8: S7 - header-exported module_param with ZERO consumers (R-F1).
+#
+# A knob whose storage symbol is declared `extern` in
+# include/linux/stealthvm-params.h (the single source of truth) AND registered
+# as a module_param*() in some patch MUST be READ by at least one patch. If no
+# patch consumes it the knob is a SILENT NO-OP: an operator sets
+# /sys/module/kvm/parameters/<name> (or kvm.<name>=...) and nothing happens.
+# This is exactly the F1 drift class -- amd_rapl_tdp_w (dead; real knob was the
+# uW-unit file-static), amd_microcode (dead; real gate was a prefixed
+# file-static), amd_rapl_taskspec / amd_rapl_canonical / intel_msr_ignore
+# (declared + exported + module_param'd but implemented nowhere) and
+# persona_ccds (never read by the cpuid.c synthesis). S1..S6 caught duplicates
+# but not these orphans, so CI passed them.
+#
+# Scope: ONLY symbols that are BOTH header externs AND module_param storage.
+# Non-param exported symbols (phantom externs, EXPORTed helper functions) are
+# intentionally out of scope -- "excluding documented non-param symbols".
+# A knob that is deliberately retained unconsumed must be listed, with a
+# reason, in tests/kvm-unconsumed-param-allowlist.txt (normally empty).
+#
+# Consumer = a `+` code line referencing the symbol that is NOT its
+# module_param/MODULE_PARM_DESC/EXPORT_SYMBOL registration, NOT its storage
+# definition, NOT an `extern` re-declaration, and NOT a comment.
+# ---------------------------------------------------------------------
+S7_HEADER="${STEALTHVM_PARAMS_HEADER:-${REPO_ROOT}/include/linux/stealthvm-params.h}"
+S7_ALLOW="${SCRIPT_DIR}/kvm-unconsumed-param-allowlist.txt"
+if [[ ! -r "$S7_HEADER" ]]; then
+    err_incomplete "S7: header not readable ($S7_HEADER) -- header-param consumer invariant NOT verified"
+else
+    # header extern VARIABLE symbols (drop function decls, which contain '(')
+    mapfile -t s7_header_syms < <(grep -E '^[[:space:]]*extern[[:space:]]' "$S7_HEADER" \
+        | grep -v '(' | grep -oE 'stealthvm_[A-Za-z0-9_]+' | sort -u)
+    # storage symbols registered as module_param*() anywhere in the patch set:
+    #   module_param_named(<sysfs>, <storage>, ...)  -> 2nd arg
+    #   module_param[_unsafe](<storage>, ...)        -> 1st arg
+    s7_params="$WORK/s7_param_storage.txt"; : >"$s7_params"
+    for patch in "$PATCH_DIR"/*.patch; do
+        [[ -f "$patch" ]] || continue
+        grep -oE '^\+[[:space:]]*module_param_named\([[:space:]]*[A-Za-z0-9_]+[[:space:]]*,[[:space:]]*[A-Za-z0-9_]+' "$patch" \
+            | sed -E 's/.*,[[:space:]]*//' >>"$s7_params" || true
+        grep -oE '^\+[[:space:]]*module_param(_unsafe)?\([[:space:]]*[A-Za-z0-9_]+' "$patch" \
+            | sed -E 's/.*\([[:space:]]*//' >>"$s7_params" || true
+    done
+    sort -u -o "$s7_params" "$s7_params"
+    for s7sym in "${s7_header_syms[@]:-}"; do
+        [[ -z "$s7sym" ]] && continue
+        grep -qxF "$s7sym" "$s7_params" || continue   # only header symbols that ARE module_params
+        if [[ -r "$S7_ALLOW" ]] && grep -vE '^[[:space:]]*(#|$)' "$S7_ALLOW" | grep -qxF "$s7sym"; then
+            info "S7 allow: header module_param '$s7sym' documented as intentionally unconsumed"
+            continue
+        fi
+        s7_consumers=$(grep -rhE "^\+.*\b${s7sym}\b" "$PATCH_DIR"/*.patch 2>/dev/null \
+            | grep -vE 'module_param|MODULE_PARM_DESC|EXPORT_SYMBOL' \
+            | grep -vE "^\+[[:space:]]*(/\*|\*|//)" \
+            | grep -vE "^\+[[:space:]]*extern[[:space:]]" \
+            | grep -vE "^\+[[:space:]]*(static[[:space:]]+)?(const[[:space:]]+)?(unsigned[[:space:]]+|signed[[:space:]]+)?(long[[:space:]]+long[[:space:]]+|long[[:space:]]+|short[[:space:]]+)?(bool|char|short|int|long|u8|u16|u32|u64|uint|ulong|ullong)[[:space:]]+\*?${s7sym}\b[^(]*;" \
+            | wc -l | tr -d ' ') || true
+        s7_consumers=${s7_consumers:-0}
+        if [[ "$s7_consumers" -eq 0 ]]; then
+            err "S7 unconsumed header module_param: '$s7sym' is declared extern in $(basename "$S7_HEADER") and registered as a module_param, but NO patch reads it (silent no-op knob). Implement a consumer, remove the knob, or list it with a reason in $(basename "$S7_ALLOW")."
+        else
+            info "S7 ok: header module_param '$s7sym' has $s7_consumers consumer line(s)"
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------
 # Summary.
 # ---------------------------------------------------------------------
 printf '\n'
@@ -678,7 +756,7 @@ printf '\n'
 # parsed, collision-free run exits 0.
 if [[ $fail_count -gt 0 ]]; then
     printf 'FAIL: %d issue(s) detected (%d patches, %d invariants checked)' \
-        "$fail_count" "$patch_count" 6 >&2
+        "$fail_count" "$patch_count" 7 >&2
     (( coverage_incomplete > 0 )) && \
         printf ' (+%d in-scope target(s) parsed as 0 occurrences -- see INCOMPLETE above)' "$coverage_incomplete" >&2
     printf '\n' >&2
@@ -688,6 +766,6 @@ elif [[ $coverage_incomplete -gt 0 ]]; then
         "$coverage_incomplete" "$patch_count" >&2
     exit 2
 else
-    info "no symbol collisions, undefined externs, or orphan MODULE_PARM_DESCs found in $PATCH_DIR"
+    info "no symbol collisions, undefined externs, orphan MODULE_PARM_DESCs, or unconsumed header module_params found in $PATCH_DIR"
     exit 0
 fi

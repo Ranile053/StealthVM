@@ -45,7 +45,15 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 ENV_FILE="${STEALTHVM_PREFIX}/sidechan-env"
 APPLY_DST="/usr/local/sbin/stealthvm-sidechan-msrs-apply"
 UNIT_DST="/etc/systemd/system/stealthvm-sidechan-msrs.service"
-PROFILE_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/profile-corpus.sh"
+# F-08: write-shadow (SHAPE=1) reset seed is a 0444 LOAD-TIME kvm param, so it
+# must be wired at modprobe time (never via sysfs). This dedicated drop-in holds
+# ONLY stealthvm_profile_tsx_ctrl and is written only when SHAPE=1 (scrubbed
+# otherwise), keeping the default static-corpus path at zero modprobe footprint.
+SHADOW_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-sidechan.conf"
+# F-16: the side-channel reference corpus was renamed from the ambiguous
+# profile-corpus.sh (collided by basename with templates/profile-corpus.sh, the
+# real persona corpus module 15 sources) to sidechan-model-corpus.sh.
+PROFILE_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/sidechan-model-corpus.sh"
 PROCBASED_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/procbased-ctls2-corpus.sh"
 SYSFS_BASE="/sys/module/kvm/parameters"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
@@ -108,11 +116,21 @@ sc_load_profile_env() {
     : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT}"
     : "${STEALTHVM_PROFILE_ARCH_CAP:?missing STEALTHVM_PROFILE_ARCH_CAP}"
     : "${STEALTHVM_PROFILE_TSX_CTRL:?missing STEALTHVM_PROFILE_TSX_CTRL}"
-    case "${STEALTHVM_PROFILE_NAME}:${STEALTHVM_PROFILE_INT}" in
-        adl:1|adl-p:1|rpl:1|rpl-s:1|skx:2|skx-sp:2|clx:2|clx-sp:2|icx:3|icx-sp:3|spr:4|spr-sp:4) ;;
-        off:0) log "profile=off; sidechan msr shaping is a no-op"; exit 0 ;;
-        *) die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT}" ;;
-    esac
+    # F-04/D1: validate against the canonical lib/profile-env.sh table (sourced
+    # via common.sh) instead of a hardcoded Intel-only whitelist that drifted
+    # from it. off and AMD personas are an explicit no-op for Intel side-channel
+    # MSR shaping -- not a bogus "name/int mismatch" die for a valid AMD pair
+    # (e.g. genoa/5), which lib/profile-env.sh's encoder has supported since R14.
+    if ! stealthvm_profile_validate "${STEALTHVM_PROFILE_NAME}" "${STEALTHVM_PROFILE_INT}"; then
+        die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT} (not a canonical lib/profile-env.sh pair)"
+    fi
+    if (( STEALTHVM_PROFILE_INT == 0 )); then
+        log "profile=off; sidechan msr shaping is a no-op"; exit 0
+    fi
+    if (( STEALTHVM_PROFILE_INT >= 5 )); then
+        log "profile=${STEALTHVM_PROFILE_NAME} (int=${STEALTHVM_PROFILE_INT}) is an AMD persona; Intel side-channel MSR shaping is a no-op; skipping"
+        exit 0
+    fi
     log "loaded profile=${STEALTHVM_PROFILE_NAME} (int=${STEALTHVM_PROFILE_INT})"
 }
 
@@ -207,6 +225,52 @@ EOF
     install -m 0600 -o root -g root "${tmp}" "${ENV_FILE}"
     rm -f "${tmp}"
     log "wrote ${ENV_FILE} (0600 root:root)"
+}
+
+# F-08: wire the R10 D2 write-shadow reset seed to the kernel at modprobe time.
+#
+# stealthvm_profile_tsx_ctrl is a 0444 (load-time only) kvm param: it CANNOT be
+# set via sysfs, so the per-vCPU IA32_TSX_CTRL(0x122) write-shadow reset value
+# has to be bound in /etc/modprobe.d before kvm.ko loads. The module derived
+# that reset value (sc_resolve_tsx -> STEALTHVM_TSX_CTRL_RESET_VALUE) and wrote
+# it only into sidechan-env, but NOTHING consumed it into the 0444 param -- so
+# with SHAPE=1 the shadow reset stayed at the kernel default (0x0), re-opening
+# the exact WRMSR/RDMSR divergence the write-shadow exists to remove.
+#
+# We now bind it here. SHAPE=1 REQUIRES the patched kvm.ko (KVM_PATCH=true): on
+# a stock kvm.ko the 0444 param does not exist, so emitting it would make
+# `modprobe kvm` reject the whole options line (and would otherwise be a silent
+# no-op). Fail closed with an actionable diagnostic. When SHAPE!=1, scrub any
+# stale drop-in so the default static-corpus deployment keeps modprobe.d clean.
+sc_handle_shadow_shape_modprobe() {
+    if [[ "${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE}" != "1" ]]; then
+        if [[ -e "${SHADOW_MODPROBE_CONF}" ]]; then
+            rm -f "${SHADOW_MODPROBE_CONF}"
+            log "removed stale ${SHADOW_MODPROBE_CONF} (write-shadow SHAPE disabled)"
+        fi
+        return 0
+    fi
+    if [[ "${KVM_PATCH}" != "true" ]]; then
+        die_m "STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE=1 (per-vCPU write-shadow) requires KVM_PATCH=true: the reset seed is a 0444 load-time kvm param (stealthvm_profile_tsx_ctrl) that exists ONLY in the patched kvm.ko. On a stock kvm.ko the shadow would reset to 0x0 (the WRMSR/RDMSR fingerprint). Set KVM_PATCH=true, or use STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE=0 (static corpus)."
+    fi
+    local reset="${STEALTHVM_TSX_CTRL_RESET_VALUE}"
+    [[ "${reset}" =~ ^0[xX][0-9a-fA-F]+$ || "${reset}" =~ ^[0-9]+$ ]] \
+        || die_m "write-shadow reset value '${reset}' is not a parseable integer; refusing to wire stealthvm_profile_tsx_ctrl (SHAPE=1)"
+    local tmp
+    install -d -m 0755 -o root -g root "$(dirname "${SHADOW_MODPROBE_CONF}")"
+    tmp=$(mktemp "${SHADOW_MODPROBE_CONF}.XXXXXX")
+    cat > "${tmp}" <<EOF
+# StealthVM R10 D2 write-shadow (module 28) -- load-time TSX_CTRL reset seed.
+# stealthvm_profile_tsx_ctrl is a 0444 (load-time only) kvm param and therefore
+# cannot be set via sysfs; the per-vCPU IA32_TSX_CTRL(0x122) write-shadow reset
+# value is bound here at modprobe time. Kept equal to the effective TSX_CTRL
+# (STEALTHVM_PROFILE_TSX_CTRL) so RDMSR after a guest WRMSR resets coherently.
+# Written only when STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE=1 AND KVM_PATCH=true.
+options kvm stealthvm_profile_tsx_ctrl=${reset}
+EOF
+    chmod 0644 "${tmp}"; chown root:root "${tmp}" 2>/dev/null || true
+    mv -f "${tmp}" "${SHADOW_MODPROBE_CONF}"
+    log "wrote ${SHADOW_MODPROBE_CONF}: stealthvm_profile_tsx_ctrl=${reset} (write-shadow reset seed)"
 }
 
 sc_install_systemd_oneshot() {
@@ -355,6 +419,11 @@ sc_summary() {
         printf 'tsx_ctrl_effective=%s\n' "${STEALTHVM_TSX_CTRL_EFFECTIVE}"
         printf 'tsx_ctrl_reset_value=%s\n' "${STEALTHVM_TSX_CTRL_RESET_VALUE}"
         printf 'tsx_ctrl_shadow_shape=%s\n' "${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE}"
+        if [[ "${STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE}" == "1" ]]; then
+            printf 'tsx_ctrl_shadow_modprobe=%s (stealthvm_profile_tsx_ctrl=%s)\n' "${SHADOW_MODPROBE_CONF}" "${STEALTHVM_TSX_CTRL_RESET_VALUE}"
+        else
+            printf 'tsx_ctrl_shadow_modprobe=none (SHAPE=0, static corpus)\n'
+        fi
         printf 'tsx_rtm_hle_policy=%s\n' "${STEALTHVM_TSX_RTM_HLE_POLICY}"
         printf 'tsx_host_state=%s\n' "${STEALTHVM_TSX_HOST_STATE}"
         printf 'env=%s\n' "${ENV_FILE}"
@@ -370,6 +439,7 @@ main() {
     sc_preflight
     sc_resolve_tsx
     sc_write_env
+    sc_handle_shadow_shape_modprobe
     sc_install_systemd_oneshot
     sc_apply_patch
     sc_live_push

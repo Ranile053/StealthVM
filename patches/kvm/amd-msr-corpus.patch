@@ -28,13 +28,17 @@ arch/x86/kvm/stealthvm_params.c (unified single storage per R11.1 C1 +
 R12.1 D1). svm.c reads the symbol via the extern declaration in
 <linux/stealthvm-params.h>.
 
-R13.1 A2 (msr-corpus sibling cleanup) -- stealthvm_amd_patch_level,
-stealthvm_amd_rapl_tdp_w and stealthvm_intel_msr_ignore storage +
-EXPORT_SYMBOL_GPL also removed from this corpus. They are now defined
-unconditionally (with module_param_named) in G4's unified TU
-arch/x86/kvm/stealthvm_params.c via
-patches/kvm/00-stealthvm-params-def.patch. svm.c reads these via
-<linux/stealthvm-params.h>.
+R13.1 A2 (msr-corpus sibling cleanup) -- stealthvm_amd_patch_level storage +
+EXPORT_SYMBOL_GPL also removed from this corpus. It is now defined
+unconditionally (with module_param_named(amd_patch_level, ...)) in G4's
+unified TU arch/x86/kvm/stealthvm_params.c via
+patches/kvm/00-stealthvm-params-def.patch; this corpus reads it via
+<linux/stealthvm-params.h> (s->patch_level = stealthvm_amd_patch_level).
+F1 follow-up: the sibling knobs this note once also named,
+stealthvm_amd_rapl_tdp_w and stealthvm_intel_msr_ignore, were dead (zero
+consumers) and have been removed from the header + 00-def entirely; AMD RAPL
+TDP is now the single microwatt knob stealthvm_amd_rapl_tdp_uw consumed by
+amd-rapl.patch. Neither was ever read by this corpus.
 
 R16 F4 regen -- hunk counts verified for -F0 against the post-amd-cppc
 tree; stealthvm_msr_gp.c and stealthvm_sysfs.c hunks were dropped because

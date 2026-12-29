@@ -55,12 +55,13 @@ for p in "${personas[@]}"; do
         set -u
         . "$1"
         profile_lookup_amd "$2" || exit 1
-        printf "%s|%s|%s|%s|%s|%s\n" \
+        printf "%s|%s|%s|%s|%s|%s|%s\n" \
             "${STEALTHVM_PROFILE_UCODE_REV}" "${STEALTHVM_PROFILE_CCDS}" \
             "${STEALTHVM_PROFILE_CORES_PER_CCD}" "${STEALTHVM_PROFILE_MODEL}" \
+            "${STEALTHVM_PROFILE_STEPPING}" \
             "$(profile_amd_base "$2")" "$(profile_amd_int "$2")"
     ' _ "${CORPUS}" "${p}")" || { err "${p}: profile_lookup_amd failed"; continue; }
-    IFS='|' read -r c_ucode c_ccds c_cpc c_model base int <<<"${meta}"
+    IFS='|' read -r c_ucode c_ccds c_cpc c_model c_step base int <<<"${meta}"
 
     # --- SV-059: .env exists and matches the profile corpus ---------------
     envf="${AMD_MSR_DIR}/${p}.env"
@@ -71,17 +72,18 @@ for p in "${personas[@]}"; do
     vals="$(bash --noprofile --norc -c '
         set -eu
         . "$1"
-        printf "%s|%s|%s|%s|%s\n" \
+        printf "%s|%s|%s|%s|%s|%s\n" \
             "${STEALTHVM_PROFILE_PATCH_LEVEL:-}" "${STEALTHVM_PROFILE_CCDS:-}" \
             "${STEALTHVM_PROFILE_CORES_PER_CCD:-}" "${STEALTHVM_PROFILE_MODEL:-}" \
-            "${STEALTHVM_PROFILE_RAPL_TDP:-}"
+            "${STEALTHVM_PROFILE_RAPL_TDP:-}" "${STEALTHVM_PROFILE_STEPPING:-}"
     ' _ "${envf}")" || { err "${p}: ${envf} does not source"; continue; }
-    IFS='|' read -r e_ucode e_ccds e_cpc e_model e_tdp <<<"${vals}"
+    IFS='|' read -r e_ucode e_ccds e_cpc e_model e_tdp e_step <<<"${vals}"
     [[ -n "${e_ucode}" ]] || { err "${p}: .env missing STEALTHVM_PROFILE_PATCH_LEVEL"; continue; }
     (( e_ucode == c_ucode )) || err "${p}: .env PATCH_LEVEL=${e_ucode} != corpus UCODE_REV=${c_ucode}"
     (( e_ccds == c_ccds )) || err "${p}: .env CCDS=${e_ccds} != corpus ${c_ccds}"
     (( e_cpc == c_cpc )) || err "${p}: .env CORES_PER_CCD=${e_cpc} != corpus ${c_cpc}"
     (( e_model == c_model )) || err "${p}: .env MODEL=${e_model} != corpus ${c_model}"
+    (( e_step == c_step )) || err "${p}: .env STEPPING=${e_step} != corpus ${c_step}"
     [[ "${e_tdp}" =~ ^[0-9]+$ ]] && (( e_tdp > 0 )) || err "${p}: .env RAPL_TDP invalid ('${e_tdp}')"
 
     # --- SV-009 / SV-073: topology row + emitter --------------------------

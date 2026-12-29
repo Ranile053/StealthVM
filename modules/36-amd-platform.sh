@@ -53,17 +53,17 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 # profile-corpus.sh).  An explicit operator override still wins.
 : "${STEALTHVM_AMD_MICROCODE_REVISION:=}"
 : "${STEALTHVM_AMD_ROOT_COMPLEX:=1}"
-: "${STEALTHVM_AMD_PSP:=1}"
-# AR-49: do NOT ship a hardcoded PSP BDF default. The old default 00:60.5 has
-# slot 0x60, which exceeds the PCI 5-bit device-number maximum 0x1f, so the
-# SV-038 range check in ap_validate_invariants correctly rejected it -- merely
-# enabling this optional module aborted on its own bundled default. The valid
-# slot is a per-persona impersonation choice, so the operator supplies it when
-# PSP is enabled (validated below); a PSP-disabled run does not need it.
+# H3: PSP defaults to 0 (safe). The pre-fix default was 1 with an empty BDF,
+# so merely enabling this optional module aborted (ap_validate_invariants died
+# on the unset BDF), and the only documented BDF (conf.d/30's 00:60.5) has slot
+# 0x60 > the PCI 5-bit maximum 0x1f and would also have died. With PSP enabled
+# and the BDF left empty, ap_validate_invariants now DERIVES a valid in-range
+# BDF from the persona's templates/amd-pci-topology.sh row instead of dying.
+: "${STEALTHVM_AMD_PSP:=0}"
+# Empty means "derive from the persona topology row" (H3); an explicit operator
+# value (bus:slot.func, slot <= 0x1f) still wins.
 : "${STEALTHVM_AMD_PSP_BDF:=}"
 : "${STEALTHVM_AMD_RAPL:=0}"
-: "${STEALTHVM_AMD_RAPL_TASKSPEC:=0}"
-: "${STEALTHVM_AMD_RAPL_CANONICAL:=1}"
 : "${STEALTHVM_AMD_CPPC:=0}"
 : "${STEALTHVM_AMD_CPPC_LOWEST:=0x18}"
 : "${STEALTHVM_AMD_CPPC_NOMINAL:=0x5A}"
@@ -96,8 +96,9 @@ ap_uninstall() {
 }
 
 ap_load_profile() {
+    # L1: profile-env is written by modules/00-profile-env.sh, not module 11.
     [[ -r "${PROFILE_ENV_FILE}" ]] \
-        || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/11 first"
+        || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
     # R23 SV-073: the topology selector and the MSR 0x8B revision both
@@ -143,11 +144,18 @@ ap_validate_invariants() {
     # PSP BDF sanity -- only when the PSP device is actually emitted. PSP-
     # disabled runs never use the BDF, so they are not validated.
     if [[ "${STEALTHVM_AMD_PSP:-0}" == "1" ]]; then
-        # AR-49: the BDF is operator-supplied (no bundled default). Require it
-        # explicitly here with an actionable message instead of validating a
-        # shipped value that could never pass the range check below.
-        [[ -n "${STEALTHVM_AMD_PSP_BDF}" ]] \
-            || die_m "STEALTHVM_AMD_PSP=1 but STEALTHVM_AMD_PSP_BDF is unset; set it to a valid in-range BDF (bus:slot.func, slot <= 0x1f) for your AMD persona, or set STEALTHVM_AMD_PSP=0"
+        # H3: derive a valid in-range PSP BDF from the persona's topology row
+        # when the operator did not pin one (default), instead of dying.
+        # amd_topology_resolve above populated STEALTHVM_AMD_TOPOLOGY_PSP_BDF with
+        # the row's OEM ECAM label (e.g. 00:60.5); amd_psp_bdf_normalize folds
+        # the slot into the real PCI device number (<= 0x1f) with the single
+        # shared rule (templates/amd-pci-topology.sh), so the derived value
+        # passes the range check below. An explicit operator BDF still wins.
+        if [[ -z "${STEALTHVM_AMD_PSP_BDF}" ]]; then
+            STEALTHVM_AMD_PSP_BDF="$(amd_psp_bdf_normalize "${STEALTHVM_AMD_TOPOLOGY_PSP_BDF}")" \
+                || die_m "could not derive STEALTHVM_AMD_PSP_BDF from topology PSP '${STEALTHVM_AMD_TOPOLOGY_PSP_BDF}' for persona '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'; set STEALTHVM_AMD_PSP_BDF explicitly or STEALTHVM_AMD_PSP=0"
+            log "derived STEALTHVM_AMD_PSP_BDF=${STEALTHVM_AMD_PSP_BDF} from persona ${STEALTHVM_AMD_TOPOLOGY_PROFILE} (topology row ${STEALTHVM_AMD_TOPOLOGY_PSP_BDF}, normalized)"
+        fi
         [[ "${STEALTHVM_AMD_PSP_BDF}" =~ ^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]$ ]] \
             || die_m "STEALTHVM_AMD_PSP_BDF='${STEALTHVM_AMD_PSP_BDF}' not a valid BDF (expected bus:slot.func, hex)"
         # SV-038: a PCI slot (device number) is 5 bits -> max 0x1f. The regex
@@ -184,25 +192,19 @@ ap_write_modprobe() {
         #   module_param_named(amd_microcode_revision, stealthvm_amd_microcode_revision, uint, 0644);
         # hence the userspace name is amd_microcode_revision, not
         # stealthvm_amd_microcode_revision (the backing C var). The same
-        # applies to amd_rapl / amd_rapl_taskspec / amd_rapl_canonical /
-        # amd_cppc* . stealthvm_amd_microcode_enable keeps its long name
-        # because amd-microcode-version.patch declares it that way.
+        # applies to amd_rapl / amd_microcode / amd_cppc* .
+        # F1: the microcode gate is the single header knob amd_microcode
+        # (backing variable stealthvm_amd_microcode); the old
+        # stealthvm_amd_microcode_enable parameter no longer exists.
         printf 'options kvm'
         [[ "${STEALTHVM_AMD_MICROCODE}" == "1" ]] && \
-            printf ' stealthvm_amd_microcode_enable=Y amd_microcode_revision=%d' \
+            printf ' amd_microcode=Y amd_microcode_revision=%d' \
                 "$(( STEALTHVM_AMD_MICROCODE_REVISION ))"
         [[ "${STEALTHVM_AMD_RAPL}" == "1" ]] && {
             printf ' amd_rapl=Y'
-            # R20 F4: these two bool knobs (and the TDP_UW line below)
-            # are also reachable at operator-time via modules/38-amd-rapl.sh,
-            # which pushes STEALTHVM_AMD_RAPL_{TDP_UW,TASKSPEC,CANONICAL}
-            # straight to /sys/module/kvm/parameters/* so values can be
-            # re-pinned without a kvm.ko reload. m36 keeps writing the
-            # modprobe.d entries below because they're the bootstrap values
-            # kvm.ko reads at insmod -- m38 layers on top, it does not
-            # replace this file.
-            [[ "${STEALTHVM_AMD_RAPL_TASKSPEC}" == "1" ]] && printf ' amd_rapl_taskspec=Y'
-            [[ "${STEALTHVM_AMD_RAPL_CANONICAL}" == "1" ]] && printf ' amd_rapl_canonical=Y'
+            # F1: only the live amd_rapl_tdp_uw (microwatts) knob exists;
+            # the removed amd_rapl_taskspec/canonical toggles are no longer
+            # emitted here or pushed by module 38.
             # R19 F6: resolve per-profile TDP in microwatts from the corpus.
             # templates/profile-corpus.sh emits STEALTHVM_PROFILE_TDP_UW for
             # each AMD row into /opt/stealthvm/profile-env (Genoa 9654/9354
@@ -239,20 +241,29 @@ ap_write_env() {
     # Resolve PCI topology.
     args="$(amd_topology_qemu_args "${STEALTHVM_AMD_TOPOLOGY_PROFILE}")" \
         || die_m "amd-pci-topology: no row for '${STEALTHVM_AMD_TOPOLOGY_PROFILE}'"
+    # M1: EVERY value is emitted %q-quoted so one containing spaces (the
+    # -device / -machine / -global arg strings) round-trips cleanly through
+    # `source` instead of the second word being executed as a command.
     {
         printf '# Generated by modules/36-amd-platform.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'STEALTHVM_AMD_TOPOLOGY_PROFILE=%s\n' "${STEALTHVM_AMD_TOPOLOGY_PROFILE}"
-        printf 'STEALTHVM_AMD_PCI_ARGS=%s\n' "${args}"
+        printf '# All values are %%q-quoted; source this file to consume them.\n'
+        printf 'STEALTHVM_AMD_TOPOLOGY_PROFILE=%q\n' "${STEALTHVM_AMD_TOPOLOGY_PROFILE}"
+        # H4: PCI args already carry the PSP device (gated by STEALTHVM_AMD_PSP,
+        # slot normalized) from amd_topology_qemu_args, so there is no separate
+        # STEALTHVM_AMD_PSP_ARGS line -- that removes the pre-fix double emit of
+        # the PSP device (topology args + PSP_ARGS). STEALTHVM_AMD_PSP(_BDF) are
+        # still recorded for provenance/consumers.
+        printf 'STEALTHVM_AMD_PCI_ARGS=%q\n' "${args}"
+        printf 'STEALTHVM_AMD_PSP=%q\n' "${STEALTHVM_AMD_PSP}"
         [[ "${STEALTHVM_AMD_PSP}" == "1" ]] && \
-            printf 'STEALTHVM_AMD_PSP_ARGS=-device amd-psp,bus=pcie.0,addr=%s\n' \
-                "${STEALTHVM_AMD_PSP_BDF#*:}"
+            printf 'STEALTHVM_AMD_PSP_BDF=%q\n' "${STEALTHVM_AMD_PSP_BDF}"
         if [[ "${STEALTHVM_AMD_ROOT_COMPLEX}" == "1" ]]; then
             case "${MACHINE_TYPE}" in
-                amd-sp5) printf 'STEALTHVM_AMD_MACHINE_ARG=-machine amd-sp5\n' ;;
-                q35|*)   printf 'STEALTHVM_AMD_MACHINE_ARG=-global q35-pcihost.amd-persona=on\n' ;;
+                amd-sp5) printf 'STEALTHVM_AMD_MACHINE_ARG=%q\n' "-machine amd-sp5" ;;
+                q35|*)   printf 'STEALTHVM_AMD_MACHINE_ARG=%q\n' "-global q35-pcihost.amd-persona=on" ;;
             esac
         fi
-        printf 'STEALTHVM_AMD_MICROCODE_REVISION=%s\n' "${STEALTHVM_AMD_MICROCODE_REVISION}"
+        printf 'STEALTHVM_AMD_MICROCODE_REVISION=%q\n' "${STEALTHVM_AMD_MICROCODE_REVISION}"
     } > "${tmp}"
     install -m 0600 -o root -g root "${tmp}" "${AMD_PLATFORM_ENV_FILE}"
     rm -f "${tmp}"
@@ -260,7 +271,11 @@ ap_write_env() {
 }
 
 ap_write_libvirt() {
-    local tmp psp_slot="${STEALTHVM_AMD_PSP_BDF#*:}"
+    # H4: normalize the PSP addr through the single shared rule so the libvirt
+    # snippet, the QEMU args, and the m33 fragment all emit the same in-range
+    # addr=0x<slot>.0x<fn> (never the raw out-of-range OEM label).
+    local tmp psp_addr=""
+    [[ "${STEALTHVM_AMD_PSP}" == "1" ]] && psp_addr="$(_amd_libvirt_psp_addr "${STEALTHVM_AMD_PSP_BDF}")"
     install -d -m 0755 -o root -g root "$(dirname "${AMD_LIBVIRT_SNIPPET}")"
     tmp=$(mktemp "${AMD_LIBVIRT_SNIPPET}.XXXXXX")
     {
@@ -272,7 +287,7 @@ ap_write_libvirt() {
         fi
         if [[ "${STEALTHVM_AMD_PSP}" == "1" ]]; then
             printf '  <qemu:arg value="-device"/>\n'
-            printf '  <qemu:arg value="amd-psp,addr=%s"/>\n' "${psp_slot}"
+            printf '  <qemu:arg value="amd-psp,addr=%s"/>\n' "${psp_addr}"
         fi
         printf '</qemu:commandline>\n'
     } > "${tmp}"
@@ -298,9 +313,8 @@ ap_summary() {
                "${STEALTHVM_AMD_MICROCODE}" "${STEALTHVM_AMD_MICROCODE_REVISION}" \
                "${STEALTHVM_AMD_ROOT_COMPLEX}" \
                "${STEALTHVM_AMD_PSP}" "${STEALTHVM_AMD_PSP_BDF}"
-        printf 'rapl=%s(taskspec=%s canonical=%s) cppc=%s(l=%s n=%s h=%s)\n' \
-               "${STEALTHVM_AMD_RAPL}" \
-               "${STEALTHVM_AMD_RAPL_TASKSPEC}" "${STEALTHVM_AMD_RAPL_CANONICAL}" \
+        printf 'rapl=%s(tdp_uw=%s) cppc=%s(l=%s n=%s h=%s)\n' \
+               "${STEALTHVM_AMD_RAPL}" "${STEALTHVM_AMD_RAPL_TDP_UW:-}" \
                "${STEALTHVM_AMD_CPPC}" \
                "${STEALTHVM_AMD_CPPC_LOWEST}" "${STEALTHVM_AMD_CPPC_NOMINAL}" "${STEALTHVM_AMD_CPPC_HIGHEST}"
         printf 'modprobe=%s env=%s snippet=%s sentinel=%s\n' \

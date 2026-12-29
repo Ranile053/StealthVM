@@ -126,6 +126,8 @@ write_text, fsync = Path.write_text, os.fsync
 def inject_write(path, data, *args, **kwargs):
     if fault in ("write", "restore") and path.parent.name == "8":
         raise OSError("IRQ read-only")
+    if fault == "refuse" and path.parent.name == "8":
+        raise OSError(5, "Input/output error")
     if fault == "restore" and data.strip() == "0000000f":
         raise OSError("rollback denied")
     return write_text(path, data, *args, **kwargs)
@@ -154,3 +156,17 @@ setup_irq_affinity
 [[ "$(affinity 7)" == 00000003 && "$(affinity 8)" == invalid ]] || fail "IRQ partial update"
 grep -q '"boot_id": "boot-B"' "$work/perf-restore"/irq-affinity.*.json || fail "no current boot backup"
 echo "ok: IRQ snapshot failure, reuse, rollback, restore failure and invalid mask"
+
+# M-11: 끝난 뒤의 재실행은 바꿀 것이 없어도 성공이다. 동작이 없는 IRQ 는 건너뛸 뿐이다.
+backups() { compgen -G "$work/perf-restore/irq-affinity.*.json" | wc -l; }
+echo 0000000f >"$work/proc/8/smp_affinity"; : >"$work/dev/8/actions"
+before="$(backups)"
+setup_irq_affinity 2>"$work/log" || fail "rerun with nothing to change"
+grep -q 'applied=0 refused=0 skipped=1' "$work/log" || fail "rerun summary"
+[[ "$(backups)" == "$before" ]] || fail "rerun without changes wrote a backup"
+# 커널이 옮기지 못하게 하는 IRQ 는 기록하고 나머지를 바꾼다. 값이 그대로일 때만 그렇게 본다.
+echo eth0 >"$work/dev/8/actions"; echo 0000000f >"$work/proc/7/smp_affinity"
+FAULT=refuse setup_irq_affinity 2>"$work/log" || fail "an IRQ refused by the kernel"
+[[ "$(affinity 7)" == 00000003 && "$(affinity 8)" == 0000000f ]] || fail "refused IRQ handling"
+grep -q 'applied=1 refused=1 skipped=0' "$work/log" || fail "refused IRQ was not recorded"
+echo "ok: IRQ rerun and refused IRQ"

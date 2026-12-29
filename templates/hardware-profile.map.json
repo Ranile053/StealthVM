@@ -4,6 +4,8 @@
   "cpu.sockets": "VM_SOCKETS",
   "cpu.physical_cores": "VM_CORES",
   "cpu.threads_per_core": "VM_THREADS",
+  "cpu.logical_cpus": "STEALTHVM_HW_CPU_LOGICAL",
+  "cpu.threads_per_core_uniform": "STEALTHVM_HW_CPU_THREADS_UNIFORM",
 
   "smbios.bios_vendor": "SMBIOS_BIOS_VENDOR",
   "smbios.bios_version": "SMBIOS_BIOS_VERSION",

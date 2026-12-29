@@ -10,7 +10,7 @@
 # host value unless we intercept it. A guest advertising an AMD
 # persona but reading an Intel-shaped MSR 0x8B is a one-RDMSR detect.
 #
-# FIX. On any guest where stealthvm_amd_microcode_enable=1, intercept
+# FIX. On any guest where stealthvm_amd_microcode=1, intercept
 # RDMSR 0x8B and return the configured revision. Host-initiated reads
 # bypass (live-migration safe).
 #
@@ -27,28 +27,30 @@
 # default this sibling patch baked in), so operators who want a Zen4-
 # shaped value must pass kvm.amd_microcode_revision=<value> at insmod
 # or boot -- the AUDIT CONFLICT value is no longer baked into the
-# kernel text, the operator picks it. stealthvm_amd_microcode_enable
-# stays defined locally in x86.c; the header-declared
-# stealthvm_amd_microcode has zero consumers (a separate M5 name-
-# drift sweep tracked for R14).
+# kernel text, the operator picks it.
 #
-# Module params:
-#   stealthvm_amd_microcode_enable (bool, default false; local to x86.c)
-#   amd_microcode_revision         (uint, default 0;    owned by R13 G4 TU)
+# F1 (name-drift fix, was deferred as "M5 R14"): this TU no longer defines a
+# file-static stealthvm_amd_microcode_enable. The enable gate is the header
+# knob stealthvm_amd_microcode (sysfs amd_microcode), consumed here via
+# READ_ONCE -- so the formerly dead header knob now has exactly one consumer
+# and there is one name for the feature, not two.
+#
+# Module params (both owned by the R13 G4 TU arch/x86/kvm/stealthvm_params.c):
+#   amd_microcode            (bool, default false)  enable gate
+#   amd_microcode_revision   (uint, default 0)      revision value (0=passthrough)
 
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -230,5 +230,18 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
+@@ -230,5 +230,17 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
  	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
  
-+/* ---- StealthVM R11 D5 (a): AMD microcode revision shaping ---- */
-+static bool stealthvm_amd_microcode_enable __read_mostly;
-+module_param_named(stealthvm_amd_microcode_enable,
-+		   stealthvm_amd_microcode_enable, bool, 0644);
-+MODULE_PARM_DESC(stealthvm_amd_microcode_enable,
-+	"R11 D5: intercept MSR_AMD64_PATCH_LEVEL (0x8B) and return the"
-+	" stealthvm_amd_microcode_revision value. Default off.");
++/* ---- StealthVM R11 D5 (a): AMD microcode revision shaping ----
++ * F1: the enable gate is now the header knob stealthvm_amd_microcode
++ * (storage + module_param_named(amd_microcode) + EXPORT in the R13 G4 TU
++ * arch/x86/kvm/stealthvm_params.c); this TU consumes it via READ_ONCE and no
++ * longer defines a file-static stealthvm_amd_microcode_enable (which was a
++ * prefixed duplicate of the dead header knob). */
 +
 +/* Default 0x0A605112F is the task-text value for Genoa B1. Real-silicon
 + * dumps from amd-genoa-msr-cpuid corpus suggest 0x0A101148..0x0A10115E
@@ -64,7 +66,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		 * shared number with Intel's IA32_UCODE_REV. Host-initiated
 +		 * reads bypass. */
 +		if (!msr_info->host_initiated &&
-+		    READ_ONCE(stealthvm_amd_microcode_enable)) {
++		    READ_ONCE(stealthvm_amd_microcode)) {
 +			unsigned int rev = READ_ONCE(stealthvm_amd_microcode_revision);
 +			msr_info->data = (u64)rev;
 +			break;

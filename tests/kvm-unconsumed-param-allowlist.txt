@@ -1,0 +1,18 @@
+# tests/kvm-unconsumed-param-allowlist.txt
+#
+# Allowlist for tests/check-kvm-symbol-collisions.sh invariant S7
+# (header-exported module_param with zero consumers, finding F1).
+#
+# Normally EMPTY. S7 fails the CI gate when a storage symbol is declared
+# `extern` in include/linux/stealthvm-params.h AND registered as a
+# module_param*() in some patch, yet read by no patch -- a silent no-op knob.
+#
+# A knob may only appear here if it is DELIBERATELY retained with no in-tree
+# consumer (e.g. an ABI placeholder read exclusively by an out-of-subset TU
+# that is not part of patches/kvm/). One bare C storage symbol per line
+# (e.g. stealthvm_amd_example); blank lines and lines starting with '#' are
+# ignored. Every entry MUST carry a one-line '#' justification directly above
+# it and a tracking reference. Prefer implementing a consumer or removing the
+# knob over allowlisting it.
+#
+# (empty)

@@ -37,6 +37,12 @@ source "${SCRIPT_DIR}/../lib/common.sh"
 # modules/18-iommu-acpi.sh already use.
 log()  { log_info "$*"; }
 warn() { log_warn "$*"; }
+# F-07: honor an optional exit-code argument, matching modules 17/19/21.
+# common.sh's die() does `log_err "$@"; exit 1`, so `die "msg" 3` logged the
+# bare "3" as part of the message AND always exited 1 -- the intended exit
+# codes 3 (CPUID 0x15 incomplete) and 5 (refusing to publish) were lost. Log
+# only the message ($1); use $2 (default 1) as the exit status.
+die() { log_err "$1"; exit "${2:-1}"; }
 
 # SV-007: honor operator CPUID_TSC_FREQ / STEALTHVM_SEED / timing knobs from
 # stealthvm.conf when run standalone (install.sh exports the conf for the

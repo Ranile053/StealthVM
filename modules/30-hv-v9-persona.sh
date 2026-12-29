@@ -13,6 +13,11 @@ warn()  { printf '%s %s WARN  %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2
 die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2; exit "${2:-1}"; }
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
+# M6: default ENABLE=1 (matches stealthvm.conf.example) but hv_write_modprobe_conf
+# is a strict NO-OP unless KVM_PATCH=true (stock kvm.ko lacks the v9 params), so
+# the effective surface is gated by KVM_PATCH. Set STEALTHVM_HV_V9_ENABLE=0 to
+# fully opt out (preflight then logs "disabled" and exits 0). README/
+# stealthvm.conf.example describe this accurately (no "default OFF" claim).
 : "${STEALTHVM_HV_V9_ENABLE:=1}"
 : "${STEALTHVM_HV_V9_REFERENCE_TSC:=1}"
 : "${STEALTHVM_HV_V9_STIMER_DEFAULTS:=1}"
@@ -32,7 +37,8 @@ mkdir -p "${STEALTHVM_RUN_DIR}"
 hv_preflight() {
     [[ "${STEALTHVM_HV_V9_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
-    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing"
+    # L1: profile-env is produced by modules/00-profile-env.sh (not module 11).
+    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
     : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME}"
@@ -41,6 +47,14 @@ hv_preflight() {
     log "profile=${STEALTHVM_PROFILE_NAME}"
 }
 hv_resolve_gpas() {
+    # M7: SIMP/SIEFP/REF_TSC are guest-RAM pages the GUEST kernel allocates
+    # (Hyper-V TLFS 11/12/7.8.4), so templates/hv-v9/reference-tsc-corpus.sh
+    # intentionally returns 0x0 ("accept any guest-allocated RAM GPA; do not
+    # pin") for every profile -- pinning a GPA here would collide with the x86
+    # MMIO hole or fight the guest allocator (a stronger fingerprint). These
+    # knobs are therefore an ENV/summary record only; the real KVM parameters
+    # live in module 17. STEALTHVM_HV_V9_SIMP_GPA/_SIEFP_GPA non-zero is an
+    # advanced override that the shipped corpus deliberately leaves at 0x0.
     local base_profile="${STEALTHVM_PROFILE_NAME%%-*}"
     if [[ "${STEALTHVM_HV_V9_SIMP_GPA}" == "0x0" && -r "${REFTSC_CORPUS}" ]]; then
         STEALTHVM_HV_V9_SIMP_GPA=$(bash "${REFTSC_CORPUS}" simp "${base_profile}" 2>/dev/null || echo "0x0")

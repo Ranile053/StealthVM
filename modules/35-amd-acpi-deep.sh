@@ -65,11 +65,24 @@ ad_uninstall() {
 }
 
 ad_load_profile() {
+    # L1: profile-env is written by modules/00-profile-env.sh, not module 11.
     [[ -r "${PROFILE_ENV_FILE}" ]] \
-        || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/11-cpuid-hardening.sh first"
+        || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
+    # C2: STEALTHVM_AMD_PROFILE follows the single profile authority. When the
+    # operator has not pinned it, derive it from STEALTHVM_PROFILE_NAME (the SKU
+    # name genoa-9654/… is exactly what _ad_amd_resolve_profile expects); a bare
+    # base family maps to its flagship SKU. This removes the old hard die on an
+    # unset third selector.
+    : "${STEALTHVM_AMD_PROFILE:=${STEALTHVM_PROFILE_NAME:-}}"
+    case "${STEALTHVM_AMD_PROFILE}" in
+        genoa)   STEALTHVM_AMD_PROFILE="genoa-9654"   ;;
+        bergamo) STEALTHVM_AMD_PROFILE="bergamo-9754" ;;
+        siena)   STEALTHVM_AMD_PROFILE="siena-8534pn" ;;
+        turin)   STEALTHVM_AMD_PROFILE="turin-9755"   ;;
+    esac
     log "profile=${STEALTHVM_PROFILE_NAME:-<unset>} amd_profile=${STEALTHVM_AMD_PROFILE:-<unset>}"
 }
 
@@ -144,6 +157,12 @@ ad_pick_ivrs() {
 }
 
 ad_pick_hmat() {
+    # Cross-module contract (dedup table): AMD HMAT uses its OWN namespace
+    # STEALTHVM_AMD_HMAT_* (per-CCD/socket latency+bandwidth for the AMD SRAT/HMAT
+    # QEMU patches v13/v14), distinct from the generic R14 STEALTHVM_HMAT switch.
+    # They are deliberately separate knobs (different table generators); m35 does
+    # not emit STEALTHVM_HMAT, and an operator wanting AMD HMAT sets
+    # STEALTHVM_AMD_HMAT_ENABLE, not STEALTHVM_HMAT.
     STEALTHVM_AMD_HMAT_ENABLE="${STEALTHVM_AMD_HMAT_ENABLE:-1}"
     STEALTHVM_AMD_HMAT_LOCAL_RD_NS="${STEALTHVM_AMD_HMAT_LOCAL_RD_NS:-12}"
     STEALTHVM_AMD_HMAT_LOCAL_WR_NS="${STEALTHVM_AMD_HMAT_LOCAL_WR_NS:-14}"
@@ -173,10 +192,33 @@ ad_validate_invariants() {
     if (( VM_VCPUS % per_ccd_total != 0 )); then
         die_m "VM_VCPUS=${VM_VCPUS} not a multiple of cores_per_ccd x threads (${STEALTHVM_AMD_CORES_PER_CCD}x${VM_THREADS}=${per_ccd_total})"
     fi
-    if [[ "${STEALTHVM_SRAT_X2APIC_FORCE:-0}" != "1" ]]; then
-        die_m "Zen4 SRAT requires STEALTHVM_SRAT_X2APIC_FORCE=1; run modules/31 before modules/35"
-    fi
+    # H1: SRAT x2APIC forcing is a PROPERTY of the AMD Zen4/Zen5 EPYC persona
+    # (these high-core-count server parts always enumerate x2APIC in SRAT), so
+    # it is DERIVED here (default 1 on the AMD ACPI path) rather than requiring
+    # an unproduced STEALTHVM_SRAT_X2APIC_FORCE and an impossible "run modules/31
+    # before modules/35" ordering (module 31 is in bundle k, not the AMD bundle
+    # l, and never emitted this variable anyway). If modules/31 left an
+    # acpi-deep-env, honor its SRAT decision; an explicit operator value still
+    # wins. Setting it to 0 is a deliberate opt-out (warned, not fatal).
+    ad_resolve_srat_x2apic
     [[ "${MACHINE_TYPE}" == "q35" ]] || die_m "MACHINE_TYPE='${MACHINE_TYPE}' not q35 (amd_iommu is q35-only)"
+}
+
+ad_resolve_srat_x2apic() {
+    # Pick up module 31's acpi-deep-env if it ran (optional, not in bundle l).
+    local deep_env="${STEALTHVM_PREFIX}/acpi-deep-env"
+    if [[ -z "${STEALTHVM_SRAT_X2APIC_FORCE:-}" && -r "${deep_env}" ]]; then
+        # shellcheck disable=SC1090
+        local _v; _v="$(. "${deep_env}" 2>/dev/null; printf '%s' "${STEALTHVM_ACPI_DEEP_SRAT_X2APIC:-}")"
+        [[ -n "${_v}" ]] && STEALTHVM_SRAT_X2APIC_FORCE="${_v}"
+    fi
+    : "${STEALTHVM_SRAT_X2APIC_FORCE:=1}"
+    case "${STEALTHVM_SRAT_X2APIC_FORCE}" in
+        1) log "SRAT x2APIC force=1 (derived from AMD persona ${STEALTHVM_AMD_PROFILE})" ;;
+        0) warn "STEALTHVM_SRAT_X2APIC_FORCE=0 (operator opt-out); Zen4/Zen5 SRAT normally forces x2APIC affinity entries" ;;
+        *) die_m "STEALTHVM_SRAT_X2APIC_FORCE='${STEALTHVM_SRAT_X2APIC_FORCE}' invalid (expected 0 or 1)" ;;
+    esac
+    export STEALTHVM_SRAT_X2APIC_FORCE
 }
 
 ad_write_env() {
@@ -200,7 +242,8 @@ ad_write_env() {
                  STEALTHVM_AMD_PPTT_ENABLE STEALTHVM_AMD_PPTT_L1D_BYTES \
                  STEALTHVM_AMD_PPTT_L1I_BYTES STEALTHVM_AMD_PPTT_L2_BYTES \
                  STEALTHVM_IVHD_TYPE STEALTHVM_IVRS_EFR_ZEN4 STEALTHVM_IVRS_IVINFO \
-                 STEALTHVM_AMDVI_EVT_SID_MASK STEALTHVM_MCFG_BASE; do
+                 STEALTHVM_AMDVI_EVT_SID_MASK STEALTHVM_MCFG_BASE \
+                 STEALTHVM_SRAT_X2APIC_FORCE; do
             v="${!k:-}"
             [[ -n "${v}" ]] || continue
             printf '%s=%s\n' "${k}" "${v}"
@@ -232,7 +275,8 @@ ad_write_libvirt_snippet() {
                  STEALTHVM_AMD_PPTT_ENABLE STEALTHVM_AMD_PPTT_L1D_BYTES \
                  STEALTHVM_AMD_PPTT_L1I_BYTES STEALTHVM_AMD_PPTT_L2_BYTES \
                  STEALTHVM_IVHD_TYPE STEALTHVM_IVRS_EFR_ZEN4 STEALTHVM_IVRS_IVINFO \
-                 STEALTHVM_AMDVI_EVT_SID_MASK STEALTHVM_MCFG_BASE; do
+                 STEALTHVM_AMDVI_EVT_SID_MASK STEALTHVM_MCFG_BASE \
+                 STEALTHVM_SRAT_X2APIC_FORCE; do
             v="${!k:-}"
             [[ -n "${v}" ]] || continue
             printf '  <qemu:env name="%s" value="%s"/>\n' "${k}" "${v}"
@@ -297,8 +341,11 @@ main() {
         exit 0
     fi
     ad_load_iommu_oem
+    # C2: STEALTHVM_AMD_PROFILE is derived from STEALTHVM_PROFILE_NAME in
+    # ad_load_profile when the operator did not pin it; it is only empty here if
+    # the profile itself is empty, which is a genuine mis-install.
     [[ -n "${STEALTHVM_AMD_PROFILE:-}" ]] \
-        || die_m "STEALTHVM_AMD_PROFILE not set; nothing to do (set in /opt/stealthvm/profile-env or env)"
+        || die_m "STEALTHVM_AMD_PROFILE could not be derived (STEALTHVM_PROFILE_NAME empty in ${PROFILE_ENV_FILE}); rerun modules/00-profile-env.sh"
     _ad_amd_resolve_profile "${STEALTHVM_AMD_PROFILE}"
     ad_pick_mcfg_base
     ad_pick_dimm_map

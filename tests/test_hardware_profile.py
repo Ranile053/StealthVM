@@ -1252,8 +1252,8 @@ class LoaderTests(ShellCase):
         self.assertEqual((code, out, err, self.files()), (0, "STEALTHVM_HW_PROFILE_JSON\n", "", []))
 
     def test_resolve_from_env_applies_the_manifest(self):
-        (self.work / "root/examples").mkdir(parents=True)
-        shutil.copy(self.work / "map.json", self.work / "root/examples/hardware-profile.map.json")
+        (self.work / "root/templates").mkdir(parents=True)
+        shutil.copy(self.work / "map.json", self.work / "root/templates/hardware-profile.map.json")
         self.save(b'{"cpu.stepping": "MY_BRAND"}', "other.map")
         code, out, err = self.bash("""
             set -euo pipefail
@@ -1264,20 +1264,29 @@ class LoaderTests(ShellCase):
             STEALTHVM_ROOT=$PWD/root;                                   hwprofile_resolve_from_env; show
             STEALTHVM_HW_PROFILE_MAP=other.map;                         hwprofile_resolve_from_env; show
             STEALTHVM_HW_PROFILE_MAP='' STEALTHVM_HW_PROFILE_ENV=my.env; hwprofile_resolve_from_env; show
-            unset STEALTHVM_ROOT; STEALTHVM_HW_PROFILE_ENV=-; cd root;   hwprofile_resolve_from_env; show
+            STEALTHVM_HW_PROFILE_ENV=-; cd root;                        hwprofile_resolve_from_env; show
             unset STEALTHVM_PREFIX STEALTHVM_HW_PROFILE_ENV
             hwprofile_apply_env() { echo "$3"; }
             hwprofile_resolve_from_env""")
         self.assertEqual((code, out.splitlines(), err), (
             0, [BRAND, "10", BRAND, BRAND, "/opt/stealthvm/hardware-profile.env"], ""))
         self.assertEqual(self.files(), [
-            "my.env", "other.map", "prefix/hardware-profile.env", "root/examples/hardware-profile.map.json"])
+            "my.env", "other.map", "prefix/hardware-profile.env", "root/templates/hardware-profile.map.json"])
         self.assertEqual((self.work / "prefix/hardware-profile.env").read_text(), "MY_BRAND=10\n")
         self.assertEqual((self.work / "my.env").read_text(), self.MAPPED)
 
+    def test_resolve_from_env_finds_the_project_mapping_from_any_directory(self):
+        code, out, err = self.bash("""
+            . "$LIB"
+            unset "${!STEALTHVM_@}"
+            STEALTHVM_HW_PROFILE_JSON=$PWD/good.json STEALTHVM_HW_PROFILE_ENV=-
+            mkdir elsewhere; cd elsewhere
+            hwprofile_resolve_from_env && printenv CPUID_BRAND""")
+        self.assertEqual((code, out), (0, BRAND + "\n"), err)
+
     def test_resolve_from_env_fails_closed(self):
-        (self.work / "root/examples").mkdir(parents=True)
-        shutil.copy(self.work / "map.json", self.work / "root/examples/hardware-profile.map.json")
+        (self.work / "root/templates").mkdir(parents=True)
+        shutil.copy(self.work / "map.json", self.work / "root/templates/hardware-profile.map.json")
         self.save(b"{", "broken.json")
         before = self.files()
         code, out, err = self.bash("""
@@ -1298,11 +1307,42 @@ class LoaderTests(ShellCase):
             try good.json root 'no readable mapping: root'
             try good.json broken.json 'STEALTHVM_HW_PROFILE_JSON was not applied: good.json'
             STEALTHVM_ROOT=$PWD/elsewhere
-            try good.json '' 'no readable mapping: .*/elsewhere/examples/hardware-profile.map.json'
-            unset STEALTHVM_ROOT
-            try good.json '' 'no readable mapping: .*/examples/hardware-profile.map.json'""")
-        self.assertEqual(out.splitlines(), ["%d unset 1" % n for n in (2, 2, 2, 1, 1, 2, 2, 2, 2, 2)], err)
+            try good.json '' 'no readable mapping: .*/elsewhere/templates/hardware-profile.map.json'""")
+        self.assertEqual(out.splitlines(), ["%d unset 1" % n for n in (2, 2, 2, 1, 1, 2, 2, 2, 2)], err)
         self.assertEqual((self.files(), (self.work / "prefix").exists()), (before, False))
+
+    def guest(self, changes, *names):
+        """Apply a changed manifest through the project mapping, over configured values."""
+        self.save(self.edited(changes), "host.json")
+        return self.bash("""
+            . "$LIB"
+            export SMBIOS_SYS_SERIAL=kept STEALTHVM_HW_DISK_MODEL=kept VM_VCPUS=3
+            hwprofile_apply_env host.json "$1" - || exit
+            printenv "${@:2}"
+            hwprofile_strict_check host.json "$@" """,
+                         (ROOT / "templates" / "hardware-profile.map.json").as_posix(), *names)
+
+    def test_fields_without_a_value_keep_the_configured_one(self):
+        code, out, err = self.guest({"smbios.system_serial": None, "disks": None},
+                                    "SMBIOS_SYS_SERIAL", "STEALTHVM_HW_DISK_MODEL", "CPUID_BRAND")
+        self.assertEqual((code, out.splitlines()), (0, ["kept", "kept", BRAND]), err)
+        self.assertRegex(err, "no value for these, .* SMBIOS_SYS_SERIAL")
+        self.assertNoValue(err)
+
+    def test_topology_is_the_one_of_the_guest(self):
+        for changes, expected in (
+                ({}, "1 6 2 12"),
+                ({"cpu.sockets": 2, "cpu.physical_cores": 12, "cpu.logical_cpus": 24}, "2 6 2 24"),
+                ({"cpu.threads_per_core": 1, "cpu.logical_cpus": 6}, "1 6 1 6")):
+            with self.subTest(expected):
+                code, out, err = self.guest(changes, "VM_SOCKETS", "VM_CORES", "VM_THREADS", "VM_VCPUS")
+                self.assertEqual((code, out.split()), (0, expected.split()), err)
+
+    def test_topology_that_no_guest_can_have_is_refused(self):
+        code, out, err = self.guest({"cpu.physical_cores": 12, "cpu.logical_cpus": 20,
+                                     "cpu.threads_per_core_uniform": False}, "VM_VCPUS")
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("mixed core types", err)
 
     def test_strict_check(self):
         code, out, err = self.bash("""

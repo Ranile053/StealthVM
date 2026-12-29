@@ -287,7 +287,7 @@ profile_amd_turin_9755() {
     STEALTHVM_SMBIOS_BOARD_PRODUCT="08KMZV"
     STEALTHVM_SMBIOS_CPU_MANUFACTURER="Advanced Micro Devices, Inc."
     STEALTHVM_SMBIOS_CPU_VERSION="AMD EPYC 9755 128-Core Processor"
-    STEALTHVM_SMBIOS_CPU_FAMILY="${STEALTHVM_SMBIOS_FAMILY_ZEN5:-0xC0}"
+    STEALTHVM_SMBIOS_CPU_FAMILY=0xC0
     STEALTHVM_SMBIOS_CPU_SOCKET="CPU1"
     STEALTHVM_SMBIOS_CPU_MAX_SPEED=4100
     STEALTHVM_SMBIOS_CPU_CUR_SPEED=2700
@@ -359,10 +359,10 @@ profile_amd_base() {
 # the family's flagship SKU so downstream shaping has a concrete row.
 #
 # R18 V3-01 (F4-intel-submodel-sku): before the base-family case the
-# resolver checks templates/profile-corpus.d/intel/<name>.env; if the
-# overlay file exists it is sourced (so modules can later consume
-# STEALTHVM_PROFILE_SKU / STEALTHVM_PROFILE_TDP_UW from the shell
-# environment) and resolution continues against STEALTHVM_PROFILE_BASE.
+# resolver checks templates/profile-corpus.d/intel/<name>.env. An
+# overlay only selects the base row (STEALTHVM_PROFILE_BASE).
+# STEALTHVM_PROFILE_SKU says which part the name stands for; it is
+# checked by tests/check-profile-corpus.sh and not published.
 # A final adl-p-*|rpl-*|skx-*|clx-*|icx-*|spr-* case strips the SKU
 # suffix for inputs that have no overlay on disk, so an operator who
 # types a yet-uncataloged submodel still lands on a valid base row.
@@ -374,30 +374,14 @@ profile_resolve() {
     # R18 V3-01: per-SKU overlay. STEALTHVM_PROFILE_CORPUS_INTEL lets a
     # test or an out-of-tree harness point at a different overlay dir;
     # production installs leave it unset and we use the directory next
-    # to this script (templates/profile-corpus.d/intel). The sourced
-    # file is expected to export STEALTHVM_PROFILE_BASE (one of the
-    # canonical base-family names below) and may export any other
-    # STEALTHVM_PROFILE_* metadata (SKU, TDP_UW, ...) that downstream
-    # modules consume; we drive only the resolution step here.
-    local __corpus_intel \
-          __base_before="${STEALTHVM_PROFILE_BASE:-}" \
-          __base_after=""
-    __corpus_intel="${STEALTHVM_PROFILE_CORPUS_INTEL:-$(dirname "${BASH_SOURCE[0]}")/profile-corpus.d/intel}"
-    if [[ -f "${__corpus_intel}/${in}.env" ]]; then
-        # Clear the sentinel so we can tell whether the overlay set it,
-        # vs it just happening to be set in the caller's environment
-        # from some unrelated earlier operation.
-        STEALTHVM_PROFILE_BASE=""
+    # to this script (templates/profile-corpus.d/intel). The file is read
+    # in a subshell, so nothing but its base row leaves this function.
+    local overlay base=""
+    overlay="${STEALTHVM_PROFILE_CORPUS_INTEL:-$(dirname "${BASH_SOURCE[0]}")/profile-corpus.d/intel}/${in}.env"
+    if [[ -f "${overlay}" ]]; then
         # shellcheck disable=SC1090
-        source "${__corpus_intel}/${in}.env"
-        __base_after="${STEALTHVM_PROFILE_BASE:-}"
-        if [[ -n "${__base_after}" ]]; then
-            in="${__base_after,,}"
-        elif [[ -n "${__base_before}" ]]; then
-            # Overlay did not set BASE; restore the caller's prior value
-            # so we do not silently clobber it.
-            STEALTHVM_PROFILE_BASE="${__base_before}"
-        fi
+        base="$(STEALTHVM_PROFILE_BASE=""; source "${overlay}" && printf '%s' "${STEALTHVM_PROFILE_BASE}")" || return 1
+        [[ -z "${base}" ]] || in="${base,,}"
     fi
 
     case "${in}" in

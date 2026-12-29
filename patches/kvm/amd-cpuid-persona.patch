@@ -14,10 +14,12 @@ AMD-persona override intent on the current translation unit:
 
   * Externs for stealthvm_amd_persona and the 9 persona_* geometry
     knobs are declared inline in cpuid.c right after the include
-    block (the 10th extern, stealthvm_persona_ccds, is defined in
-    the R13 G4 TU but has no consumer here).  Storage for every
-    symbol lives in arch/x86/kvm/stealthvm_params.c per R11.1 C1 +
-    R12.1 D1 + R13 G4 single-source-of-truth rule.
+    block.  (F1: the former 10th extern stealthvm_persona_ccds had no
+    consumer anywhere -- this synthesis reads cores_per_ccd/cores/
+    threads, never a CCD count -- so it was removed from the header +
+    the R13 G4 TU.)  Storage for every symbol lives in
+    arch/x86/kvm/stealthvm_params.c per R11.1 C1 + R12.1 D1 + R13 G4
+    single-source-of-truth rule.
 
   * stealthvm_amd_override_entry() rewrites a single
     kvm_cpuid_entry2 in place for the six persona-sensitive leaves

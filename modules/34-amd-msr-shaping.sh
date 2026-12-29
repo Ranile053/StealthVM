@@ -16,9 +16,15 @@ source "${STEALTHVM_ROOT}/lib/common.sh"
 
 SYSFS=/sys/kernel/stealthvm
 MODULE_NAME="34-amd-msr-shaping"
+: "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+# H2: two-pass build/apply request sentinel. Pass-1 (patched kvm.ko not loaded)
+# records this so modules 08/09 pick up amd-msr-corpus.patch on the next
+# rebuild; pass-2 (sysfs present) performs the live MSR apply.
+MSR_APPLY_SENTINEL="${STEALTHVM_PREFIX}/.amd-msr-apply"
 log_info "${MODULE_NAME}: starting"
 
-: "${STEALTHVM_PROFILE_NAME:?${MODULE_NAME}: STEALTHVM_PROFILE_NAME unset}"
+# L1: profile-env is written by modules/00-profile-env.sh, not module 11.
+: "${STEALTHVM_PROFILE_NAME:?${MODULE_NAME}: STEALTHVM_PROFILE_NAME unset (run modules/00-profile-env.sh first)}"
 
 case "${STEALTHVM_PROFILE_NAME}" in
   genoa*|bergamo*|siena*|turin*) ;;
@@ -29,8 +35,20 @@ case "${STEALTHVM_PROFILE_NAME}" in
 esac
 
 if [[ ! -d "${SYSFS}" ]]; then
-  log_err "${MODULE_NAME}: ${SYSFS} missing — amd-msr-corpus.patch not applied?"
-  exit 65
+  # H2: break the m34<->m36 chicken-and-egg. /sys/kernel/stealthvm only exists
+  # once the amd-msr-corpus.patch'd kvm.ko is BUILT + LOADED, but on a first
+  # install that kernel does not exist yet -- and the build is triggered later
+  # (module 08, keyed off sentinels that modules 34/36 write). The pre-fix code
+  # hard-died here with exit 65, which under install.sh's `set -e` aborted the
+  # whole AMD bundle BEFORE module 36 could request the rebuild, so the kernel
+  # that would create this sysfs could never be produced. Instead, treat the
+  # absence as "pass-1 / patched kvm.ko not loaded yet": stage a build+apply
+  # request and defer the MSR writes to a second pass (after m08 rebuild+reload).
+  install -d -m 0755 "${STEALTHVM_PREFIX}" 2>/dev/null || true
+  : > "${MSR_APPLY_SENTINEL}" 2>/dev/null && chmod 0644 "${MSR_APPLY_SENTINEL}" 2>/dev/null || true
+  log_warn "${MODULE_NAME}: ${SYSFS} absent (patched kvm.ko not loaded yet) — pass-1: staged build/apply request at ${MSR_APPLY_SENTINEL}, deferring MSR shaping"
+  log_info "${MODULE_NAME}: re-run module 34 after module 08 rebuilds + reloads kvm.ko (amd-msr-corpus.patch) to apply the shaping (pass-2)"
+  exit 0
 fi
 
 for knob in amd_persona amd_patch_level amd_rapl_tdp_w intel_msr_ignore; do

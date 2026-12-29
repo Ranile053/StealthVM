@@ -92,6 +92,30 @@ function Register-Unknown {
     Write-Host "$Detail" -ForegroundColor DarkYellow
 }
 
+# L-dedup: reuse the SAME residue inventory the cleanup / strict-verify pipeline
+# uses (lib\GuestResidue.ps1) for the broad scan's registry-key and driver/
+# service lists, instead of a second hardcoded copy that silently drifts from the
+# shared model. Fall back to the built-in lists if the model is unavailable (e.g.
+# verify.ps1 copied out of the guest/ tree) so the broad scan still runs.
+$sharedRegChecks = $null
+$sharedDrivers   = $null
+try {
+    $mdl = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "lib\GuestResidue.ps1"
+    if (Test-Path $mdl) {
+        . $mdl
+        if ($script:VmcRegistryKeys) {
+            $sharedRegChecks = @($script:VmcRegistryKeys | ForEach-Object {
+                $lbl = if ($_.note) { $_.note } else { $_.path }
+                ,@($_.path, $lbl)
+            })
+        }
+        $drvNames = @()
+        if ($script:VmcServices)    { $drvNames += ($script:VmcServices    | ForEach-Object { $_.name }) }
+        if ($script:VmcDriverFiles) { $drvNames += ($script:VmcDriverFiles | ForEach-Object { $_.svc  }) }
+        if ($drvNames.Count -gt 0)  { $sharedDrivers = @($drvNames | Where-Object { $_ } | Sort-Object -Unique) }
+    }
+} catch { $sharedRegChecks = $null; $sharedDrivers = $null }
+
 Write-Host ""
 Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host "  StealthVM Anti-Detection Verification" -ForegroundColor Cyan
@@ -295,7 +319,8 @@ foreach ($nic in $nics) {
 Write-Host ""
 Write-Host "[ Registry Artifacts ]" -ForegroundColor Cyan
 
-$regChecks = @(
+# L-dedup: shared model's registry keys when available; else the built-in list.
+$regChecks = if ($sharedRegChecks) { $sharedRegChecks } else { @(
     @("HKLM:\SOFTWARE\Oracle\VirtualBox Guest Additions", "VBox GA"),
     @("HKLM:\SOFTWARE\VMware, Inc.\VMware Tools", "VMware Tools"),
     @("HKLM:\SYSTEM\CurrentControlSet\Services\VBoxGuest", "VBox Guest Service"),
@@ -306,7 +331,7 @@ $regChecks = @(
     @("HKLM:\SYSTEM\CurrentControlSet\Services\vmhgfs", "VMware HGFS"),
     @("HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1AF4*", "VirtIO PCI"),
     @("HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\QEMU*", "QEMU ACPI")
-)
+) }
 
 foreach ($check in $regChecks) {
     $exists = Test-Path $check[0]
@@ -319,8 +344,11 @@ foreach ($check in $regChecks) {
 Write-Host ""
 Write-Host "[ Drivers ]" -ForegroundColor Cyan
 
-$vmDrivers = @("viostor", "vioscsi", "vioser", "balloon", "netkvm", "pvpanic",
-               "VBoxGuest", "VBoxMouse", "VBoxSF", "vmci", "vmhgfs", "vm3dmp")
+# L-dedup: shared model's service/driver names when available; else built-in.
+$vmDrivers = if ($sharedDrivers) { $sharedDrivers } else {
+    @("viostor", "vioscsi", "vioser", "balloon", "netkvm", "pvpanic",
+      "VBoxGuest", "VBoxMouse", "VBoxSF", "vmci", "vmhgfs", "vm3dmp")
+}
 
 foreach ($drv in $vmDrivers) {
     $loaded = Get-Service $drv -ErrorAction SilentlyContinue

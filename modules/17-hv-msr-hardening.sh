@@ -51,9 +51,15 @@ MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm.conf"
 SALT_DIR="/etc/stealthvm"
 SALT_FILE="${SALT_DIR}/hv-salt"
 SEED_FILE="${SALT_DIR}/hv-seed"
-SYSTEMD_UNIT_SRC="${STEALTHVM_ROOT}/etc/systemd/system/stealthvm-hv-salt.service"
+# F-01: resolve the bundled unit + apply script from templates/, the same
+# convention every other module uses (cf. module 19's templates/rdtsc/...). The
+# previous etc/systemd/system/... and usr/local/sbin/... layout does not exist
+# anywhere in the repo, so hv_preflight's AR-20 bundle check (and
+# hv_install_systemd_oneshot) died on every run with "required bundle file
+# missing/unreadable", making the whole HV MSR module non-startable.
+SYSTEMD_UNIT_SRC="${STEALTHVM_ROOT}/templates/systemd/stealthvm-hv-salt.service"
 SYSTEMD_UNIT_DST="/etc/systemd/system/stealthvm-hv-salt.service"
-APPLY_SCRIPT_SRC="${STEALTHVM_ROOT}/usr/local/sbin/stealthvm-hv-salt-apply"
+APPLY_SCRIPT_SRC="${STEALTHVM_ROOT}/templates/hv-salt/stealthvm-hv-salt-apply"
 APPLY_SCRIPT_DST="/usr/local/sbin/stealthvm-hv-salt-apply"
 PATCH_FILE="${STEALTHVM_ROOT}/patches/kvm/hv-msr-shape.patch"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
@@ -173,7 +179,7 @@ hv_write_modprobe_conf() {
     local get_vp_idx guest_os_id_vendor_check
     local ipi_latency ipi_lat_ns_min ipi_lat_ns_max
     local ref_tsc_v9 stimer_persona synic_simp_v9
-    local time_ref_partition vp_assist_full
+    local time_ref_partition vp_assist_full tlfs_v8
 
     # NOTE (R23 follow-up C): vp_assist_full (stealthvm_hv_vp_assist_full) and
     # guest_os_id_vendor_check (stealthvm_hv_guest_os_id_vendor_check) are now
@@ -236,6 +242,12 @@ hv_write_modprobe_conf() {
     synic_simp_v9="${STEALTHVM_HV_SYNIC_SIMP_V9:-1}"
     time_ref_partition="${STEALTHVM_HV_TIME_REF_PARTITION:-1}"
     vp_assist_full="${STEALTHVM_HV_VP_ASSIST_FULL:-1}"
+    # F-14: the R7.1 C2 TLFS-v8 override (stealthvm_hv_tlfs_v8) used to be
+    # appended to a SEPARATE /etc/modprobe.d/stealthvm-hv.conf after main(),
+    # splitting ownership of `options kvm stealthvm_hv_*` across two files. It is
+    # a patch-only kvm param just like the rest, so fold it into this single
+    # conf line (already KVM_PATCH-gated). Default 1 matches the former block.
+    tlfs_v8="${STEALTHVM_HV_TLFS_V8:-1}"
 
     log "writing ${MODPROBE_CONF} (non-secret params; tsc=${tsc_hz} apic=${apic_hz})"
 
@@ -256,7 +268,7 @@ hv_write_modprobe_conf() {
 # NOT written here; they are stuffed into /sys/module/kvm/parameters/* by
 # stealthvm-hv-salt.service at boot. Mode 0600 so even the non-secret knobs
 # are not world-readable, in case a future param becomes sensitive.
-options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_hv_apic_freq_hz=${apic_hz} stealthvm_hv_guest_os_id_strict=${guest_strict} stealthvm_hv_hypercall_microsoft=${stub_style} stealthvm_hv_vp_index_crc=${vp_shape} stealthvm_hv_ref_tsc_recompute=${ref_tsc} stealthvm_hv_tlfs5=${tlfs5} stealthvm_hv_crash_reset=${crash_reset} stealthvm_hv_crash_v9_passthrough=${crash_v9_passthrough} stealthvm_hv_crash_log_ratelimit_sec=${crash_log_ratelimit_sec} stealthvm_hv_get_vp_idx=${get_vp_idx} stealthvm_hv_guest_os_id_vendor_check=${guest_os_id_vendor_check} stealthvm_hv_ipi_latency=${ipi_latency} stealthvm_hv_ipi_lat_ns_min=${ipi_lat_ns_min} stealthvm_hv_ipi_lat_ns_max=${ipi_lat_ns_max} stealthvm_hv_ref_tsc_v9=${ref_tsc_v9} stealthvm_hv_stimer_persona=${stimer_persona} stealthvm_hv_synic_simp_v9=${synic_simp_v9} stealthvm_hv_time_ref_partition=${time_ref_partition} stealthvm_hv_vp_assist_full=${vp_assist_full}
+options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_hv_apic_freq_hz=${apic_hz} stealthvm_hv_guest_os_id_strict=${guest_strict} stealthvm_hv_hypercall_microsoft=${stub_style} stealthvm_hv_vp_index_crc=${vp_shape} stealthvm_hv_ref_tsc_recompute=${ref_tsc} stealthvm_hv_tlfs5=${tlfs5} stealthvm_hv_crash_reset=${crash_reset} stealthvm_hv_crash_v9_passthrough=${crash_v9_passthrough} stealthvm_hv_crash_log_ratelimit_sec=${crash_log_ratelimit_sec} stealthvm_hv_get_vp_idx=${get_vp_idx} stealthvm_hv_guest_os_id_vendor_check=${guest_os_id_vendor_check} stealthvm_hv_ipi_latency=${ipi_latency} stealthvm_hv_ipi_lat_ns_min=${ipi_lat_ns_min} stealthvm_hv_ipi_lat_ns_max=${ipi_lat_ns_max} stealthvm_hv_ref_tsc_v9=${ref_tsc_v9} stealthvm_hv_stimer_persona=${stimer_persona} stealthvm_hv_synic_simp_v9=${synic_simp_v9} stealthvm_hv_time_ref_partition=${time_ref_partition} stealthvm_hv_vp_assist_full=${vp_assist_full} stealthvm_hv_tlfs_v8=${tlfs_v8}
 EOF
     } > "${tmp}"
     install -m 0600 -o root -g root "${tmp}" "${MODPROBE_CONF}"
@@ -462,16 +474,14 @@ main() {
 
 main "$@"
 
-
-# ── R7.1 C2: TLFS v8 override guard ──
-STEALTHVM_HV_TLFS_V8="${STEALTHVM_HV_TLFS_V8:-1}"
-if [[ "$STEALTHVM_HV_TLFS_V8" == "1" && "${KVM_PATCH}" == "true" ]]; then
-    log_info "HV TLFS v8 override 활성 (KVM_PATCH=true)"
-    # SV-064: append idempotently — the old unconditional '>>' grew a duplicate
-    # 'options kvm ...' line on every run.
-    _hvconf="/etc/modprobe.d/stealthvm-hv.conf"
-    _hvline="options kvm stealthvm_hv_tlfs_v8=1"
-    if ! grep -qxF "$_hvline" "$_hvconf" 2>/dev/null; then
-        echo "$_hvline" | sudo tee -a "$_hvconf" >/dev/null
-    fi
+# F-14: the R7.1 C2 TLFS-v8 override (stealthvm_hv_tlfs_v8) is now emitted on the
+# single `options kvm stealthvm_hv_*` line in hv_write_modprobe_conf (KVM_PATCH
+# gated, regenerated idempotently via install -m 0600). The former second
+# drop-in /etc/modprobe.d/stealthvm-hv.conf is retired so one module no longer
+# splits `options kvm` ownership across two files. An upgrade from a release
+# that shipped that file removes the now-redundant drop-in below.
+_hv_legacy_conf="/etc/modprobe.d/stealthvm-hv.conf"
+if [[ -e "${_hv_legacy_conf}" ]]; then
+    if have sudo; then sudo rm -f "${_hv_legacy_conf}"; else rm -f "${_hv_legacy_conf}"; fi
+    log "removed retired ${_hv_legacy_conf} (stealthvm_hv_tlfs_v8 folded into ${MODPROBE_CONF})"
 fi

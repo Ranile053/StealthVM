@@ -9,6 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 
 VERSION="1.0.0"
+ASSUME_YES=0   # --yes: 질문마다 진행 쪽으로 답한다
 
 show_banner() {
     echo -e "${CYAN}"
@@ -99,37 +100,71 @@ show_menu() {
     echo ""
 }
 
+# 인자: 질문, 기본값(Y 또는 N). 0 = 예, 1 = 아니오
+# L-15: 표준 입력이 닫혀 있으면 메시지 없이 끝나지 않고 이유를 알린다.
+ask() {
+    local answer hint="[Y/n]"
+    [[ "$2" == Y ]] || hint="[y/N]"
+    if (( ASSUME_YES )); then
+        log_info "$1 → 예 (--yes)"
+        return 0
+    fi
+    read -rp "  $1 $hint " answer \
+        || die "답을 입력받을 수 없음 (표준 입력이 닫힘) — 무인 실행은 '$0 --full --yes' 를 쓰세요"
+    [[ "${answer:-$2}" == [Yy]* ]]
+}
+
+# C1: installer-local conf.d loader. load_config() (lib/common.sh) calls this
+# after sourcing stealthvm.conf, so normal install uses the same sorted,
+# exported loading as every module. It is idempotent per directory because
+# check_config also calls it explicitly (keeps the installer self-contained
+# and testable when load_config is stubbed).
+stealthvm_load_conf_d() {
+    local dir="${1:-$SCRIPT_DIR/conf/stealthvm.conf.d}"
+    [[ -d "$dir" ]] || return 0
+    [[ "${_STEALTHVM_CONF_D_LOADED_DIR:-}" == "$dir" ]] && return 0
+    local f loaded=0
+    set -a
+    for f in "$dir"/*.conf; do
+        [[ -e "$f" ]] || continue
+        # shellcheck disable=SC1090
+        if . "$f"; then
+            loaded=$(( loaded + 1 ))
+        else
+            set +a
+            log_warn "conf.d 조각 로드 실패(건너뜀): $f"
+            set -a
+        fi
+    done
+    set +a
+    _STEALTHVM_CONF_D_LOADED_DIR="$dir"
+    (( loaded > 0 )) && log_ok "conf.d 조각 ${loaded}개 로드(사전순): $dir"
+    return 0
+}
+
 check_config() {
     if [[ ! -f "$SCRIPT_DIR/stealthvm.conf" ]]; then
         log_warn "설정 파일 없음"
+        # 예제 값은 특정 host 를 가정하므로 확인 없이 설치에 쓰지 않는다.
+        if (( ASSUME_YES )); then
+            die "--yes 실행에는 편집을 마친 stealthvm.conf 가 필요합니다: cp stealthvm.conf.example stealthvm.conf"
+        fi
         log_info "stealthvm.conf.example → stealthvm.conf 복사 후 편집 필요"
         echo ""
-        read -rp "  기본 설정으로 복사할까요? [Y/n] " yn
-        case "${yn:-Y}" in
-            [Yy]*)
-                cp "$SCRIPT_DIR/stealthvm.conf.example" "$SCRIPT_DIR/stealthvm.conf"
-                log_ok "stealthvm.conf 생성됨 — 환경에 맞게 편집하세요"
-                log_info "편집: nano $SCRIPT_DIR/stealthvm.conf"
-                ;;
-            *)
-                die "설정 파일 없이 계속할 수 없습니다"
-                ;;
-        esac
+        ask "기본 설정으로 복사할까요?" Y || die "설정 파일 없이 계속할 수 없습니다"
+        cp "$SCRIPT_DIR/stealthvm.conf.example" "$SCRIPT_DIR/stealthvm.conf"
+        log_ok "stealthvm.conf 생성됨 — 환경에 맞게 편집하세요"
+        log_info "편집: nano $SCRIPT_DIR/stealthvm.conf"
     fi
 
-    # SV-005: actually source the operator's config. Previously install.sh only
-    # copied the example and never loaded it, so every gate below
-    # (${KVM_PATCH:-false}, ${QEMU_PATCH:-false}, ${HV_MSR_HARDENING:-false}, ...)
-    # always saw its default and operator edits had no effect. `set -a` exports
-    # the knobs so run_module's child `bash "$script"` inherits them too (the
-    # modules run in fresh processes with no other propagation path).
-    if [[ -f "$SCRIPT_DIR/stealthvm.conf" ]]; then
-        set -a
-        # shellcheck disable=SC1091
-        . "$SCRIPT_DIR/stealthvm.conf"
-        set +a
-        log_ok "설정 로드: $SCRIPT_DIR/stealthvm.conf"
-    fi
+    # SV-005: `set -a` exports the knobs so the gates below and run_module's child
+    # `bash "$script"` see the operator's values. The loader is the one the modules
+    # use, so conf.d fragments and the manifest apply here too (M-26). Do not call
+    # it from `||` or `if`: that would disable errexit inside it (H-07).
+    set -a
+    load_config "$SCRIPT_DIR/stealthvm.conf"
+    set +a
+    stealthvm_load_conf_d "$SCRIPT_DIR/conf/stealthvm.conf.d"
 }
 
 run_module() {
@@ -184,51 +219,146 @@ run_preflight_gate() {
     fi
 }
 
+# H-09: 현재 STEALTHVM_PROFILE 로 profile-env 를 다시 만들고, 파일이 정말 그 프로필인지
+# 확인한다. 00 이 꺼져 있으면(STEALTHVM_PROFILE_ENV_ENABLE=0) 기존 파일이 같은 프로필일
+# 때만 계속한다. 06 으로 끝나는 모든 경로가 이 함수를 먼저 부른다.
+refresh_profile_env() {
+    local file="${STEALTHVM_PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}" have
+    run_module "00-profile-env.sh"
+    PROFILE_CANON="$(bash "$SCRIPT_DIR/templates/profile-corpus.sh" resolve "${STEALTHVM_PROFILE:-adl-p}")" \
+        || die "STEALTHVM_PROFILE='${STEALTHVM_PROFILE:-}' 을 해석할 수 없음"
+    have="$(sed -nE "s/^(export )?STEALTHVM_PROFILE_NAME=['\"]?([A-Za-z0-9_-]+)['\"]?\$/\2/p" "$file")" || have=""
+    [[ "$have" == "$PROFILE_CANON" ]] \
+        || die "$file 의 프로필은 '${have:-없음}' 인데 설정은 '$PROFILE_CANON' 입니다 — STEALTHVM_PROFILE_ENV_ENABLE=1 로 다시 실행하세요"
+}
+
+# M-20: 02 를 실행한 뒤 주소를 바꿨을 수 있으므로 배포 직전에 다시 확인한다 (변경 없음).
+check_passthrough() {
+    [[ -n "${GPU_PCI:-}${GPU_AUDIO_PCI:-}${NVME_PCI:-}${NIC_PCI:-}${USB_PCI:-}" ]] || return 0
+    if (( EUID == 0 )); then
+        run_module "02-iommu-vfio.sh" check
+    else
+        sudo bash "$SCRIPT_DIR/modules/02-iommu-vfio.sh" check
+    fi
+}
+
+# M-22: 중첩 가상화를 다루는 번들은 host 의 현재 값을 먼저 알린다.
+report_nested_state() {
+    local file value
+    for file in /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested; do
+        [[ -r "$file" ]] || continue
+        value="$(<"$file")"
+        if [[ "$value" == [1Yy] ]]; then
+            log_info "host 중첩 가상화: 켜짐 ($file)"
+        else
+            log_warn "host 중첩 가상화가 꺼져 있어($file=$value) 이 번들의 중첩 설정은 효과가 없습니다 — 필요하면 STEALTHVM_KVM_NESTED=1 로 모듈 01 을 다시 실행하세요"
+        fi
+        return 0
+    done
+    log_warn "kvm_intel/kvm_amd 가 적재되지 않아 중첩 가상화 상태를 확인할 수 없음"
+}
+
+reboot_and_rerun() {
+    log_warn "$1"
+    log_warn "재부팅한 뒤 같은 명령을 다시 실행하세요. 이미 끝난 단계는 다시 실행해도 됩니다 (종료 코드 3)"
+    exit 3
+}
+
+# M-12/M-16: 재부팅해야 생기는 자원이 있으면 긴 OVMF 빌드를 시작하기 전에 멈춘다.
+# 인자: 모듈 02 의 종료 코드
+prepare_boot() {
+    local iommu_rc="$1" token pending="" shortage rc=0
+    # 05 의 커널 매개변수도 지금 넣어야 재부팅이 한 번으로 끝난다.
+    run_module "05-performance.sh" boot
+    (( iommu_rc == 0 )) || reboot_and_rerun "IOMMU 가 아직 꺼져 있어 passthrough 장치를 확인하지 못함"
+
+    source "$SCRIPT_DIR/lib/resource-checks.sh"
+    shortage="$(hugepage_shortage /sys/kernel/mm/hugepages)" || rc=$?
+    if (( rc == 1 )) && [[ "${HUGEPAGE_SIZE:-1G}" == 2M && "${KERNEL_CMDLINE_PATCH:-false}" != true ]]; then
+        die "2M hugepage 부족 ($shortage) — 재부팅으로 해결되지 않습니다. KERNEL_CMDLINE_PATCH=true 로 부팅 때 예약하거나 sysctl vm.nr_hugepages 를 설정하세요"
+    elif (( rc == 1 )); then
+        reboot_and_rerun "${HUGEPAGE_SIZE:-1G} hugepage 부족 ($shortage). 실행 중인 VM 이 쓰고 있다면 재부팅 대신 그 VM 을 끄세요"
+    elif (( rc != 0 )); then
+        die "hugepage 여유량 조회 실패: ${HUGEPAGE_SIZE:-1G}"
+    fi
+
+    # apply_grub_params 가 남긴 기록과 지금 부팅된 커널의 매개변수를 비교한다.
+    for token in $(sed -n 's/^# stealthvm-managed [a-z]* [A-Z_]*: //p' /etc/default/grub); do
+        [[ " $(</proc/cmdline) " == *" $token "* ]] || pending+=" $token"
+    done
+    [[ -n "$pending" ]] || return 0
+    log_warn "아직 적용되지 않은 커널 매개변수:$pending"
+    if (( ASSUME_YES )) || ! ask "재부팅 없이 3-7 (OVMF/성능/XML/배포) 단계를 이어서 진행할까요?" N; then
+        reboot_and_rerun "커널 매개변수를 적용하려면 재부팅이 필요함"
+    fi
+}
+
 full_install() {
+    local iommu_rc=0
+    require_root         # 00·02 에 필요하다. 패키지를 설치하기 전에 확인한다.
     run_preflight_gate   # AR-71: same gate for interactive and --full
     log_step "전체 자동 설치 시작"
     echo ""
     echo -e "  ${YELLOW}실행 순서:${NC}"
+    echo "  0. profile-env 생성 (STEALTHVM_PROFILE=${STEALTHVM_PROFILE:-adl-p})"
     echo "  1. 기본 패키지 설치"
-    echo "  2. IOMMU / VFIO 설정"
+    echo "  2. IOMMU / VFIO 설정 — 처음이면 재부팅 후 같은 명령을 다시 실행"
     echo "  3. 커스텀 OVMF 빌드"
     echo "  4. TPM은 libvirt 관리 (04 별도 설정 생략)"
     echo "  5. 성능 최적화"
     echo "  6. 안티디텍트 XML 생성"
     echo "  7. VM 배포"
     echo ""
-    read -rp "  계속? [Y/n] " yn
-    case "${yn:-Y}" in
-        [Yy]*)
-            run_module "01-base-setup.sh"
-            echo ""; echo "═══════════════════════════════════════════════"
-            echo "⚠  IOMMU/VFIO 설정 후 재부팅이 필요합니다."
-            echo "  재부팅 후 install.sh 를 다시 실행하여 나머지 단계를 진행하세요."
-            echo "═══════════════════════════════════════════════"
-            read -rp "  IOMMU 설정을 지금 진행할까요? [Y/n] " yn2
-            case "${yn2:-Y}" in
-                [Yy]*)
-                    run_module "02-iommu-vfio.sh"
-                    echo ""
-                    log_warn "권장: 지금 재부팅 후 install.sh 재실행 → 메뉴 4번부터 진행 (3-7 단계)"
-                    read -rp "  재부팅 없이 지금 바로 3-7 (OVMF/TPM/성능/XML/배포) 단계를 이어서 진행할까요? [y/N] " yn3
-                    case "${yn3:-N}" in
-                        [Yy]*)
-                            run_module "03-ovmf-build.sh"
-                            log_info "04 외부 TPM 초기화 생략 — 기존 상태 유지"
-                            run_module "05-performance.sh"
-                            run_module "06-xml-generate.sh"
-                            run_module "07-deploy.sh"
-                            log_ok "기본 VM 단계 완료 (01~03, 05~07) — KVM/QEMU 패치 빌드·적재·게스트 검증 미수행"
-                            ;;
-                        *)
-                            log_info "재부팅 후 install.sh 재실행 → 메뉴 4번부터 3-7 단계를 진행하세요"
-                            ;;
-                    esac
-                    ;;
-            esac
-            ;;
-    esac
+    ask "계속?" Y || return 0
+    refresh_profile_env
+    run_module "01-base-setup.sh"
+    echo ""
+    ask "IOMMU 설정을 지금 진행할까요?" Y || { log_info "IOMMU 설정 전에 멈춤 — 준비되면 다시 실행하세요"; return 0; }
+    run_module "02-iommu-vfio.sh" || iommu_rc=$?
+    (( iommu_rc == 0 || iommu_rc == 3 )) || die "모듈 02 실패 (종료 코드 $iommu_rc)"
+    prepare_boot "$iommu_rc"
+
+    run_module "03-ovmf-build.sh"
+    log_info "04 외부 TPM 초기화 생략 — 기존 상태 유지"
+    run_module "05-performance.sh"
+    run_module "06-xml-generate.sh"
+    check_passthrough
+    # M-25: a brand-new VM has no QA finalization report yet (it can only be
+    # produced inside the installed guest). Use the report-free `install <iso>`
+    # path for the first boot; once a clean report exists (or the legacy gate is
+    # explicitly disabled), deploy normally.
+    local install_iso="${WINDOWS_ISO:-}" report_ready=0
+    if [[ "${STEALTHVM_QA_FINALIZE_GATE:-1}" == "0" || "${STEALTHVM_ALLOW_UNFINALIZED_IMAGE:-0}" == "1" ]]; then
+        report_ready=1
+    elif [[ -n "${STEALTHVM_QA_FINALIZE_REPORT:-}" && -f "${STEALTHVM_QA_FINALIZE_REPORT}" ]]; then
+        report_ready=1
+    fi
+    if [[ -n "$install_iso" ]]; then
+        [[ -f "$install_iso" ]] || die "WINDOWS_ISO 파일 없음: $install_iso"
+    elif (( ! report_ready )); then
+        if (( ASSUME_YES )); then
+            die "QA finalization 리포트가 없어 일반 배포를 할 수 없습니다. 최초 OS 설치: WINDOWS_ISO=/path/windows.iso 로 --full --yes 를 다시 실행하거나, 'sudo bash modules/07-deploy.sh install /path/windows.iso' → guest finalize-qa-image.ps1 → 리포트 복사 → '07-deploy.sh all' 순서로 진행하세요."
+        fi
+        local iso_answer=""
+        read -r -p "  최초 설치용 Windows ISO 경로 (비우면 배포 중단): " iso_answer || iso_answer=""
+        install_iso="$iso_answer"
+    fi
+    local -a deploy_args=()
+    if [[ -n "$install_iso" ]]; then
+        [[ -f "$install_iso" ]] || die "WINDOWS_ISO 파일 없음: $install_iso"
+        deploy_args=(install "$install_iso")
+        log_info "OS 최초 설치 모드 (07-deploy.sh install): $install_iso"
+    elif (( ! report_ready )); then
+        log_warn "QA finalization 리포트와 Windows ISO 가 없어 배포를 건너뜁니다."
+        log_info "다음 단계: 'sudo bash modules/07-deploy.sh install /path/windows.iso' → guest finalize-qa-image.ps1 → 리포트 복사 → 'sudo bash modules/07-deploy.sh all'"
+        return 0
+    fi
+    run_module "07-deploy.sh" "${deploy_args[@]}"
+    if (( ${#deploy_args[@]} > 0 )); then
+        log_ok "OS 설치 부팅 시작 — 설치 완료 후 guest 에서 guest/finalize-qa-image.ps1 실행 → REPORT_PATH 를 호스트 STEALTHVM_QA_FINALIZE_REPORT 로 복사 → VM 종료 → 'sudo bash modules/07-deploy.sh all'"
+        return 0
+    fi
+    log_ok "기본 VM 단계 완료 (00~03, 05~07) — KVM/QEMU 패치 빌드·적재·guest 검증 미수행"
 }
 
 self_check() {
@@ -321,17 +451,18 @@ self_check() {
     local cpuid16_rc=0
     local vmcall_ud_rc=0
     local msr_arch_rc=0
-    local r23_profile_tsx_rc=0
-    local r23_amd_persona_rc=0
-    local r23_anchor_rc=0
-    local r23_kvm_wiring_rc=0
-    local r23_qemu_acpi_rc=0
-    local r23_shell_safety_rc=0
-    local r23_build_unverified_rc=0
-    local msr_policy_rc=0
-    local r23_finalize_rc=0
     local r23_host_mmio_rc=0
-    local r23_sgx_rc=0
+    # D-15: 아래 반복문이 결과를 기록한다. 기록이 빠지면 통과가 아니라 NOT_RUN(200)이다.
+    local r23_profile_tsx_rc=200
+    local r23_amd_persona_rc=200
+    local r23_anchor_rc=200
+    local r23_kvm_wiring_rc=200
+    local r23_qemu_acpi_rc=200
+    local r23_shell_safety_rc=200
+    local r23_build_unverified_rc=200
+    local msr_policy_rc=200
+    local r23_finalize_rc=200
+    local r23_sgx_rc=200
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -617,7 +748,8 @@ main() {
 
     while true; do
         show_menu
-        read -rp "  선택 [1-9/a-n/T/C/D/q]: " choice
+        read -rp "  선택 [1-9/a-n/T/C/D/q]: " choice \
+            || die "메뉴 선택을 입력받을 수 없음 (표준 입력이 닫힘) — '$0 --help' 의 옵션을 쓰세요"
         echo ""
 
         case "$choice" in
@@ -627,8 +759,8 @@ main() {
             4) run_module "03-ovmf-build.sh" ;;
             5) run_module "04-tpm-setup.sh" ;;
             6) run_module "05-performance.sh" ;;
-            7) run_module "06-xml-generate.sh" ;;
-            8) run_module "07-deploy.sh" ;;
+            7) refresh_profile_env; run_module "06-xml-generate.sh" ;;
+            8) check_passthrough; run_module "07-deploy.sh" ;;
             9) run_module "08-kvm-patch.sh" ;;
             a) run_module "09-qemu-acpi-hardening.sh" ;;
             b) run_module "10-smbios-hardening.sh" ;;
@@ -640,6 +772,7 @@ main() {
                 run_module "15-pmu-lbr-hardening.sh"
                 ;;
             g|G)
+                refresh_profile_env
                 run_module "16-timing-hardening.sh"
                 run_module "17-hv-msr-hardening.sh"
                 run_module "18-iommu-acpi.sh"
@@ -654,6 +787,7 @@ main() {
                 ;;
             h|H)
                 log_info "R7.1 — RDTSC 평탄화 + PCI 토폴로지 + HV persona 하드닝 시작"
+                refresh_profile_env
                 # env prereqs: tsc-env (m16), iommu-env (m18)
                 if [[ ! -r /opt/stealthvm/tsc-env ]]; then
                     log_info "tsc-env 없음 — 모듈 16 선행 실행"
@@ -679,6 +813,7 @@ main() {
                 ;;
             i|I)
                 log_info "R8.1 — preempt-timer + pcihp + VM_UUID + MSR #GP 하드닝 시작"
+                refresh_profile_env
                 # env prereqs: tsc-env (m16), iommu-env (m18), rdtsc-env (m19)
                 [[ -r /opt/stealthvm/tsc-env ]] || run_module "16-timing-hardening.sh"
                 [[ -r /opt/stealthvm/iommu-env ]] || run_module "18-iommu-acpi.sh"
@@ -701,7 +836,8 @@ main() {
                 # written by module 00 (NOT module 11, which only writes the
                 # CPUID/TOPOEXT fragment). m28 below sources profile-env, so the
                 # producer must run first.
-                run_module "00-profile-env.sh"
+                refresh_profile_env
+                report_nested_state
                 run_module "11-cpuid-hardening.sh"
                 run_module "24-fastpath-nested.sh"
                 run_module "25-perf-msrs-gp.sh"
@@ -720,7 +856,7 @@ main() {
                 # /opt/stealthvm/profile-env (module 11 only writes the CPUID/
                 # TOPOEXT fragment, so it can never satisfy the profile-env
                 # guards the coherence gate and HV/AMD modules depend on).
-                run_module "00-profile-env.sh"
+                refresh_profile_env
                 run_module "11-cpuid-hardening.sh"
                 # Phase 2: ABI preflight BEFORE any helper build
                 if [[ "${STEALTHVM_ABI_PREFLIGHT:-1}" == "1" ]] && [[ -f "${SCRIPT_DIR}/tests/anchor-helper-abi-test.sh" ]]; then   # AR-56: -f not -x (100644 checkout)
@@ -729,9 +865,6 @@ main() {
                         || log_warn "anchor-helper ABI preflight failed — continuing (tests advisory)"
                 fi
                 # Phase 3: R9.1 shaping (coherence gate below checks all agree).
-                # SV-002: re-produce profile-env via module 00 if it is still
-                # absent (module 11 cannot write it).
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
                 # Phase 4: R10 D2 cross-module coherence gate
                 run_module "29-profile-coherence.sh"
                 # Phase 5: R10 D3 Hyper-V v9 persona
@@ -751,7 +884,11 @@ main() {
                 log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보, IBS shadow-reset 은 R17 에서 추가)"
                 # SV-002: profile-env (the vendor_rewrite-gate source of truth)
                 # is written by module 00, not module 11.
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
+                refresh_profile_env
+                case "$PROFILE_CANON" in
+                    genoa-*|bergamo-*|siena-*|turin-*) ;;
+                    *) die "R11 번들은 AMD 프로필 전용입니다 (현재 $PROFILE_CANON) — STEALTHVM_PROFILE 을 genoa, bergamo, siena, turin 중 하나로 지정하세요" ;;
+                esac
                 run_module "33-amd-smbios.sh"
                 run_module "34-amd-msr-shaping.sh"
                 run_module "35-amd-acpi-deep.sh"
@@ -779,13 +916,10 @@ main() {
             m|M)
                 log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
                 # SV-002: profile-env (the vendor_rewrite-gate source of truth)
-                # is written by module 00, not module 11.
-                [[ -r /opt/stealthvm/profile-env ]] || run_module "00-profile-env.sh"
-                # Read R12 conf.d first so STEALTHVM_HV_* defaults are available
-                if [[ -r "${SCRIPT_DIR}/conf/stealthvm.conf.d/32-hv-nested.conf" ]]; then
-                    # shellcheck disable=SC1091
-                    set -a; . "${SCRIPT_DIR}/conf/stealthvm.conf.d/32-hv-nested.conf"; set +a
-                fi
+                # is written by module 00, not module 11. The STEALTHVM_HV_* defaults
+                # come from conf.d/32-hv-nested.conf, which check_config has loaded.
+                refresh_profile_env
+                report_nested_state
                 run_module "32-hv-nested.sh"
                 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
                     log_info "KVM 패치 (kconfig-hv-stealth + hv-nested-fastpath-xmm / hv-evmcs-trace-counter / hv-directhypercall-toggle / hv-enlighten-vmentry-mode / hv-amd-nested-enlightened-tlb) 는 모듈 08 실행 시 적용 (option 9)"
@@ -802,10 +936,17 @@ main() {
         esac
 
         echo ""
-        read -rp "  계속하려면 Enter..." _
+        read -rp "  계속하려면 Enter..." _ || true
         echo ""
     done
 }
+
+# Allow a regression test to source install.sh for its helper functions
+# (stealthvm_load_conf_d / check_config) WITHOUT running the CLI or the
+# interactive menu. Production invocation never sets this.
+if [[ "${STEALTHVM_INSTALL_SH_LIB:-0}" == "1" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 # 직접 실행 모드 (인자가 있으면 메뉴 없이 실행)
 if [[ $# -gt 0 ]]; then
@@ -818,6 +959,11 @@ if [[ $# -gt 0 ]]; then
             # invariant must stop the install before broken patches land in the
             # kernel/QEMU trees; a could-not-verify (rc 2) warns and continues
             # for a base-VM install that needs no QEMU patch tree.)
+            case "$#:${2:-}" in
+                1:) ;;
+                2:--yes) ASSUME_YES=1 ;;
+                *) log_err "사용법: $0 --full [--yes]"; exit 1 ;;
+            esac
             check_config; full_install
             ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
@@ -851,7 +997,8 @@ if [[ $# -gt 0 ]]; then
         --help|-h)
             echo "사용법: $0 [옵션]"
             echo "  (인자 없음)      대화형 메뉴"
-            echo "  --full           전체 자동 설치 (self-check 실패 시 중단)"
+            echo "  --full [--yes]   전체 자동 설치 (self-check 실패 시 중단). --yes 는 묻지 않고 진행"
+            echo "                   종료 코드 3 = 재부팅한 뒤 같은 명령을 다시 실행"
             echo "  --module NAME    개별 모듈 실행"
             echo "  --dump           SMBIOS 정보 덤프"
             echo "  --self-check     patches/kvm + patches/qemu-* 정적 불변식 검사 (R23 F6 pristine-symbol + R24 F3 env-collisions + R24 F4 apply-order 게이트 포함; QEMU_ACPI_VERIFY_TREE 설정 시 chain-apply 스모크 추가)"
