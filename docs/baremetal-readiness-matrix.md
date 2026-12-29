@@ -125,8 +125,20 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   `tests/check-sku-topology-registry.sh`(787 checks, rc0) — 정적/모델 실행.
   **실측 필요**: 실 libvirt define→start, 게스트 `cpuid -1 -l 0x1f/-l 0xb` 덤프
   (`docs/r23-apic-topology.md:268-283`).
-- **판정**: 대칭 SKU 는 정합(지원), 하이브리드는 정직하게 미지원으로 차단. 런타임
-  실측 미수행.
+- **QEMU 11.0.3 소스 결론(NOT SOLVABLE):** `hw/i386/x86.c:42-57` 의
+  `X86CPUTopoInfo` 는 `threads_per_core` 하나만 가지며, `hw/core/machine-smp.c:210-236`
+  은 `sockets*dies*clusters*modules*cores*threads == maxcpus` 인 대칭 곱만 허용한다.
+  `target/i386/cpu.c:418-473, 8662-8691` 의 CPUID 0x0B/0x1F EBX 값도 같은
+  `threads_per_core` 를 모든 vCPU 에 동일하게 방출하고, 0x1A(Hybrid Information)
+  leaf 는 switch 에 아예 없다(`cpu.c:8869-8878`, default 0 at `9170-9176`).
+  따라서 stock QEMU/libvirt 만으로 P:SMT2 + E:SMT1 을 **정확히** 표현할 경로가 없다.
+- **개선:** 하이브리드 SKU 의 fail-closed 를 유지하되 진단 메시지에 위 QEMU 소스
+  근거와 안전한 대안(대칭 Intel/AMD SKU 로 `CPUID_BRAND`·물리 코어·0x0B/0x1F 정합)을
+  명시하고, `tests/check-hybrid-fail-closed.sh`(47 checks)로 가짜 0x1F·hybrid feature·
+  0x1A·비대칭 APIC-ID 생성 회귀를 금지한다. `CPUID_STRICT=false` 는 비권장 override 로만
+  남는다.
+- **판정**: 대칭 SKU 는 정합(지원), 하이브리드는 구조적으로 미지원이며 진단/회귀
+  가드가 강화됐다. 실 libvirt define/start 및 guest 0x0B/0x1F/0x1A 덤프는 미검증.
 
 ## 7. CPUID `0x16`(base/max/bus MHz) 및 `0x15`(TSC/크리스털)
 
@@ -191,12 +203,17 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 
 - **상태: 부분** (MSR 별로 상이)
 - **근거(MSR 별)**:
-  - `IA32_FEATURE_CONTROL 0x3A` — `patches/kvm/msr-gp-shaping.patch` 가
-    `ignore_msrs=1` silent-zero 를 HW whitelist 기반 선택적 #GP 로 대체
-    (`modules/01-base-setup.sh:21` `options kvm ignore_msrs=0`;
-    `patches/kvm/README.md:76-83`). **단**, perf-msrs-gp-shaping 의 비컴파일
-    `FEATURE_CONTROL 0x3A` dead-case 는 **R23 에서 제거**
-    (`patches/kvm/README.md:228`, `install.sh:409`).
+  - `IA32_FEATURE_CONTROL 0x3A` — `ignore_msrs=0` + 선택적 #GP 위에,
+    `patches/kvm/feature-control-init.patch`(R23.1)가 초기값을 모델링한다.
+    `feature_control_init=1`(표준 설치에서 `FEATURE_CONTROL_INIT=true`, 빌드·설치
+    성공 후 `options kvm feature_control_init=1` 기록)일 때 `vmx_vcpu_after_set_cpuid`
+    이후 guest RDMSR 이 hidden-nested 프로필에서 `LOCKED`(0x1), nested VMX 노출
+    프로필에서 `LOCKED|VMX_OUTSIDE_SMX`(0x5)를 반환한다. guest LOCK 이후 WRMSR 는
+    upstream #GP 유지, host-initiated/migration 쓰기와 QEMU 의 reset-time host-write-0
+    경로는 보존한다. SGX/SGX-LC/LMCE 등 예상 밖 능력 비트가 노출되면 fail-closed 로
+    upstream 0 유지. `test-feature-control-init.sh` 17 checks + `msr-arch-fidelity-model.py`
+    57 ok로 모델 검증했으며, 실제 `kvm.ko` 빌드/적재·게스트 RDMSR 실측은 미검증.
+    AMD 는 0x3A 미구현으로 기존 #GP 유지.
   - `IA32_TSC_ADJUST 0x3B` — upstream 이 이미 충실(guest WRMSR→adjust_tsc_offset,
     RDMSR 반환, 단일 소켓 0). per-socket `tsc-adjust-multisocket.patch` 는 **R23 에서
     제거**(dead + unsound: env 가 커널에 전달된 적 없고 shadow 가 TSC-offset 과
@@ -216,12 +233,12 @@ compile·link·boot·제품별 통과를 의미하지 않는다
     features 모드일 때 `hv-msr-shape.patch`/`hv-persona-full.patch` 가 TLFS v5/v8
     corpus·per-seed hypercall page·VP_INDEX·TIME_REF_COUNT anchor 등 shaping
     (`docs/DETECTION-VECTORS.md:145-174`).
-- **미해결**: 0x3A/0x3B/0x1D9/0xC0010114 의 커널 효과는 패치된 kvm.ko + 빌드 호스트
-  **실측 필요**. LSTAR 는 전용 테스트 없음(왕복 가정). HV MSR 는 hidden 기본에서
-  미노출이므로 "Windows enlightenment 가 필요 없다"는 전제 하에서만 정합.
-- **판정**: 각 MSR 이 upstream-faithful 유지 / 선택적 #GP / AMD shadow / hidden
-  부재 중 하나로 처리되어 **그룹 전체 일괄 "우회"가 아님**. R23 에서 dead/unsound
-  두 경로(perf 0x3A, tsc-adjust multisocket)를 **제거**한 것이 핵심 변화.
+- **미해결**: 0x3A 초기값 모델과 0x3B/0x1D9/0xC0010114 효과는 패치된 kvm.ko 빌드·
+  적재·게스트 실측이 남아 있다. LSTAR 는 전용 실측 없음(왕복 가정). HV MSR 는 hidden
+  기본에서 미노출이므로 "Windows enlightenment 가 필요 없다"는 전제 하에서만 정합.
+- **판정**: 각 MSR 이 upstream-faithful / 선택적 #GP / 초기값 gated 모델(0x3A) /
+  AMD shadow / hidden 부재로 처리되어 **그룹 전체 일괄 "우회"가 아님**. 특히
+  0x3A 의 "항상 0/unlocked" 지적은 조건부 초기값 모델로 해소됐지만 실기 검증은 남는다.
 
 ## 11. `VMCALL` / Hyper-V 하이퍼콜 인터페이스
 
@@ -245,9 +262,12 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 - **근거/벡터별**:
   - `MOV CR0/CR3/CR4` — 아키텍처(CPL0 전용). 특별 shaping 불필요/없음.
     probe: `probe/x86-state/README.md:94`.
-  - `SIDT/SGDT` — base/limit 은 게스트/KVM 특유 값. UMIP 켜짐 시 CPL3 에서 커널이
-    값 대체(지문 완화)하나 **base 주소 자체는 shaping 되지 않음**
-    (`probe/x86-state/README.md:95,134-138`). → 이 하위 벡터는 **미지원**.
+  - `SIDT/SGDT` — ring0 의 base/limit 은 게스트 OS 자신이 로드한 GDT/IDT 주소이며
+    하이퍼바이저 주소가 아니다. CPL3 + UMIP 활성 시 KVM 이 반환하는 dummy 값은 물리
+    UMIP 하드웨어 동작과 같은 방향이다. 따라서 임의 주소로 shaping 하는 것은 오히려
+    게스트 OS·아키텍처와 모순되므로 **별도 shaping 이 필요하지 않다**(구조적 결함 아님).
+    정적 검증은 `tests/cr-desc-aux-invariants-test.sh`, 실측은 `probe/x86-state` 로
+    수행한다(`probe/x86-state/README.md:95,134-138`). 실제 guest 실측은 미검증.
   - `SLDT/SMSW/STR` — 아키텍처(`probe/.../README.md:96`), 특별 shaping 없음.
   - `XGETBV` — osxsave 조건부 ok/#UD(아키텍처, `README.md:97`).
   - `RDPMC` — 모델-aware fixed-counter: `stealthvm_pmu_fixed_counters`
@@ -259,8 +279,10 @@ compile·link·boot·제품별 통과를 의미하지 않는다
     3개 고정 카운터 동작을 보존한다. FIXED_CTR_CTRL 예약 마스크는
     `nr_arch_fixed_counters` 로 동적화(R9.1 B3). **남은 한계:** 실제 `kvm.ko` 빌드·
     적재·KVM guest RDPMC/PMI/perf 바인딩은 실측 미검증이며, 예시
-    `STEALTHVM_PERF_CAPS="0x6C7FA83"` 에서 PERF_METRICS(bit 15)가 꺼져 있으면
-    topdown-* 이벤트 대신 SLOTS 값만 읽을 수 있다.
+    예시 `STEALTHVM_PERF_CAPS="0x6C7FA83"` 은 KVM 이 구현하지 않는 PERF_METRICS
+    (bit 15)를 켜므로 Linux guest 가 `GLOBAL_CTRL[48]` 에서 #GP 를 받을 수 있다.
+    `STEALTHVM_PERF_CAPS` 를 비우거나 bit 15 를 끈 값(예: `0x6C77A83`)을 사용해야 하며,
+    그 경우 topdown-* 이벤트 대신 SLOTS 값만 읽을 수 있다.
   - `VMREAD` — VMX 밖 #UD, KVM 활성 CPU 에서 #GP/ok(`probe/.../README.md:100,
     126,148`). 아키텍처 거동.
   - `XBEGIN/XEND` — `lib/tsx-policy.sh`: 효과적 TSX_CTRL(0x122) bit0/bit1 에 맞춰
@@ -269,12 +291,12 @@ compile·link·boot·제품별 통과를 의미하지 않는다
     부재; 레버는 호스트 전체 `IA32_TSX_CTRL.RTM_DISABLE` 뿐)
     (`lib/tsx-policy.sh:35-43,213-262`). → "CPUID RTM=0 인데 XBEGIN 성공" 은
     **호스트 TSX 가 실제로 off** 가 아닌 한 남는다(미지원).
-- **미해결**: SIDT/SGDT base 지문, per-guest XBEGIN #UD(호스트 TSX active 시).
-  RDPMC 4번째 fixed counter 는 패치·모델 수준으로 해결됐지만 실기 KVM 빌드/부팅
-  실측이 남아 있다.
-- **판정**: 대부분 아키텍처적으로 베어메탈과 동일하거나(지원) 모델-aware 로
-  정합(RDPMC, 4번째 fixed counter 포함). 그러나 **SIDT/SGDT base 미shaping** 과
-  **XBEGIN per-guest #UD 불가**, RDPMC 실기 미검증은 정직하게 남는다.
+- **미해결**: per-guest XBEGIN #UD(호스트 TSX active 시; 호스트 전역 TSX off 필요),
+  공유 호스트의 물리 타이밍 동일성. RDPMC 4번째 fixed counter 와 CR/descriptor/
+  XGETBV 정적 정합은 패치·모델 수준으로 해결됐지만 실기 KVM 빌드/부팅 실측이 남는다.
+- **판정**: CR/descriptor/XGETBV 는 아키텍처상 정상이며 불필요한 shaping 을 하지 않는다.
+  RDPMC 는 모델-aware 4-counter 확장 완료(실기 미검증). XBEGIN per-guest #UD 와 공유
+  호스트 타이밍은 KVM 단독으로 해결 불가인 한계로 남는다.
 
 ## 13. TPM 측정부팅 / PCR[0..8] / Secure Boot / EK 인증서 체인 / 원격 attestation
 

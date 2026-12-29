@@ -369,6 +369,7 @@ apply_r1_r12_patches() {
         patches/kvm/tsx-ctrl-write-shadow.patch
         patches/kvm/mcu-opt-ctrl-shadow.patch
         patches/kvm/cpuid-timing-passthrough.patch
+        patches/kvm/feature-control-init.patch
         patches/kvm/invd-wbinvd-fidelity.patch
         patches/kvm/vmcall-fallback-ud.patch
         patches/kvm/svm-msr-fidelity.patch
@@ -1017,6 +1018,78 @@ MODPROBE
     log_info "  끄기: STEALTHVM_SVM_MSR_FIDELITY=false 로 재실행, 또는 echo 0 > /sys/module/kvm_amd/parameters/vm_cr_fidelity 등"
 }
 
+# -----------------------------------------------------------------------------
+# R23 feature-control-init — modprobe.d fragment for feature_control_init
+#
+#   Loads kvm.ko with feature_control_init=1, which presents a firmware-like
+#   locked Intel IA32_FEATURE_CONTROL (0x3A) at guest power-on (LOCK, plus
+#   VMXON-outside-SMX when nested VMX is exposed) instead of the raw VMX reset
+#   value 0 (module default 0 = strict upstream). Only a kvm.ko built with
+#   patches/kvm/feature-control-init.patch has that parameter, so the fragment
+#   must not exist alongside a stock kvm.ko. This file carries ONLY this one kvm
+#   key, so it cannot perturb any other kvm-stealthvm*.conf merge order. Inert on
+#   an AMD guest (0x3A is Intel-only; kvm-amd never reads the knob).
+#   Contract (pinned by tests/check-feature-control-init.sh), mirrors cpuid16:
+#     * FEATURE_CONTROL_INIT!=true — an existing fragment is removed and none is
+#       written, whether or not this run builds.
+#     * STEALTHVM_KVM_BUILD!=1 (patch-only) — none is written. An existing one
+#       stays only if the installed kvm.ko has the parameter.
+#     * STEALTHVM_KVM_BUILD=1 — removed before the build and written again only
+#       after build and install both succeeded, so a failed or interrupted run
+#       leaves none behind.
+# -----------------------------------------------------------------------------
+FEATCTL_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-feature-control.conf"
+
+# True if the kvm.ko that modprobe would load for $KERNEL_VERSION has the
+# parameter (same depmod-index lookup as cpuid16_param_supported).
+featctl_param_supported() {
+    local parms
+    parms="$(sudo modinfo -k "$KERNEL_VERSION" -F parm kvm 2>/dev/null)" || return 1
+    grep -q '^feature_control_init:' <<<"$parms"
+}
+
+remove_featctl_modprobe() {
+    local reason="$1"
+    [[ -e "$FEATCTL_MODPROBE_CONF" ]] || return 0
+    sudo rm -f "$FEATCTL_MODPROBE_CONF" || die "제거 실패: $FEATCTL_MODPROBE_CONF"
+    log_info "removed $FEATCTL_MODPROBE_CONF — $reason"
+}
+
+prune_featctl_modprobe() {
+    if [[ "${FEATURE_CONTROL_INIT:-true}" != "true" ]]; then
+        log_info "FEATURE_CONTROL_INIT=false — firmware-like 0x3A 초기화 비활성(upstream reset-0 동작)"
+        remove_featctl_modprobe "FEATURE_CONTROL_INIT=false"
+    elif [[ -e "$FEATCTL_MODPROBE_CONF" ]] && ! featctl_param_supported; then
+        remove_featctl_modprobe "적재될 kvm.ko 에 feature_control_init 파라미터 없음"
+    fi
+}
+
+# The only writer. main() calls it only after build + install succeeded.
+write_featctl_modprobe() {
+    [[ "${FEATURE_CONTROL_INIT:-true}" == "true" ]] || return 0
+    if ! featctl_param_supported; then
+        log_warn "설치된 kvm.ko 에 feature_control_init 파라미터 없음 — $FEATCTL_MODPROBE_CONF 미작성"
+        log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 feature-control-init.patch 를 적용하지 않음)"
+        return 0
+    fi
+    sudo install -d -m 755 "$(dirname "$FEATCTL_MODPROBE_CONF")"
+    sudo tee "$FEATCTL_MODPROBE_CONF" >/dev/null <<'MODPROBE'
+# StealthVM R23 feature-control-init — firmware-like Intel IA32_FEATURE_CONTROL.
+# Presents a locked 0x3A at guest power-on (LOCK, plus VMXON-outside-SMX when
+# nested VMX is exposed) instead of the raw VMX reset value 0, as real platform
+# firmware would leave it. Guest post-lock writes keep upstream #GP semantics;
+# host-initiated migration writes are preserved; SGX/LMCE-exposed guests fall
+# back to upstream unlocked-0 (fail-closed). Consumed by the patched kvm.ko
+# (patches/kvm/feature-control-init.patch). Kernel default is 0 (upstream); this
+# line opts in. This file sets ONLY this one kvm key, so it does not affect any
+# other kvm-stealthvm*.conf merge order. Inert for AMD guests (0x3A is Intel-only).
+options kvm feature_control_init=1
+MODPROBE
+    log_ok "  $FEATCTL_MODPROBE_CONF (options kvm feature_control_init=1)"
+    log_info "  적용: 패치된 kvm.ko 재장전 후 유효 (modprobe -r kvm_intel kvm_amd kvm && modprobe ...)"
+    log_info "  끄기: FEATURE_CONTROL_INIT=false 로 재실행, 또는 echo 0 > /sys/module/kvm/parameters/feature_control_init"
+}
+
 main() {
     # Before the KVM_PATCH gate and before anything that can die, so that a
     # switched-off or stale cpuid16 / vmcall-ud / svm-msr fragment is gone however
@@ -1024,6 +1097,7 @@ main() {
     prune_cpuid16_modprobe
     prune_vmcall_ud_modprobe
     prune_svm_msr_fidelity_modprobe
+    prune_featctl_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
         log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
@@ -1057,6 +1131,7 @@ main() {
         remove_cpuid16_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         remove_vmcall_ud_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         remove_svm_msr_fidelity_modprobe "kvm_amd.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
+        remove_featctl_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         # AR-29: propagate build failure. The pre-R23 `build && install` made a
         # failed build short-circuit silently; main then fell through to the
         # completion banner and returned 0, reporting success on a broken build.
@@ -1065,6 +1140,7 @@ main() {
         write_cpuid16_modprobe
         write_vmcall_ud_modprobe
         write_svm_msr_fidelity_modprobe
+        write_featctl_modprobe
     else
         log_info "STEALTHVM_KVM_BUILD=0 (review-only; 표준 프로필 기본값은 1) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
         if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" && ! -e "$CPUID16_MODPROBE_CONF" ]]; then
@@ -1078,6 +1154,10 @@ main() {
         if [[ "${STEALTHVM_SVM_MSR_FIDELITY:-true}" == "true" && ! -e "$SVM_MSR_FIDELITY_MODPROBE_CONF" ]]; then
             log_info "AMD VM_CR/DEBUGCTL fidelity: 이번 실행은 $SVM_MSR_FIDELITY_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm_amd.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1' 을 직접 기록"
+        fi
+        if [[ "${FEATURE_CONTROL_INIT:-true}" == "true" && ! -e "$FEATCTL_MODPROBE_CONF" ]]; then
+            log_info "firmware-like 0x3A 초기화: 이번 실행은 $FEATCTL_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
+            log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm feature_control_init=1' 을 직접 기록"
         fi
     fi
 

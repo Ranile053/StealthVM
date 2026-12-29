@@ -133,13 +133,34 @@ validate_topology() {
         log_warn "하이브리드 SKU '$brand' ($sku): ${pcores}P(×${pthreads}T)+${ecores}E(×${ethreads}T) = ${tcores}c/${tthreads}t, 기대 논리 CPU=${expected_logical}."
         log_warn "  현재 대칭 <topology sockets=${sockets} cores=${cores} threads=${threads}> 는 ${symmetric_reports} 논리 CPU(코어×스레드)를 보고 — 혼합 SMT 와 물리코어 수를 동시에 표현 불가."
         log_warn "  (cores=${tcores} threads=2 => $((sockets*tcores*2)) 논리(≠${expected_logical}); cores=${pcores} threads=2 => $((sockets*pcores*2)) 논리이나 물리 ${pcores}c(≠${tcores}); 어느 대칭 조합도 동시 충족 불가.)"
+        # stock QEMU 11.0.3 구조적 한계 (읽기 전용 소스 근거; 상세는 docs/r23-apic-topology.md):
+        #   • 토폴로지는 단일 대칭곱 — init_topo_info() 가 threads_per_core = ms->smp.threads
+        #     (스칼라 1개)로 설정: hw/i386/x86.c:56. 모든 물리 코어의 SMT 폭이 동일.
+        #   • -smp 파서가 sockets*dies*clusters*modules*cores*threads == maxcpus 를 강제:
+        #     hw/core/machine-smp.c:210-236. 코어별 스레드 수 차등은 표현 불가(파서가 거부).
+        #   • CPUID 0x1F/0x0B 가 그 스칼라를 전 vCPU 동일 방출(코어 레벨 EBX=threads_per_core);
+        #     per-vCPU 가변은 EDX=apic_id 뿐: target/i386/cpu.c:385,460-470(0x1F)·8674-8690(0x0B).
+        #   • CPUID 0x1A(Hybrid Information) 케이스 없음 → default 로 0 방출:
+        #     target/i386/cpu.c:9170-9176 (0x1F 다음 case 는 0x24; 0x1A 는 default).
+        #   • CPUID.7.0.EDX[15](Hybrid) 비트 이름 미정의 → <feature>/-cpu 로 제어 불가:
+        #     target/i386/cpu.c:1219-1230 (FEAT_7_0_EDX.feat_names[15]=NULL).
+        log_warn "  stock QEMU 11.0.3 는 코어별 SMT 폭 차등과 CPUID 0x1A core-type 를 방출할 수 없다 (소스 근거는 docs/r23-apic-topology.md)."
         if [[ "$strict" == "true" ]]; then
-            die "CPUID_STRICT=true — 하이브리드 SKU 는 stock QEMU/libvirt 대칭 토폴로지로 CPUID 0x0B/0x1F 를 정확히 방출할 수 없어 fail-closed.
-       해결: (a) 대칭(비-하이브리드) SKU 브랜드로 CPUID_BRAND 변경, 또는
-             (b) 하이브리드 방출 경로 지원 전까지 보류, 또는
-             (c) CPUID_STRICT=false 로 '기대 논리 CPU=${expected_logical} vs 보고 ${symmetric_reports}' 불일치를 감수(비권장)."
+            die "CPUID_STRICT=true — 하이브리드 P+E 를 stock QEMU 11.0.3/libvirt 로 충실히 열거할 수 없어 fail-closed.
+       근거(읽기 전용 소스): 토폴로지는 단일 대칭곱(threads_per_core=ms->smp.threads, hw/i386/x86.c:56;
+       -smp 곱==maxcpus 강제, hw/core/machine-smp.c:210-236), CPUID 0x1F/0x0B 가 그 스칼라를 전 vCPU 동일
+       방출(target/i386/cpu.c:385,460-470,8674-8690), CPUID 0x1A 케이스 없음→0(default, cpu.c:9170-9176),
+       Hybrid 비트 7.0.EDX[15] 이름 미정의(cpu.c:1219-1230). 상세: docs/r23-apic-topology.md.
+       해결(권장順):
+         (a) 대칭(비-하이브리드) SKU 로 CPUID_BRAND 변경 — P 코어만 ${pcores}c(×2T=$((pcores*2))t)로
+             모델링하려면 그 코어수의 대칭 Intel SKU(레지스트리의 hybrid=0 항목) 또는 AMD SKU 를 쓴다.
+             그러면 brand·물리코어·0x0B/0x1F·VM_CORES/VM_THREADS 가 서로 일관된다.
+         (b) 정확한 하이브리드 열거가 필수라면 지원 스택이 나올 때까지 보류.
+         (c) CPUID_STRICT=false — '기대 논리 CPU=${expected_logical} vs 대칭 보고 ${symmetric_reports}'
+             불일치(및 0x1F 강제 시 대칭 열거, 0x1A=0)를 감수(비권장; 아래 경고 참조)."
         fi
         log_warn "CPUID_STRICT=false — 경고 후 계속. 게스트 보고 논리 CPU(${symmetric_reports})가 실제 SKU 사양(${expected_logical})과 다르다."
+        log_warn "  주의: CPUID_1F_MODE 로 0x1F 를 켜더라도 열거는 대칭(코어별 SMT 차등 없음)이고 CPUID 0x1A core-type=0 이다 — guest 에 하이브리드로 안 보이거나 자기모순(Hybrid 비트만 뜨고 0x1A=0)일 수 있다."
         return 0
     fi
 

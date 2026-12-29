@@ -10,6 +10,10 @@
 #   0x3A  IA32_FEATURE_CONTROL  -- Intel post-LOCK #GP is enforced by vmx_set_msr
 #         BEFORE the common handler, so the removed perf-gate case was dead
 #         (and referenced a non-existent field). AMD has no 0x3A -> #GP.
+#         feature-control-init.patch (gated kvm.feature_control_init, default
+#         off) seeds a firmware-like locked power-on value: LOCK when VMX is
+#         hidden, LOCK|VMXON-outside-SMX when nested VMX is exposed; fail-closed
+#         (stays upstream 0) if SGX/LMCE are exposed; idempotent/migration-safe.
 #   0x3B  IA32_TSC_ADJUST       -- WRMSR shifts tsc_offset by the delta and RDMSR
 #         returns the shadow, so RDTSC moves exactly with TSC_ADJUST; a single
 #         synchronized vCPU needs value 0. The removed multisocket patch seeded
@@ -100,6 +104,92 @@ check("0x3A: removed perf-gate common case was UNREACHABLE on Intel (dead code)"
       common_handler_feature_control_reachable_on_intel() is False)
 check("0x3A AMD: no such MSR -> #GP under ignore_msrs=0",
       amd_feature_control_access() == GP)
+
+# ---------------------------------------------------------------------
+# 0x3A  feature-control-init.patch (gated firmware-like power-on value)
+# ---------------------------------------------------------------------
+# Models arch/x86/kvm/vmx/vmx.c stealthvm_feature_control_{default,may_lock,
+# apply_default}() and their two call sites (vmx_vcpu_after_set_cpuid and the
+# vmx_set_msr host-initiated-0 reset path). valid_bits mirrors guest CPUID:
+# FEAT_CTL_LOCKED always, VMX-in/out-SMX iff VMX exposed, SGX*/LMCE iff exposed.
+FEAT_CTL_VMX_INSIDE_SMX = 1 << 1
+FEAT_CTL_VMX_OUTSIDE_SMX = 1 << 2
+FEAT_CTL_SGX_ENABLED = 1 << 18
+FEAT_CTL_LMCE_ENABLED = 1 << 20
+VMXON_NEEDED = FEAT_CTL_LOCKED | FEAT_CTL_VMX_OUTSIDE_SMX
+
+
+def fc_valid_bits(vmx_exposed, sgx_exposed=False, lmce_exposed=False):
+    vb = FEAT_CTL_LOCKED
+    if vmx_exposed:
+        vb |= FEAT_CTL_VMX_INSIDE_SMX | FEAT_CTL_VMX_OUTSIDE_SMX
+    if sgx_exposed:
+        vb |= FEAT_CTL_SGX_ENABLED
+    if lmce_exposed:
+        vb |= FEAT_CTL_LMCE_ENABLED
+    return vb
+
+
+def fc_default(valid_bits):
+    v = FEAT_CTL_LOCKED
+    if valid_bits & FEAT_CTL_VMX_OUTSIDE_SMX:
+        v |= FEAT_CTL_VMX_OUTSIDE_SMX
+    return v
+
+
+def fc_may_lock(valid_bits):
+    return not (valid_bits & ~(FEAT_CTL_LOCKED | FEAT_CTL_VMX_INSIDE_SMX |
+                               FEAT_CTL_VMX_OUTSIDE_SMX))
+
+
+def fc_apply_default(cur, valid_bits, gate_on):
+    """stealthvm_feature_control_apply_default(): gated, idempotent, fail-closed."""
+    if not gate_on:
+        return cur
+    if cur != 0:
+        return cur
+    if not fc_may_lock(valid_bits):
+        return cur
+    return fc_default(valid_bits)
+
+
+# Disabled (default) -> strict upstream: value remains 0 for both profiles.
+check("0x3A init DISABLED: VMX-hidden stays 0 (upstream no-op)",
+      fc_apply_default(0, fc_valid_bits(False), gate_on=False) == 0)
+check("0x3A init DISABLED: VMX-exposed stays 0 (upstream no-op)",
+      fc_apply_default(0, fc_valid_bits(True), gate_on=False) == 0)
+# Enabled, VMX hidden -> LOCK only, no VMX bits.
+_hidden = fc_apply_default(0, fc_valid_bits(False), gate_on=True)
+check("0x3A init ENABLED (VMX hidden): RDMSR shows LOCK, value 0x1",
+      _hidden == FEAT_CTL_LOCKED)
+check("0x3A init ENABLED (VMX hidden): no VMX capability bits",
+      (_hidden & (FEAT_CTL_VMX_INSIDE_SMX | FEAT_CTL_VMX_OUTSIDE_SMX)) == 0)
+check("0x3A init ENABLED (VMX hidden): does NOT satisfy VMXON gate",
+      (_hidden & VMXON_NEEDED) != VMXON_NEEDED)
+# Enabled, nested VMX exposed -> LOCK|VMXON-outside-SMX; nested VMXON works.
+_nested = fc_apply_default(0, fc_valid_bits(True), gate_on=True)
+check("0x3A init ENABLED (nested VMX): value 0x5 (LOCK|VMX_OUTSIDE_SMX)",
+      _nested == (FEAT_CTL_LOCKED | FEAT_CTL_VMX_OUTSIDE_SMX))
+check("0x3A init ENABLED (nested VMX): satisfies VMXON_NEEDED (VMXON works)",
+      (_nested & VMXON_NEEDED) == VMXON_NEEDED)
+check("0x3A init ENABLED (nested VMX): INSIDE_SMX left clear (firmware-accurate)",
+      (_nested & FEAT_CTL_VMX_INSIDE_SMX) == 0)
+# Fail-closed: SGX or LMCE exposed -> leave upstream 0 (no capability lockout).
+check("0x3A init ENABLED: SGX exposed -> fail-closed to upstream 0",
+      fc_apply_default(0, fc_valid_bits(True, sgx_exposed=True), gate_on=True) == 0)
+check("0x3A init ENABLED: LMCE exposed -> fail-closed to upstream 0",
+      fc_apply_default(0, fc_valid_bits(False, lmce_exposed=True), gate_on=True) == 0)
+# Idempotent / migration-safe: never override an already-established value.
+check("0x3A init ENABLED: re-seed does not override an established value",
+      fc_apply_default(FEAT_CTL_LOCKED | FEAT_CTL_VMX_OUTSIDE_SMX,
+                       fc_valid_bits(True), gate_on=True)
+      == (FEAT_CTL_LOCKED | FEAT_CTL_VMX_OUTSIDE_SMX))
+# Guest WRMSR after the seeded LOCK still #GPs (upstream vmx_set_msr path).
+check("0x3A init ENABLED: guest WRMSR after seeded LOCK -> #GP",
+      vmx_feature_control_write(_nested, 0x5, False)[0] == GP)
+# Host-initiated reset write of 0 re-arms the firmware default (after teardown).
+check("0x3A init ENABLED: host WRMSR(0) reset re-arms firmware default (nested)",
+      fc_apply_default(0, fc_valid_bits(True), gate_on=True) == _nested)
 
 # =====================================================================
 # 0x3B  IA32_TSC_ADJUST

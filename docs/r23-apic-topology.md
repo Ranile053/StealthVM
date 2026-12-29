@@ -280,3 +280,125 @@ stock QEMU/libvirt(패치 없이)에는 per-core-type 스레드 수를 APIC ID �
 3. `dies='1'` 유지로 게스트 APIC ID 비트 레이아웃·ACPI PPTT 가 왜곡되지 않는지.
 4. 하이브리드 SKU 를 실제로 정확히 방출하려면 별도의 비대칭 토폴로지 방출 경로
    (upstream 미지원)가 필요 — 현재는 fail-closed 가 맞는지 호스트에서 재확인.
+
+---
+
+# R23 — guest APIC-ID 토폴로지와 하이브리드 P+E 실현 가능성
+
+이 문서는 StealthVM 의 SKU 토폴로지 모델(`lib/sku-topology.sh`)과 preflight/XML 경로
+(`modules/11-cpuid-hardening.sh`, `modules/06-xml-generate.sh`)가 왜 하이브리드
+Intel SKU(P 코어 SMT2 + E 코어 SMT1)를 **fail-closed** 로 거부하는지, 그 판단의
+QEMU 소스 근거와 운영자를 위한 안전한 대안을 기록한다.
+
+평가 대상 스택: QEMU **11.0.3** (읽기 전용 소스
+`upstream/qemu-11.0.3`) + libvirt `<cpu>`/`<topology>` 대칭 모델 + host-passthrough.
+
+## 결론: stock QEMU 11.0.3 / libvirt 로는 충실히 표현 불가 (NOT SOLVABLE)
+
+코어별 SMT 폭이 다른 하이브리드 토폴로지를 guest 에 **일관되게**(CPUID
+0x0B/0x1F 열거 + 0x1A core-type + 물리 코어 수 + brand string 이 서로 모순 없이)
+노출하는 경로가 QEMU 11.0.3 에는 존재하지 않는다. 부분적으로도 "충실한 일부"를
+만들 수 없다 — 억지로 0x1F 를 켜면 대칭 열거가 하이브리드 brand 와 어긋나
+오히려 자기모순 신호가 된다. 따라서 **가짜로 만들지 않고** 기존 fail-closed 를
+유지하며, 진단/테스트/문서만 강화한다.
+
+## QEMU 11.0.3 소스 근거 (file:line, 읽기 전용)
+
+1. **토폴로지는 단일 대칭곱 — 스칼라 `threads_per_core` 하나**
+   `hw/i386/x86.c:42-57` `init_topo_info()`:
+   ```c
+   topo_info->dies_per_pkg    = ms->smp.dies;
+   topo_info->modules_per_die = ms->smp.modules;
+   topo_info->cores_per_module= ms->smp.cores;
+   topo_info->threads_per_core= ms->smp.threads;   // ← 스칼라 1개, 머신 전역
+   ```
+   모든 vCPU 가 `x86_cpu_pre_plug()`(`hw/i386/x86-common.c:281`)에서 동일한
+   `x86ms`(= `-smp`)로 이 함수를 호출한다. 코어마다 다른 SMT 폭을 담을 필드가 없다.
+   `include/hw/i386/topology.h:58-62` 의 `X86CPUTopoInfo` 자체가
+   `{dies_per_pkg, modules_per_die, cores_per_module, threads_per_core}` 스칼라뿐이다.
+
+2. **-smp 파서가 비대칭을 거부**
+   `hw/core/machine-smp.c:210-236`:
+   `total_cpus = drawers*books*sockets*dies*clusters*modules*cores*threads` 이고
+   `total_cpus != maxcpus` 이면 "product of the hierarchy must match maxcpus" 로
+   하드 에러. 즉 "6코어 2스레드 + 4코어 1스레드" 같은 혼합을 애초에 입력할 수 없다.
+
+3. **CPUID 0x1F 가 그 스칼라를 전 vCPU 에 동일 방출**
+   `target/i386/cpu.c:378-396` `num_threads_by_topo_level()` 는 CORE 레벨에서
+   `topo_info->threads_per_core` 를 반환하고, `encode_topo_cpuid1f()`
+   (`cpu.c:418-473`)가 이를 EBX 에 넣는다. per-vCPU 로 바뀌는 값은
+   `*edx = cpu->apic_id`(`cpu.c:470`) 뿐이다.
+
+4. **CPUID 0x0B 도 동일**
+   `target/i386/cpu.c:8662-8691`: SMT 서브리프에서 `*ebx = topo_info->threads_per_core`,
+   per-vCPU 는 `*edx = cpu->apic_id` 뿐.
+
+5. **APIC-ID 비트 레이아웃이 그 스칼라에서 파생**
+   `include/hw/i386/topology.h:76-78` `apicid_smt_width()` =
+   `bitwidth(threads_per_core)`. 모든 논리 CPU 의 SMT 필드 폭이 동일하다.
+
+6. **CPUID 0x1A(Hybrid Information) 미구현**
+   `target/i386/cpu.c` 의 leaf switch 는 `case 0x1F:`(`cpu.c:8869`) 다음이
+   `case 0x24:`(`cpu.c:8878`)로, **`case 0x1A` 가 없다**. 처리되지 않는 leaf 는
+   `default: /* reserved values: zero */`(`cpu.c:9170-9176`)로 0,0,0,0 을 반환한다.
+   즉 하이브리드 OS 가 코어 타입(P/E)을 읽으려 0x1A 를 조회해도 0 만 돌아온다.
+
+7. **Hybrid 기능 비트(CPUID.7.0.EDX[15]) 이름 미정의**
+   `target/i386/cpu.c:1219-1230` `FEAT_7_0_EDX.feat_names` 배열에서 `feat_names[15]`
+   (= CPUID.7.0.EDX[15] Hybrid 비트) 자리가 `NULL`.
+   따라서 libvirt `<feature name='hybrid'>` 나 `-cpu +hybrid` 로 제어할 수 없다.
+
+8. **x-force-cpuid-0x1f 는 bool 토글일 뿐**
+   `target/i386/cpu.c:10680` `DEFINE_PROP_BOOL("x-force-cpuid-0x1f", ...)`,
+   `cpu.h:2735-2739` `x86_has_cpuid_0x1f()`. 이는 leaf 0x1F "방출 여부"만 바꾸며
+   내용은 여전히 `encode_topo_cpuid1f()` 의 대칭 열거다. `cpu.c:9663-9672` 도
+   `cpuid_min_level` 만 0x1F 로 올릴 뿐 SMT 폭을 바꾸지 않는다.
+
+9. **트리 전역에 x86 하이브리드 모델 없음**
+   `*.c/*.h/*.json/*.hx` 에서 "hybrid" 검색 시 PCI/USB/qemu-guest-agent/edk2 의
+   무관한 매치만 나오고 `target/i386`·`hw/i386` 에는 코어 타입/하이브리드 모델이 없다.
+
+## 그래서 모델이 하는 일
+
+`lib/sku-topology.sh` 는 하이브리드 SKU(`hybrid=1`, 예: i5-12600K = 6P+4E)의 기대
+논리 CPU 를 `P*2 + E*1` 로 계산한다. 이 값은 항상 `total_cores*1 < 기대 < total_cores*2`
+구간에 있어(아래 증명), 어떤 대칭 `<topology cores=C threads=T>`(T∈{1,2}) 로도
+`C==물리코어수` 와 `C*T==기대논리` 를 **동시에** 만족시킬 수 없다.
+
+> 증명: 하이브리드는 P≥1, E≥1. 기대 = 2P+E, 물리 = P+E.
+> 물리×2 = 2P+2E > 2P+E = 기대 (E≥1), 물리×1 = P+E < 2P+E = 기대 (P≥1).
+> 따라서 기대는 (물리×1, 물리×2) 사이의 값이라 균일 T∈{1,2} 로 도달 불가.
+> cores'=기대/2 = P+E/2 는 E 가 홀수면 비정수, 짝수여도 P+E/2 ≠ P+E=물리.
+
+`modules/11-cpuid-hardening.sh::validate_topology()` 는 `hybrid=1` 을 만나면
+`CPUID_STRICT=true`(기본)에서 위 근거를 담아 **die(fail-closed)** 한다.
+`CPUID_STRICT=false` 는 운영자가 명시적으로 위험을 수용하는 override 로, 조용히
+통과하지 않고 "guest 보고 논리 CPU ≠ 실제 SKU 사양" 경고와 "0x1F 를 켜도 대칭,
+0x1A=0" 경고를 크게 남긴 뒤 계속한다.
+
+## 안전한 대안 (문서화된 권장 경로)
+
+1. **대칭(비-하이브리드) SKU 로 모델링.** 하이브리드 host 의 P 코어만 노출하고
+   싶으면, P 코어 수와 같은 **대칭 Intel SKU**(레지스트리의 `hybrid=0`) 또는
+   AMD SKU 를 `CPUID_BRAND` 로 쓰고 `VM_CORES=<물리코어>` `VM_THREADS=<per-core SMT>`
+   를 맞춘다. 그러면 brand string·물리 코어 수·CPUID 0x0B/0x1F 가 서로 일관된다.
+   예: 8 P 코어를 SMT2 로 노출 → i9-11900K(8c/16t, hybrid=0) 또는 i7-11700K 계열.
+2. **정확한 하이브리드 열거가 필수라면 보류.** QEMU 가 코어별 SMT 폭과 CPUID 0x1A
+   를 지원할 때까지 하이브리드 brand 를 쓰지 않는다.
+
+## 측정 한계 (정직한 경계)
+
+이 환경에서는 실제 guest 런타임 측정을 할 수 없다(libvirt/QEMU/KVM 비기동). 위
+결론은 모두 **QEMU 11.0.3 소스의 정적 근거**에 기반한다. 특히 host-passthrough 에서
+KVM 이 host 의 CPUID.7.0.EDX[15](Hybrid) 비트를 guest 로 전달하는지는 host/KVM
+런타임 동작이라 여기서 확인할 수 없다. 다만 QEMU 는 leaf 0x1A 를 소스상 0 으로
+방출하고 그 비트를 이름으로 제어할 수단도 없으므로, 설령 비트가 새어 나가도 그것은
+0x1A=0·대칭 0x1F 와 어긋나는 **자기모순** 신호일 뿐 충실한 하이브리드가 아니다.
+위 "안전한 대안" 1(일치하는 하드웨어의 대칭 SKU)은 이 문제 자체가 발생하지 않는다.
+
+## cpuid_1f 세대 플래그 근거 (레지스트리 `cpuid_1f` 열)
+
+실기 CPUID 덤프(InstLatx64)의 최대 기본 leaf 기준: Intel 9/10세대 0x16, 11세대 0x1B,
+12~14세대 0x20(0x1F 가 SMT/Core 레벨 열거), AMD Zen3/Zen4 0x10(0x1F 비대상, 0xB +
+0x8000001E topoext, Zen4 는 0x80000026 도 열거). 따라서 Intel 12세대+ 클라이언트만
+`cpuid_1f=1`, 11세대 이하 및 AMD = 0.

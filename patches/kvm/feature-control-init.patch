@@ -1,0 +1,191 @@
+# StealthVM R23 - feature-control-init
+#
+# Present a firmware-like initial value for Intel IA32_FEATURE_CONTROL (MSR
+# 0x3A) instead of the raw VMX reset value 0.
+#
+# Root cause (verified against Linux 6.6 + QEMU 11.0.3 reference sources):
+#   * struct vcpu_vmx.msr_ia32_feature_control is kzalloc'd to 0 and
+#     __vmx_vcpu_reset() never seeds it, so a guest RDMSR(0x3A) reads 0
+#     (unlocked, VMX disabled) until the guest itself writes it. On physical
+#     systems platform firmware locks 0x3A at power-on (FEAT_CTL_LOCKED, plus
+#     FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX when VT-x is enabled), so an all-zero
+#     0x3A is an observable "no real firmware" tell.
+#   * QEMU writes 0x3A host-initiated ONLY when the guest CPUID exposes
+#     VMX/SMX/SGX/LMCE (target/i386/kvm/kvm.c has_msr_feature_control); for a
+#     VMX-not-exposed guest QEMU never touches 0x3A, so KVM's value is
+#     authoritative. When it IS exposed, QEMU writes 0x3A=0 first on every
+#     reset (to force vmx_leave_nested), which would clobber any reset-time
+#     seed -- so the firmware-like value must be (re)applied in that write path.
+#
+# Design (earliest SAFE init point = vmx_vcpu_after_set_cpuid, where guest VMX
+# exposure is known via msr_ia32_feature_control_valid_bits):
+#   * stealthvm_feature_control_default(): LOCKED always; VMXON-outside-SMX iff
+#     nested VMX is exposed (exactly VMXON_NEEDED_FEATURES), so nested VMXON
+#     keeps working and a VMX-hidden guest gets LOCK only, no VMX bits.
+#   * stealthvm_feature_control_may_lock(): fail-closed -- skip (stay at
+#     upstream 0) if SGX/SGX-LC/LMCE are exposed, so the guest is never locked
+#     out of enabling a capability we do not pre-set.
+#   * apply_default() is idempotent (only seeds while 0x3A == 0), so it never
+#     overrides a guest write or a host-initiated migration restore of a real
+#     value. It runs at after_set_cpuid (authoritative for the VMX-not-exposed
+#     profile) and again after the host-initiated reset write of 0 (re-arms the
+#     value QEMU clobbers for the VMX-exposed profile; vmx_leave_nested still
+#     runs first, so reset/teardown semantics are unchanged).
+#
+# Guest post-lock WRMSR still #GPs via the untouched
+# is_vmx_feature_control_msr_valid(); host-initiated (migration) writes of a
+# non-zero value are stored verbatim. AMD has no 0x3A (kvm-amd never reads the
+# knob) -> unchanged (#GP under ignore_msrs=0).
+#
+# Gated on kvm.ko module parameter feature_control_init (storage + module_param
+# in arch/x86/kvm/stealthvm_params.c, R13 G4 single source of truth), default 0
+# => strict upstream (byte-for-byte). modules/08-kvm-patch.sh opts in via
+# /etc/modprobe.d/ only after a STEALTHVM_KVM_BUILD=1 build+install succeeded and
+# FEATURE_CONTROL_INIT=true (default), mirroring CPUID16/VMCALL-UD/SVM-MSR.
+#
+# Apply AFTER 00-stealthvm-params-def.patch (defines stealthvm_params.c) and
+# cpuid-timing-passthrough.patch (this appends after that file's tail block).
+# Touches arch/x86/kvm/vmx/vmx.c in regions no other shipped patch edits.
+
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -1961,6 +1961,73 @@
+ 	return !(msr->data & ~valid_bits);
+ }
+ 
++/*
++ * StealthVM R23 (feature-control-init): firmware-like power-on value for Intel
++ * IA32_FEATURE_CONTROL (MSR 0x3A).
++ *
++ * On bare metal the platform firmware locks 0x3A at power-on (FEAT_CTL_LOCKED,
++ * plus FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX when VT-x is enabled in the BIOS).
++ * Upstream KVM instead presents the raw VMX reset value 0 (unlocked, no VMX)
++ * until the guest firmware writes it, which a guest can observe as a tell that
++ * no real firmware ran.  When stealthvm_feature_control_init is set we seed a
++ * firmware-like locked value; the knob defaults off, so a stock build is
++ * byte-for-byte upstream.
++ *
++ * Storage/EXPORT/module_param for the gate live in
++ * arch/x86/kvm/stealthvm_params.c (R13 G4 single source of truth); vmx.c is an
++ * in-tree consumer and declares the extern inline (same pattern as the R23
++ * CPUID16 persona knob in cpuid.c).
++ */
++extern bool stealthvm_feature_control_init;
++
++/*
++ * The firmware-like value.  Mirror what real firmware leaves: LOCKED always,
++ * and VMXON-outside-SMX only when nested VMX is actually exposed to the guest
++ * (tracked by valid_bits, which vmx_vcpu_after_set_cpuid sets from guest CPUID).
++ * That is exactly the bit handle_vmxon() requires (VMXON_NEEDED_FEATURES =
++ * FEAT_CTL_LOCKED | FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX), so nested VMXON keeps
++ * working; a guest with VMX hidden gets LOCK only and no VMX capability bits.
++ */
++static u64 stealthvm_feature_control_default(struct vcpu_vmx *vmx)
++{
++	u64 val = FEAT_CTL_LOCKED;
++
++	if (vmx->msr_ia32_feature_control_valid_bits &
++	    FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX)
++		val |= FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX;
++	return val;
++}
++
++/*
++ * Fail-closed guard: only pre-lock when the sole guest-exposed capabilities are
++ * VMX (or none).  If SGX / SGX-LC / LMCE are exposed, locking without their
++ * enable bits would strand the guest firmware (e.g. SGX LE-hash writes would
++ * #GP), so we leave 0x3A at the upstream unlocked 0 and let the guest lock it.
++ */
++static bool stealthvm_feature_control_may_lock(struct vcpu_vmx *vmx)
++{
++	return !(vmx->msr_ia32_feature_control_valid_bits &
++		 ~(FEAT_CTL_LOCKED |
++		   FEAT_CTL_VMX_ENABLED_INSIDE_SMX |
++		   FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX));
++}
++
++/*
++ * Seed the firmware-like default on a vCPU whose 0x3A is still at the VMX
++ * power-on reset value (0).  Idempotent, gated, and fail-closed, so it never
++ * overrides a value the guest or a migration restore already established.
++ */
++static void stealthvm_feature_control_apply_default(struct vcpu_vmx *vmx)
++{
++	if (!READ_ONCE(stealthvm_feature_control_init))
++		return;
++	if (vmx->msr_ia32_feature_control != 0)
++		return;
++	if (!stealthvm_feature_control_may_lock(vmx))
++		return;
++	vmx->msr_ia32_feature_control = stealthvm_feature_control_default(vmx);
++}
++
+ static int vmx_get_msr_feature(struct kvm_msr_entry *msr)
+ {
+ 	switch (msr->index) {
+@@ -2329,8 +2396,17 @@
+ 			return 1;
+ 
+ 		vmx->msr_ia32_feature_control = data;
+-		if (msr_info->host_initiated && data == 0)
++		if (msr_info->host_initiated && data == 0) {
+ 			vmx_leave_nested(vcpu);
++			/*
++			 * StealthVM R23 feature-control-init: a host write of 0 is
++			 * QEMU's power-on/reset load of 0x3A (sent first precisely to
++			 * drop VMX operation).  After the upstream teardown, re-arm the
++			 * firmware-like locked default so the guest observes a locked
++			 * 0x3A as real firmware would leave it.  No-op unless gated on.
++			 */
++			stealthvm_feature_control_apply_default(vmx);
++		}
+ 
+ 		/* SGX may be enabled/disabled by guest's firmware */
+ 		vmx_write_encls_bitmap(vcpu, NULL);
+@@ -7822,6 +7898,16 @@
+ 		vmx->msr_ia32_feature_control_valid_bits &=
+ 			~FEAT_CTL_SGX_LC_ENABLED;
+ 
++	/*
++	 * StealthVM R23 feature-control-init: guest CPUID is now applied, so VMX
++	 * exposure (valid_bits) is known.  Seed the firmware-like locked default
++	 * while 0x3A is still at its VMX power-on value.  For a VMX-not-exposed
++	 * guest QEMU never writes 0x3A, so this is the authoritative init; for a
++	 * VMX guest QEMU's later host write of 0 re-arms it via vmx_set_msr.
++	 * No-op unless gated on; fail-closed (see helper).
++	 */
++	stealthvm_feature_control_apply_default(vmx);
++
+ 	/* Refresh #PF interception to account for MAXPHYADDR changes. */
+ 	vmx_update_exception_bitmap(vcpu);
+ }
+diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
+--- a/arch/x86/kvm/stealthvm_params.c
++++ b/arch/x86/kvm/stealthvm_params.c
+@@ -313,3 +313,25 @@
+ 	"R23: forward host CPUID basic leaves 0x15/0x16 to host-passthrough "
+ 	"guests, bounded by the guest max basic leaf and host support "
+ 	"(0=off, strict upstream).");
++
++/* -----------------------------------------------------------------
++ * R23 (feature-control-init): firmware-like Intel IA32_FEATURE_CONTROL (0x3A).
++ *
++ * Gates the seeding of a firmware-like locked power-on value for MSR 0x3A in
++ * arch/x86/kvm/vmx/vmx.c (vmx_vcpu_after_set_cpuid + the host-initiated reset
++ * write path).  Off (default): KVM presents the raw VMX reset value 0, i.e.
++ * byte-for-byte upstream.  On: a guest's initial RDMSR(0x3A) reads at least
++ * FEAT_CTL_LOCKED, plus FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX iff nested VMX is
++ * exposed (so nested VMXON still works); guest post-lock writes keep upstream
++ * #GP semantics and host-initiated migration writes are preserved.  AMD has no
++ * 0x3A and is unaffected (kvm-amd never reads this knob).
++ * sysfs: /sys/module/kvm/parameters/feature_control_init
++ * ----------------------------------------------------------------- */
++bool stealthvm_feature_control_init __read_mostly;
++EXPORT_SYMBOL_GPL(stealthvm_feature_control_init);
++module_param_named(feature_control_init, stealthvm_feature_control_init,
++		   bool, 0644);
++MODULE_PARM_DESC(feature_control_init,
++	"R23: present a firmware-like locked Intel IA32_FEATURE_CONTROL (0x3A) "
++	"at guest power-on -- LOCK, plus VMXON-outside-SMX when nested VMX is "
++	"exposed (0=off, strict upstream).");

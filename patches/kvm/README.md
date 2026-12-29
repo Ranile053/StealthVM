@@ -103,6 +103,28 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                               STEALTHVM_KVM_BUILD=1 build + install succeeded and
                               CPUID_TIMING_PASSTHROUGH=true.  A patch-only run
                               never writes it: a stock kvm.ko has no such param.
+- `feature-control-init.patch` - present a firmware-like initial value for Intel
+                              IA32_FEATURE_CONTROL (MSR 0x3A) instead of the raw
+                              VMX reset value 0.  Seeds FEAT_CTL_LOCKED (plus
+                              FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX iff nested VMX is
+                              exposed, exactly VMXON_NEEDED_FEATURES) at the
+                              earliest point guest VMX exposure is known
+                              (vmx_vcpu_after_set_cpuid), and re-arms it after the
+                              host-initiated reset write of 0 that QEMU sends for
+                              a VMX-exposed guest (so nested VMXON keeps working).
+                              Idempotent (only while 0x3A==0), fail-closed (stays
+                              at upstream 0 if SGX/SGX-LC/LMCE are exposed). Guest
+                              post-lock WRMSR keeps upstream #GP; host-initiated
+                              migration writes preserved; AMD unaffected (no
+                              0x3A).  Gated on the kvm.ko param
+                              feature_control_init (default 0 = strict upstream).
+                              Storage in arch/x86/kvm/stealthvm_params.c; consumer
+                              in arch/x86/kvm/vmx/vmx.c.  Activated through
+                              /etc/modprobe.d/kvm-stealthvm-feature-control.conf,
+                              which modules/08 writes only after a
+                              STEALTHVM_KVM_BUILD=1 build + install succeeded and
+                              FEATURE_CONTROL_INIT=true.  A patch-only run never
+                              writes it: a stock kvm.ko has no such param.
 - `invd-wbinvd-fidelity.patch` - make a guest INVD/WBINVD perform a REAL,
                               host-safe cache writeback+invalidate
                               (wbinvd_on_all_cpus()) instead of upstream's NOP
@@ -231,9 +253,10 @@ before its base `-mask.patch`) against pristine linux-6.6.
 35. tsx-ctrl-write-shadow         (before mcu-opt-ctrl-shadow)
 36. mcu-opt-ctrl-shadow           (depends on sidechan-msrs + tsx-ctrl-write-shadow)
 37. cpuid-timing-passthrough      (R23; extends 00-stealthvm-params-def TU, pristine cpuid.c)
-38. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
-39. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
-40. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
+38. feature-control-init          (R23; after cpuid-timing-passthrough — appends 00-stealthvm-params-def TU tail; pristine vmx.c regions)
+39. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
+40. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
+41. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
 
 ## Fixed counter 3 (pmu-lbr.patch)
 Stock v6.6 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
