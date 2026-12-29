@@ -277,6 +277,21 @@ validate_hv_vendor_id() {
     esac
 }
 
+# ── SGX 정책 검증 ──────────────────────────────────────────
+# 설정값과 CPUID 프로파일만 본다. host 검사는 modules/06 과 07 이 실행한다.
+validate_sgx_policy() {
+    local mode="${SGX_MODE:-off}"
+    if ! declare -F stealthvm_sgx_mode >/dev/null 2>&1; then
+        [[ "$mode" == "off" ]] || die "lib/sgx-policy.sh 가 없어 SGX_MODE='$mode' 를 검증할 수 없음"
+        return 0
+    fi
+    stealthvm_sgx_validate_config || die "SGX_* 설정 오류 (docs/sgx-passthrough.md)"
+    [[ "$mode" == "passthrough" ]] || return 0
+    stealthvm_sgx_profile_check "${PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}" \
+        || die "SGX_MODE=passthrough 를 CPUID 프로파일이 허용하지 않음"
+    log_ok "SGX_MODE=passthrough: 설정과 CPUID 프로파일 일치"
+}
+
 show_summary() {
     local policy="" hv_vendor_summary hv_mode_summary hv_feature_summary
     _resolve_hv_policy policy
@@ -302,6 +317,7 @@ show_summary() {
     echo "  TSC Frequency     : ${tsc_summary}"
     echo "  Topology          : ${VM_SOCKETS:-1}s × ${VM_CORES:-8}c × ${VM_THREADS:-2}t = ${VM_VCPUS:-16} vCPU"
     echo "  CPUID 0x1F mode   : ${CPUID_1F_MODE:-auto}"
+    echo "  SGX mode          : ${SGX_MODE:-off}"
     echo "  Hyper-V vendor_id : ${hv_vendor_summary}"
     echo "  Hyper-V mode      : ${hv_mode_summary}"
     echo "  KVM signature     : hidden (kvm=off via <kvm><hidden state='on'/>)"
@@ -325,6 +341,8 @@ main() {
     validate_topology
     validate_cpuid_1f
     validate_hv_vendor_id
+    stealthvm_pv_enforce_require_knob   # 아래 요약의 kvm-pv-enforce-cpuid=on 과 conf 가 어긋나면 중단
+    validate_sgx_policy
     generate_vendor_feature_fragment
     show_summary
 

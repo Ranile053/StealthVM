@@ -373,6 +373,7 @@ apply_r1_r12_patches() {
         patches/kvm/invd-wbinvd-fidelity.patch
         patches/kvm/vmcall-fallback-ud.patch
         patches/kvm/svm-msr-fidelity.patch
+        patches/kvm/intel-debugctl-fidelity.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -1090,6 +1091,82 @@ MODPROBE
     log_info "  끄기: FEATURE_CONTROL_INIT=false 로 재실행, 또는 echo 0 > /sys/module/kvm/parameters/feature_control_init"
 }
 
+# -----------------------------------------------------------------------------
+# R23 Intel DEBUGCTL — modprobe.d fragment for kvm_intel debugctl_fidelity
+#
+#   Loads kvm_intel.ko with debugctl_fidelity=1, which makes a guest's
+#   IA32_DEBUGCTL (0x1D9) read back the value it wrote (including BTF / an
+#   unsupported LBR) via a per-vCPU shadow, while the VMCS/real hardware keeps
+#   only the hw-supported subset (never BTF; LBR only when genuinely enabled).
+#   Only a kvm_intel.ko built with patches/kvm/intel-debugctl-fidelity.patch has
+#   the parameter, so the fragment must not exist alongside a stock kvm_intel.ko.
+#   This is a kvm_intel (vmx.c) knob, so the fragment targets `options kvm_intel`
+#   (sibling of module 15's kvm_intel LBR wiring); it carries ONLY this one key,
+#   so it cannot perturb any other kvm_intel fragment's merge order. On an AMD
+#   host kvm_intel is never loaded, so the fragment is inert there (correct: the
+#   AMD DEBUGCTL !lbrv path is handled by kvm-stealthvm-svm-msr.conf instead).
+#   Contract (pinned by tests/check-intel-debugctl-fidelity.sh), mirrors svm-msr:
+#     * STEALTHVM_INTEL_DEBUGCTL_FIDELITY!=true — an existing fragment is removed
+#       and none is written, whether or not this run builds.
+#     * STEALTHVM_KVM_BUILD!=1 (patch-only) — none is written. An existing one
+#       stays only if the installed kvm_intel.ko has the parameter.
+#     * STEALTHVM_KVM_BUILD=1 — removed before the build and written again only
+#       after build + install both succeeded, so a failed/interrupted run leaves
+#       none behind.
+# -----------------------------------------------------------------------------
+INTEL_DEBUGCTL_MODPROBE_CONF="/etc/modprobe.d/kvm-stealthvm-intel-debugctl.conf"
+
+# True if the kvm_intel.ko that modprobe would load for $KERNEL_VERSION has the
+# parameter (same depmod-index lookup as cpuid16/vmcall/svm, but on kvm_intel).
+intel_debugctl_param_supported() {
+    local parms
+    parms="$(sudo modinfo -k "$KERNEL_VERSION" -F parm kvm_intel 2>/dev/null)" || return 1
+    grep -q '^debugctl_fidelity:' <<<"$parms"
+}
+
+remove_intel_debugctl_modprobe() {
+    local reason="$1"
+    [[ -e "$INTEL_DEBUGCTL_MODPROBE_CONF" ]] || return 0
+    sudo rm -f "$INTEL_DEBUGCTL_MODPROBE_CONF" || die "제거 실패: $INTEL_DEBUGCTL_MODPROBE_CONF"
+    log_info "removed $INTEL_DEBUGCTL_MODPROBE_CONF — $reason"
+}
+
+prune_intel_debugctl_modprobe() {
+    if [[ "${STEALTHVM_INTEL_DEBUGCTL_FIDELITY:-true}" != "true" ]]; then
+        log_info "STEALTHVM_INTEL_DEBUGCTL_FIDELITY=false — Intel DEBUGCTL fidelity 비활성(upstream 동작)"
+        remove_intel_debugctl_modprobe "STEALTHVM_INTEL_DEBUGCTL_FIDELITY=false"
+    elif [[ -e "$INTEL_DEBUGCTL_MODPROBE_CONF" ]] && ! intel_debugctl_param_supported; then
+        remove_intel_debugctl_modprobe "적재될 kvm_intel.ko 에 debugctl_fidelity 파라미터 없음"
+    fi
+}
+
+# The only writer. main() calls it only after build + install succeeded.
+write_intel_debugctl_modprobe() {
+    [[ "${STEALTHVM_INTEL_DEBUGCTL_FIDELITY:-true}" == "true" ]] || return 0
+    if ! intel_debugctl_param_supported; then
+        log_warn "설치된 kvm_intel.ko 에 debugctl_fidelity 파라미터 없음 — $INTEL_DEBUGCTL_MODPROBE_CONF 미작성"
+        log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 intel-debugctl-fidelity.patch 를 적용하지 않음)"
+        return 0
+    fi
+    sudo install -d -m 755 "$(dirname "$INTEL_DEBUGCTL_MODPROBE_CONF")"
+    sudo tee "$INTEL_DEBUGCTL_MODPROBE_CONF" >/dev/null <<'MODPROBE'
+# StealthVM R23 Intel DEBUGCTL — IA32_DEBUGCTL (0x1D9) guest read-back fidelity.
+# Makes a guest RDMSR(0x1D9) read back the value it wrote (including BTF / an
+# unsupported LBR) via a per-vCPU shadow, while the VMCS/real hardware keeps only
+# the hw-supported subset — never BTF, and LBR only when Intel LBR virtualization
+# is genuinely enabled. Removes the upstream "write 3, read 0" tell without
+# arming real LBR/BTF hardware. Consumed by the patched kvm_intel.ko
+# (patches/kvm/intel-debugctl-fidelity.patch); kernel default is 0 (upstream).
+# This file sets ONLY this one kvm_intel key, so it does not affect any other
+# kvm_intel fragment merge order. Inert on an AMD host (kvm_intel not loaded;
+# AMD DEBUGCTL fidelity uses kvm-stealthvm-svm-msr.conf).
+options kvm_intel debugctl_fidelity=1
+MODPROBE
+    log_ok "  $INTEL_DEBUGCTL_MODPROBE_CONF (options kvm_intel debugctl_fidelity=1)"
+    log_info "  적용: 패치된 kvm_intel.ko 재장전 후 유효 (modprobe -r kvm_intel && modprobe kvm_intel)"
+    log_info "  끄기: STEALTHVM_INTEL_DEBUGCTL_FIDELITY=false 로 재실행, 또는 echo 0 > /sys/module/kvm_intel/parameters/debugctl_fidelity"
+}
+
 main() {
     # Before the KVM_PATCH gate and before anything that can die, so that a
     # switched-off or stale cpuid16 / vmcall-ud / svm-msr fragment is gone however
@@ -1098,6 +1175,7 @@ main() {
     prune_vmcall_ud_modprobe
     prune_svm_msr_fidelity_modprobe
     prune_featctl_modprobe
+    prune_intel_debugctl_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
         log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
@@ -1132,6 +1210,7 @@ main() {
         remove_vmcall_ud_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         remove_svm_msr_fidelity_modprobe "kvm_amd.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         remove_featctl_modprobe "kvm.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
+        remove_intel_debugctl_modprobe "kvm_intel.ko 교체 전 무효화 (빌드·설치 성공 시 다시 기록)"
         # AR-29: propagate build failure. The pre-R23 `build && install` made a
         # failed build short-circuit silently; main then fell through to the
         # completion banner and returned 0, reporting success on a broken build.
@@ -1141,6 +1220,7 @@ main() {
         write_vmcall_ud_modprobe
         write_svm_msr_fidelity_modprobe
         write_featctl_modprobe
+        write_intel_debugctl_modprobe
     else
         log_info "STEALTHVM_KVM_BUILD=0 (review-only; 표준 프로필 기본값은 1) — build/install 생략. STEALTHVM_KVM_BUILD=1 로 실행 시 make + install + depmod 수행"
         if [[ "${CPUID_TIMING_PASSTHROUGH:-true}" == "true" && ! -e "$CPUID16_MODPROBE_CONF" ]]; then
@@ -1158,6 +1238,10 @@ main() {
         if [[ "${FEATURE_CONTROL_INIT:-true}" == "true" && ! -e "$FEATCTL_MODPROBE_CONF" ]]; then
             log_info "firmware-like 0x3A 초기화: 이번 실행은 $FEATCTL_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm feature_control_init=1' 을 직접 기록"
+        fi
+        if [[ "${STEALTHVM_INTEL_DEBUGCTL_FIDELITY:-true}" == "true" && ! -e "$INTEL_DEBUGCTL_MODPROBE_CONF" ]]; then
+            log_info "Intel DEBUGCTL fidelity: 이번 실행은 $INTEL_DEBUGCTL_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm_intel.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
+            log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm_intel debugctl_fidelity=1' 을 직접 기록"
         fi
     fi
 

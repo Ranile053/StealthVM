@@ -58,6 +58,12 @@
 #       post-code TSX runtime-disabled) read 0x3; fuse-removed rows
 #       (int 1 = ADL/RPL, int 4 = SPR, off) read 0x0.
 #
+#   STEALTHVM_PROFILE_SGX
+#       1 = the generation has Intel SGX, 0 = it does not, host = no persona
+#       (off row), so follow the host. Derived from STEALTHVM_PROFILE_INT by
+#       profile_sgx(), like TSX_CTRL. lib/sgx-policy.sh rejects
+#       SGX_MODE=passthrough for a row that reads 0.
+#
 #   STEALTHVM_PROFILE_VMX_MISC_RATE
 #       Preempt-timer TSC-rate bits [4:0] of IA32_VMX_MISC (MSR 0x485).
 #       Module 24 / patches/kvm/nested-vmx-msr-mask.patch programs
@@ -489,6 +495,25 @@ profile_tsx_ctrl() {
     esac
 }
 
+# profile_sgx <canonical-name>
+#   Whether the generation has Intel SGX (1|0|host):
+#     1 ADL/RPL        : removed from client Core starting with 11th gen -> 0
+#     2 SKX/CLX        : not on 1st/2nd gen Xeon Scalable                -> 0
+#     3 ICX, 4 SPR     : 3rd/4th gen Xeon Scalable (varies by SKU)       -> 1
+#     0 off            : no persona to contradict                       -> host
+#   1 only means SGX does not contradict the persona; whether this host can
+#   provide it is decided by stealthvm_sgx_host_preflight().
+profile_sgx() {
+    local name="${1:?profile name}"
+    local int
+    int=$(profile_int "${name}") || return 1
+    case "${int}" in
+        0)   printf 'host\n' ;;
+        3|4) printf '1\n' ;;
+        *)   printf '0\n' ;;
+    esac
+}
+
 # -------------------------------------------------------------------
 # profile_export_env <canonical-name>
 # Emits the exact body that modules/00-profile-env.sh will install at
@@ -500,9 +525,10 @@ profile_tsx_ctrl() {
 profile_export_env() {
     local name="${1:?profile name}"
     local row="${STEALTHVM_PROFILE_ROWS[${name}]:-}"
-    local tsx_ctrl
+    local tsx_ctrl sgx
     [[ -n "${row}" ]] || { printf 'unknown row: %s\n' "${name}" >&2; return 1; }
     tsx_ctrl=$(profile_tsx_ctrl "${name}") || return 1
+    sgx=$(profile_sgx "${name}") || return 1
     IFS='|' read -r -a p <<<"${row}"
     cat <<EOF
 # /opt/stealthvm/profile-env  --  StealthVM R9 D5 corpus-derived
@@ -519,6 +545,7 @@ STEALTHVM_PROFILE_INT=${p[1]}
 STEALTHVM_PROFILE_CPUID_SIGNATURE=${p[2]}
 STEALTHVM_PROFILE_ARCH_CAP=${p[3]}
 STEALTHVM_PROFILE_TSX_CTRL=${tsx_ctrl}
+STEALTHVM_PROFILE_SGX=${sgx}
 STEALTHVM_PROFILE_VMX_MISC_RATE=${p[4]}
 STEALTHVM_PROFILE_SECONDARY_CTLS2_MASK=${p[5]}
 STEALTHVM_PROFILE_SIDECHAN=${p[6]}

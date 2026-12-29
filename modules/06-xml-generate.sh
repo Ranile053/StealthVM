@@ -249,6 +249,85 @@ resolve_emulator_bin() {
     printf '%s\n' "/usr/bin/qemu-system-x86_64"
 }
 
+# ── R23: Intel SGX (lib/sgx-policy.sh, docs/sgx-passthrough.md) ──
+# generate_xml 의 지역 변수 sgx_* 를 채운다. SGX_MODE=off 이고 host CPU 에 SGX 가
+# 없으면 모두 빈 문자열로 남아 생성 XML 이 바이트 단위로 그대로다.
+prepare_sgx_xml() {
+    if ! declare -F stealthvm_sgx_mode >/dev/null 2>&1; then
+        [[ "${SGX_MODE:-off}" == "off" ]] || die "lib/sgx-policy.sh 가 없어 SGX_MODE='${SGX_MODE}' 를 처리할 수 없음"
+        return 0
+    fi
+    sgx_mode="$(stealthvm_sgx_mode)" || die "SGX_MODE 값 오류 — XML 생성 차단"
+
+    local rc=0
+    if [[ "$sgx_mode" == "off" ]]; then
+        # host-passthrough 는 KVM 이 지원하는 SGX 비트를 모두 켜지만 EPC 는 할당하지
+        # 않는다. guest 에는 SGX 가 보이는데 EPC 섹션(leaf 0x12.2)은 없는 상태가 되므로 끈다.
+        stealthvm_sgx_host_has_flag sgx || return 0
+        stealthvm_sgx_libvirt_at_least 8 10 || rc=$?
+        if (( rc == 1 )); then
+            # libvirt 8.10.0 미만의 CPU map 에는 sgx 이름이 없어 <feature> 가 거부된다.
+            sgx_qemu_args="
+    <!-- SGX_MODE=off: EPC 없는 SGX CPUID 노출 방지 (libvirt < 8.10.0) -->
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.sgx=off'/>
+    <qemu:arg value='-global'/>
+    <qemu:arg value='host-x86_64-cpu.sgxlc=off'/>"
+        else
+            sgx_cpu_xml="
+    <!-- SGX_MODE=off: EPC 없는 SGX CPUID 노출 방지 -->
+    <feature policy='disable' name='sgx'/>
+    <feature policy='disable' name='sgxlc'/>"
+        fi
+        log_info "SGX: host CPU 에 SGX 있음 → guest CPUID 에서 숨김 (SGX_MODE=off)"
+        return 0
+    fi
+
+    stealthvm_sgx_validate_config || die "SGX_* 설정 오류 — XML 생성 차단"
+    stealthvm_sgx_profile_check "$PROFILE_ENV_FILE" || die "SGX passthrough 를 CPUID 프로파일이 허용하지 않음 — XML 생성 차단"
+    stealthvm_sgx_host_preflight || rc=$?
+    case "$rc" in
+        0) ;;
+        2) die "INCOMPLETE: host 의 SGX 지원을 확인할 수 없음 — XML 생성 차단" ;;
+        *) die "host 가 SGX passthrough 를 지원하지 않음 — XML 생성 차단" ;;
+    esac
+
+    local epc_kib ram_kib last_vcpu lc_xml="" provision_policy="disable"
+    epc_kib="$(stealthvm_sgx_epc_kib)" || die "SGX_EPC_SIZE 오류 — XML 생성 차단"
+    ram_kib=$(( ${VM_RAM:-16} * 1048576 ))
+    last_vcpu=$(( ${VM_VCPUS:-16} - 1 ))
+    if stealthvm_sgx_host_has_flag sgx_lc; then
+        lc_xml="
+    <feature policy='require' name='sgxlc'/>"
+    fi
+    # host-passthrough 는 이 비트도 자동으로 켠다. 명시적으로 허용할 때만 남긴다.
+    [[ "${SGX_PROVISIONKEY:-off}" != "on" ]] || provision_policy="require"
+
+    # libvirt 는 <memory model='sgx-epc'> 를 -object memory-backend-epc 와
+    # -machine sgx-epc.0.memdev/node 로 바꾼다. 메모리 장치가 있으면 <maxMemory> 와
+    # NUMA 셀이 필수이고(qemuDomainDefValidateMemoryHotplug), EPC 는 <maxMemory> 의
+    # 여유분에 들어가야 한다. slots 는 DIMM 전용이라 생략한다(libvirt 9.5.0+).
+    sgx_maxmem_xml="
+  <maxMemory unit='KiB'>$((ram_kib + epc_kib))</maxMemory>"
+    sgx_cpu_xml="
+    <!-- SGX_MODE=passthrough: host SGX + virtual EPC -->
+    <feature policy='require' name='sgx'/>${lc_xml}
+    <feature policy='${provision_policy}' name='sgx-provisionkey'/>
+    <numa>
+      <cell id='0' cpus='0-${last_vcpu}' memory='${ram_kib}' unit='KiB'/>
+    </numa>"
+    sgx_memdev_xml="
+
+    <!-- SGX virtual EPC: QEMU memory-backend-epc + sgx-epc.0 -->
+    <memory model='sgx-epc'>
+      <target>
+        <size unit='KiB'>${epc_kib}</size>
+        <node>${SGX_EPC_NODE:-0}</node>
+      </target>
+    </memory>"
+    log_info "SGX: passthrough, EPC ${epc_kib} KiB, guest NUMA 노드 ${SGX_EPC_NODE:-0}, provisionkey=${SGX_PROVISIONKEY:-off}"
+}
+
 generate_xml() {
     log_step "안티디텍트 libvirt XML 생성"
 
@@ -261,6 +340,13 @@ generate_xml() {
     fi
     # hidden: <hyperv>를 생략하고 hypervclock도 꺼야 한다. 활성 hypervclock은
     # <hyperv> 블록이 없어도 libvirt가 hv-time=on을 만들기 때문이다.
+
+    # R23: 아래 템플릿은 항상 kvm-pv-enforce-cpuid=on 을 내보낸다. conf 가 이를
+    # 끄려고 하면 무시하지 않고 여기서 중단한다.
+    stealthvm_pv_enforce_require_knob
+    # SGX 검사도 같은 이유로 파일을 만들기 전에 끝낸다.
+    local sgx_mode="off" sgx_maxmem_xml="" sgx_cpu_xml="" sgx_memdev_xml="" sgx_qemu_args=""
+    prepare_sgx_xml
 
     # ── R4 D2: CPUID preflight (벤더/토폴로지/brand 교차검증) ─
     # AR-56: gate on EXISTENCE (-f), not the execute bit. A pristine git
@@ -681,7 +767,7 @@ generate_xml() {
     </stealthvm:config>
   </metadata>
 
-  <memory unit='GiB'>${VM_RAM:-16}</memory>
+  <memory unit='GiB'>${VM_RAM:-16}</memory>${sgx_maxmem_xml}
   <currentMemory unit='GiB'>${VM_RAM:-16}</currentMemory>
 
   <memoryBacking>
@@ -759,7 +845,7 @@ ${cpupin_xml}  </cputune>
          RTM_DISABLE(bit0)/TSX_CPUID_CLEAR(bit1) 를 요청하면 RTM(CPUID.7.0:EBX.11)
          /HLE(bit4) 를 비광고한다. 주의: host TSX 가 실제로 꺼져 있지 않으면
          CPUID 만으로 XBEGIN #UD 를 보장하지 못한다(host tsx=off 필요). -->
-${tsx_feature_frag}${vendor_feature_frag}
+${tsx_feature_frag}${vendor_feature_frag}${sgx_cpu_xml}
   </cpu>
 
   <features>
@@ -842,7 +928,7 @@ fi)
 ${tpm_backend_block}
 
     <!-- ═══ Passthrough 디바이스 ═══ -->
-${devices_xml}
+${devices_xml}${sgx_memdev_xml}
 
     <!-- ═══ 최소 에뮬레이션 디바이스 (탐지 벡터 최소화) ═══ -->
     <controller type='usb' index='0' model='qemu-xhci'>
@@ -909,11 +995,18 @@ ${smbios_extra}
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
 ${waet_env_cmdline}
 ${iommu_acpi_env_cmdline}
-${ich9_env_cmdline}
+${ich9_env_cmdline}${sgx_qemu_args}
   </qemu:commandline>
 
 </domain>
 XMLEOF
+
+    # libvirt 에는 serial/console 의 type='none' 이 없어 define 이 거부된다
+    # (domain_conf.c 의 virDomainChr 열거형과 RNG 스키마 모두). SGX_MODE=off 의 XML 은
+    # 바꾸지 않아야 하므로 새 모드에서만 뺀다. 생략해도 포트는 생기지 않는다.
+    if [[ "$sgx_mode" == "passthrough" ]]; then
+        sed -i -e "/^ *<serial type='none'\/>/d" -e "/^ *<console type='none'\/>/d" "$tmp_xml"
+    fi
 
     # SV-006: fail loudly if generation produced nothing usable (now on the TEMP
     # candidate, before it can replace the live file).
@@ -936,6 +1029,14 @@ XMLEOF
         log_ok "XML well-formedness 통과 (xmllint)"
     else
         log_warn "xmllint 미설치 — well-formedness 완전 검증 생략 (설치 권장: libxml2-utils)"
+    fi
+
+    # R23: hidden KVM PV enforcement 가드 (규칙: lib/common.sh). 템플릿 수정이나
+    # 끼워 넣은 조각(smbios_extra 등) 때문에 <hidden state='on'/> 또는
+    # kvm-pv-enforce-cpuid=on 이 빠지거나 덮이면 후보만 버리고 기존 파일은 둔다.
+    if ! stealthvm_pv_enforce_check_xml "$tmp_xml" "생성 후보 XML"; then
+        rm -f "$tmp_xml"
+        die "hidden KVM PV enforcement 가드 실패 — 후보 폐기, 기존 $OUTPUT_XML 유지. 배포 차단."
     fi
 
     # AR-23: virtio blacklist on the CANDIDATE. The pre-R23 validate_xml ran this
@@ -996,6 +1097,7 @@ main() {
     log_info "VM 콘솔:   sudo virsh console $VM_NAME"
     echo ""
     log_info "다음 단계: 07-deploy.sh 또는 직접 virsh 명령 사용"
+    log_info "주의: 직접 virsh define/start 는 07 의 PV enforce 가드를 거치지 않습니다 — docs/pv-msr-enforce-checklist.md 의 확인 명령을 먼저 실행하세요"
 }
 
 main "$@"

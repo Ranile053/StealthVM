@@ -308,6 +308,9 @@ self_check() {
     # self-skips 77 when no pristine Linux 6.6 tree is reachable (set
     # STEALTHVM_PRISTINE_LINUX=<path>, or drop one at reference/linux).
     local r23_host_mmio_checker="$SCRIPT_DIR/tests/check-host-mmio-emulation.sh"
+    # R23: SGX passthrough gate (synthetic host fixtures, needs python; no SGX
+    # hardware, libvirt or QEMU required).
+    local r23_sgx_checker="$SCRIPT_DIR/tests/check-sgx-passthrough.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -328,6 +331,7 @@ self_check() {
     local msr_policy_rc=0
     local r23_finalize_rc=0
     local r23_host_mmio_rc=0
+    local r23_sgx_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -443,7 +447,8 @@ self_check() {
         "check-shell-safety.sh=$r23_shell_safety_checker" \
         "check-build-unverified-artifacts.sh=$r23_build_unverified_checker" \
         "check-msr-ignore-policy.sh=$msr_policy_checker" \
-        "check-guest-finalize-pipeline.sh=$r23_finalize_checker"; do
+        "check-guest-finalize-pipeline.sh=$r23_finalize_checker" \
+        "check-sgx-passthrough.sh=$r23_sgx_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -462,6 +467,7 @@ self_check() {
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
                 check-msr-ignore-policy.sh)       msr_policy_rc=$grc ;;
                 check-guest-finalize-pipeline.sh) r23_finalize_rc=$grc ;;
+                check-sgx-passthrough.sh)         r23_sgx_rc=$grc ;;
             esac
         else
             log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
@@ -475,6 +481,7 @@ self_check() {
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
                 check-msr-ignore-policy.sh)       msr_policy_rc=200 ;;
                 check-guest-finalize-pipeline.sh) r23_finalize_rc=200 ;;
+                check-sgx-passthrough.sh)         r23_sgx_rc=200 ;;
             esac
         fi
     done
@@ -545,6 +552,7 @@ self_check() {
         "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
         "check-msr-ignore-policy.sh=$msr_policy_rc" \
         "check-guest-finalize-pipeline.sh=$r23_finalize_rc" \
+        "check-sgx-passthrough.sh=$r23_sgx_rc" \
         "check-host-mmio-emulation.sh=$r23_host_mmio_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"

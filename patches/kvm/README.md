@@ -206,6 +206,42 @@ Kernel-side patches StealthVM stages into the module 08 KVM source tree.
                               NOT handle VM_CR despite its 0xC001xxxx range comment --
                               VM_CR is handled by svm_{set,get}_msr upstream and never
                               reaches that shim.
+- `intel-debugctl-fidelity.patch` - Intel VMX (kvm-intel.ko / vmx.c) counterpart
+                              of svm-msr-fidelity's AMD DEBUGCTL shadow, for
+                              IA32_DEBUGCTL (0x1D9). Upstream vmx_set_msr() clears
+                              BTF|LBR from the value written to GUEST_IA32_DEBUGCTL
+                              whenever they are unsupported (BTF is NEVER in
+                              vmx_get_supported_debugctl(); LBR only when guest LBR
+                              is genuinely enabled), and vmx_get_msr() returns the
+                              raw VMCS field -- so a guest WRMSR(0x1D9,3) reads back
+                              0 with no #GP. With the gated kvm_intel
+                              debugctl_fidelity knob (default 0 = strict upstream) a
+                              per-vCPU shadow (struct vcpu_vmx.stealthvm_debugctl_shadow,
+                              reset 0) holds the full guest-written value for RDMSR,
+                              while only the hw-supported subset reaches the VMCS:
+                              BTF is always masked out and LBR/FREEZE_LBRS_ON_PMI
+                              reach hardware only when LBR is genuinely enabled -- so
+                              no BTF or unsupported-LBR ever touches real hardware
+                              and no LBR perf event is armed merely for read-back.
+                              Writes of BTF/LBR alone no longer #GP and read back
+                              through the shadow; any OTHER unsupported/reserved bit
+                              keeps the upstream #GP. All guest-visible
+                              GUEST_IA32_DEBUGCTL accesses route through
+                              vmx_guest_debugctl_{read,write}() (vmx.c), including the
+                              nested prepare_vmcs02 / pre_vmenter save / L2->L1 exit
+                              paths and the pmu_intel legacy LBR-freeze, so nested /
+                              migration and intel_pmu_lbr_is_enabled stay coherent and
+                              a real-LBR guest keeps LBR (no regression). host-initiated
+                              GET/SET carry the shadow (migration-safe). The knob is
+                              file-static in vmx.c (single-module convention; only the
+                              two helpers are non-static, shared via vmx.h); no
+                              stealthvm_params.c/header symbol, no EXPORT. Intel-only
+                              (AMD uses svm-msr-fidelity). Applies to pristine vmx.c/
+                              vmx.h/nested.c/pmu_intel.c regions not touched by other
+                              patches. Activated via module 08's modprobe.d path
+                              (/etc/modprobe.d/kvm-stealthvm-intel-debugctl.conf,
+                              options kvm_intel; KVM_PATCH + STEALTHVM_KVM_BUILD=1
+                              gate, STEALTHVM_INTEL_DEBUGCTL_FIDELITY=true).
 
 ## Apply order
 `modules/08-kvm-patch.sh` applies the full series in this explicit
@@ -257,6 +293,7 @@ before its base `-mask.patch`) against pristine linux-6.6.
 39. invd-wbinvd-fidelity          (R23; after rdtsc-flatten — needs stealthvm_rdtsc_special_exit + moduleparam.h)
 40. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
 41. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
+42. intel-debugctl-fidelity     (R23; Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow, pristine vmx/* regions; independent of svm-msr-fidelity)
 
 ## Fixed counter 3 (pmu-lbr.patch)
 Stock v6.6 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
