@@ -19,6 +19,7 @@ kdir=
 build=1
 want_kernel=1
 loaded=0
+cleanup_status=not_loaded
 
 usage() {
 	cat <<'EOF'
@@ -36,6 +37,7 @@ Exit status:
   1  error; the records are missing or incomplete
   2  invalid arguments
   3  CPL3 records only; the last record says why the CPL0 ones are missing
+  4  failed to unload a module loaded by this run
 EOF
 }
 
@@ -51,11 +53,15 @@ usage_error() {
 
 cleanup() {
 	if ((loaded)); then
+		if ! rmmod "$module" >&2; then
+			log "could not unload $module; check module use before retrying"
+			return 1
+		fi
 		loaded=0
-		rmmod "$module" || log "could not unload $module; run: rmmod $module"
+		cleanup_status=unloaded
 	fi
 }
-trap cleanup EXIT
+trap 'cleanup || exit 4' EXIT
 
 while (($#)); do
 	case $1 in
@@ -118,6 +124,7 @@ if ((!want_kernel)); then
 elif ((EUID != 0)); then
 	missing=not_root
 elif [[ -e $proc_file ]]; then
+	cleanup_status=preexisting
 	log "$module is already loaded: using it, and leaving it loaded"
 elif ((build)) && [[ ! -d $kdir ]]; then
 	missing=no_kernel_build_dir
@@ -132,13 +139,17 @@ else
 fi
 
 if [[ -z $missing ]]; then
-	"$user_bin" --cpu "$cpu" --read "$proc_file"
-	cleanup
+	"$user_bin" --cpu "$cpu" --read "$proc_file" || exit 1
+	# A second removal by name could affect another run. Report the first
+	# attempt independently of collection, including on output errors.
+	cleanup || cleanup_status=failed
+	trap - EXIT
 fi
 
 # Always the last record, so a file without it is from an interrupted run.
 printf '{"schema":"%s","source":"runner","cpl":null,"cpu":%d,"probe":"kernel_module"' \
 	"$schema" "$cpu"
+printf ',"kernel_module.cleanup":"%s"' "$cleanup_status"
 if [[ -z $missing ]]; then
 	printf ',"kernel_module.status":"ok","kernel_module.reason":null}\n'
 else
@@ -146,6 +157,8 @@ else
 	log "no CPL0 records: $missing"
 fi
 
-if [[ -n $missing ]] && ((want_kernel)); then
+if [[ $cleanup_status == failed ]]; then
+	exit 4
+elif [[ -n $missing ]] && ((want_kernel)); then
 	exit 3
 fi

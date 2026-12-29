@@ -187,9 +187,9 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   보정 제외(`stealthvm_rdtsc_special_exit`,
   `docs/r23-cpuid-tsc-fidelity-notes.md:57-62`).
   `patches/kvm/invd-wbinvd-fidelity.patch`(README.md:105-129) — 게스트 INVD/WBINVD
-  를 host-safe `wbinvd_on_all_cpus()` 로 실제 writeback+invalidate; raw `invd()`
+  를 선택 시 호스트 전역 `wbinvd_on_all_cpus()` 로 실제 writeback+invalidate; raw `invd()`
   절대 미사용; `stealthvm_cache_fidelity` 기본 0=upstream.
-  모듈 19 가 `stealthvm_rdtsc_hide_vmexit=1`(+cache_fidelity) 기록.
+  모듈 19의 캐시 동작도 기본 비활성이다.
 - **미해결(정직한 한계)**:
   1. nested L2 / HW TSC scaling / 활성 HV reference-TSC page 조합에서 host-gap
      보정은 **자동 off**(정확 보정 불가, `README.md:330`, R7.1 known limits).
@@ -207,12 +207,11 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 - **근거(MSR 별)**:
   - `IA32_FEATURE_CONTROL 0x3A` — `ignore_msrs=0` + 선택적 #GP 위에,
     `patches/kvm/feature-control-init.patch`(R23.1)가 초기값을 모델링한다.
-    `feature_control_init=1`(표준 설치에서 `FEATURE_CONTROL_INIT=true`, 빌드·설치
+    `feature_control_init=1`(기본 false이며 `FEATURE_CONTROL_INIT=true` 선택 시, 빌드·설치
     성공 후 `options kvm feature_control_init=1` 기록)일 때 `vmx_vcpu_after_set_cpuid`
     이후 guest RDMSR 이 hidden-nested 프로필에서 `LOCKED`(0x1), nested VMX 노출
     프로필에서 `LOCKED|VMX_OUTSIDE_SMX`(0x5)를 반환한다. guest LOCK 이후 WRMSR 는
-    upstream #GP 유지, host-initiated/migration 쓰기와 QEMU 의 reset-time host-write-0
-    경로는 보존한다. SGX/SGX-LC/LMCE 등 예상 밖 능력 비트가 노출되면 fail-closed 로
+    upstream #GP 유지. 복원값 0은 리셋과 구분하지 못해 보존을 보장하지 않는다. SGX/SGX-LC/LMCE 등 예상 밖 능력 비트가 노출되면 fail-closed 로
     upstream 0 유지. `test-feature-control-init.sh` 17 checks + `msr-arch-fidelity-model.py`
     57 ok로 모델 검증했으며, 실제 `kvm.ko` 빌드/적재·게스트 RDMSR 실측은 미검증.
     AMD 는 0x3A 미구현으로 기존 #GP 유지.

@@ -281,6 +281,10 @@ do_set() {
         return 0
     fi
     tag=$(uuid_tag "${uuid}")
+    if [[ -d "$RECV_DIR/.${uuid}.set-pending" ]]; then
+        log "--set BLOCKED pending tag=$tag"
+        return 0
+    fi
     path=$(cookie_latest_in_recv "${uuid}")
     if [[ -z "${path}" || ! -r "${path}" ]]; then
         log "--set: no recv cookie for tag=${tag}; skipping (dest will use default anchor)"
@@ -299,24 +303,37 @@ do_set() {
         log "--set: no qemu pid (incoming QEMU not up yet?); skipping tag=${tag}"
         return 0
     fi
+    # 응답을 받지 못해도 SET이 이미 반영됐을 수 있다. 같은 VM에 대한
+    # 중복 호출과 결과 미확인 상태의 자동 재시도를 막는다.
+    local pending="$RECV_DIR/.${uuid}.set-pending"
+    if ! (umask 077; mkdir -- "$pending") 2>/dev/null; then
+        log "--set BLOCKED pending or inaccessible tag=$tag"
+        return 0
+    fi
+    # helper가 오류 종료 시에도 입력을 지울 수 있어 먼저 복구 사본을 보존한다.
+    if ! cp -- "$path" "$pending/input" || ! cmp -s -- "$path" "$pending/input"; then
+        log "--set BLOCKED unable to preserve input tag=$tag"
+        return 0
+    fi
     # Helper exit 42 = UUID mismatch (hard fail, cookie belongs to a different
     # guest); 4 = ioctl failed; 5 = cookie I/O. All are soft at the hook level.
     if "${HELPER}" --set "${pid}" "${path}" >>"${LOG}" 2>&1; then
         log "--set ok pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}")"
         # AR-44: consume (delete) the cookie ONLY on verified success. The
         # helper unlinks on success; belt-and-suspenders if it survived.
-        [[ -e "${path}" ]] && rm -f "${path}" 2>/dev/null || true
+        if rm -f -- "$path" "$pending/input"; then
+            rmdir -- "$pending" || log "--set pending cleanup failed tag=$tag"
+        else
+            log "--set cookie cleanup failed tag=$tag"
+        fi
     else
         rc=$?
-        # AR-44: a FAILED --set must NOT delete the recv cookie -- it is the only
-        # copy of the anchor state a retry (next reconnect/migrate/begin) needs.
-        # The previous unconditional rm here destroyed that retry source on any
-        # transient helper failure (and on duplicate calls). Preserve it in the
-        # restricted (0700) recv dir; the cookie-gc timer still sweeps genuinely
-        # stale cookies by TTL, and the helper enforces a UUID match on re-apply.
-        log "--set FAILED rc=${rc} pid=${pid} tag=${tag} cookie=$(redact_cookie "${path}") (preserved for retry)"
-        # AR-62: the helper rejected a cookie we actually had -- under strict,
-        # record the loss (still non-fatal to the libvirt operation).
+        if (( rc != 42 && rc != 5 )); then
+            # 격리 디렉터리는 GC의 TTL 탐색 깊이 밖이다. 미확인 건은 수동 대조한다.
+            log "--set OUTCOME_UNKNOWN rc=$rc tag=$tag (automatic retry blocked)"
+            return 0
+        fi
+        log "--set FAILED rc=$rc tag=$tag (input retained for review)"
         if [[ "$(anchor_set_policy)" == "strict" ]]; then
             record_state_loss "${tag}" "helper-rc-${rc}"
         fi
@@ -361,6 +378,10 @@ do_reconnect() {
         return 0
     fi
     tag=$(uuid_tag "${uuid}")
+    if [[ -d "$RECV_DIR/.${uuid}.set-pending" ]]; then
+        log "--set BLOCKED pending tag=$tag"
+        return 0
+    fi
     path=$(cookie_latest_in_recv "${uuid}")
     if [[ -n "${path}" && -r "${path}" ]]; then
         log "reconnect: recv cookie present for tag=${tag}; applying via --set"

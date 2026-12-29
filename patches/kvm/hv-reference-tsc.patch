@@ -59,7 +59,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static bool stealthvm_hv_ref_tsc_v9 __read_mostly = true;
 +module_param_named(stealthvm_hv_ref_tsc_v9, stealthvm_hv_ref_tsc_v9, bool, 0444);
 +MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
-+	"R10 D3: write TLFS v9 reference-TSC page with proper sequence semantics; bump sequence on VM pause/resume.");
++	"R10 D3: write TLFS v9 reference-TSC page with sequence metadata. Pause/resume integration unverified.");
 +
 +#define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
 +

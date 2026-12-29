@@ -89,7 +89,7 @@ AppArmor를 쓰는 host에서 libvirt가 11.3.0보다 낮으면 `virt-aa-helper`
 - QEMU의 feature 의존성에 따라 `sgx`를 끄면 leaf 0x12의 하위 기능도 함께 꺼진다. 다른 CPU feature는 바뀌지 않는다.
 - libvirt 8.10.0 미만은 이 이름을 모르므로 `-global host-x86_64-cpu.sgx=off`와 `sgxlc=off`를 대신 쓴다.
 - host CPU에 `sgx` 플래그가 없으면 아무것도 추가하지 않는다. 생성 XML은 이 기능이 없던 때와 바이트 단위로 같다.
-- `FEATURE_CONTROL_INIT` 패치는 guest에 SGX가 보이면 MSR 0x3A를 잠그지 않는다. SGX를 숨기면 SGX host에서도 잠금이 적용된다.
+- `FEATURE_CONTROL_INIT` 패치는 guest에 SGX가 보이면 MSR 0x3A를 잠그지 않는다. 이 설정은 기본 비활성이다. 활성 시 호스트가 복원한 값 0이 바뀔 수 있다.
 
 ## passthrough 모드
 

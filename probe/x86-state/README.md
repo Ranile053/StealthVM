@@ -38,6 +38,7 @@ Useful options: `--cpu N` (default 0), `--user-only`, `--no-build`, `--kdir DIR`
 | 1 | Error; records are missing or incomplete |
 | 2 | Invalid arguments |
 | 3 | CPL3 records only; the last record says why |
+| 4 | The runner could not unload the module it loaded. Check whether it is still in use before retrying. |
 
 ### No compiler in the guest
 
@@ -70,8 +71,11 @@ One JSON object per line. Every record starts with `schema`, `source` (`user`,
 apply is `null`, never missing. Registers are hex strings, because JSON numbers cannot
 hold 64 bits.
 
-The last record is always `kernel_module`, from the runner. A file without it comes
-from an interrupted run.
+The validator requires one complete CPL3 set, a complete CPL0 set only when
+`kernel_module.status` is `ok`, one CPU number, and exactly one final runner record.
+It rejects duplicate measurements and checks RDPMC targets per source. An
+interrupted or failed collection can leave an incomplete file. The validator
+checks the recorded data, not whether the cleanup succeeded.
 
 ### Fields every instruction has
 
@@ -95,12 +99,12 @@ from an interrupted run.
 | `sidt`, `sgdt` | `sidt.base`, `sidt.limit`, `sgdt.base`, `sgdt.limit`; `sidt.umip_dummy` and `sgdt.umip_dummy` are true when the kernel emulated the instruction (see UMIP below) |
 | `sldt`, `str`, `smsw` | `sldt.selector`, `str.selector`, `smsw.value`, `smsw.matches_cr0` |
 | `xgetbv` | `xgetbv.ecx` (always 0, for XCR0), `xgetbv.eax`, `xgetbv.edx`, and the two CPUID preconditions |
-| `rdpmc` | One record per `rdpmc.target`: `gp0`, `fixed0` and any other fixed counter CPUID lists, `invalid` (a counter that cannot exist, expected to fault), and `event`. Fields: `rdpmc.ecx`, `rdpmc.enumerated`, `rdpmc.value`, `mov_cr4.pce`. |
+| `rdpmc` | One record per `rdpmc.target`: `gp0`, `fixed0`, each of `fixed1` through `fixed7` listed in `pmu.fixed_counter_mask`, `invalid` (a counter that cannot exist, expected to fault), and `event`. Fields: `rdpmc.ecx`, `rdpmc.enumerated`, `rdpmc.value`, `mov_cr4.pce`. |
 | `rdpmc`, target `event` | A counter that perf set up for `rdpmc.event`, read before and after a loop: `rdpmc.first`, `rdpmc.second`, `rdpmc.delta`, `rdpmc.loop_instructions`. `rdpmc.errno` is set if perf refused. |
 | `vmread` | `vmread.field` (VM-instruction error), `vmread.value`, `vmread.cf`, `vmread.zf`, `cpuid.1.ecx.vmx`, `mov_cr4.vmxe`. Extra statuses: `vmfail_invalid` (no current VMCS) and `vmfail_valid`. |
 | `ia32_arch_capabilities`, `ia32_tsx_ctrl`, `tsx_force_abort`, `ia32_fixed_ctr_ctrl`, `ia32_perf_global_ctrl` | `<msr>.index`, `<msr>.enumerated`, `<msr>.value`; also `ia32_tsx_ctrl.rtm_disable`, `ia32_tsx_ctrl.tsx_cpuid_clear` |
 | `xbegin` | Up to 256 empty transactions: `xbegin.attempts`, `xbegin.commits`, `xbegin.aborts`, `xbegin.first_abort_eax`, `xbegin.last_abort_eax`. Extra statuses: `aborted` (none committed) and `no_transaction` (XBEGIN completed but XEND faulted). `xend.*` is the XEND that commits (`not_reached` if none did); `xend_outside.*` is an XEND with no transaction open. The relevant CPUID bits, `ia32_tsx_ctrl.enumerated` and `ia32_tsx_ctrl.rtm_disable` are repeated here. Summary: `rtm.assessment`, `rtm.cpuid_matches_execution`. |
-| `kernel_module` | `kernel_module.status`, `kernel_module.reason` |
+| `kernel_module` | `kernel_module.status` (`ok` or `unavailable`) and `kernel_module.reason` describe collection. `kernel_module.cleanup` reports `unloaded`, `failed`, `preexisting` (left loaded) or `not_loaded`. Older v1 records without this field give no cleanup evidence. |
 
 Nothing is skipped because CPUID says it is absent, so a mismatch shows up as, for
 example, `rdpmc.enumerated` true with status `fault`.

@@ -692,41 +692,61 @@ install_and_reload() {
         log_warn "  modinfo 미설치 — vermagic 검증 생략 (설치 모듈이 실행 커널과 일치하는지 수동 확인 필요)"
     fi
 
-    sudo install -d -m 0755 "$dst"
+    sudo install -d -m 0755 "$dst" || die "모듈 경로 준비 실패: $dst"
 
     # AR-31: back up any module we are about to overwrite so a mid-install
     # failure can be rolled back (don't leave a mixed-generation module set).
     resolve_backup_parent
-    local mod_backup="$KVM_BACKUP_PARENT/modules-$(date +%Y%m%d-%H%M%S)-$$"
-    sudo mkdir -p "$mod_backup"
+    local mod_backup
+    local -A existed=()
+    sudo mkdir -p "$KVM_BACKUP_PARENT" || die "백업 상위 경로 생성 실패: $KVM_BACKUP_PARENT"
+    mod_backup="$(sudo mktemp -d "$KVM_BACKUP_PARENT/modules-XXXXXX")" \
+        || die "모듈 백업 경로 생성 실패: $KVM_BACKUP_PARENT"
     for ko in "${built[@]}"; do
+        if [[ -L "$dst/$ko" || ( -e "$dst/$ko" && ! -f "$dst/$ko" ) ]]; then
+            die "일반 파일이 아닌 모듈 대상: $dst/$ko"
+        fi
         if [[ -f "${dst}/${ko}" ]]; then
             sudo cp -p "${dst}/${ko}" "${mod_backup}/${ko}" \
                 || die "기존 모듈 백업 실패: ${dst}/${ko} → ${mod_backup} (AR-31)"
+            existed[$ko]=1
         fi
     done
 
-    local -a installed=()
+    # install can truncate its destination before returning an error.
+    local -a touched=()
+    local failure="" index_dirty=0 incomplete=0 i
     for ko in "${built[@]}"; do
         src="${kernel_src}/arch/x86/kvm/${ko}"
-        if sudo install -D -m 0644 "$src" "${dst}/${ko}"; then
-            installed+=("$ko")
-            log_ok "  installed ${dst}/${ko}"
-        else
-            log_err "  설치 실패: ${ko} — 이미 설치한 모듈 롤백 수행"
-            local r
-            for r in "${installed[@]}"; do
-                if [[ -f "${mod_backup}/${r}" ]]; then
-                    sudo cp -p "${mod_backup}/${r}" "${dst}/${r}" 2>/dev/null || log_warn "    복원 실패: ${r}"
-                else
-                    sudo rm -f "${dst}/${r}" 2>/dev/null || true   # we created it this run
-                fi
-            done
-            die "KVM 모듈 설치 중단 (fail-closed) — 백업 $mod_backup 에서 복원 시도함 (AR-31)"
+        touched+=("$ko")
+        if ! sudo install -D -m 0644 "$src" "${dst}/${ko}"; then
+            failure="install $ko"
+            break
         fi
     done
 
-    sudo depmod -a "$KERNEL_VERSION"
+    if [[ -z "$failure" ]] && ! sudo depmod -a "$KERNEL_VERSION"; then
+        failure=depmod
+        index_dirty=1
+    fi
+    if [[ -n "$failure" ]]; then
+        log_err "$failure 실패 — 모듈 롤백 시작"
+        for ((i=${#touched[@]}-1; i>=0; i--)); do
+            ko="${touched[i]}"
+            if [[ ${existed[$ko]:-0} == 1 ]]; then
+                sudo cp -p "$mod_backup/$ko" "$dst/$ko" || { log_err "복원 실패: $ko"; incomplete=1; }
+            else
+                sudo rm -f "$dst/$ko" || { log_err "신규 파일 제거 실패: $ko"; incomplete=1; }
+            fi
+        done
+        # Never publish a fresh index over a known mixed generation.
+        if (( index_dirty && ! incomplete )) && ! sudo depmod -a "$KERNEL_VERSION"; then
+            log_err "depmod 재시도 실패: $KERNEL_VERSION"
+            incomplete=1
+        fi
+        (( incomplete == 0 )) || die "KVM 모듈 롤백 불완전 — 모듈과 색인 수동 확인 필요. 백업: $mod_backup"
+        die "KVM 모듈 설치 중단 및 롤백 완료. 백업: $mod_backup"
+    fi
     log_info "  module backup (복구용): $mod_backup"
     log_warn "modprobe -r kvm_amd / kvm_intel / kvm 후 재장전 또는 재부팅 필요"
 }
@@ -1057,7 +1077,7 @@ remove_featctl_modprobe() {
 }
 
 prune_featctl_modprobe() {
-    if [[ "${FEATURE_CONTROL_INIT:-true}" != "true" ]]; then
+    if [[ "${FEATURE_CONTROL_INIT:-false}" != "true" ]]; then
         log_info "FEATURE_CONTROL_INIT=false — firmware-like 0x3A 초기화 비활성(upstream reset-0 동작)"
         remove_featctl_modprobe "FEATURE_CONTROL_INIT=false"
     elif [[ -e "$FEATCTL_MODPROBE_CONF" ]] && ! featctl_param_supported; then
@@ -1067,7 +1087,7 @@ prune_featctl_modprobe() {
 
 # The only writer. main() calls it only after build + install succeeded.
 write_featctl_modprobe() {
-    [[ "${FEATURE_CONTROL_INIT:-true}" == "true" ]] || return 0
+    [[ "${FEATURE_CONTROL_INIT:-false}" == "true" ]] || return 0
     if ! featctl_param_supported; then
         log_warn "설치된 kvm.ko 에 feature_control_init 파라미터 없음 — $FEATCTL_MODPROBE_CONF 미작성"
         log_warn "  (STEALTHVM_KVM_LEGACY_SED=1 경로는 feature-control-init.patch 를 적용하지 않음)"
@@ -1235,7 +1255,7 @@ main() {
             log_info "AMD VM_CR/DEBUGCTL fidelity: 이번 실행은 $SVM_MSR_FIDELITY_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm_amd.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm_amd vm_cr_fidelity=1 debugctl_fidelity=1' 을 직접 기록"
         fi
-        if [[ "${FEATURE_CONTROL_INIT:-true}" == "true" && ! -e "$FEATCTL_MODPROBE_CONF" ]]; then
+        if [[ "${FEATURE_CONTROL_INIT:-false}" == "true" && ! -e "$FEATCTL_MODPROBE_CONF" ]]; then
             log_info "firmware-like 0x3A 초기화: 이번 실행은 $FEATCTL_MODPROBE_CONF 를 쓰지 않음 — 패치된 kvm.ko 를 빌드·설치한 뒤 활성화됨 (STEALTHVM_KVM_BUILD=1 로 재실행)"
             log_info "  수동으로 빌드·설치한 경우에는 그 뒤 위 파일에 'options kvm feature_control_init=1' 을 직접 기록"
         fi

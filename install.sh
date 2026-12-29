@@ -180,7 +180,7 @@ run_preflight_gate() {
     if (( _rc == 1 )); then
         die "self-check failed — 전체 설치를 중단합니다 (위 게이트 오류 확인)"
     elif (( _rc == 2 )); then
-        log_warn "self-check INCOMPLETE (패치 게이트 skip, QEMU 트리 없음) — 기본 VM(모듈 01-07)은 QEMU 패치 트리를 요구하지 않으므로 계속합니다. 패치 적용(08/09) 전 STEALTHVM_PRISTINE_QEMU 설정 후 재실행 권장."
+        log_warn "self-check INCOMPLETE — 미검증 항목은 각 SKIP 참조. 기본 VM 단계만 계속하며 패치 빌드·적재는 수행하지 않습니다."
     fi
 }
 
@@ -192,7 +192,7 @@ full_install() {
     echo "  1. 기본 패키지 설치"
     echo "  2. IOMMU / VFIO 설정"
     echo "  3. 커스텀 OVMF 빌드"
-    echo "  4. TPM 설정"
+    echo "  4. TPM은 libvirt 관리 (04 별도 설정 생략)"
     echo "  5. 성능 최적화"
     echo "  6. 안티디텍트 XML 생성"
     echo "  7. VM 배포"
@@ -215,11 +215,11 @@ full_install() {
                     case "${yn3:-N}" in
                         [Yy]*)
                             run_module "03-ovmf-build.sh"
-                            run_module "04-tpm-setup.sh"
+                            log_info "04 외부 TPM 초기화 생략 — 기존 상태 유지"
                             run_module "05-performance.sh"
                             run_module "06-xml-generate.sh"
                             run_module "07-deploy.sh"
-                            log_ok "전체 자동 설치 완료 — 1~7 순차 실행 성공"
+                            log_ok "기본 VM 단계 완료 (01~03, 05~07) — KVM/QEMU 패치 빌드·적재·게스트 검증 미수행"
                             ;;
                         *)
                             log_info "재부팅 후 install.sh 재실행 → 메뉴 4번부터 3-7 단계를 진행하세요"
@@ -396,8 +396,7 @@ self_check() {
     # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate. Verifies
     # the patch applies (pristine cpuid.c + 00-params TU, documented order),
     # asserts the forwarding / max-basic-leaf / explicit-entry / disabled-no-op
-    # logic, and runs the algorithmic behavioural model. Self-skips 77 only if
-    # no pristine Linux tree is reachable (reference/linux is the default).
+    # logic, and runs the algorithmic behavioural model. Returns 77 on missing tree or model prerequisites.
     if [[ -f "$cpuid16_checker" ]]; then
         echo ""
         log_info "running: tests/check-kvm-cpuid16-forward.sh"
@@ -409,8 +408,7 @@ self_check() {
     # R23 VMCALL-UD: unrecognized VMCALL/VMMCALL -> #UD when no hypercall
     # backend is advertised. Verifies wiring, the modprobe-fragment order /
     # merge-contract, the patch apply (pristine x86.c), the applied #UD logic,
-    # vendor-neutral dispatch, and the behavioural model. Self-skips 77 only if
-    # no pristine Linux tree is reachable (reference/linux is the default).
+    # vendor-neutral dispatch, and the behavioural model. Returns 77 on missing tree or model prerequisites.
     # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
     if [[ -f "$vmcall_ud_checker" ]]; then
         echo ""
@@ -425,8 +423,7 @@ self_check() {
     # modprobe order / apply / applied logic, the IA32_TSC_ADJUST (0x3B) dead-
     # patch removal, the IA32_FEATURE_CONTROL (0x3A) perf dead-case removal, the
     # STIMER-count-swallow fix, the IA32_LSTAR + HV-hidden contracts, and the
-    # persona no-op honesty, then runs the behavioural model. Self-skips 77 only
-    # if no pristine Linux tree is reachable (reference/linux is the default).
+    # persona no-op honesty, then runs the behavioural model. Returns 77 on missing tree or model prerequisites.
     # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
     if [[ -f "$msr_arch_checker" ]]; then
         echo ""
@@ -575,12 +572,10 @@ self_check() {
         return 1
     fi
     if (( skips > 0 )); then
-        log_warn "self-check INCOMPLETE — ${skips}/${ran} gate(s) SKIPPED (no pristine QEMU tree): patch apply/compile was NOT verified"
-        log_warn "  verify with: STEALTHVM_PRISTINE_QEMU=/path/to/qemu-11.0.3 (and QEMU_ACPI_VERIFY_TREE=<same> for the chain smoke)"
-        log_warn "  static gates passed, but this is NOT a full pass"
+        log_warn "self-check INCOMPLETE — ${skips}/${ran} gate(s) SKIPPED. 각 SKIP의 전제 조건을 확인하세요."
         return 2
     fi
-    log_ok "self-check PASS — ${ran}/${expected} gate(s) ran & passed"
+    log_ok "self-check PASS — ${ran}/${expected} gate(s) ran & passed (빌드·적재·부팅 미검증)"
     return 0
 }
 
@@ -827,15 +822,15 @@ if [[ $# -gt 0 ]]; then
             ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
         --dump)     dump_smbios ;;
-        --consistency)
+        --self-check|--consistency)
             # Documented invocation: `$0 --consistency check` (two tokens; see
             # --help). The trimmed tree shipped `--consistency check)` as a single
             # case pattern, but an unquoted space in a case pattern is a bash
             # syntax error, so install.sh failed `bash -n` in its entirety (and
             # `case "$1"` could never match a two-token value anyway). Match $1 and
             # require the `check` sub-token, preserving the documented CLI.
-            if [[ "${2:-}" != "check" ]]; then
-                log_err "사용법: $0 --consistency check"; exit 1
+            if [[ ( "$1" == --consistency && "${2:-}" != check ) || ( "$1" == --self-check && $# != 1 ) ]]; then
+                log_err "사용법: $0 --self-check | --consistency check"; exit 1
             fi
             # Run the static patch-invariant checkers (and, when
             # QEMU_ACPI_VERIFY_TREE is set, the R21 chain-apply smoke) and
@@ -844,7 +839,7 @@ if [[ $# -gt 0 ]]; then
             # from a could-not-verify skip:
             #   0 = all gates clean
             #   1 = at least one gate HARD-FAILED (broken patch/invariant)
-            #   2 = at least one gate could not verify (prereq tree absent)
+            #   2 = at least one gate could not verify (prerequisite unavailable)
             # self_check returns non-zero for 1 and 2, which under
             # `set -e` would abort before we can propagate the real code, so
             # capture it explicitly.

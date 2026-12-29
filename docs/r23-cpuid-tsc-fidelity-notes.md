@@ -1,20 +1,11 @@
 # R23 CPUID-TSC Fidelity Notes -- CPUID 0x15/0x16/0x1F, HV reference-TSC, RDTSC exit-class, INVD/WBINVD
 
-Branch: `fix/r23-default-kernel-on` (base `feat/stealth-r23`,
-`38aaae3eda949294d64246b9d9dc75a8338bd416`, which already carries PR #30
-build-conformance/AR-34/AR-37 repairs and PR #31 SKU-registry APIC topology /
-`CPUID_1F_MODE` model). This note covers the CPUID-visible + TSC/timing fidelity
-workstream and its promotion to the **standard shipped default** (patched kvm.ko
-built at install time). It does not change the scope or the "RC=0" claims of
-`r23-release-notes.md` (qemu-acpi) or `r24-release-notes.md`.
-
-Guiding rule: a fix must **actually take effect in the standard profile**. Where
-no kernel rebuild is needed the fix is active with a stock kvm.ko; where a kernel
-rebuild is intrinsically required, the standard profile now **builds and installs
-the patched kvm.ko during install**, and that build is fail-closed (a failure
-`die`s, never a silent stock-kvm.ko fallback, never a success report on a broken
-build). Everything below reports only observed results; the kernel build/boot and
-hardware-timing boundary is stated honestly.
+This note records the original R23 workstream. Its historic test results
+refer to that source set. For the current checkout see
+[the evidence contract](kvm-build-validation.md). The base installer does
+not run modules 08, 16 or 19. Cache flush, VMX fastpath changes and
+deadline delays default off. The exported reference-TSC callbacks do
+not establish that VM pause and resume invoke them.
 
 ## TL;DR -- what this changes
 
@@ -42,13 +33,11 @@ hardware-timing boundary is stated honestly.
   still accepts `features` (legacy) and falls back to it when `HV_POLICY` is
   unset; the kernel-side HV reference-TSC safety gate is retained.
 
-### Standard profile default = ON (patched kvm.ko, built during install)
+### Separately selected kernel work
 
-`stealthvm.conf.example` now ships `KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"`,
-so `install.sh` -> `modules/08-kvm-patch.sh` applies the full 39-patch KVM series,
-builds `kvm.ko`, installs it under `/lib/modules/.../updates/` (vermagic-checked),
-runs `depmod`, and writes the modprobe.d activation; `modules/19-rdtsc-shaping.sh`
-writes the RDTSC + cache-fidelity params. The three kernel-side vectors:
+The example enables `KVM_PATCH` and `STEALTHVM_KVM_BUILD` for module 08.
+The current priority list has 42 entries. Building, installing, loading and
+verifying a running guest are separate operations.
 
 - **CPUID 0x15/0x16 forwarding** (`patches/kvm/cpuid-timing-passthrough.patch`).
   Module 08 writes `options kvm cpuid_timing_passthrough=1` only after a
@@ -95,10 +84,9 @@ install-time build:
   longer fires on the shipped `stealthvm-uuid-ioctl.patch`; AR-37 include
   relocation was repaired by PR #30.)
 - **KVM lane, no static defect, `STEALTHVM_KVM_BUILD=1`** (the shipped default):
-  preflight PASSES with no pre-build record -- the patched kvm.ko is built
-  in-install and build/link success is judged by module 08's real `make`
-  (fail-closed). `STEALTHVM_KVM_BUILD=0` (review-only) still requires a readable
-  `STEALTHVM_BUILD_VERIFIED_RECORD`.
+  the preflight needs no prior record. Actual build and load remain
+  unverified. Review-only mode requires the per-target JSON and artifact
+  described in [the validation guide](kvm-build-validation.md).
 - **AR-35** (the separate-process cross-mm helper, `-EIO`) is an **unresolved,
   separate design issue**, now **decoupled** from the KVM kernel-build lane: the
   default install is never blocked by AR-35 alone. It is surfaced as an
@@ -114,7 +102,7 @@ record-gated and its AR-37 static defects still block.
 |------|--------|
 | `docs/DETECTION-VECTORS.md` | conflict resolved: PR #30 R13-R14 rows kept; R23 vector table + "패치된 kvm.ko 빌드 (표준 프로필 기본)" section reflecting the new default + gate policy + AR-34/35/37 status |
 | `modules/06-xml-generate.sh` | conflict resolved to the PR #31 `sku_cpuid_1f_decision` model (prior `resolve_cpuid_1f()`/`cpuid_1f_global_frag` dropped) |
-| `stealthvm.conf.example` | `KVM_PATCH="true"`, `STEALTHVM_KVM_BUILD="1"`, `HV_POLICY` default `hidden`, `CPUID_TIMING_PASSTHROUGH="true"`, `STEALTHVM_CACHE_FIDELITY="true"`; duplicate `CPUID_1F_MODE` removed (PR #31 registry block kept); new-default rationale + `STEALTHVM_UUID_HELPER_DEPLOY` documented |
+| `stealthvm.conf.example` | `KVM_PATCH="true"`, `STEALTHVM_KVM_BUILD="1"`, `HV_POLICY` default `hidden`, `CPUID_TIMING_PASSTHROUGH="true"`, `STEALTHVM_CACHE_FIDELITY="false"` (current default); duplicate `CPUID_1F_MODE` removed (PR #31 registry block kept); new-default rationale + `STEALTHVM_UUID_HELPER_DEPLOY` documented |
 | `modules/08-kvm-patch.sh` | `invd-wbinvd-fidelity.patch` in the `priority` apply array; "default" wording corrected to the new true/1 defaults |
 | `modules/19-rdtsc-shaping.sh` | `STEALTHVM_CACHE_FIDELITY` -> `stealthvm_cache_fidelity` modprobe/sysfs plumbing |
 | `patches/kvm/rdtsc-flatten.patch` | `stealthvm_rdtsc_special_exit` field + exit-class consume in `pre_enter` |
@@ -131,7 +119,7 @@ Note: the prior timing patch's `tests/check-cpuid-1f.sh` (which tested the dropp
 vendor-only `resolve_cpuid_1f()`) was removed -- PR #31's 0x1F coverage lives in
 `tests/check-apic-topology-model.sh` and `tests/check-sku-topology-registry.sh`.
 
-## Verification (observed in this environment)
+## Historical verification for the 39-patch revision
 
 - Full 39-patch KVM series applies cleanly (`patch -p1 -F3 -N`) to a pristine
   linux-6.6 copy in `modules/08-kvm-patch.sh` priority order: `applied=39

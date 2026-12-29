@@ -16,7 +16,11 @@ HOST_HZ=2304000000
 TEN_PPM=$(( HOST_HZ / 100000 ))
 BRAND='CPUID_BRAND="Intel(R) Core(TM) i7-11800H @ 2.30GHz"'
 
-mkdir -p "${WORK}/bin"
+mkdir -p "${WORK}/bin" "${WORK}/modules"
+printf '%s\n' test-boot >"$WORK/boot_id"
+# 실제 부팅 ID나 호스트 설정을 읽지 않는다.
+cp -R "$ROOT/lib" "$WORK/lib"
+sed "s#/proc/sys/kernel/random/boot_id#$WORK/boot_id#g" "$ROOT/modules/16-timing-hardening.sh" >"$WORK/modules/16-timing-hardening.sh"
 cat >"${WORK}/bin/cpuid" <<'EOF'
 #!/usr/bin/env bash
 leaf=0
@@ -48,7 +52,7 @@ check() {
         -u TIMING_FORCE_HPET \
         PATH="${WORK}/bin:${PATH}" STEALTHVM_ROOT="${ROOT}" \
         STEALTHVM_CONF="${WORK}/stealthvm.conf" STEALTHVM_PREFIX="${WORK}/out" \
-        bash "${ROOT}/modules/16-timing-hardening.sh" >"${WORK}/log" 2>&1
+        bash "${WORK}/modules/16-timing-hardening.sh" >"${WORK}/log" 2>&1
     rc=$?
 
     if [[ "${want}" == pass ]]; then

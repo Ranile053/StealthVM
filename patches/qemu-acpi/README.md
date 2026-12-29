@@ -74,16 +74,16 @@ is applied first by `apply_autovirt_base()` and is **not** part of this loop.
 | `v4-iommu.patch`                   | R6.1 D3   | `iommu-env` (m18)        | DMAR Flags + RMRR + ATSR + AMD IVRS Type-1/4 range coverage from env. |
 | `v5-dsdt-iommu.patch`              | R7 D2     | `iommu-env` (m18)        | DSDT `Device(IOMU/IOMX/PEHP)` nodes with vendor-correct `_CRS` MMIO. |
 | `v6-pcihp-cleanup.patch`           | R8.1 D2b  | `.pcihp-cleanup-apply` (m22) | Strip QEMU's PCNT/_E01/S00..S1F pcihp AML; emit Intel RPxx statics. |
-| `v7-madt-x2apic.patch`             | R10 D4    | `acpi-deep-env` (m31)    | MADT: suppress type-0 for x2APIC CPUs, use APIC-ID as ACPI UID. |
+| `v7-madt-x2apic.patch`             | R10 D4    | `acpi-deep-env` (m31)    | MADT helper only. The wrapper discards its result and calls the upstream builder. |
 | `v8-srat-x2apic-affinity.patch`    | R10 D4    | `acpi-deep-env` (m31)    | SRAT type-2 x2APIC affinity + minimal HMAT stub for multi-die guests. |
 | `v12b-mcfg-base.patch`             | R10 D4 (renamed R24 F6) | `acpi-deep-env` (m31)    | MCFG base per chipset persona (consumer / W580 / Z790 / C621 / C741). Renamed from `v9-mcfg-base.patch` to land after `v12a-env-helpers.patch` in both `sort` and `sort -V` collations. |
 | `v10-oem-uniformity.patch`         | R10 D4    | `acpi-deep-env` (m31)    | Replace per-table `BOCHS ` fallback with uniform host OEM-ID/Table-ID. |
 | `v11-dmar-cap-mask.patch`          | R10 D4    | `acpi-deep-env` (m31)    | VT-d CAP shaped with AND+OR (native FRO/MGAW/SAGAW geometry kept, target bits such as RWBF ORed in); ECAP AND-masked to a real PCH-gen or scalable-server subset. |
-| `v12-bert-pptt.patch`              | R10 D4    | `acpi-deep-env` (m31)    | Emit BERT (48-byte header + GESB; hardware_errors region + linker relocation) + Intel PPTT rev 3 with ACPI 6.4 Cache ID and correct Processor lengths. |
+| `v12-bert-pptt.patch`              | R10 D4    | `acpi-deep-env` (m31)    | Emit BERT (48-byte header + GESB; hardware_errors region + linker relocation) + Intel PPTT rev 3 with ACPI 6.4 Cache ID and Processor lengths. Core nodes with thread children are marked leaf. The combined option defaults off. |
 | `v12a-env-helpers.patch`           | R13 D1    | `acpi-deep-env` (m31)    | New TU `hw/acpi/stealthvm.c` with env + HMAT/PPTT helpers used by v13-v17.  (R24 F1 renamed from `v12.5-env-helpers.patch` so the filename sorts before `v9`/`v17` under both glob and `sort -V`.) |
 | `v13-amd-srat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD per-CCD SRAT type-2 + DIMM memory affinity from `STEALTHVM_AMD_PROFILE`. |
 | `v14-amd-hmat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD HMAT (MPDA + 4 SLLBI) + SLIT NxN matrix with Zen4 latency values. |
-| `v15-amd-pptt.patch`               | R11 D4    | `.amd-acpi-apply` (m35)  | AMD 4-level PPTT (Package -> CCD -> CCX -> Core -> Thread) with L1/L2/L3, 28-byte Cache structures carrying Cache ID + valid flag. |
+| `v15-amd-pptt.patch`               | R11 D4    | `.amd-acpi-apply` (m35)  | AMD 4-level PPTT (Package -> CCD -> CCX -> Core, no Thread nodes) with L1/L2/L3, 28-byte Cache structures carrying Cache ID + valid flag. |
 | `v16-ivrs-cap-mask.patch`          | R11 N4    | `.amd-acpi-apply` (m35)  | IVHD Type-10h Flags: `0x00` (QEMU tell) -> `0x5E` (real Zen4 silhouette). |
 | `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base + `amd_iommu` BDF pinned to canonical `00:00.2`. |
 | `v18-waet-mode.patch`              | R23 F7    | -- (always)              | Make the pristine `build_waet()` emission conditional on `STEALTHVM_ACPI_WAET_MODE` (`omit` drops the WAET table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). Policy resolved by module 09, wired per-domain by module 06 `<qemu:env>`. See "WAET policy" below. |

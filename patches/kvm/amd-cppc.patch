@@ -15,7 +15,7 @@
 #   0xC00102B0 CPPC_CAP1 (RO)
 #     [7:0]  Lowest Performance   [15:8] Lowest Nonlinear Perf
 #     [23:16] Nominal Performance [31:24] Highest Performance
-#   0xC00102B1 CPPC_ENABLE (RW; guest writes echoed, no side effect)
+#   0xC00102B1 CPPC_ENABLE (guest writes accepted and discarded, reads return 1)
 #   0xC00102B2 CPPC_CAP2 (RO) Guaranteed/Lowest freq MHz
 #   0xC00102B3 CPPC_REQ (RW; per-vCPU shadow)
 #   0xC00102B4 CPPC_STATUS (RO) echoes CPPC_REQ.Desired as delivered.

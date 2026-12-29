@@ -128,19 +128,10 @@ list_iommu_groups() {
     log_ok "IOMMU 그룹 총 디바이스: $count"
 }
 
-# ── PCI 디바이스 BDF → vfio-pci 바인딩 ─────────────────────
+# 이전 호출자에게도 모델 전체가 바인딩되는 new_id 방식은 허용하지 않는다.
 bind_vfio() {
-    local pci_addr="$1"
-    local vendor_device
-
-    vendor_device=$(cat "/sys/bus/pci/devices/$pci_addr/vendor" 2>/dev/null | sed 's/0x//')
-    vendor_device+=" $(cat "/sys/bus/pci/devices/$pci_addr/device" 2>/dev/null | sed 's/0x//')"
-
-    if [[ -e "/sys/bus/pci/devices/$pci_addr/driver" ]]; then
-        echo "$pci_addr" | sudo tee "/sys/bus/pci/devices/$pci_addr/driver/unbind" >/dev/null 2>&1 || true
-    fi
-    echo "$vendor_device" | sudo tee /sys/bus/pci/drivers/vfio-pci/new_id >/dev/null 2>&1 || true
-    log_ok "vfio-pci 바인딩: $pci_addr ($vendor_device)"
+    log_err "bind_vfio 중단 — PCI 모델 ID로 전체 장치를 바인딩할 수 없습니다."
+    return 1
 }
 
 # ── 설정 파일 로드 ──────────────────────────────────────────
@@ -234,64 +225,75 @@ check_command() {
     command -v "$1" &>/dev/null || die "'$1' 미설치 — 먼저 base-setup 모듈 실행"
 }
 
-# ── GRUB cmdline 에 파라미터 추가 ───────────────────────────
-add_grub_param() {
-    # AR-22: the pre-R23 version (a) `grep`'d the WHOLE file so a param merely
-    # mentioned in a COMMENT counted as "already present" and was never added to
-    # the active line, and (b) its sed only matched the double-quoted
-    # GRUB_CMDLINE_LINUX form — single-quoted values or a different key silently
-    # produced NO substitution yet still logged success and set GRUB_UPDATED=1.
-    # We now target the ACTIVE (non-comment) assignment, support both quote
-    # styles, detect duplicates on the active value only, back up first, VERIFY
-    # the change landed, and ABORT (die) on a no-change / unrecognized line
-    # rather than reporting a false success.
-    local param="$1"
-    local grub_file="/etc/default/grub"
-    local key="${STEALTHVM_GRUB_KEY:-GRUB_CMDLINE_LINUX}"
-    [[ -f "$grub_file" ]] || die "GRUB 설정 없음: $grub_file"
+# 모듈 02 전용. 각 매개변수를 별도로 쓰면 두 번째 편집부터 최초 백업을 잃는다.
+apply_grub_params() (
+    local grub=/etc/default/grub key="${STEALTHVM_GRUB_KEY:-GRUB_CMDLINE_LINUX}"
+    local tmp backup original
+    local -a update
+    case "$DISTRO" in
+        arch)   update=(grub-mkconfig -o /boot/grub/grub.cfg) ;;
+        debian) update=(update-grub) ;;
+        fedora|suse) update=(grub2-mkconfig -o /boot/grub2/grub.cfg) ;;
+        *) die "GRUB 갱신 도구 미지정: $DISTRO" ;;
+    esac
+    check_command "${update[0]}"
+    [[ -f "$grub" && ! -L "$grub" ]] || die "GRUB 일반 파일 필요: $grub"
+    exec 9<"${grub%/*}" || die "GRUB 디렉터리 열기 실패"
+    flock -n 9 || die "GRUB 잠금 실패"
+    tmp="$(mktemp "$grub.candidate.XXXXXX")" || die "GRUB 임시 파일 생성 실패"
+    trap 'rm -f -- "$tmp"' EXIT
+    cp -p -- "$grub" "$tmp" || die "GRUB 후보 복사 실패"
+    original="$(sha256sum <"$tmp")" || die "GRUB 원본 확인 실패"
 
-    local lineno
-    lineno="$(grep -nE "^[[:space:]]*${key}=" "$grub_file" | grep -vE '^[0-9]+:[[:space:]]*#' | tail -1 | cut -d: -f1)"
-    [[ -n "$lineno" ]] || die "GRUB: 활성 ${key}= 할당 없음 ($grub_file) — 무변경 중단, 수동 설정 필요 (키 변경: STEALTHVM_GRUB_KEY)"
+    # 원본을 실행하지 않고, 단일 활성 할당의 값만 수정한다.
+    python3 -I - "$tmp" "$key" "$@" <<'PY' || die "GRUB 후보 검증 실패"
+from pathlib import Path
+import re, sys
 
-    local line q val
-    line="$(sed -n "${lineno}p" "$grub_file")"
-    if   [[ "$line" =~ ^[[:space:]]*${key}=\"(.*)\"[[:space:]]*$ ]]; then q='"'; val="${BASH_REMATCH[1]}"
-    elif [[ "$line" =~ ^[[:space:]]*${key}=\'(.*)\'[[:space:]]*$ ]]; then q="'"; val="${BASH_REMATCH[1]}"
-    else die "GRUB: ${key} 라인 인용 형식 미인식 (라인 ${lineno}) — 무변경 중단: $line"; fi
+path, key, *params = sys.argv[1:]
+data = Path(path).read_bytes().decode()
+if key not in ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"):
+    sys.exit("unsupported GRUB key")
+active = [line for line in data.splitlines() if not line.lstrip().startswith("#")]
+if any(re.search(r"vfio[-_]pci\.ids\s*=", line) for line in active):
+    sys.exit("existing global vfio-pci.ids policy requires operator review")
+lines = list(re.finditer(rf"(?m)^[ \t]*{key}=(.*)$", data))
+if len(lines) != 1:
+    sys.exit(f"expected one active {key} assignment")
+line = lines[0]
+quoted = re.fullmatch(r"""(["'])(.*?)\1[ \t]*""", line[1])
+if not quoted or quoted[1] in quoted[2]:
+    sys.exit("unsupported GRUB quoting")
+value = quoted[2]
+for param in params:
+    if not re.fullmatch(r"[a-z_]+=[a-zA-Z0-9,-]+", param):
+        sys.exit("invalid GRUB parameter")
+    existing = [v for v in value.split() if v.partition("=")[0] == param.partition("=")[0]]
+    if existing and existing != [param]:
+        sys.exit(f"conflicting GRUB parameter {param}")
+    if not existing:
+        value += (" " if value else "") + param
+start, end = quoted.span(2)
+Path(path).write_bytes((data[:line.start(1)+start] + value + data[line.start(1)+end:]).encode())
+PY
+    bash -n "$tmp" || die "GRUB 문법 검사 실패"
+    if cmp -s -- "$tmp" "$grub"; then log_info "GRUB 변경 없음"; return 0; fi
 
-    local t
-    for t in $val; do
-        [[ "$t" == "$param" ]] && { log_info "GRUB: '$param' 이미 존재 (${key})"; return 0; }
-    done
-
-    local newval newline
-    if [[ -z "$val" ]]; then newval="$param"; else newval="$val $param"; fi
-    newline="${key}=${q}${newval}${q}"
-
-    sudo cp -p "$grub_file" "${grub_file}.stealthvm.bak" 2>/dev/null || true
-    local tmp; tmp="$(mktemp)"
-    awk -v ln="$lineno" -v repl="$newline" 'NR==ln{print repl; next} {print}' "$grub_file" > "$tmp"
-    if ! sed -n "${lineno}p" "$tmp" | grep -qF -- "$param"; then
-        rm -f "$tmp"
-        die "GRUB: '$param' 적용 실패 (라인 ${lineno}) — 무변경 중단"
+    backup="$(mktemp "$grub.stealthvm.bak.XXXXXX")" || die "GRUB 백업 파일 생성 실패"
+    if ! cp -p -- "$grub" "$backup" || [[ "$(sha256sum <"$backup")" != "$original" ]] || ! cmp -s -- "$grub" "$backup"; then
+        rm -f -- "$backup"
+        die "GRUB 원본 변경 감지 또는 백업 실패 — 변경 중단"
     fi
-    sudo cp "$tmp" "$grub_file"; rm -f "$tmp"
-    log_ok "GRUB 파라미터 추가: $param (${key}, 라인 ${lineno})"
-    GRUB_UPDATED=1
-}
-
-update_grub() {
-    if [[ "${GRUB_UPDATED:-0}" -eq 1 ]]; then
-        case "$DISTRO" in
-            arch)   sudo grub-mkconfig -o /boot/grub/grub.cfg ;;
-            debian) sudo update-grub ;;
-            fedora) sudo grub2-mkconfig -o /boot/grub2/grub.cfg ;;
-            suse)   sudo grub2-mkconfig -o /boot/grub2/grub.cfg ;;
-        esac
-        log_ok "GRUB 설정 갱신 완료"
+    log_info "GRUB 원본 백업: $backup"
+    mv -fT -- "$tmp" "$grub" || die "GRUB 교체 실패"
+    if ! "${update[@]}"; then
+        cp -p -- "$backup" "$tmp" && mv -fT -- "$tmp" "$grub" && cmp -s -- "$backup" "$grub" \
+            || die "GRUB 원본 복원 실패 — 백업 확인: $backup"
+        "${update[@]}" || die "GRUB 원본 복원, 부팅 설정 재생성 실패 — 수동 확인 필요"
+        die "GRUB 갱신 실패 — 원본 복원 및 부팅 설정 재생성 완료"
     fi
-}
+    log_ok "GRUB 설정 갱신 완료"
+)
 
 # ── UUID 생성 ───────────────────────────────────────────────
 gen_uuid() { cat /proc/sys/kernel/random/uuid; }

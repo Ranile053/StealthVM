@@ -52,7 +52,7 @@ grep -q '^am_install_hook()' "${M27}" || err "module 27 missing am_install_hook(
 grep -q 'install -m 0755 -o root -g root "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}"' "${M27}" \
     || err "module 27 does not install the 85-hook with 0755 root:root"
 grep -q '^[[:space:]]*am_install_hook$' "${M27}" || err "module 27 main() never calls am_install_hook"
-grep -q 'rm -f "${HELPER_DST}" "${ENV_FILE}" "${HOOK_DIR}/${HOOK_FILE_NAME}"' "${M27}" \
+grep -q 'rm -f "${HOOK_DIR}/${HOOK_FILE_NAME}"' "${M27}" \
     || err "module 27 uninstall does not remove the 85-hook"
 grep -q 'TMPFILES_DST="/etc/tmpfiles.d/stealthvm-anchor.conf"' "${M27}" \
     || err "module 27 does not install the tmpfiles entry"

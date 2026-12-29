@@ -271,6 +271,7 @@ write_env() {
 # AR-69: stamp the owning VM so module 06 never applies one VM's SMBIOS identity
 # (UUID/serials) to a DIFFERENT VM through this single shared global file.
 STEALTHVM_OVERRIDES_VM="${VM_NAME:-}"
+STEALTHVM_ARGS_SHA256="$args_sha256"
 SMBIOS_BIOS_VENDOR="$PROF_BIOS_VENDOR"
 SMBIOS_BIOS_VERSION="$PROF_BIOS_VERSION"
 SMBIOS_BIOS_DATE="$PROF_BIOS_DATE"
@@ -315,7 +316,8 @@ write_args() {
     local dimm_count=2 dimm_size=$(( ram_gib / 2 ))
     if [[ "$ram_gib" -le 8 ]]; then dimm_count=1; dimm_size="$ram_gib"; fi
 
-    {
+    local args
+    args="$(
     # Type 0 — libvirt sysinfo 가 vendor/version/date 처리하므로 release 만 보완
     xml_arg "type=0,vendor=$(smbios_esc "${PROF_BIOS_VENDOR}"),version=$(smbios_esc "${PROF_BIOS_VERSION}"),date=$(smbios_esc "${PROF_BIOS_DATE}"),release=${PROF_BIOS_REL_MAJOR}.${PROF_BIOS_REL_MINOR}"
     # Type 1 — SKU 추가
@@ -346,7 +348,9 @@ write_args() {
     fi
     # Type 7/8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
     echo "      <!-- R4 note: Type 7/8/9 는 QEMU -smbios 미지원. OVMF SMBIOS 제너레이터 패치 필요 -->"
-    } | sudo tee "$OUT_ARGS" >/dev/null
+    )"
+    args_sha256="$(printf '%s' "$args" | sha256sum | cut -d' ' -f1)"
+    printf '%s\n' "$args" | sudo tee "$OUT_ARGS" >/dev/null
     log_ok "qemu:arg 조각 생성: $OUT_ARGS"
 }
 
@@ -455,8 +459,9 @@ main() {
     log_info "프로필: $profile"
     apply_profile "$profile"
     gen_identity
-    write_env
+    local args_sha256
     write_args
+    write_env
     write_dmi_dump
     validate_smbios || true
     echo

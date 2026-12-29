@@ -144,14 +144,14 @@ the Windows machine GUID is a different value and is deliberately not recorded.)
 ## Host deploy gate (`modules/07-deploy.sh`)
 
 `require_finalization_report` runs before any disk/TPM/define/start work on the
-`all`, `define`, and `start` paths. It refuses deployment (fail-closed, `die`)
+`all`, `disk`, `define`, `start` and `iso` paths. It refuses deployment (fail-closed, `die`)
 when the configured report is missing, not valid JSON, the wrong schema, not
 clean (`overall_pass != true`), stale (older than
 `STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS`, default 168h), or bound to a different VM.
 
-Binding rules (so a report from another VM/host is never silently accepted):
+The gate uses the following report fields. It does not authenticate the host.
 
-- report `vm_name` **must** equal `VM_NAME` (always required);
+- report `vm_name` **must** equal `VM_NAME` (case-insensitive);
 - if `SMBIOS_SYS_UUID` is set and the report carries a `vm_uuid`, they **must** match;
 - if `STEALTHVM_QA_IMAGE_IDENTITY` is set, the report `image_id` **must** match;
 - if no UUID/identity token is available, deployment is refused unless
@@ -165,14 +165,16 @@ STEALTHVM_QA_FINALIZE_REPORT="/opt/stealthvm/qa-reports/${VM_NAME}-finalize.json
 STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS=168            # staleness
 #STEALTHVM_QA_IMAGE_IDENTITY="win11-qa-gold-2026Q4"
 STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING=0
-# Documented opt-out for legacy/manual images (deploy behaves exactly as before):
+# Opt-out for the report only
 STEALTHVM_ALLOW_UNFINALIZED_IMAGE=0
 #STEALTHVM_QA_FINALIZE_GATE=0
 ```
 
-When the gate is disabled, existing deployment behavior is unchanged (no new
-failure paths). The gate needs `python3` (or `python`) on the host to validate
-the report; if neither is present it fails closed (refuses rather than guessing).
+Disabling the report gate leaves domain, storage, schema and TPM checks
+in place. The report parser requires Python. Module 07 separately requires
+Python 3 for domain XML and a configured UUID even when a report was
+accepted by image ID or by name alone. Existing domains with managed save
+are refused for redefinition. The start path checks the saved image if present.
 
 ## Tests
 

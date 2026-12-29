@@ -3,13 +3,13 @@
 
 Usage: validate_output.py FILE [FILE...]
 
-Checks structure only: every field present, every value well formed, and the
-fields of one record consistent with each other. It does not judge whether the
+Checks record structure and completeness of a single run. It does not judge whether the
 observed behaviour is what a given CPU or hypervisor should do.
 """
 import json
 import re
 import sys
+from collections import Counter
 
 SCHEMA = "stealthvm.x86-state-probe/1"
 CRS = ("mov_cr0", "mov_cr3", "mov_cr4")
@@ -152,8 +152,8 @@ def check_values(rec, probe):
             yield f"xbegin.first_abort_eax does not match {aborts} aborts"
 
 
-def validate(lines):
-    """Return (problems, records) for an iterable of JSON lines."""
+def validate_records(lines):
+    """Check individual records, including partial streams from test fixtures."""
     problems, records = [], []
     for num, line in enumerate(lines, 1):
         try:
@@ -165,12 +165,14 @@ def validate(lines):
         records.append(rec)
         if probe == "rdpmc":
             fields = dict(RDPMC_EVENT if rec.get("rdpmc.target") == "event" else RDPMC_RAW)
-        elif probe in FIELDS:
+        elif isinstance(probe, str) and probe in FIELDS:
             fields = dict(FIELDS[probe])
         else:
             problems.append(f"line {num}: unknown probe {probe!r}")
             continue
         runner = probe == "kernel_module"
+        if runner and "kernel_module.cleanup" in rec:  # Absent from older v1 files.
+            fields["kernel_module.cleanup"] = "s"
         fields.update(schema="s", source="s", cpl="u?" if runner else "u", cpu="u", probe="s")
         names = [n for n in ([probe] + (["xend", "xend_outside"] if probe == "xbegin" else []))
                  if n in STATUSES]
@@ -184,26 +186,55 @@ def validate(lines):
         if not bad:
             if rec["schema"] != SCHEMA:
                 bad.append(f"schema {rec['schema']!r}")
-            if (rec["source"], rec["cpl"]) not in (("kernel", 0), ("user", 3), ("runner", None)):
+            allowed = (("runner", None),) if runner else (("kernel", 0), ("user", 3))
+            if (rec["source"], rec["cpl"]) not in allowed:
                 bad.append(f"source {rec['source']!r} at CPL {rec['cpl']}")
             for n in names:
                 bad += check_status(rec, n)
-            if not runner:
+            if runner:
+                status = rec["kernel_module.status"]
+                if status not in ("ok", "unavailable") or (
+                        (status == "ok") != (rec["kernel_module.reason"] is None)):
+                    bad.append("invalid kernel_module.status or reason")
+                states = ("unloaded", "preexisting", "failed") if status == "ok" else ("not_loaded",)
+                if "kernel_module.cleanup" in rec and rec["kernel_module.cleanup"] not in states:
+                    bad.append("invalid kernel_module.cleanup for collection status")
+            else:
                 bad += check_values(rec, probe)
         problems += [f"line {num} ({probe}): {b}" for b in sorted(bad)]
+    return problems, records
 
-    # Both sources must cover every probe; the runner record marks a complete run.
-    want = set(FIELDS) - {"kernel_module"} | {"rdpmc"}
-    for source in ("user", "kernel"):
-        have = {r["probe"] for r in records if r.get("source") == source}
-        if have and want - have:
-            problems.append(f"{source} records lack: {', '.join(sorted(want - have))}")
+
+def validate(lines):
+    """Require one complete user set and a kernel set iff collection succeeded."""
+    problems, records = validate_records(lines)
     last = records[-1] if records else {}
     if last.get("probe") != "kernel_module":
         problems.append("the last record is not kernel_module: incomplete run")
-    elif (last.get("kernel_module.status") == "ok") != any(
-            r.get("source") == "kernel" for r in records):
-        problems.append("kernel_module.status does not match the records present")
+    if sum(r["probe"] == "kernel_module" for r in records) != 1:
+        problems.append("expected exactly one kernel_module record")
+    if any(r.get("cpu") != last.get("cpu") for r in records):
+        problems.append("mixed CPU numbers")
+    for source in ("user", "kernel"):
+        rows = [r for r in records if r.get("source") == source]
+        if source == "kernel" and last.get("kernel_module.status") != "ok":
+            if rows:
+                problems.append("kernel_module.status does not match the records present")
+            continue
+        # Mirror probe_collect()'s fixed0 plus enumerated targets up to PROBE_MAX_FIXED.
+        mask = next((r.get("pmu.fixed_counter_mask") for r in rows if r["probe"] == "pmu"), None)
+        bits = int(mask, 16) if type_ok("h8", mask) else 0
+        want = set(FIELDS) - {"kernel_module"} | {"rdpmc.gp0", "rdpmc.invalid", "rdpmc.event"}
+        want.update(f"rdpmc.fixed{i}" for i in range(8) if i == 0 or bits & (1 << i))
+        counts = Counter(f"rdpmc.{r.get('rdpmc.target')}" if r["probe"] == "rdpmc"
+                         else str(r["probe"]) for r in rows)
+        if want - counts.keys():
+            problems.append(f"{source} records lack: {', '.join(sorted(want - counts.keys()))}")
+        for key, count in counts.items():
+            if key not in want:
+                problems.append(f"{source} unexpected target: {key}")
+            if count > 1:
+                problems.append(f"{source} duplicate: {key}")
     return problems, records
 
 

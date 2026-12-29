@@ -45,7 +45,7 @@
 # kvm_amd.ko injects the architectural #GP a guest IDT takes, that in-guest RDTSC
 # observes the modelled offset, or that sysfs actually exposes the new params.
 #
-# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree).
+# Exit: 0 pass | 1 fail | 2 setup error | 77 missing tree, Python or model.
 #
 # Tree resolution (first match wins):
 #   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
@@ -406,7 +406,7 @@ PY=""
 for cand in python python3; do
     command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }
 done
-if [[ -n "$PY" && -r "$MODEL" ]]; then
+if [[ -n "$PY" && -f "$MODEL" && -s "$MODEL" && -r "$MODEL" ]]; then
     echo ""
     if "$PY" -I "$MODEL"; then
         ok "behavioural model passed"
@@ -414,7 +414,9 @@ if [[ -n "$PY" && -r "$MODEL" ]]; then
         err "behavioural model (msr-arch-fidelity-model.py) reported a mismatch"
     fi
 else
-    printf 'note: python not found or model missing -- skipped behavioural model\n'
+    printf 'SKIP: required behavioural model unavailable (python=%s, model=%s)\n' "${PY:-missing}" "$MODEL" >&2
+    (( fail > 0 )) && exit 1
+    exit 77
 fi
 
 echo ""
