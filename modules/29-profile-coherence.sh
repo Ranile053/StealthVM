@@ -321,6 +321,32 @@ co_summary() {
     )
     co_publish "${SUMMARY_FILE}" "${body}" || die_m "cannot write ${SUMMARY_FILE}"
 }
+
+# Optional hardware identity manifest gate. Empty STEALTHVM_HW_PROFILE_JSON
+# preserves legacy profile-only behavior. When configured, the manifest is
+# re-applied authoritatively and key identity values must match it; tampering
+# or a module that drifted from the manifest fails closed.
+co_check_hardware_profile() {
+    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
+    if [[ -r "${conf}" ]]; then
+        # shellcheck disable=SC1090
+        . "${conf}"
+    fi
+    [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]] || return 0
+    declare -F hwprofile_resolve_from_env >/dev/null 2>&1 \
+        || die_m "hardware manifest configured but lib/hardware-profile.sh is not loaded"
+    : "${STEALTHVM_HW_PROFILE_MAP:=${STEALTHVM_ROOT}/templates/hardware-profile.map.json}"
+    hwprofile_resolve_from_env || die_m "hardware manifest apply failed: ${STEALTHVM_HW_PROFILE_JSON}"
+    hwprofile_strict_check "${STEALTHVM_HW_PROFILE_JSON}" "${STEALTHVM_HW_PROFILE_MAP}" \
+        CPUID_VENDOR CPUID_BRAND VM_SOCKETS VM_CORES VM_THREADS \
+        SMBIOS_BIOS_VENDOR SMBIOS_SYS_MANUFACTURER SMBIOS_SYS_PRODUCT SMBIOS_SYS_UUID \
+        NIC_MAC_OUI TPM_MANUFACTURER \
+        STEALTHVM_HW_DISK_MODEL STEALTHVM_HW_DISK_SERIAL \
+        STEALTHVM_HW_ACPI_WAET STEALTHVM_HW_ACPI_DMAR STEALTHVM_HW_ACPI_IVRS \
+        || die_m "hardware manifest coherence check failed (strict)"
+    log "hardware manifest coherence ok (${STEALTHVM_HW_PROFILE_JSON})"
+}
+
 main() {
     co_invalidate_prior_verdict   # AR-50: ahead of every exit, so no run leaves an old OK standing
     log "begin"
@@ -331,6 +357,7 @@ main() {
     co_check_smbios_chipset
     co_check_corpora
     co_check_sysfs_live
+    co_check_hardware_profile
     co_write_env
     co_summary
     log "done"

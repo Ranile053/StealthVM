@@ -68,6 +68,20 @@ if [[ -r "$PCI_TOPO_ENV_FILE" ]]; then
     source "$PCI_TOPO_ENV_FILE"
     log_info "PCI topology env 로드: XHCI_SLOT=${STEALTHVM_PCI_XHCI_SLOT:-?}, IGPU_SLOT=${STEALTHVM_PCI_IGPU_SLOT:-?}"
 fi
+
+# ── R23 F7: WAET 정책 env (모듈 09 산출물) ──────────────────
+# modules/09-qemu-acpi-hardening.sh resolve_waet_policy() 가 operator 의
+# ACPI_WAET_MODE(native|omit|keep) 를 keep/omit 로 해석해 여기에 기록한다.
+# 이 값은 아래 <qemu:commandline> 안의 <qemu:env> 로 도메인(=VM)마다 주입되어
+# 패치된 QEMU(v18-waet-mode)가 ACPI 빌드 시 g_getenv 로 읽는다. 파일이 없으면
+# (정책 미설정) <qemu:env> 를 넣지 않으므로 업스트림 기본(WAET 방출)이 유지된다.
+WAET_ENV_FILE="${WAET_ENV_FILE:-/opt/stealthvm/acpi-waet-env}"
+if [[ -r "$WAET_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$WAET_ENV_FILE"
+    log_info "WAET env 로드: STEALTHVM_ACPI_WAET_MODE=${STEALTHVM_ACPI_WAET_MODE:-?} (policy=${STEALTHVM_ACPI_WAET_POLICY:-?})"
+fi
+
 : "${STEALTHVM_PCI_XHCI_SLOT:=}"
 : "${STEALTHVM_PCI_XHCI_FUNC:=0x0}"
 : "${STEALTHVM_PCI_IGPU_SLOT:=}"
@@ -254,6 +268,22 @@ generate_xml() {
     <qemu:arg value='-global'/>
     <qemu:arg value='host-x86_64-cpu.x-force-cpuid-0x1f=on'/>"
     fi
+
+    # ── R23 F7: WAET 정책을 도메인(VM)마다 <qemu:env> 로 주입 ──────────
+    # 패치된 QEMU(v18-waet-mode)는 ACPI 빌드 시 STEALTHVM_ACPI_WAET_MODE 를
+    # g_getenv 로 읽는다. libvirt 는 <qemu:env> 를 QEMU 프로세스 환경에
+    # 넣으므로 이 주입은 호스트 전역이 아니라 VM 별로 적용된다. 모듈 09 가
+    # keep/omit 로 해석해 준 값만 넣는다(미설정이면 생략→업스트림 기본).
+    local waet_env_cmdline=""
+    local _waet_mode="${STEALTHVM_ACPI_WAET_MODE:-}"
+    case "$_waet_mode" in
+        keep|omit|native)
+            waet_env_cmdline="    <!-- R23 F7: WAET 방출 정책 (modules/09 ACPI_WAET_MODE=${STEALTHVM_ACPI_WAET_POLICY:-?} → ${_waet_mode}); v18-waet-mode 패치 QEMU 만 인식 -->
+    <qemu:env name='STEALTHVM_ACPI_WAET_MODE' value='$(xml_escape "$_waet_mode")'/>"
+            ;;
+        "") : ;;  # 정책 미설정 → 주입 없음 (업스트림 기본 WAET 방출)
+        *)  log_warn "알 수 없는 STEALTHVM_ACPI_WAET_MODE='${_waet_mode}' — <qemu:env> 주입 생략(업스트림 기본 유지)" ;;
+    esac
 
     local emulator_bin
     emulator_bin="$(resolve_emulator_bin)"
@@ -786,7 +816,7 @@ ${smbios_extra}
     <!-- PIT lost-tick 정책 (원본의 mis-labeled 줄 분리) -->
     <qemu:arg value='-global'/>
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
-
+${waet_env_cmdline}
   </qemu:commandline>
 
 </domain>

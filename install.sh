@@ -297,6 +297,8 @@ self_check() {
     # (opt-in via STEALTHVM_UUID_HELPER_DEPLOY), never blocking the default alone.
     local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
     local msr_policy_checker="$SCRIPT_DIR/tests/check-msr-ignore-policy.sh"
+    # R23: QA guest-image finalization pipeline gate (pure static; never self-skips).
+    local r23_finalize_checker="$SCRIPT_DIR/tests/check-guest-finalize-pipeline.sh"
     local kvm_rc=0
     local qemu_rc=0
     local chain_rc=0
@@ -315,6 +317,7 @@ self_check() {
     local r23_shell_safety_rc=0
     local r23_build_unverified_rc=0
     local msr_policy_rc=0
+    local r23_finalize_rc=0
 
     if [[ -f "$kvm_checker" ]]; then
         echo ""
@@ -429,7 +432,8 @@ self_check() {
         "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
         "check-shell-safety.sh=$r23_shell_safety_checker" \
         "check-build-unverified-artifacts.sh=$r23_build_unverified_checker" \
-        "check-msr-ignore-policy.sh=$msr_policy_checker"; do
+        "check-msr-ignore-policy.sh=$msr_policy_checker" \
+        "check-guest-finalize-pipeline.sh=$r23_finalize_checker"; do
         gname="${g%%=*}"; gpath="${g#*=}"
         if [[ -f "$gpath" ]]; then
             echo ""
@@ -447,6 +451,7 @@ self_check() {
                 check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
                 check-msr-ignore-policy.sh)       msr_policy_rc=$grc ;;
+                check-guest-finalize-pipeline.sh) r23_finalize_rc=$grc ;;
             esac
         else
             log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
@@ -459,6 +464,7 @@ self_check() {
                 check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
                 check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
                 check-msr-ignore-policy.sh)       msr_policy_rc=200 ;;
+                check-guest-finalize-pipeline.sh) r23_finalize_rc=200 ;;
             esac
         fi
     done
@@ -517,6 +523,7 @@ self_check() {
         "check-shell-safety.sh=$r23_shell_safety_rc" \
         "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
         "check-msr-ignore-policy.sh=$msr_policy_rc" \
+        "check-guest-finalize-pipeline.sh=$r23_finalize_rc" \
         "check-qemu-acpi-chain.sh=$chain_rc"; do
         gname="${entry%=*}"; grc="${entry##*=}"
         case "$grc" in

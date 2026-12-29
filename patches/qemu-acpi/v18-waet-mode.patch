@@ -1,0 +1,102 @@
+# StealthVM R23 F7 -- v18-waet-mode
+#
+# Subject: [PATCH v18] qemu-acpi: operator-selectable WAET emission policy
+#
+# Problem
+# -------
+# Pristine QEMU 11.0.3 emits the Windows ACPI Emulated Devices Table
+# (WAET) unconditionally from acpi_build():
+#
+#     acpi_add_table(table_offsets, tables_blob);
+#     build_waet(tables_blob, tables->linker, x86ms->oem_id, ...);
+#
+# acpi_add_table() records table_data->len into table_offsets (see
+# hw/acpi/aml-build.c:1778) and that offset becomes an RSDT entry, so the
+# table cannot be dropped by neutering build_waet() alone -- the slot and
+# RSDT reference must be suppressed together.  On physical machines WAET
+# is optional; its presence is a platform-profile attribute.  A QA guest
+# that must byte-match a specific hardware ACPI dump therefore needs to be
+# able to NOT carry WAET.  The pre-R23-F7 queue only avoided emitting a
+# *duplicate* WAET (v3-delta dropped its re-emit hunk); it never made the
+# pristine emission itself conditional.
+#
+# Design
+# ------
+# A single self-contained helper, stealthvm_waet_should_emit(), reads the
+# policy from the QEMU process environment at ACPI build time
+# (STEALTHVM_ACPI_WAET_MODE -- the final integration renames it to
+# STEALTHVM_ACPI_WAET_MODE).  The variable is wired per-domain by the
+# libvirt <qemu:env> element that modules/06-xml-generate.sh emits, and
+# is populated by modules/09-qemu-acpi-hardening.sh from the operator
+# ACPI_WAET_MODE policy (native|omit|keep).  The three-way "native"
+# resolution (consume hardware_profile.acpi.waet or fail closed) happens
+# in module 09 BEFORE the variable is set, so the C layer only ever has to
+# decide emit-or-not:
+#
+#     unset / "" / "keep" / unknown -> emit  (upstream behaviour, default)
+#     "omit"                        -> suppress table + slot + RSDT ref
+#     residual "native"             -> emit  (fail-safe: the resolver that
+#                                      should have turned this into
+#                                      keep/omit was bypassed; never
+#                                      silently strip a table)
+#
+# With the variable unset the acpi_build() output is byte-identical to
+# upstream, so this patch is safe to apply unconditionally (gate "-").
+#
+# This patch is deliberately independent of hw/acpi/stealthvm.c (the v12a
+# helper TU): it must apply even when the acpi-deep / AMD orchestrators
+# are disabled, so it carries its own static helper local to
+# acpi-build.c (the same self-contained style R23 F2 used for v7).
+#
+# Trade-off (validate before shipping "omit"): WAET's one flag is
+# "ACPI PM timer good", which tells Windows the PM timer can be read once
+# for a reliable value.  Dropping WAET can make Windows re-read / cross-
+# check the PM timer and recalibrate, a real timing-path change that MUST
+# be confirmed with a Windows boot/load test.  No built QEMU + Windows
+# guest exists in this environment, so that validation is pending and the
+# gate coverage here is static only (apply-clean + compile-shape).
+#
+# Integrator note: anchored to PRISTINE 11.0.3.  Hunk 1 adds the static
+# helper just above the WAET doc-comment (unique anchor "Windows ACPI
+# Emulated Devices Table").  Hunk 2 wraps the emission; its context is the
+# two blank lines that bracket the acpi_add_table/build_waet pair, which
+# are stable whether or not v3-delta (inserts AFTER build_waet) or v15
+# (inserts BEFORE acpi_add_table) have landed -- so it applies in both the
+# `sort` and `sort -V` collations the R24 F4 gate exercises.  Dry-run:
+#   git apply --check patches/qemu-acpi/v18-waet-mode.patch   # pristine
+#
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1622,5 +1622,21 @@
+     acpi_table_end(linker, &table);
+ }
++
++/*
++ * StealthVM R23 (v18-waet-mode): operator-selectable WAET policy.
++ * Reads STEALTHVM_ACPI_WAET_MODE from the QEMU process environment at ACPI
++ * build time (wired per-domain via libvirt <qemu:env>).  "omit" suppresses
++ * WAET entirely (no acpi_add_table slot / RSDT reference / table bytes);
++ * any other value -- including unset, "keep", and a residual "native" that
++ * modules/09 did not resolve to keep/omit -- preserves upstream behaviour
++ * (emit), so a misconfiguration never silently drops the table.
++ */
++static bool stealthvm_waet_should_emit(void)
++{
++    const char *mode = g_getenv("STEALTHVM_ACPI_WAET_MODE");
++
++    return !(mode && !strcmp(mode, "omit"));
++}
+ 
+ /*
+  * Windows ACPI Emulated Devices Table
+@@ -2077,4 +2093,7 @@
+ 
+-    acpi_add_table(table_offsets, tables_blob);
+-    build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
++    if (stealthvm_waet_should_emit()) {
++        acpi_add_table(table_offsets, tables_blob);
++        build_waet(tables_blob, tables->linker,
++                   x86ms->oem_id, x86ms->oem_table_id);
++    }
+ 

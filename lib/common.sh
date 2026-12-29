@@ -41,6 +41,14 @@ log_step()  { echo -e "\n${BOLD}${CYAN}▶ $*${NC}" >&2; }
 
 die() { log_err "$@"; exit 1; }
 
+# Hardware identity manifest helper (optional). It only defines functions and is
+# a no-op unless the caller sets STEALTHVM_HW_PROFILE_JSON.
+_STEALTHVM_COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -r "${_STEALTHVM_COMMON_DIR}/hardware-profile.sh" ]]; then
+    # shellcheck source=hardware-profile.sh
+    . "${_STEALTHVM_COMMON_DIR}/hardware-profile.sh"
+fi
+
 # ── 권한 확인 ───────────────────────────────────────────────
 require_root() {
     [[ $EUID -eq 0 ]] || die "root 권한 필요: sudo $0"
@@ -141,6 +149,15 @@ load_config() {
     [[ -f "$conf" ]] || die "설정 파일 없음: $conf — stealthvm.conf.example 참조"
     # shellcheck source=/dev/null
     source "$conf"
+    # When a host-dump-derived hardware manifest is configured, it is the
+    # authoritative identity source. The manifest values are applied AFTER the
+    # config is sourced so later config defaults cannot silently undo them.
+    if declare -F hwprofile_resolve_from_env >/dev/null 2>&1 && [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]]; then
+        if [[ -z "${STEALTHVM_HW_PROFILE_MAP:-}" ]]; then
+            STEALTHVM_HW_PROFILE_MAP="${STEALTHVM_ROOT:-$(pwd)}/templates/hardware-profile.map.json"
+        fi
+        hwprofile_resolve_from_env || die "하드웨어 프로필 매니페스트 적용 실패 — STEALTHVM_HW_PROFILE_JSON/MAP과 파일 권한 확인"
+    fi
     log_ok "설정 로드: $conf"
 }
 

@@ -24,6 +24,141 @@ OUTPUT_DIR="/opt/stealthvm/qemu-acpi"
 PATCH_DIR="$SCRIPT_DIR/patches/qemu-acpi"
 SCRIPT_ACPI_DIR="$SCRIPT_DIR/scripts/acpi"
 
+# R23 F7: WAET policy artifact consumed by module 06 (sourced there to emit a
+# per-domain <qemu:env>). Lives alongside the other /opt/stealthvm/*-env files.
+STEALTHVM_PREFIX="${STEALTHVM_PREFIX:-/opt/stealthvm}"
+WAET_ENV_FILE="${WAET_ENV_FILE:-$STEALTHVM_PREFIX/acpi-waet-env}"
+
+# ───────────────────────────────────────────────────────────────
+# R23 F7: resolve the operator WAET policy (native|omit|keep) into a concrete
+# runtime mode and persist it for module 06 to wire into the domain XML.
+#
+# Policy source (first set wins): ACPI_WAET_MODE, then STEALTHVM_ACPI_WAET_MODE.
+# Default = "keep" (upstream behaviour; the patched build is byte-identical to
+# stock QEMU when the env is unset/keep).  The three-way "native" case is
+# resolved HERE (not in C): we read the hardware-profile JSON and map the
+# boolean hardware_profile.acpi.waet to keep/omit.  C never parses JSON; the
+# v18 helper only ever sees the resolved keep/omit (plus a fail-safe for a
+# residual bare "native").  "native" with no usable profile FAILS CLOSED
+# rather than silently guessing (task R23 requirement).
+#
+# The resolved mode is written to WAET_ENV_FILE as:
+#   STEALTHVM_ACPI_WAET_MODE=<keep|omit>     # consumed by patched QEMU via m06
+#   STEALTHVM_ACPI_WAET_POLICY=<native|omit|keep>  # audit: operator's choice
+#   STEALTHVM_ACPI_WAET_SOURCE=<default|policy|native-profile>  # provenance
+# ───────────────────────────────────────────────────────────────
+waet_pybin() {
+    # Resolve a WORKING python interpreter.  Prefer python3, fall back to
+    # python; verify it actually runs (some hosts ship a non-functional
+    # python3 launcher stub).  Echo the binary or return non-zero.
+    local p
+    for p in python3 python; do
+        command -v "$p" >/dev/null 2>&1 || continue
+        "$p" -I -c 'import sys;sys.exit(0)' >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }
+    done
+    return 1
+}
+
+waet_native_profile_lookup() {
+    # Echo "true"/"false" from hardware_profile.acpi.waet in $1 (JSON path),
+    # or exit non-zero with an empty echo when the path/field is missing or
+    # malformed.  Uses -I (hardened: no cwd/site imports) so a planted
+    # json.py next to the profile can't hijack `import json`.
+    local json_path="$1" py
+    py="$(waet_pybin)" || return 3
+    "$py" -I - "$json_path" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(2)
+node = doc
+for key in ("hardware_profile", "acpi", "waet"):
+    if not isinstance(node, dict) or key not in node:
+        sys.exit(4)          # field absent -> caller fails closed
+    node = node[key]
+if isinstance(node, bool):
+    print("true" if node else "false")
+    sys.exit(0)
+sys.exit(5)                  # present but not a boolean
+PY
+}
+
+resolve_waet_policy() {
+    log_step "WAET 정책 해석 (native|omit|keep) 및 영속화"
+    local policy="${ACPI_WAET_MODE:-${STEALTHVM_ACPI_WAET_MODE:-keep}}"
+    policy="$(printf '%s' "$policy" | tr '[:upper:]' '[:lower:]')"
+    local resolved="" source="policy"
+
+    case "$policy" in
+        keep)
+            resolved="keep"; source="default"
+            log_info "WAET=keep — 업스트림 동작 유지 (WAET 방출, Flags=0x2)"
+            ;;
+        omit)
+            resolved="omit"
+            log_info "WAET=omit — 패치된 QEMU 가 WAET 테이블/슬롯/RSDT 참조를 방출하지 않음"
+            ;;
+        native)
+            # Consume the optional hardware-profile JSON; fail closed otherwise.
+            local prof="${STEALTHVM_HW_PROFILE_JSON:-}"
+            if [[ -z "$prof" ]]; then
+                die "ACPI_WAET_MODE=native 인데 STEALTHVM_HW_PROFILE_JSON(하드웨어 프로파일 JSON 경로)가 설정되지 않음 — 조용히 추정하지 않고 중단(fail-closed). native 프로파일을 제공하거나 ACPI_WAET_MODE=keep|omit 로 명시하십시오."
+            fi
+            [[ -r "$prof" ]] || die "ACPI_WAET_MODE=native: 하드웨어 프로파일을 읽을 수 없음: $prof (fail-closed)"
+            local waet_val rc=0
+            waet_val="$(waet_native_profile_lookup "$prof")" || rc=$?
+            case "$rc" in
+                0) : ;;
+                3) die "ACPI_WAET_MODE=native: python3 없음 — JSON 프로파일을 해석할 수 없음(fail-closed). python3 설치 또는 keep|omit 로 명시." ;;
+                2) die "ACPI_WAET_MODE=native: 프로파일 JSON 파싱 실패: $prof (fail-closed)" ;;
+                4) die "ACPI_WAET_MODE=native: 프로파일에 hardware_profile.acpi.waet 필드가 없음: $prof — 조용히 추정하지 않고 중단(fail-closed)." ;;
+                *) die "ACPI_WAET_MODE=native: hardware_profile.acpi.waet 가 boolean 이 아님: $prof (fail-closed)" ;;
+            esac
+            source="native-profile"
+            if [[ "$waet_val" == "true" ]]; then
+                resolved="keep"
+                log_info "WAET=native — 프로파일 hardware_profile.acpi.waet=true → keep (모델링 머신이 WAET 보유)"
+            else
+                resolved="omit"
+                log_info "WAET=native — 프로파일 hardware_profile.acpi.waet=false → omit (모델링 머신에 WAET 없음)"
+            fi
+            ;;
+        *)
+            die "지원하지 않는 ACPI_WAET_MODE='$policy' — native|omit|keep 중 하나여야 함(fail-closed)."
+            ;;
+    esac
+
+    # omit is only honored by the custom-patched QEMU (v18). Warn loudly if the
+    # operator asked to drop WAET but is NOT building the patched binary — the
+    # stock system QEMU ignores the env var and still emits WAET. No fake pass.
+    if [[ "$resolved" == "omit" ]]; then
+        log_warn "⚠ WAET omit 는 실제 Windows 부팅/부하 테스트로 검증해야 함: WAET 의 'ACPI PM timer good' 플래그 제거 시"
+        log_warn "   Windows 가 PM 타이머를 재교정/재확인할 수 있음(타이밍 경로 변경). 이 환경엔 빌드된 QEMU/Windows 부팅이 없어 정적 검증만 수행됨."
+        if [[ "${QEMU_ACPI_BUILD:-false}" != "true" ]]; then
+            log_warn "⚠ QEMU_ACPI_BUILD!=true — 시스템 QEMU 는 v18 패치가 없어 이 env 를 무시하고 WAET 를 계속 방출함."
+            log_warn "   omit 를 실제로 적용하려면 QEMU_ACPI_BUILD=true 로 패치된 QEMU 를 빌드하십시오."
+        fi
+    fi
+
+    # Persist for module 06 (0600; same treatment as the other *-env files).
+    local tmp
+    install -d -m 0755 "$STEALTHVM_PREFIX" 2>/dev/null || sudo mkdir -p "$STEALTHVM_PREFIX"
+    tmp="$(mktemp "${WAET_ENV_FILE}.XXXXXX")" || die "WAET env 임시파일 생성 실패"
+    {
+        printf '# Generated by modules/09-qemu-acpi-hardening.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'STEALTHVM_ACPI_WAET_MODE=%s\n'   "$resolved"
+        printf 'STEALTHVM_ACPI_WAET_POLICY=%s\n' "$policy"
+        printf 'STEALTHVM_ACPI_WAET_SOURCE=%s\n' "$source"
+    } > "$tmp"
+    if ! install -m 0600 "$tmp" "$WAET_ENV_FILE" 2>/dev/null; then
+        sudo install -m 0600 "$tmp" "$WAET_ENV_FILE" || die "WAET env 설치 실패: $WAET_ENV_FILE"
+    fi
+    rm -f "$tmp"
+    log_ok "WAET env 기록: $WAET_ENV_FILE (mode=$resolved policy=$policy source=$source)"
+}
+
 install_build_deps() {
     detect_distro
     log_step "QEMU 빌드 의존성 설치"
@@ -198,6 +333,15 @@ apply_stealthvm_acpi() {
         # patches/qemu-acpi/autovirt-requirements.md for the per-symbol
         # list of what the shipped base now provides.
         ["v3-delta.patch"]="-"
+        # R23 F7: v18 makes the pristine WAET emission conditional on the
+        # STEALTHVM_ACPI_WAET_MODE process-env var (resolve_waet_policy below
+        # populates it; module 06 wires it per-domain via <qemu:env>).  Gate
+        # "-" (always apply): with the env unset the acpi_build() output is
+        # byte-identical to upstream, so landing it unconditionally preserves
+        # the default behaviour while making "omit"/"native" selectable.  It
+        # is self-contained (own static helper in acpi-build.c, no dependency
+        # on the v12a stealthvm.c TU), so it needs no orchestrator sentinel.
+        ["v18-waet-mode.patch"]="-"
         # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
         ["v4-iommu.patch"]="$prefix/iommu-env"
         ["v5-dsdt-iommu.patch"]="$prefix/iommu-env"
@@ -473,6 +617,13 @@ build_qemu() {
 }
 
 main() {
+    # R23 F7: resolve + persist the WAET policy FIRST, regardless of whether a
+    # custom build runs this invocation.  Module 06 needs the resolved mode to
+    # wire <qemu:env> into the per-domain XML even when the patched QEMU was
+    # built on a previous run (QEMU_ACPI_BUILD=false this time).  Failures here
+    # (e.g. native with no profile) are fail-closed and abort before any build.
+    resolve_waet_policy
+
     if [[ "${QEMU_ACPI_BUILD:-false}" != "true" ]]; then
         log_info "QEMU ACPI 커스텀 빌드 비활성 (stealthvm.conf: QEMU_ACPI_BUILD=true 로 변경)"
         log_info "시스템 QEMU 사용 — OVMF 레이어의 ACPI OEM 패치(모듈 03)만 적용됨"

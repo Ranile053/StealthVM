@@ -234,6 +234,27 @@ QEMU_BUILD_TYPE="release"
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 
+# ── R23 F7: WAET (Windows ACPI Emulated Devices Table) 방출 정책 ──────────
+# 물리 머신에서 WAET 는 선택적이며 그 존재 자체가 플랫폼 프로파일 속성이다.
+# 업스트림 QEMU 11.0.3 은 build_waet() 로 WAET 를 무조건 방출한다. 이 정책은
+# patches/qemu-acpi/v18-waet-mode.patch 로 그 방출을 조건화한다.
+#   keep   = 업스트림 동작 유지(WAET 방출, Flags=0x2). 기본값.
+#   omit   = 패치된 QEMU 가 WAET 테이블/acpi_add_table 슬롯/RSDT 참조를 전부 생략.
+#   native = 아래 STEALTHVM_HW_PROFILE_JSON 의 hardware_profile.acpi.waet(boolean)
+#            을 읽어 true→keep, false→omit 로 해석. 프로파일/필드가 없으면
+#            조용히 추정하지 않고 fail-closed(모듈 09 가 중단)한다.
+# 배선: 모듈 09 가 이 값을 keep/omit 로 해석해 /opt/stealthvm/acpi-waet-env 에
+# 기록하고, 모듈 06 이 이를 읽어 도메인 XML 의 <qemu:env> 로 VM 별 주입한다.
+# 즉 호스트 전역이 아니라 per-VM 이다. 패치된 QEMU 는 ACPI 빌드 시 g_getenv 로
+# STEALTHVM_ACPI_WAET_MODE 를 읽는다(최종 통합 시 STEALTHVM_ACPI_WAET_MODE 로 매핑).
+# ⚠ omit 주의: WAET 의 'ACPI PM timer good' 플래그 제거는 Windows 의 PM 타이머
+#   재교정/재확인(타이밍 경로 변경)을 유발할 수 있어 실제 Windows 부팅/부하
+#   테스트로 검증해야 한다. omit 는 QEMU_ACPI_BUILD=true 패치 빌드에서만 동작한다.
+ACPI_WAET_MODE="keep"
+# ACPI_WAET_MODE="native" 일 때만 필요: 하드웨어 프로파일 JSON 경로.
+# 스키마 예: {"hardware_profile":{"acpi":{"waet":true}}}
+STEALTHVM_HW_PROFILE_JSON=""
+
 # ── Hyper-V Enlightenment 정책 (R4 D2-cpuid-deep / R23 CPUID-TSC) ──────────
 # HV_POLICY selects whether the optional <hyperv> feature group is rendered:
 #   hidden    omit the entire <hyperv> block and set hypervclock present='no'
@@ -665,6 +686,34 @@ STEALTHVM_LOCK_PERF_MSRS="true"
 # PAT 기본값, 클럭 모델링, EventLog 해시 등 R5 전 영역에서 참조.
 #   windows | linux | auto
 GUEST_OS_PROFILE="windows"
+
+# ── R23: QA 이미지 finalization 게이트 (modules/07-deploy.sh) ──────────────
+# 정상 QA 배포는 guest/finalize-qa-image.ps1 가 만든 "clean" 리포트를 요구한다
+# (게스트 내부에서 cleanup 적용 + strict residue 검증 통과). 이 파이프라인은
+# 예제 설정에서 기본 ON 이다. 리포트가 없음/오래됨/not-clean/다른 VM 에
+# 바인딩되면 07-deploy.sh 가 배포를 거부(fail-closed)한다.
+#
+# 생성(게스트 안, 관리자):
+#   powershell -ExecutionPolicy Bypass -File guest\finalize-qa-image.ps1 \
+#     -ReportDir C:\StealthVM\reports -VmName "<VM_NAME>" -VmUuid "<SMBIOS_SYS_UUID>"
+#   생성된 JSON 을 호스트의 STEALTHVM_QA_FINALIZE_REPORT 경로로 복사.
+#
+# 강한 바인딩: 게스트 finalize 에 -VmUuid "$SMBIOS_SYS_UUID" 를 전달하면 리포트의
+# image_identity.vm_uuid 가 아래 SMBIOS_SYS_UUID 와 대조되어 다른 VM 리포트
+# 오용을 막는다. (리포트에는 제품키/비밀번호/Windows MachineGuid 를 저장하지 않음.)
+STEALTHVM_QA_FINALIZE_GATE=1
+STEALTHVM_QA_FINALIZE_REPORT="/opt/stealthvm/qa-reports/${VM_NAME}-finalize.json"
+# 이보다 오래된 리포트는 stale 로 거부 (시간 단위, 기본 168h = 7일).
+STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS=168
+# 선택: 이미지 identity 문자열 바인딩 (게스트 finalize 의 -ImageId 와 일치해야 함).
+#STEALTHVM_QA_IMAGE_IDENTITY="win11-qa-gold-2026Q4"
+# UUID/identity 바인딩 토큰이 전혀 없을 때 VM 이름만으로 수용할지 (기본 0 = 거부).
+STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING=0
+# ── 문서화된 opt-out (legacy/manual 이미지 전용) ──
+# 둘 중 하나라도 켜면 게이트 비활성 — 이때 배포 동작은 게이트 도입 이전과 동일하게
+# 안전하게 유지된다(새로운 실패 경로 없음). 수동으로 정리한 이미지에만 사용.
+STEALTHVM_ALLOW_UNFINALIZED_IMAGE=0
+#STEALTHVM_QA_FINALIZE_GATE=0
 
 # ============================================================
 #  R5.1 — hardening pass (vendor/SKU-matched, blocker fixes)
@@ -1229,3 +1278,14 @@ STEALTHVM_AMD_HMAT_CROSS_BOTH_RD_NS=""
 STEALTHVM_AMD_HMAT_CROSS_BOTH_WR_NS=""
 STEALTHVM_AMD_HMAT_LOCAL_BW_MBS=""
 STEALTHVM_AMD_HMAT_CROSS_SOCKET_BW_MBS=""
+
+# ── Hardware identity manifest (host dump → QA guest identity) ──────────────
+# `scripts/hardware_profile.py dump --output /path/host.json`로 실제 호스트의
+# CPU/SMBIOS/ACPI/NIC/TPM/disk를 수집·검증한 뒤 그 경로를 지정한다. 값이 있으면
+# load_config가 설정 파일을 읽은 **뒤** 매니페스트 값을 authoritative하게 export하고,
+# module 29가 최종 일관성을 다시 검증한다. 빈 값이면 기존 프로필 전용 동작 그대로.
+# 매니페스트에는 시리얼/UUID가 포함되므로 0600 권한으로 보관할 것.
+# STEALTHVM_HW_PROFILE_JSON은 위 ACPI_WAET_MODE=native에서도 사용한다.
+# STEALTHVM_HW_PROFILE_MAP=""  # 비우면 templates/hardware-profile.map.json 사용
+# STEALTHVM_HW_PROFILE_ENV=""  # 비우면 /opt/stealthvm/hardware-profile.env (0600)
+# STEALTHVM_HW_PROFILE_STRICT="true"

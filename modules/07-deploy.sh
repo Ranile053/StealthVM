@@ -8,6 +8,129 @@ load_config "$SCRIPT_DIR/stealthvm.conf"
 
 DOMAIN_XML="/opt/stealthvm/${VM_NAME}.xml"
 
+# ── R23: QA 이미지 finalization 게이트 (default-on) ─────────────────────────
+# A normal QA deployment REQUIRES a clean guest finalization report produced by
+# guest/finalize-qa-image.ps1 (cleanup applied + strict residue verify passed).
+# The gate refuses to deploy when the configured report is missing, stale, not
+# clean, or bound to a DIFFERENT VM/host — so a report from another VM can never
+# be silently accepted. Opt-out for legacy/manual images is explicit and
+# documented (STEALTHVM_QA_FINALIZE_GATE=0 or STEALTHVM_ALLOW_UNFINALIZED_IMAGE=1);
+# when disabled, deploy behaves exactly as before this gate existed.
+#
+# Knobs (see stealthvm.conf.example):
+#   STEALTHVM_QA_FINALIZE_GATE           default 1 (on)
+#   STEALTHVM_QA_FINALIZE_REPORT         path to the JSON report (required when on)
+#   STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS  default 168 (7d); report older than this = stale
+#   STEALTHVM_QA_IMAGE_IDENTITY          optional image-identity string to bind to
+#   STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING default 0; allow name-only when no UUID/identity
+#   STEALTHVM_ALLOW_UNFINALIZED_IMAGE    legacy/manual opt-out (same effect as GATE=0)
+
+# >>>STEALTHVM_FINALIZE_GATE_BEGIN (tests/check-guest-finalize-pipeline.sh sources this block)
+# Emit KEY=VALUE facts parsed from a finalize report (always exits 0; errors are
+# reported as error=... lines so `set -e` never aborts the caller).
+_finalize_report_facts() {
+    local report="$1"
+    local py=""
+    if command -v python3 >/dev/null 2>&1; then py="python3"
+    elif command -v python >/dev/null 2>&1; then py="python"; fi
+    [[ -n "$py" ]] || { echo "error=no-python"; return 0; }
+    "$py" -I -c '
+import json,sys,datetime
+p=sys.argv[1]
+def emit(k,v): print("%s=%s"%(k,v))
+try:
+    with open(p,encoding="utf-8") as fh: d=json.load(fh)
+except Exception:
+    emit("error","parse"); sys.exit(0)
+if not isinstance(d,dict): emit("error","notobj"); sys.exit(0)
+emit("schema", d.get("schema",""))
+emit("overall_pass", str(d.get("overall_pass",False)).lower())
+ii=d.get("image_identity",{}) or {}
+emit("vm_name", ii.get("vm_name",""))
+emit("vm_uuid", ii.get("vm_uuid",""))
+emit("image_id", ii.get("image_id",""))
+g=d.get("generated_utc","")
+emit("generated_utc", g)
+try:
+    gt=datetime.datetime.strptime(g,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    age=(datetime.datetime.now(datetime.timezone.utc)-gt).total_seconds()/3600.0
+    emit("age_hours", "%.3f"%age)
+except Exception:
+    emit("age_hours","-1")
+' "$report" 2>/dev/null || echo "error=python-failed"
+}
+
+require_finalization_report() {
+    # Opt-out (legacy/manual images): behave exactly as pre-gate.
+    if [[ "${STEALTHVM_QA_FINALIZE_GATE:-1}" == "0" || "${STEALTHVM_ALLOW_UNFINALIZED_IMAGE:-0}" == "1" ]]; then
+        log_warn "QA finalization 게이트 비활성 — 클린 이미지 검증 없이 배포합니다 (legacy/manual opt-out)."
+        return 0
+    fi
+
+    local report="${STEALTHVM_QA_FINALIZE_REPORT:-}"
+    [[ -n "$report" ]] || die "QA finalization 게이트 활성인데 STEALTHVM_QA_FINALIZE_REPORT 가 비어 있습니다 — guest/finalize-qa-image.ps1 로 리포트를 생성하거나, legacy 이미지면 STEALTHVM_QA_FINALIZE_GATE=0 으로 opt-out 하세요."
+    [[ -f "$report" ]] || die "finalization 리포트 없음: $report — guest 에서 finalize-qa-image.ps1 실행 후 호스트로 복사하세요."
+
+    local facts schema overall vm_name vm_uuid image_id generated age err
+    facts="$(_finalize_report_facts "$report")"
+    err="$(printf '%s\n'     "$facts" | sed -n 's/^error=//p' | head -1)"
+    [[ -z "$err" ]] || die "finalization 리포트 파싱 실패($err): $report (python3 필요 또는 JSON 손상)"
+    schema="$(printf '%s\n'    "$facts" | sed -n 's/^schema=//p'       | head -1)"
+    overall="$(printf '%s\n'   "$facts" | sed -n 's/^overall_pass=//p' | head -1)"
+    vm_name="$(printf '%s\n'   "$facts" | sed -n 's/^vm_name=//p'      | head -1)"
+    vm_uuid="$(printf '%s\n'   "$facts" | sed -n 's/^vm_uuid=//p'      | head -1)"
+    image_id="$(printf '%s\n'  "$facts" | sed -n 's/^image_id=//p'     | head -1)"
+    generated="$(printf '%s\n' "$facts" | sed -n 's/^generated_utc=//p'| head -1)"
+    age="$(printf '%s\n'       "$facts" | sed -n 's/^age_hours=//p'    | head -1)"
+
+    [[ "$schema" == "stealthvm.qa-finalize" ]] || die "리포트 스키마 불일치($schema) — StealthVM finalize 리포트가 아닙니다: $report"
+    [[ "$overall" == "true" ]] || die "finalization 리포트가 CLEAN 이 아님(overall_pass=$overall) — 잔여물 제거 후 재검증 필요: $report"
+
+    # Staleness (authoritative timestamp travels inside the report).
+    local max_age="${STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS:-168}"
+    if [[ "$age" == "-1" || -z "$age" ]]; then
+        die "리포트 생성시각 파싱 실패(generated_utc=$generated) — 신선도 검증 불가: $report"
+    fi
+    # float compare via awk
+    if awk -v a="$age" -v m="$max_age" 'BEGIN{exit !(a>m)}'; then
+        die "finalization 리포트가 오래됨(${age}h > ${max_age}h) — 이미지 재-finalize 필요: $report"
+    fi
+    if awk -v a="$age" 'BEGIN{exit !(a<-0.05)}'; then
+        log_warn "리포트 생성시각이 미래($generated) — 호스트/게스트 시계 확인"
+    fi
+
+    # Identity binding: never accept a report from another VM/host.
+    [[ -n "$VM_NAME" ]] || die "VM_NAME 비어 있음 — finalization 리포트 바인딩 불가"
+    if [[ "${vm_name,,}" != "${VM_NAME,,}" ]]; then
+        die "리포트 VM 이름 불일치: 리포트='$vm_name' vs 배포='$VM_NAME' — 다른 VM 의 리포트일 수 있어 거부합니다: $report"
+    fi
+
+    local bound=0
+    if [[ -n "${SMBIOS_SYS_UUID:-}" && -n "$vm_uuid" ]]; then
+        if [[ "${vm_uuid,,}" != "${SMBIOS_SYS_UUID,,}" ]]; then
+            die "리포트 VM UUID 불일치: 리포트='$vm_uuid' vs 설정='$SMBIOS_SYS_UUID' — 거부합니다: $report"
+        fi
+        bound=1
+    fi
+    if [[ -n "${STEALTHVM_QA_IMAGE_IDENTITY:-}" ]]; then
+        if [[ "$image_id" != "${STEALTHVM_QA_IMAGE_IDENTITY}" ]]; then
+            die "리포트 image identity 불일치: 리포트='$image_id' vs 설정='${STEALTHVM_QA_IMAGE_IDENTITY}' — 거부합니다: $report"
+        fi
+        bound=1
+    fi
+    if [[ "$bound" -eq 0 ]]; then
+        # No strong binding token available — fail closed unless explicitly allowed.
+        if [[ "${STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING:-0}" == "1" ]]; then
+            log_warn "finalization 리포트가 이름(${VM_NAME})만으로 바인딩됨 — UUID/identity 미검증(STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING=1). 더 강한 바인딩 권장(SMBIOS_SYS_UUID 또는 STEALTHVM_QA_IMAGE_IDENTITY)."
+        else
+            die "finalization 리포트가 VM 이름만 일치하고 UUID/identity 바인딩 토큰이 없습니다 — 다른 VM 리포트 오용 방지를 위해 거부합니다. SMBIOS_SYS_UUID 를 게스트에 -VmUuid 로 전달하거나 STEALTHVM_QA_IMAGE_IDENTITY 를 설정하세요(또는 명시적으로 STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING=1)."
+        fi
+    fi
+
+    log_ok "QA finalization 게이트 통과 — clean 이미지(리포트 ${generated}, ${age}h, VM='$vm_name'$([[ $bound -eq 1 ]] && echo ', UUID/identity 바인딩됨'))"
+}
+# <<<STEALTHVM_FINALIZE_GATE_END
+
 create_disk() {
     if [[ -n "${NVME_PCI:-}" ]]; then
         log_info "NVMe passthrough 사용 — 가상 디스크 생성 불필요"
@@ -212,6 +335,8 @@ main() {
             # or identity-mismatched XML fails before we create disk/TPM state
             # (which would otherwise be orphaned under the wrong name).
             [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 먼저 실행"
+            # R23: fail-closed QA finalization gate (before any disk/TPM state).
+            require_finalization_report
             create_disk
             start_tpm
             define_vm
@@ -220,9 +345,9 @@ main() {
             start_vm
             ;;
         disk)    create_disk ;;
-        define)  define_vm ;;
+        define)  require_finalization_report; define_vm ;;
         hook)    setup_hook ;;
-        start)   start_tpm; start_vm ;;
+        start)   require_finalization_report; start_tpm; start_vm ;;
         iso)     attach_windows_iso "$iso" ;;
         *)
             echo "사용법: $0 [all|disk|define|hook|start|iso] [iso_path]"

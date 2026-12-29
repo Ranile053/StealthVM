@@ -61,7 +61,7 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
 
 ---
 
-## Apply order (v3 -> v17; v2 retired in R22 F1)
+## Apply order (v3 -> v18; v2 retired in R22 F1)
 
 Module 09 iterates `patches/qemu-acpi/*.patch` in alphanumeric filename order
 and gates each patch on an orchestrator-written sentinel
@@ -86,13 +86,87 @@ is applied first by `apply_autovirt_base()` and is **not** part of this loop.
 | `v15-amd-pptt.patch`               | R11 D4    | `.amd-acpi-apply` (m35)  | AMD 4-level PPTT (Package -> CCD -> CCX -> Core -> Thread) with L1/L2/L3, 28-byte Cache structures carrying Cache ID + valid flag. |
 | `v16-ivrs-cap-mask.patch`          | R11 N4    | `.amd-acpi-apply` (m35)  | IVHD Type-10h Flags: `0x00` (QEMU tell) -> `0x5E` (real Zen4 silhouette). |
 | `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base + `amd_iommu` BDF pinned to canonical `00:00.2`. |
+| `v18-waet-mode.patch`              | R23 F7    | -- (always)              | Make the pristine `build_waet()` emission conditional on `STEALTHVM_ACPI_WAET_MODE` (`omit` drops the WAET table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). Policy resolved by module 09, wired per-domain by module 06 `<qemu:env>`. See "WAET policy" below. |
 
-게이트가 없는 `v3-delta.patch` 는 언제나 적용됩니다 -- `autovirt-base` 위에
-쌓이는 DMA-서명 베이스 오버라이드라서 오케스트레이터 모듈을 안 돌려도 반드시
-깔립니다 (R22 F1 이전에는 `v2-cumulative.patch` 도 같은 역할이었으나 제거됨,
-위의 "Base layer" 섹션 참조). 게이트가 있는 패치는 해당 센티넬 파일
-(`/opt/stealthvm/iommu-env` 등) 이 디스크에 있을 때만 적용됩니다.
-센티넬이 없으면 "gated" 로 로그되고 스킵 -- 실패(skip)와는 구분됩니다.
+게이트가 없는 `v3-delta.patch` 와 `v18-waet-mode.patch` 는 언제나 적용됩니다.
+`v3-delta` 는 `autovirt-base` 위에 쌓이는 DMA-서명 베이스 오버라이드이고,
+`v18` 은 env 미설정 시 업스트림과 바이트 동일한(behavior-preserving) WAET
+조건화라서 둘 다 오케스트레이터 모듈을 안 돌려도 반드시 깔립니다 (R22 F1
+이전에는 `v2-cumulative.patch` 도 같은 역할이었으나 제거됨, 위의 "Base layer"
+섹션 참조). 게이트가 있는 패치는 해당 센티넬 파일 (`/opt/stealthvm/iommu-env`
+등) 이 디스크에 있을 때만 적용됩니다. 센티넬이 없으면 "gated" 로 로그되고
+스킵 -- 실패(skip)와는 구분됩니다.
+
+---
+
+## WAET policy (`v18-waet-mode.patch`, R23 F7)
+
+Pristine QEMU 11.0.3 emits the Windows ACPI Emulated Devices Table (WAET)
+unconditionally in `acpi_build()`:
+
+```c
+acpi_add_table(table_offsets, tables_blob);
+build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
+```
+
+`acpi_add_table()` records `table_data->len` into `table_offsets` (that
+offset becomes an RSDT entry), so neutering `build_waet()` alone would leave
+a dangling RSDT slot -- the slot **and** the table bytes must be suppressed
+together.  On physical machines WAET is optional and its presence is a
+platform-profile attribute, so a QA guest that must byte-match a specific
+hardware ACPI dump needs to be able to not carry it.  The pre-R23-F7 queue
+only avoided emitting a *duplicate* WAET (`v3-delta` dropped its re-emit
+hunk); it never made the pristine emission itself conditional.
+
+**C layer (the patch).** `v18` adds a self-contained static helper
+`stealthvm_waet_should_emit()` to `acpi-build.c` that reads the QEMU process
+env var `STEALTHVM_ACPI_WAET_MODE` at ACPI build time and wraps the two lines
+above in `if (stealthvm_waet_should_emit()) { ... }`:
+
+| `STEALTHVM_ACPI_WAET_MODE` | effect |
+|---------------------------|--------|
+| unset / `""` / `keep` / unknown | emit WAET (upstream behaviour -- **default**, byte-identical output) |
+| `omit` | do **not** emit: no table bytes, no `acpi_add_table` slot, no RSDT reference |
+| residual `native` | emit (fail-safe: module 09 should have resolved this to `keep`/`omit` already) |
+
+It deliberately does **not** depend on the `v12a` `hw/acpi/stealthvm.c` TU, so
+it applies and works even when the acpi-deep / AMD orchestrators are disabled.
+Its gate is `-` (always apply).
+
+**Policy + wiring (bash).** The operator knob is `ACPI_WAET_MODE`
+(`native|omit|keep`) in `stealthvm.conf`.  `modules/09`'s
+`resolve_waet_policy()` resolves it:
+
+- `keep`/`omit` pass through;
+- `native` reads `hardware_profile.acpi.waet` (boolean) from the JSON at
+  `STEALTHVM_HW_PROFILE_JSON` (schema `{"hardware_profile":{"acpi":{"waet":true}}}`),
+  mapping `true`->`keep`, `false`->`omit`.  A missing path / file / field, a
+  non-boolean value, a parse error, or no Python interpreter all
+  **fail closed** (`die`) rather than guessing.
+
+The resolved `keep`/`omit` is written to `/opt/stealthvm/acpi-waet-env`.
+`modules/06` sources that file and injects a **per-domain** `<qemu:env
+name='STEALTHVM_ACPI_WAET_MODE' value='...'/>` into the generated libvirt
+XML's `<qemu:commandline>` block.  Because `<qemu:env>` is a property of the
+domain XML, the scope is **per-VM, not host-global** (contrast a
+host-global `qemu.conf` setting).  The final StealthVM integration renames
+the var to `STEALTHVM_ACPI_WAET_MODE`; the sanitized workspace name is
+`STEALTHVM_ACPI_WAET_MODE`.
+
+**Trade-off (must be validated on real Windows).** WAET's single flag is
+"ACPI PM timer good", which tells Windows the ACPI PM timer can be read once
+for a reliable value (avoiding costly re-read VMExits).  Dropping WAET
+(`omit`) can make Windows re-read / cross-check / recalibrate the PM timer --
+a genuine timing-path change.  This **must** be confirmed with a Windows
+boot/load test.  This repository has no built QEMU + Windows guest, so the
+coverage shipped here is **static only** (apply-clean + hunk-count +
+pristine-symbol + collation + compile-shape); the runtime timing impact of
+`omit` is **not** verified here.
+
+`omit` is honoured only by the custom-patched binary; with
+`QEMU_ACPI_BUILD=false` the stock system QEMU has no `v18` patch and still
+emits WAET, so `resolve_waet_policy()` warns rather than reporting a false
+"omitted".
 
 ---
 
@@ -192,6 +266,7 @@ that PASSed under R22 still PASSes under R23.
 | `v15-amd-pptt.patch`            | **PASS** (R23 F5) | **PASS** | fail | R23 F5: BUNDLE strategy; three TU-local helpers inlined; nine stale symbols removed; `STEALTHVM_PPTT_NODE_PROCESSOR` replaced by literal `0` |
 | `v16-ivrs-cap-mask.patch`       | **PASS** | **PASS** | **PASS** | R20 F1 pristine body rewrite -- gated on `STEALTHVM_IVHD_FLAGS_SPOOF` |
 | `v17-amd-mcfg-ivrs.patch`       | **PASS** (R24 F1) | **PASS** | depends on v12a | R20 F1 retarget to `hw/acpi/stealthvm.c`. Same strict-numeric-order caveat as v9 pre-R24; R24 F1 renamed the helper (`v12.5` -> `v12a`) so `sort -V` now places the helper before v17 and this column flipped to PASS. |
+| `v18-waet-mode.patch`           | **PASS** (R23 F7) | **PASS** | **PASS** | R23 F7: anchored to pristine 11.0.3; hunk 2 context is the blank lines bracketing the `acpi_add_table`/`build_waet` pair, so it applies under BOTH collations regardless of whether `v3-delta` (inserts after) or `v15` (inserts before) landed first. Collation-robust despite the `v18`-vs-`v3`/`v15` ordering flip (a `vNN` name cannot sort after both `v3-delta` and `v15` in both collations, so the patch is order-independent by anchor design instead). Pristine-only PASS: emission guard is self-contained. |
 
 **Summary (R23 F1..F5, updated by R24 F1)**: At R23 F1..F5 landing
 13 / 15 scored patches applied cleanly under a strict `sort -V` numeric
@@ -237,7 +312,9 @@ env-collisions static gate (R24 F3)".
 (plain `sort` and `sort -V`) and compares per-patch outcomes.  As of
 R24 F6 (inline fix: `v9-mcfg-base.patch` renamed to `v12b-mcfg-base.patch`
 so it sorts after its `v12a-env-helpers.patch` dependency in both
-collations), both collations apply cleanly 16/16; gate RC=0.
+collations), both collations apply cleanly; R23 F7 added
+`v18-waet-mode.patch` (collation-robust by anchor design) so the gate now
+clears 17/17 in both `sort` and `sort -V`; gate RC=0.
 See `docs/kvm-build-validation.md` section "QEMU patch set --
 apply-order static gate (R24 F4)".
 

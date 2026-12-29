@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  StealthVM unattend.xml TEMPLATE for the Windows QA image sysprep flow.
+
+  Usage:
+    1. Copy this file to guest\unattend.xml.
+    2. Replace every @PLACEHOLDER@ (see list below). Do NOT commit a real
+       product key: supply it here at specialize time on the deploy host,
+       or inject it just before sysprep.
+    3. finalize-qa-image.ps1 must report a CLEAN image first, then run
+       guest\sysprep-generalize.ps1 -UnattendPath guest\unattend.xml.
+
+  Placeholders:
+    @PRODUCT_KEY@     Windows product/KMS key applied in the specialize pass.
+                      (Kept OUT of the finalize report by policy.)
+    @LOCALE@          e.g. en-US / ko-KR.
+    @TIMEZONE@        e.g. "UTC" / "Korea Standard Time".
+    @ORG@ / @OWNER@   registered organization / owner.
+
+  Identity reset semantics (item 4):
+    * ComputerName="*"  -> Windows generates a new random computer name on
+      specialize (fresh per deployed guest).
+    * A new machine SID / machine GUID is produced by `sysprep /generalize`
+      (generalize pass below), NOT by clearing logs.
+    * The product key is supplied HERE (specialize), not stored in the image.
+
+  arch is amd64; adjust if building an ARM64/x86 image.
+-->
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+
+  <!-- ========== generalize pass: strip machine identity ========== -->
+  <settings pass="generalize">
+    <component name="Microsoft-Windows-PnpSysprep" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <!-- Re-detect all devices on first boot; do NOT persist the build
+           host's device instances. This clears stale/non-present device
+           nodes as part of generalize. -->
+      <PersistAllDeviceInstalls>false</PersistAllDeviceInstalls>
+      <DoNotCleanUpNonPresentDevices>false</DoNotCleanUpNonPresentDevices>
+    </component>
+    <component name="Microsoft-Windows-Security-SPP" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <!-- Reset Windows activation/rearm state cleanly on generalize. -->
+      <SkipRearm>0</SkipRearm>
+    </component>
+  </settings>
+
+  <!-- ========== specialize pass: new name + product key ========== -->
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <!-- "*" => a new random computer name per deployed guest. -->
+      <ComputerName>*</ComputerName>
+      <ProductKey>@PRODUCT_KEY@</ProductKey>
+      <RegisteredOrganization>@ORG@</RegisteredOrganization>
+      <RegisteredOwner>@OWNER@</RegisteredOwner>
+      <TimeZone>@TIMEZONE@</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <!-- First-boot finalize + verify hook. SetupComplete.cmd (or this
+           RunSynchronous command) re-runs the strict residue verify on the
+           freshly specialized guest and writes a first-boot report. Replace
+           the path with where the pipeline is staged in the image. -->
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>powershell.exe -ExecutionPolicy Bypass -File C:\StealthVM\guest\verify.ps1 -ResidueStrict -JsonOut C:\StealthVM\firstboot-report.json</Path>
+          <Description>StealthVM first-boot strict residue verify</Description>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+
+  <!-- ========== oobeSystem pass: skip OOBE for QA ========== -->
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+      <UserLocale>@LOCALE@</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64"
+               publicKeyToken="31bf3856ad364e35" language="neutral"
+               versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+      <InputLocale>@LOCALE@</InputLocale>
+      <SystemLocale>@LOCALE@</SystemLocale>
+      <UILanguage>@LOCALE@</UILanguage>
+      <UserLocale>@LOCALE@</UserLocale>
+    </component>
+  </settings>
+
+</unattend>

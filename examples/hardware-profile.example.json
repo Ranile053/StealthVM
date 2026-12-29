@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "tool_version": "1.0.0",
+    "source": "sysroot",
+    "identifiers": "raw",
+    "warnings": [
+      {
+        "field": "acpi.tables",
+        "source": "sys/firmware/acpi/tables",
+        "reason": "no standard header (1 of 10 tables)"
+      }
+    ],
+    "content_digest": "sha256:ffd774f5d3814d3ed3cc1c1832f8971391af113ef5bfd4618da8e8b96a0654c2"
+  },
+  "cpu": {
+    "vendor": "GenuineIntel",
+    "brand": "Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz",
+    "family": 6,
+    "model": 158,
+    "stepping": 10,
+    "sockets": 1,
+    "physical_cores": 6,
+    "threads_per_core": 2,
+    "threads_per_core_uniform": true,
+    "logical_cpus": 12,
+    "tsc_frequency_khz": 3696000,
+    "nominal_frequency_khz": 3700000
+  },
+  "smbios": {
+    "bios_vendor": "Example BIOS Co.",
+    "bios_version": "1.20",
+    "bios_date": "03/15/2024",
+    "system_manufacturer": "Example Computer Co.",
+    "system_product": "Example Desktop 1",
+    "system_version": "1.0",
+    "system_serial": "EXAMPLE-SYS-0001",
+    "system_uuid": "00112233-4455-6677-8899-aabbccddeeff",
+    "board_manufacturer": "Example Boards",
+    "board_product": "EX-Z390",
+    "board_version": "Rev 1.xx",
+    "board_serial": "EXAMPLE-BOARD-0001",
+    "board_asset_tag": "EXAMPLE-TAG-0001",
+    "chassis_manufacturer": "Example Computer Co.",
+    "chassis_type": 3,
+    "chassis_version": "1.0",
+    "chassis_serial": "EXAMPLE-CHASSIS-0001",
+    "chassis_asset_tag": "EXAMPLE-TAG-0002"
+  },
+  "acpi": {
+    "oem_id": "EXMPLE",
+    "oem_table_id": "EXDESK01",
+    "oem_revision": 17244169,
+    "creator_id": "EXMC",
+    "creator_revision": 65555,
+    "tables": [
+      {
+        "name": "APIC",
+        "signature": "APIC",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "DMAR",
+        "signature": "DMAR",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "DSDT",
+        "signature": "DSDT",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "FACP",
+        "signature": "FACP",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "FACS",
+        "signature": "FACS",
+        "length": null,
+        "revision": null,
+        "oem_id": null,
+        "oem_table_id": null,
+        "oem_revision": null,
+        "creator_id": null,
+        "creator_revision": null
+      },
+      {
+        "name": "HPET",
+        "signature": "HPET",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "MCFG",
+        "signature": "MCFG",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "SSDT1",
+        "signature": "SSDT",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "SSDT2",
+        "signature": "SSDT",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      },
+      {
+        "name": "TPM2",
+        "signature": "TPM2",
+        "length": 40,
+        "revision": 6,
+        "oem_id": "EXMPLE",
+        "oem_table_id": "EXDESK01",
+        "oem_revision": 17244169,
+        "creator_id": "EXMC",
+        "creator_revision": 65555
+      }
+    ],
+    "present": {
+      "FACP": true,
+      "APIC": true,
+      "MCFG": true,
+      "HPET": true,
+      "WAET": false,
+      "DMAR": true,
+      "IVRS": false,
+      "PPTT": false,
+      "SRAT": false,
+      "SLIT": false,
+      "TPM2": true
+    },
+    "iommu_table_present": true,
+    "iommu_units": [
+      "dmar0",
+      "dmar1"
+    ]
+  },
+  "nic": {
+    "interface": "enp0s31f6",
+    "selected_by": "default_route",
+    "permanent_mac": "00:00:5e:00:53:01",
+    "oui": "00:00:5e",
+    "pci": {
+      "class": "0x020000",
+      "vendor": "0x8086",
+      "device": "0x15bc",
+      "address": "0000:00:1f.6",
+      "subsystem_vendor": "0x1234",
+      "subsystem_device": "0x0001",
+      "description": "Intel Corporation Ethernet Connection (7) I219-V"
+    }
+  },
+  "tpm": {
+    "present": true,
+    "version": "2.0",
+    "manufacturer": "INTC",
+    "manufacturer_id": "0x494e5443",
+    "model": "Intel",
+    "firmware": "0x01f4000203e80000",
+    "ek_nv_indices": [
+      "0x01c00002",
+      "0x01c0000a"
+    ],
+    "ek_certificate": {
+      "path": "ek_cert.der",
+      "sha256": "643b87b6a9df87a09b9f787582bf95aef7d038d636db20e0cfa07d8b9f75424b",
+      "manufacturer_id": "0x494e5443"
+    }
+  },
+  "disks": [
+    {
+      "name": "nvme0n1",
+      "primary": true,
+      "model": "Example NVMe SSD",
+      "serial": "EXAMPLE-NVME-0001",
+      "wwid": "eui.0000000000000001",
+      "bus": "nvme",
+      "size_bytes": 1000204886016,
+      "pci": {
+        "class": "0x010802",
+        "vendor": "0x144d",
+        "device": "0xa808",
+        "address": "0000:03:00.0",
+        "subsystem_vendor": "0x1234",
+        "subsystem_device": "0x0001",
+        "description": "Samsung Electronics Co Ltd NVMe SSD Controller SM981/PM981/PM983"
+      }
+    },
+    {
+      "name": "sda",
+      "primary": false,
+      "model": "Example SATA SSD 870",
+      "serial": "EXAMPLE-SATA-0001",
+      "wwid": "naa.5000000000000001",
+      "bus": "ata",
+      "size_bytes": 500107862016,
+      "pci": {
+        "class": "0x010601",
+        "vendor": "0x8086",
+        "device": "0xa352",
+        "address": "0000:00:17.0",
+        "subsystem_vendor": "0x1234",
+        "subsystem_device": "0x0001",
+        "description": "Intel Corporation Cannon Lake PCH SATA AHCI Controller"
+      }
+    }
+  ],
+  "controllers": {
+    "gpu": [
+      {
+        "class": "0x030000",
+        "vendor": "0x8086",
+        "device": "0x3e92",
+        "address": "0000:00:02.0",
+        "subsystem_vendor": "0x1234",
+        "subsystem_device": "0x0001",
+        "description": "Intel Corporation CoffeeLake-S GT2 [UHD Graphics 630]"
+      }
+    ],
+    "audio": [
+      {
+        "class": "0x040300",
+        "vendor": "0x8086",
+        "device": "0xa348",
+        "address": "0000:00:1f.3",
+        "subsystem_vendor": "0x1234",
+        "subsystem_device": "0x0001",
+        "description": "Intel Corporation Cannon Lake PCH cAVS"
+      }
+    ],
+    "usb": [
+      {
+        "class": "0x0c0330",
+        "vendor": "0x8086",
+        "device": "0xa36d",
+        "address": "0000:00:14.0",
+        "subsystem_vendor": "0x1234",
+        "subsystem_device": "0x0001",
+        "description": "Intel Corporation Cannon Lake PCH USB 3.1 xHCI Host Controller"
+      }
+    ]
+  }
+}
