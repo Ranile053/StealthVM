@@ -7,9 +7,10 @@
 # that each hunk header's "@@ -A,B +C,D @@" counts match its body; it never
 # touches a source tree. This script is the complementary dynamic gate: it
 # copies a real QEMU 11.0.3 source tree and actually runs `patch -F3` for
-# every ACPI v*.patch in glob order. The current set has 16 scored
-# patches (including v12b and the R23 F7 v18-waet-mode) and one
-# separately reported helper (v12a).
+# every ACPI v*.patch in glob order. The current set has 18 scored
+# patches (including v12b, the R23 F7 v18-waet-mode, and the R23 F8
+# v19-dmar-mode + v20-ich9-profile) and one separately reported
+# helper (v12a).
 # The smoke does not model module 09's per-file selection rules.
 #
 # It is deliberately CI-safe: with no QEMU tree available it prints a skip
@@ -37,13 +38,15 @@
 #   2 - setup error or threshold above the number of scored patches present
 #
 # Overrides
-#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 16 --
+#   QEMU_ACPI_MIN_PASS=N              scored passes required (default 18 --
 #                                     R24 F2 raised the floor from 12 to 15
 #                                     after R23 brought all scored patches
 #                                     to PASS against pristine 11.0.3 +
 #                                     autovirt-base; R23 F7 raised it to 16
 #                                     when v18-waet-mode joined the scored
-#                                     set.  Any new breakage now trips the
+#                                     set; R23 F8 raised it to 18 when
+#                                     v19-dmar-mode + v20-ich9-profile
+#                                     joined.  Any new breakage now trips the
 #                                     script instead of silently slipping
 #                                     past CI.)
 #   ACPI_AUTOVIRT_BASE_PATCH=/path    AutoVirt base (see above)
@@ -57,7 +60,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PATCH_DIR="${QEMU_ACPI_PATCH_DIR:-${REPO_ROOT}/patches/qemu-acpi}"
-MIN_PASS="${QEMU_ACPI_MIN_PASS:-16}"
+MIN_PASS="${QEMU_ACPI_MIN_PASS:-18}"
 
 info() { printf 'ok  : %s\n' "$*"; }
 note() { printf 'note: %s\n' "$*"; }

@@ -1,16 +1,32 @@
 # StealthVM R7.1 D3 - hv-persona-full (R7 + BLOCKER-7 + BLOCKER-8 + cross-group)
+#  + R23 follow-up C (WP1/WP2/WP4): wire the two previously-reserved knobs and
+#    correct the HvGetVpIndexFromApicId dispatch. No kvm_host.h change in R23.
 #
 # Adds (all gated on stealthvm_hv_enable=1 AND per-feature knob):
 #  - HvCallGetVpIndexFromApicId (0x0074) - VpIndex routed through
-#    stealthvm_hv_vpindex() (R6.1 symbol, hv-msr-shape) when crc knob is set
+#    stealthvm_hv_vpindex() (R6.1 symbol, hv-msr-shape) when the crc knob is set.
+#    R23 WP4: it is a TLFS *rep* hypercall - the rep input (HV_APIC_ID[]) begins
+#    after the 16-byte fixed header (STEALTHVM_HV_GET_VP_INDEX_HDR_LEN), the u64
+#    result encodes reps-completed in bits [43:32] (HV_HYPERCALL_REP_COMP_OFFSET),
+#    result_gpa is passed by value, and the APIC-id accessor is the in-tree
+#    kvm_xapic_id() (the R7.1 draft called kvm_apic_id(), which does not exist in
+#    v6.6, so the handler never actually compiled).
 #  - HvCallSendSyntheticClusterIpi(Ex) latency + recipient unshape
-#  - HV_X64_MSR_VP_ASSIST_PAGE full layout + shaped VpIndex at 0x08
-#    (RESERVED: helper stealthvm_hv_fill_vp_assist_page() is DEFINED but has no
-#    active call site; the stealthvm_hv_vp_assist_full knob is currently a no-op)
+#  - HV_X64_MSR_VP_ASSIST_PAGE (TLFS v9 struct hv_vp_assist_page). R23 WP1: on
+#    enable, stealthvm_hv_fill_vp_assist_page() resets ONLY the KVM-owned status
+#    fields (apic_assist @0x00, vtl_entry_reason @0x08, synthetic timer @0x38)
+#    through kvm_vcpu_map(), and PRESERVES the guest-owned nested-virt fields
+#    (nested_control @0x20, enlighten_vmentry @0x28, current_nested_vmcs @0x30)
+#    that the DirectHypercall / enlighten-vmentry features read back. The R7.1
+#    draft's "VpIndex @0x08 / SNCX @0x20" writes are removed: those offsets are
+#    vtl_entry_reason and nested_control, so stamping them corrupted nested VBS
+#    state - which is why the helper was never wired. Knob 0 = exact upstream
+#    apic_assist-only clear.
 #  - HV_X64_MSR_TIME_REF_COUNT rebased on sha256(seed|uuid|boot_id) anchor
-#  - HV_X64_MSR_GUEST_OS_ID cross-check against CPUID 0x40000000
-#    (RESERVED: helper stealthvm_hv_guest_os_id_vendor_match() is DEFINED but has
-#    no active call site; the stealthvm_hv_guest_os_id_vendor_check knob is a no-op)
+#  - HV_X64_MSR_GUEST_OS_ID cross-check against CPUID 0x40000000. R23 WP2:
+#    stealthvm_hv_guest_os_id_vendor_match() is wired into the write path - a
+#    non-zero identity write requires the partition to advertise "Microsoft Hv";
+#    composes with (independent of) stealthvm_hv_guest_os_id_strict.
 #  - CPUID 0x40000080..0x40000085 REPLACE-IN-PLACE (default off; R6.1 wins)
 #  - HV_X64_MSR_CRASH_P0..P4 + CRASH_CTL partition-reset simulation
 #
@@ -19,7 +35,7 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1178,6 +1178,13 @@
+@@ -1142,6 +1142,13 @@ struct kvm_hv {
  
  	struct hv_partition_assist_pg *hv_pa_pg;
  	struct kvm_hv_syndbg hv_syndbg;
@@ -47,14 +63,17 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <crypto/hash.h>
  
  #include <asm/apicdef.h>
-@@ -233,6 +237,83 @@
- module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
+@@ -234,6 +238,92 @@ module_param_named(stealthvm_hv_tlfs5, stealthvm_hv_tlfs5, bool, 0444);
  MODULE_PARM_DESC(stealthvm_hv_tlfs5,
  	"R6.1 D2: synthesize Hyper-V TLFS v5 nested CPUID leaves 0x40000080..0x4000008A.");
-+
-+/* R7.1 D3: TLFS layout pins - canonical home (deduplicated from sister patches). */
+ 
++/* R7.1 D3: TLFS layout pins - canonical home (deduplicated from sister patches).
++ * R23 WP1 also pins current_nested_vmcs: stealthvm_hv_fill_vp_assist_page()
++ * preserves exactly {nested_control, enlighten_vmentry, current_nested_vmcs} as
++ * guest/L1-owned, so a TLFS reshuffle of any of the three is a build error. */
 +static_assert(offsetof(struct hv_vp_assist_page, nested_control) == 32);
 +static_assert(offsetof(struct hv_vp_assist_page, enlighten_vmentry) == 40);
++static_assert(offsetof(struct hv_vp_assist_page, current_nested_vmcs) == 48);
 +
 +/* ---- R7.1 D3 persona knobs ---- */
 +static bool stealthvm_hv_get_vp_idx __read_mostly = true;
@@ -80,7 +99,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static bool stealthvm_hv_vp_assist_full __read_mostly = true;
 +module_param_named(stealthvm_hv_vp_assist_full, stealthvm_hv_vp_assist_full, bool, 0444);
 +MODULE_PARM_DESC(stealthvm_hv_vp_assist_full,
-+	"R7.1 D3 (RESERVED/NO-OP): stealthvm_hv_fill_vp_assist_page() is defined but has no call site; this knob currently does nothing.");
++	"R23 WP1: on HV_X64_MSR_VP_ASSIST_PAGE enable, (re)init only the KVM-owned TLFS v9 struct hv_vp_assist_page fields (apic_assist, vtl_entry_reason, synthetic_time_unhalted_timer_expired) via kvm_vcpu_map, preserving guest-owned nested_control/enlighten_vmentry/current_nested_vmcs. 0 = exact upstream apic_assist-only clear.");
 +
 +static bool stealthvm_hv_time_ref_partition __read_mostly = true;
 +module_param_named(stealthvm_hv_time_ref_partition, stealthvm_hv_time_ref_partition, bool, 0444);
@@ -90,7 +109,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static bool stealthvm_hv_guest_os_id_vendor_check __read_mostly = true;
 +module_param_named(stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_guest_os_id_vendor_check, bool, 0444);
 +MODULE_PARM_DESC(stealthvm_hv_guest_os_id_vendor_check,
-+	"R7.1 D3 (RESERVED/NO-OP): stealthvm_hv_guest_os_id_vendor_match() is defined but has no call site; this knob currently does nothing.");
++	"R23 WP2: on a non-zero HV_X64_MSR_GUEST_OS_ID write, require the partition to advertise \"Microsoft Hv\" in CPUID 0x40000000 (stealthvm_hv_guest_os_id_vendor_match); reject incoherent configs with #GP. Composes with (independent of) stealthvm_hv_guest_os_id_strict; 0 = preserve strict-only behaviour.");
 +
 +/* CROSS-GROUP FIX: default FALSE so R6.1 TLFS v5 wins unless module 17
 + * explicitly flips this to 1. When set, fill_tlfs_v8 REPLACES v5 entries. */
@@ -105,9 +124,14 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	"R7.1 D3: HV_X64_MSR_CRASH_CTL notify triggers simulated partition reset (clears P0..P4, re-seeds anchor).");
 +
 +#define STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID 0x0074
-+#define STEALTHVM_HV_VP_ASSIST_LEN                    PAGE_SIZE
-+#define STEALTHVM_HV_VP_ASSIST_VPIDX_OFF              0x08
-+#define STEALTHVM_HV_VP_ASSIST_SNCX_OFF               0x20
++/*
++ * R23 WP4: TLFS HvGetVpIndexFromApicId (0x0074) fixed input header that
++ * precedes the rep input array: HV_PARTITION_ID PartitionId (8) +
++ * HV_VTL TargetVtl (1) + 7 reserved = 16 bytes. The rep input
++ * (HV_APIC_ID[], 4B each) begins at ingpa + this length; the rep output
++ * (HV_VP_INDEX[], 4B each) has no fixed header and begins at outgpa.
++ */
++#define STEALTHVM_HV_GET_VP_INDEX_HDR_LEN             16
 +#define STEALTHVM_HV_CRASH_CTL_NOTIFY                 0x8000000000000000ULL
 +
 +/*
@@ -125,13 +149,38 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static void stealthvm_hv_fill_tlfs_v8(struct kvm_cpuid_entry2 *entries, int *nent, int maxnent);
 +static void stealthvm_hv_shape_ipi_latency(void);
 +static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm);
-+static int  stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu, u64 param_gpa, u64 *result_gpa, u16 rep_cnt);
++static u64  stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu, u64 param_gpa, u64 result_gpa, u16 rep_cnt);
 +static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
 +void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
- 
++
  #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
  #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
-@@ -1749,10 +1830,20 @@
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
+@@ -1681,6 +1771,23 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 			kvm_inject_gp(vcpu, 0);
+ 			return 1;
+ 		}
++		/*
++		 * R23 WP2: partition vendor coherence. A guest that writes a
++		 * non-zero OS identity must be running on a partition that
++		 * advertises "Microsoft Hv" in CPUID 0x40000000; otherwise the
++		 * GUEST_OS_ID write and the CPUID vendor signature contradict
++		 * each other. Reject fail-closed with #GP, the same shape the
++		 * strict check uses. This is independent of (and composes with)
++		 * stealthvm_hv_guest_os_id_strict: a zero write always clears the
++		 * identity and is never vendor-checked.
++		 */
++		if (!host && data && stealthvm_hv_is_active() &&
++		    stealthvm_hv_guest_os_id_vendor_check &&
++		    !stealthvm_hv_guest_os_id_vendor_match(vcpu)) {
++			trace_kvm_hv_guest_os_id_reject(vcpu->vcpu_id, data);
++			kvm_inject_gp(vcpu, 0);
++			return 1;
++		}
+ 		hv->hv_guest_os_id = data;
+ 		/* setting guest os id to zero disables hypercall page */
+ 		if (!hv->hv_guest_os_id)
+@@ -1749,10 +1856,20 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
  		}
  		break;
  	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
@@ -152,7 +201,32 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		if (host)
  			return kvm_hv_msr_set_crash_ctl(kvm, data);
  
-@@ -1957,6 +2048,22 @@
+@@ -1873,9 +1990,23 @@ static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data, bool host)
+ 		 * Clear apic_assist portion of struct hv_vp_assist_page
+ 		 * only, there can be valuable data in the rest which needs
+ 		 * to be preserved e.g. on migration.
++		 *
++		 * R23 WP1: when stealthvm_hv_vp_assist_full is set, route the
++		 * clear through a full-TLFS-v9-layout-aware helper that resets
++		 * only the KVM-owned status fields and preserves every
++		 * guest-owned field (nested_control / enlighten_vmentry /
++		 * current_nested_vmcs, consumed by the DirectHypercall and
++		 * enlighten-vmentry features) plus the migration-preserved
++		 * remainder. stealthvm_hv_vp_assist_full=0 regresses to the
++		 * exact upstream apic_assist-only __put_user() below.
+ 		 */
+-		if (__put_user(0, (u32 __user *)addr))
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_vp_assist_full)) {
++			if (stealthvm_hv_fill_vp_assist_page(vcpu, gfn_to_gpa(gfn)))
++				return 1;
++		} else if (__put_user(0, (u32 __user *)addr)) {
+ 			return 1;
++		}
+ 		hv_vcpu->hv_vapic = data;
+ 		kvm_vcpu_mark_page_dirty(vcpu, gfn);
+ 		if (kvm_lapic_set_pv_eoi(vcpu,
+@@ -1953,6 +2084,22 @@ static int kvm_hv_get_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata,
  		break;
  	case HV_X64_MSR_TIME_REF_COUNT:
  		data = get_time_ref_counter(kvm);
@@ -175,7 +249,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		break;
  	case HV_X64_MSR_REFERENCE_TSC:
  		data = hv->hv_tsc_page;
-@@ -3087,7 +3194,26 @@
+@@ -3083,8 +3230,27 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
  			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
  			break;
  		}
@@ -190,19 +264,20 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			}
 +		}
  		ret = kvm_hv_send_ipi(vcpu, &hc);
-+		break;
+ 		break;
 +
 +	case STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID:
 +		if (stealthvm_hv_is_active() && stealthvm_hv_get_vp_idx) {
 +			ret = stealthvm_hv_handle_get_vp_index(vcpu,
-+				hc.ingpa, &hc.outgpa, hc.rep_cnt);
++				hc.ingpa, hc.outgpa, hc.rep_cnt);
 +			break;
 +		}
 +		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
- 		break;
++		break;
  	case HVCALL_POST_DEBUG_DATA:
  	case HVCALL_RETRIEVE_DEBUG_DATA:
-@@ -3422,11 +3548,268 @@
+ 		if (unlikely(hc.fast)) {
+@@ -3418,6 +3584,10 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  		stealthvm_hv_fill_nested_tlfs5(cpuid_entries, &nent,
  					       ARRAY_SIZE(cpuid_entries));
  
@@ -213,15 +288,30 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	if (copy_to_user(entries, cpuid_entries,
  			 nent * sizeof(struct kvm_cpuid_entry2)))
  		return -EFAULT;
- 
+@@ -3425,6 +3595,329 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  	return 0;
-+}
-+
+ }
+ 
 +/* ==== R7.1 D3 helpers ==== */
 +
-+/* BLOCKER-8 + CROSS-GROUP: route VpIndex output through R6.1 shape helper. */
-+static int stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu,
-+					    u64 param_gpa, u64 *result_gpa,
++/*
++ * BLOCKER-8 + CROSS-GROUP: route VpIndex output through R6.1 shape helper.
++ *
++ * R23 WP4: HvGetVpIndexFromApicId (0x0074) is a TLFS *rep* hypercall. Two
++ * fidelity fixes over the R7.1 draft:
++ *   1. The rep input array of HV_APIC_ID begins AFTER the 16-byte fixed
++ *      input header (PartitionId + TargetVtl + reserved), not at ingpa+0
++ *      (which read PartitionId as the first APIC id). See
++ *      STEALTHVM_HV_GET_VP_INDEX_HDR_LEN.
++ *   2. The u64 result must encode "reps completed" in bits [43:32]
++ *      (HV_HYPERCALL_REP_COMP_OFFSET); a plain 0 told the guest that zero
++ *      reps completed. On a mid-array failure the count completed so far
++ *      is returned alongside the error status, as real Hyper-V does.
++ * The return type widens to u64 so the rep-completion field is not lost to
++ * an int truncation.
++ */
++static u64 stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu,
++					    u64 param_gpa, u64 result_gpa,
 +					    u16 rep_cnt)
 +{
 +	struct kvm *kvm = vcpu->kvm;
@@ -233,13 +323,25 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	if (!rep_cnt) rep_cnt = 1;
 +
 +	for (rep = 0; rep < rep_cnt; rep++) {
-+		if (kvm_read_guest(kvm, param_gpa + rep * sizeof(u32),
++		if (kvm_read_guest(kvm,
++				   param_gpa + STEALTHVM_HV_GET_VP_INDEX_HDR_LEN +
++				   (u64)rep * sizeof(u32),
 +				   &apic_id, sizeof(apic_id)))
-+			return HV_STATUS_INVALID_PARAMETER;
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
 +
 +		found_idx = (u32)-1;
 +		kvm_for_each_vcpu(i, target, kvm) {
-+			if (kvm_apic_id(target->arch.apic) == apic_id) {
++			/*
++			 * R23 WP4: the R7.1 draft called kvm_apic_id(), which
++			 * does not exist in v6.6 (the handler was never compiled
++			 * because the knob was effectively dormant). The in-tree
++			 * accessor reachable from hyperv.c via "lapic.h" is
++			 * kvm_xapic_id() (8-bit xAPIC id). x2APIC ids > 0xFF are
++			 * out of scope here; VBS Windows guests in this profile
++			 * use xAPIC ids that track the VP index.
++			 */
++			if (kvm_xapic_id(target->arch.apic) == apic_id) {
 +				if (READ_ONCE(stealthvm_hv_vp_index_crc))
 +					found_idx = stealthvm_hv_vpindex(kvm, (u32)target->vcpu_idx);
 +				else
@@ -249,13 +351,16 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		}
 +
 +		if (found_idx == (u32)-1)
-+			return HV_STATUS_INVALID_PARAMETER;
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
 +
-+		if (kvm_write_guest(kvm, *result_gpa + rep * sizeof(u32),
++		if (kvm_write_guest(kvm, result_gpa + (u64)rep * sizeof(u32),
 +				    &found_idx, sizeof(found_idx)))
-+			return HV_STATUS_INVALID_PARAMETER;
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
 +	}
-+	return 0;
++	return HV_STATUS_SUCCESS |
++	       ((u64)rep_cnt << HV_HYPERCALL_REP_COMP_OFFSET);
 +}
 +
 +static void stealthvm_hv_shape_ipi_latency(void)
@@ -270,33 +375,73 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	ndelay(lo + (get_random_u32() % (hi - lo)));
 +}
 +
-+/* CROSS-GROUP FIX: VP-assist-page VpIndex at 0x08 shaped via R6.1 helper.
-+ * NOT WIRED (R23): no caller exists; stealthvm_hv_vp_assist_full is a documented no-op. */
-+static int __maybe_unused stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
++/*
++ * R23 WP1: full-TLFS-v9-layout-aware (re)initialisation of the guest
++ * VP_ASSIST_PAGE on HV_X64_MSR_VP_ASSIST_PAGE enable, gated by
++ * stealthvm_hv_vp_assist_full. Wired from kvm_hv_set_msr().
++ *
++ * The R7.1 draft wrote a "shaped VpIndex" at offset 0x08 and the ASCII
++ * magic "SNCX" at 0x20. Against the real struct hv_vp_assist_page
++ * (arch/x86/include/asm/hyperv-tlfs.h:405) offset 0x08 is vtl_entry_reason
++ * and 0x20 is nested_control -- a GUEST-owned field whose
++ * features.directhypercall / enlighten_vmentry bits are read back by the
++ * DirectHypercall and enlighten-vmentry features. Zero-filling the whole
++ * page and stamping those offsets would corrupt nested VBS state, which is
++ * exactly why the draft was never wired. This rewrite respects the layout:
++ *
++ *   KVM-owned fields reset to the TLFS v9 clean state on (re)enable:
++ *     apic_assist (0x00)                            -> PV-EOI disarmed
++ *                                                      (upstream parity)
++ *     vtl_entry_reason / vtl_reserved (0x08/0x0C)   -> no pending VTL entry
++ *     synthetic_time_unhalted_timer_expired (0x38)  -> no pending expiry
++ *
++ *   Guest-owned / migration-preserved fields left byte-for-byte intact:
++ *     nested_control (0x20), enlighten_vmentry (0x28),
++ *     current_nested_vmcs (0x30), vtl_ret_x64rax/rcx (0x10/0x18),
++ *     virtualization_fault_information (0x40), intercept_message (0x70),
++ *     vtl_ret_actions (0x170).
++ *
++ * The page is accessed through one coherent kvm_vcpu_map() mapping and
++ * marked dirty on release. Layout offsets are pinned by static_asserts: the
++ * KVM-owned write targets below, and the preserved guest-owned trio at the
++ * TLFS layout-pin block above, so a TLFS reshuffle is a build error, not
++ * silent corruption.
++ */
++static_assert(offsetof(struct hv_vp_assist_page, apic_assist) == 0x00);
++static_assert(offsetof(struct hv_vp_assist_page, vtl_entry_reason) == 0x08);
++static_assert(offsetof(struct hv_vp_assist_page,
++		       synthetic_time_unhalted_timer_expired) == 0x38);
++static int stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
 +{
-+	u8  page[STEALTHVM_HV_VP_ASSIST_LEN];
-+	u32 shaped_vp_idx;
++	struct kvm_host_map map;
++	struct hv_vp_assist_page *vp;
 +
-+	memset(page, 0, sizeof(page));
-+	page[0x00] = 0x01;
++	if (kvm_vcpu_map(vcpu, gpa_to_gfn(gpa), &map))
++		return -EFAULT;
++	vp = map.hva;
 +
-+	if (READ_ONCE(stealthvm_hv_vp_index_crc))
-+		shaped_vp_idx = stealthvm_hv_vpindex(vcpu->kvm, (u32)vcpu->vcpu_idx);
-+	else
-+		shaped_vp_idx = (u32)vcpu->vcpu_idx;
-+	put_unaligned_le32(shaped_vp_idx, &page[STEALTHVM_HV_VP_ASSIST_VPIDX_OFF]);
++	/* KVM-owned status fields -> TLFS v9 clean reset. */
++	vp->apic_assist = 0;
++	vp->vtl_entry_reason = 0;
++	vp->vtl_reserved = 0;
++	vp->synthetic_time_unhalted_timer_expired = 0;
 +
-+	page[STEALTHVM_HV_VP_ASSIST_SNCX_OFF + 0] = 'S';
-+	page[STEALTHVM_HV_VP_ASSIST_SNCX_OFF + 1] = 'N';
-+	page[STEALTHVM_HV_VP_ASSIST_SNCX_OFF + 2] = 'C';
-+	page[STEALTHVM_HV_VP_ASSIST_SNCX_OFF + 3] = 'X';
++	/* Guest-owned nested-virt fields (nested_control / enlighten_vmentry /
++	 * current_nested_vmcs) and the migration-preserved blobs are
++	 * deliberately NOT touched here. */
 +
-+	return kvm_vcpu_write_guest(vcpu, gpa, page, sizeof(page));
++	kvm_vcpu_unmap(vcpu, &map, true);
++	return 0;
 +}
 +
-+/* NOT WIRED (R23): no caller exists; the stealthvm_hv_guest_os_id_vendor_check
-+ * knob is a documented no-op. __maybe_unused keeps the build clean. */
-+static bool __maybe_unused stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
++/*
++ * R23 WP2: wired from the HV_X64_MSR_GUEST_OS_ID write path. True iff the
++ * partition advertises the Hyper-V vendor signature "Microsoft Hv" in
++ * CPUID 0x40000000 EBX/ECX/EDX ("Micr"/"osof"/"t Hv" as little-endian
++ * u32s). A guest that writes a Windows GUEST_OS_ID while the partition
++ * does NOT present this signature is an incoherent configuration.
++ */
++static bool stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
 +{
 +	struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0x40000000);
 +	if (!e) return false;
@@ -468,6 +613,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	hv->stealthvm_hv_crash_ctl = 0;
 +
 +	WRITE_ONCE(hv->stealthvm_hv_in_reset, false);
- }
- 
++}
++
  /* ===== StealthVM R6.1 D2 helpers ========================================== */
+ 
+ static bool stealthvm_hv_guest_os_id_valid(u64 data)

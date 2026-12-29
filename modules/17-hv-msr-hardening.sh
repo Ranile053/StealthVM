@@ -175,13 +175,20 @@ hv_write_modprobe_conf() {
     local ref_tsc_v9 stimer_persona synic_simp_v9
     local time_ref_partition vp_assist_full
 
-    # NOTE (R23): vp_assist_full (stealthvm_hv_vp_assist_full) and
-    # guest_os_id_vendor_check (stealthvm_hv_guest_os_id_vendor_check) are passed
-    # through to the modprobe line for forward-compat, but both are currently
-    # NO-OP kernel params -- their helpers in hv-persona-full.patch
+    # NOTE (R23 follow-up C): vp_assist_full (stealthvm_hv_vp_assist_full) and
+    # guest_os_id_vendor_check (stealthvm_hv_guest_os_id_vendor_check) are now
+    # WIRED kernel params -- their helpers in hv-persona-full.patch
     # (stealthvm_hv_fill_vp_assist_page / stealthvm_hv_guest_os_id_vendor_match)
-    # are defined but have no call site. GUEST_OS_ID validity is still enforced
-    # by the wired stealthvm_hv_guest_os_id_strict knob (guest_strict below).
+    # have live call sites:
+    #   * vp_assist_full=1: on HV_X64_MSR_VP_ASSIST_PAGE enable, reset only the
+    #     KVM-owned TLFS v9 fields (apic_assist/vtl_entry_reason/synthetic timer)
+    #     via kvm_vcpu_map, preserving the guest-owned nested-virt fields; 0 =
+    #     exact upstream apic_assist-only clear.
+    #   * guest_os_id_vendor_check=1: a non-zero HV_X64_MSR_GUEST_OS_ID write
+    #     requires the partition to advertise "Microsoft Hv" in CPUID 0x40000000,
+    #     #GP otherwise. It composes with (is independent of) the wired
+    #     stealthvm_hv_guest_os_id_strict knob (guest_strict below); vendor_check=0
+    #     preserves the strict-only behaviour.
 
     tsc_hz=$(hv_resolve_tsc_freq_hz)
     apic_hz=$(hv_resolve_apic_freq_hz)

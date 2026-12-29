@@ -82,6 +82,32 @@ if [[ -r "$WAET_ENV_FILE" ]]; then
     log_info "WAET env 로드: STEALTHVM_ACPI_WAET_MODE=${STEALTHVM_ACPI_WAET_MODE:-?} (policy=${STEALTHVM_ACPI_WAET_POLICY:-?})"
 fi
 
+# ── R23 F8: DMAR/IVRS IOMMU ACPI 방출 정책 env (모듈 09 산출물) ──
+# resolve_iommu_acpi_policy() 가 operator 의 ACPI_DMAR_MODE / ACPI_IVRS_MODE
+# (native|omit|keep) 를 각각 keep/omit 로 해석해 여기에 기록한다. 아래에서
+# 도메인(VM)마다 <qemu:env> 로 주입되어 패치된 QEMU(v19-dmar-mode)가 ACPI 빌드
+# 시 g_getenv 로 읽는다. 파일이 없으면(정책 미설정) 주입하지 않으므로 업스트림
+# 기본(DMAR/IVRS 방출)이 유지된다.
+IOMMU_ACPI_ENV_FILE="${IOMMU_ACPI_ENV_FILE:-/opt/stealthvm/acpi-iommu-env}"
+if [[ -r "$IOMMU_ACPI_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$IOMMU_ACPI_ENV_FILE"
+    log_info "IOMMU ACPI env 로드: STEALTHVM_ACPI_DMAR_MODE=${STEALTHVM_ACPI_DMAR_MODE:-?} STEALTHVM_ACPI_IVRS_MODE=${STEALTHVM_ACPI_IVRS_MODE:-?}"
+fi
+
+# ── R23 F8: ICH9/PCH 프로파일 env (모듈 09 산출물) ──────────
+# resolve_ich9_profile() 가 operator 의 ICH9_PROFILE(auto|off|<profile>) 를
+# 검증된 프로파일 토큰(off | cml-h | tgl-lp | …)으로 해석해 여기에 기록한다.
+# <qemu:env> 로 주입되어 패치된 QEMU(v20-ich9-profile)가 class_init 시 g_getenv
+# 로 읽어 q35 ICH9 SMBus device_id 를 PCH 세대 값으로 바꾼다. 파일이 없거나
+# off 면 주입하지 않으므로 stock ICH9 ID(업스트림 동일)가 유지된다.
+ICH9_PROFILE_ENV_FILE="${ICH9_PROFILE_ENV_FILE:-/opt/stealthvm/ich9-profile-env}"
+if [[ -r "$ICH9_PROFILE_ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ICH9_PROFILE_ENV_FILE"
+    log_info "ICH9 프로파일 env 로드: STEALTHVM_ICH9_PROFILE=${STEALTHVM_ICH9_PROFILE:-?} (source=${STEALTHVM_ICH9_PROFILE_SOURCE:-?})"
+fi
+
 : "${STEALTHVM_PCI_XHCI_SLOT:=}"
 : "${STEALTHVM_PCI_XHCI_FUNC:=0x0}"
 : "${STEALTHVM_PCI_IGPU_SLOT:=}"
@@ -283,6 +309,48 @@ generate_xml() {
             ;;
         "") : ;;  # 정책 미설정 → 주입 없음 (업스트림 기본 WAET 방출)
         *)  log_warn "알 수 없는 STEALTHVM_ACPI_WAET_MODE='${_waet_mode}' — <qemu:env> 주입 생략(업스트림 기본 유지)" ;;
+    esac
+
+    # ── R23 F8: DMAR/IVRS 방출 정책을 도메인(VM)마다 <qemu:env> 로 주입 ────
+    # 패치된 QEMU(v19-dmar-mode)는 ACPI 빌드 시 STEALTHVM_ACPI_DMAR_MODE /
+    # STEALTHVM_ACPI_IVRS_MODE 를 g_getenv 로 읽어 "omit" 이면 해당 IOMMU ACPI
+    # 테이블/슬롯/RSDT 참조를 생략한다. 모듈 09 가 keep/omit 로 해석해 준 값만
+    # 넣는다(미설정이면 생략→업스트림 기본 방출). WAET 와 동일하게 keep 주입은
+    # C 헬퍼상 방출(no-op)이라 ACPI 바이트가 업스트림과 동일하다.
+    local iommu_acpi_env_cmdline=""
+    local _dmar_mode="${STEALTHVM_ACPI_DMAR_MODE:-}"
+    case "$_dmar_mode" in
+        keep|omit|native)
+            iommu_acpi_env_cmdline="    <!-- R23 F8: DMAR(Intel VT-d) 방출 정책 (modules/09 ACPI_DMAR_MODE=${STEALTHVM_ACPI_DMAR_POLICY:-?} → ${_dmar_mode}); v19-dmar-mode 패치 QEMU 만 인식 -->
+    <qemu:env name='STEALTHVM_ACPI_DMAR_MODE' value='$(xml_escape "$_dmar_mode")'/>"
+            ;;
+        "") : ;;  # 정책 미설정 → 주입 없음 (업스트림 기본 DMAR 방출)
+        *)  log_warn "알 수 없는 STEALTHVM_ACPI_DMAR_MODE='${_dmar_mode}' — <qemu:env> 주입 생략(업스트림 기본 유지)" ;;
+    esac
+    local _ivrs_mode="${STEALTHVM_ACPI_IVRS_MODE:-}"
+    case "$_ivrs_mode" in
+        keep|omit|native)
+            iommu_acpi_env_cmdline="${iommu_acpi_env_cmdline:+${iommu_acpi_env_cmdline}
+}    <!-- R23 F8: IVRS(AMD-Vi) 방출 정책 (modules/09 ACPI_IVRS_MODE=${STEALTHVM_ACPI_IVRS_POLICY:-?} → ${_ivrs_mode}); v19-dmar-mode 패치 QEMU 만 인식 -->
+    <qemu:env name='STEALTHVM_ACPI_IVRS_MODE' value='$(xml_escape "$_ivrs_mode")'/>"
+            ;;
+        "") : ;;  # 정책 미설정 → 주입 없음 (업스트림 기본 IVRS 방출)
+        *)  log_warn "알 수 없는 STEALTHVM_ACPI_IVRS_MODE='${_ivrs_mode}' — <qemu:env> 주입 생략(업스트림 기본 유지)" ;;
+    esac
+
+    # ── R23 F8: ICH9/PCH 프로파일을 도메인(VM)마다 <qemu:env> 로 주입 ──────
+    # 패치된 QEMU(v20-ich9-profile)는 class_init 시 STEALTHVM_ICH9_PROFILE 를
+    # g_getenv 로 읽어 q35 ICH9 SMBus device_id 를 PCH 세대 값으로 바꾼다.
+    # off/미설정은 stock ID(업스트림 동일)라 주입하지 않는다. 모듈 09 가 알 수
+    # 없는 값을 fail-close 하므로 여기 도달한 값은 off|검증된 프로파일 뿐이다.
+    local ich9_env_cmdline=""
+    local _ich9_profile="${STEALTHVM_ICH9_PROFILE:-}"
+    case "$_ich9_profile" in
+        ""|off) : ;;  # stock ICH9 ID → 주입 없음 (업스트림 동일)
+        *)
+            ich9_env_cmdline="    <!-- R23 F8: ICH9/PCH 프로파일 (modules/09 ICH9_PROFILE source=${STEALTHVM_ICH9_PROFILE_SOURCE:-?} → ${_ich9_profile}); v20-ich9-profile 패치 QEMU 만 인식 -->
+    <qemu:env name='STEALTHVM_ICH9_PROFILE' value='$(xml_escape "$_ich9_profile")'/>"
+            ;;
     esac
 
     local emulator_bin
@@ -575,6 +643,29 @@ generate_xml() {
     </tpm>"
     fi
 
+    # ── R23 B-1: per-VM EDID display-profile artifact pointer (호스트 소비자용) ──
+    # VFIO 풀 GPU passthrough 에 EDID 를 주입하는 qemu:arg 는 없다(qemu-11.0.3
+    # hw/vfio/display.c 확인: mdev GFX_EDID 리전 전용 + xres/yres 합성). 따라서
+    # 모듈 40 의 VM별 EDID 는 호스트 소비자용 산출물이며, 여기서는 도메인
+    # metadata 에 경로만 '참조'로 남긴다(주입 아님). 비활성/산출물 부재 시
+    # edid_meta 는 빈 문자열 → 아래 heredoc 출력은 기존과 바이트 동일.
+    local edid_meta=""
+    if [[ "${EDID_PROFILE_ENABLE:-false}" == "true" || "${EDID_PROFILE_ENABLE:-0}" == "1" ]]; then
+        local _edid_dir="${EDID_OUTPUT_DIR:-/opt/stealthvm/edid}"
+        local _edid_vmf; _edid_vmf="$(printf '%s' "${VM_NAME:-vm}" | tr -c 'A-Za-z0-9._-' '_')"
+        local _edid_file="${_edid_dir}/${_edid_vmf}.edid"
+        local _edid_manifest="${_edid_dir}/${_edid_vmf}.manifest.json"
+        if [[ -r "${_edid_manifest}" ]]; then
+            edid_meta="
+      <stealthvm:edid connector='$(xml_escape "${EDID_DUMMY_CONNECTOR:-auto}")' consumer='host'>
+        <stealthvm:edidFile>$(xml_escape "${_edid_file}")</stealthvm:edidFile>
+        <stealthvm:manifest>$(xml_escape "${_edid_manifest}")</stealthvm:manifest>
+      </stealthvm:edid>"
+        else
+            log_warn "EDID_PROFILE_ENABLE=true 이나 매니페스트 없음(${_edid_manifest}) — 모듈 40(n) 선행 실행 필요; metadata EDID 참조 생략"
+        fi
+    fi
+
     # ── 최종 XML 조립 (AR-23: temp → validate → atomic replace) ──
     local tmp_xml
     tmp_xml="$(mktemp "${TMPDIR:-/tmp}/stealthvm-xml.XXXXXX")" || die "임시 XML 생성 실패"
@@ -586,7 +677,7 @@ generate_xml() {
   <metadata>
     <stealthvm:config xmlns:stealthvm="http://stealthvm.local/">
       <stealthvm:version>1.0</stealthvm:version>
-      <stealthvm:r4>D1+D2+D3+D4</stealthvm:r4>
+      <stealthvm:r4>D1+D2+D3+D4</stealthvm:r4>${edid_meta}
     </stealthvm:config>
   </metadata>
 
@@ -817,6 +908,8 @@ ${smbios_extra}
     <qemu:arg value='-global'/>
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
 ${waet_env_cmdline}
+${iommu_acpi_env_cmdline}
+${ich9_env_cmdline}
   </qemu:commandline>
 
 </domain>

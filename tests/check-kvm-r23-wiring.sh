@@ -52,8 +52,34 @@ if grep -R -n 'stealthvm_hv_vpindex(u32 vcpu_idx)' "${KDIR}" >/dev/null 2>&1; th
 fi
 grep -q 'stealthvm_hv_vpindex(kvm, (u32)target->vcpu_idx)' "${HVPERSONA}" \
     || err "hv-persona-full.patch: HvCallGetVpIndexFromApicId call site not updated"
-grep -q 'stealthvm_hv_vpindex(vcpu->kvm, (u32)vcpu->vcpu_idx)' "${HVPERSONA}" \
-    || err "hv-persona-full.patch: vp-assist-page call site not updated"
+
+# R23 WP1: the vp_assist_full knob is now WIRED. The R7.1 draft shaped a
+# VpIndex into VP_ASSIST_PAGE offset 0x08 (stealthvm_hv_vpindex(vcpu->kvm,...)),
+# which is vtl_entry_reason, and stamped "SNCX" over nested_control (0x20) -- a
+# guest-owned field. WP1 removes those spec-violating writes and routes the
+# apic_assist clear through stealthvm_hv_fill_vp_assist_page(), so the old
+# call site MUST be gone and the enable-path wiring MUST be present.
+if grep -q 'stealthvm_hv_vpindex(vcpu->kvm, (u32)vcpu->vcpu_idx)' "${HVPERSONA}"; then
+    err "hv-persona-full.patch: stale VP_ASSIST_PAGE VpIndex@0x08 shaping remains (WP1 should remove it)"
+fi
+grep -q '^+[[:space:]]*if (stealthvm_hv_fill_vp_assist_page(vcpu, gfn_to_gpa(gfn)))' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: stealthvm_hv_fill_vp_assist_page() not wired into the VP_ASSIST_PAGE enable path (WP1)"
+grep -q '^+[[:space:]]*vp = map.hva;' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: vp_assist helper does not use a kvm_vcpu_map() mapping (WP1)"
+
+# R23 WP2: the guest_os_id_vendor_check knob is now WIRED into the
+# HV_X64_MSR_GUEST_OS_ID write path.
+grep -q '^+[[:space:]]*!stealthvm_hv_guest_os_id_vendor_match(vcpu)) {' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: stealthvm_hv_guest_os_id_vendor_match() not wired into GUEST_OS_ID write (WP2)"
+
+# R23 WP4: HvGetVpIndexFromApicId is a rep hypercall -- the success status must
+# encode reps-completed in HV_HYPERCALL_REP_COMP_OFFSET, and the APIC-id
+# accessor must be the in-tree kvm_xapic_id() (kvm_apic_id() does not exist).
+grep -q 'HV_HYPERCALL_REP_COMP_OFFSET' "${HVPERSONA}" \
+    || err "hv-persona-full.patch: GetVpIndexFromApicId does not encode reps-completed (WP4)"
+if grep -q 'kvm_apic_id(target->arch.apic)' "${HVPERSONA}"; then
+    err "hv-persona-full.patch: GetVpIndexFromApicId still calls non-existent kvm_apic_id() (WP4)"
+fi
 
 # 3. Prototypes are visible to hyperv.c (unconditional include in hv-msr-shape).
 grep -q '^+#include <linux/stealthvm-params.h>' "${HVMSR}" \

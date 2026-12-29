@@ -1,0 +1,654 @@
+StealthVM R23 ws2b: opt-in in-kernel MMIO read-emulation for VFIO test devices
+
+Target: pristine Linux v6.6 (apply with `git apply -p1` or `patch -p1`).
+
+Summary
+-------
+Add an opt-in (CONFIG_KVM_VFIO_MMIO_EMU, default n) KVM facility that lets a
+userspace VMM register, per VM, a bounded guest-physical range and an
+immutable response blob for a VFIO-assigned QA test device. A guest MMIO read
+that lands fully inside a registered range is served in-kernel from the blob;
+every other access keeps stock KVM behaviour. This provides deterministic,
+reproducible MMIO read responses for hardware-compatibility test fixtures
+(e.g. 128/256-byte blobs) produced by other StealthVM workstreams.
+
+Mechanism
+---------
+Each rule is a `struct kvm_io_device` installed on KVM_MMIO_BUS via the stock
+kvm_io_bus_register_dev(). On an EPT/NPT MMIO fault, arch/x86/kvm/x86.c
+vcpu_mmio_read() -> kvm_io_bus_read(KVM_MMIO_BUS) consults the bus before
+exiting to userspace, so a registered read never reaches the VMM. Lifetime
+mirrors coalesced_mmio: the rule list hangs off struct kvm, is mutated only
+under kvm->slots_lock, and is destroyed with the bus in kvm_destroy_vm()
+(VM-close auto-cleanup). kvm_io_bus_unregister_dev() SRCU-syncs before running
+the device destructor, so the hot path cannot use a freed rule.
+
+Read/write policy
+-----------------
+  * 1/2/4/8-byte reads at any in-range offset: byte-exact from blob[off].
+  * Boundary-crossing access (straddles range end): refused (-EOPNOTSUPP) so
+    the whole transaction falls through to the stock path; never
+    half-emulated.
+  * Length overflow (range larger than blob): zero-fill past blob_len, or wrap
+    modulo blob_len with KVM_MMIO_READ_EMU_REPEAT.
+  * Writes: accept + discard by default (deterministic read-only fixture), or
+    fall through with KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH.
+
+Safety (fail-closed)
+--------------------
+Rejects: zero length, zero blob, blob_len > size, size/blob over the caps
+(16 MiB range / 64 KiB blob), gpa/size not 8-byte aligned, gpa+size wrap,
+unknown flag bits, nonzero reserved[], and any overlap with an existing rule
+(-EEXIST). vfio_fd, when >= 0, is sanity-checked as an open fd but no
+reference is held (holding one would pin the device open); it and bar_index/
+bar_offset are operator bookkeeping only. No blob bytes are written to the
+kernel log.
+
+Scope / preconditions (MVP)
+---------------------------
+Only guest-physical ranges that actually TRAP to KVM as MMIO are served: a
+VFIO PCI BAR the VMM maps with x-no-mmap=on, or a region without
+VFIO_REGION_INFO_FLAG_MMAP. An mmap'd BAR is reached by the CPU directly
+through EPT/NPT and is never observed here. Rule lifetime is tied to the VM
+and to explicit unregister, not to VFIO device close. See the VFIO BAR
+read path (drivers/vfio/pci/vfio_pci_core.c vfio_pci_core_read) discussed as
+an alternative anchor in docs/r23-host-mmio-emulation.md.
+
+Real v6.6 anchor symbols (studied, not invented)
+------------------------------------------------
+  include/kvm/iodev.h        struct kvm_io_device{,_ops}, kvm_iodevice_init
+  include/linux/kvm_host.h   struct kvm, KVM_MMIO_BUS, kvm_io_bus_register_dev,
+                             kvm_io_bus_unregister_dev
+  virt/kvm/kvm_main.c        kvm_create_vm, kvm_destroy_vm, kvm_vm_ioctl,
+                             kvm_io_bus_{read,register_dev,unregister_dev}
+  arch/x86/kvm/x86.c         vcpu_mmio_read -> kvm_io_bus_read(KVM_MMIO_BUS)
+  virt/kvm/coalesced_mmio.c  lifetime/ownership model this mirrors
+  include/uapi/linux/kvm.h   KVMIO ioctl space (0xd2/0xd3/0xd4 free in v6.6)
+
+Build/load/runtime UNVERIFIED: this environment cannot build or load a kernel.
+Anchors verified with `git apply --check` against a pristine v6.6 copy only.
+
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index fb6c610..d8c2804 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -771,6 +771,16 @@ struct kvm {
+ 	spinlock_t ring_lock;
+ 	struct list_head coalesced_zones;
+ #endif
++#ifdef CONFIG_KVM_VFIO_MMIO_EMU
++	/*
++	 * R23 ws2b: deterministic in-kernel MMIO read-emulation rules for
++	 * VFIO-assigned QA test devices. Added/removed only under slots_lock;
++	 * each rule is a kvm_io_device on KVM_MMIO_BUS, torn down with the bus
++	 * in kvm_destroy_vm() (VM-close auto-cleanup).
++	 */
++	struct list_head mmio_emu_list;
++	u32 mmio_emu_next_handle;
++#endif
+ 
+ 	struct mutex irq_lock;
+ #ifdef CONFIG_HAVE_KVM_IRQCHIP
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 13065dd..d072ff0 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2256,4 +2256,37 @@ struct kvm_s390_zpci_op {
+ /* flags for kvm_s390_zpci_op->u.reg_aen.flags */
+ #define KVM_S390_ZPCIOP_REGAEN_HOST    (1 << 0)
+ 
++/*
++ * StealthVM R23 ws2b -- deterministic in-kernel MMIO read-emulation for
++ * VFIO-assigned QA test devices (opt-in; CONFIG_KVM_VFIO_MMIO_EMU).
++ *
++ * Register a bounded guest-physical range and a response blob on a VM;
++ * guest MMIO reads fully inside the range return the blob bytes. Only
++ * ranges that trap to KVM as MMIO are served (e.g. a VFIO PCI BAR the VMM
++ * maps with x-no-mmap=on); an mmap'd BAR is accessed directly and is out
++ * of scope. See Documentation / docs/r23-host-mmio-emulation.md.
++ */
++struct kvm_mmio_read_emu {
++	__u64 gpa;         /* in: guest-physical base of the emulated range */
++	__u64 size;        /* in: range length in bytes */
++	__u64 blob_addr;   /* in: __user response bytes (register);
++	                    *     out buffer for KVM_GET_MMIO_READ_EMU (opt) */
++	__u64 blob_len;    /* in/out: valid bytes at blob_addr */
++	__u64 bar_offset;  /* in: informational offset within the VFIO BAR */
++	__s32 vfio_fd;     /* in: VFIO device fd the range belongs to, or -1 */
++	__u32 bar_index;   /* in: informational VFIO_PCI_BARx index, or ~0 */
++	__u32 flags;       /* in: KVM_MMIO_READ_EMU_* */
++	__u32 handle;      /* out: handle (register); in: target (get/unreg) */
++	__u64 reserved[2]; /* must be zero */
++};
++
++/* past blob_len: wrap modulo blob_len (default: zero-fill) */
++#define KVM_MMIO_READ_EMU_REPEAT		(1 << 0)
++/* writes fall through to the stock path (default: accept + discard) */
++#define KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH	(1 << 1)
++
++#define KVM_REGISTER_MMIO_READ_EMU   _IOWR(KVMIO, 0xd2, struct kvm_mmio_read_emu)
++#define KVM_UNREGISTER_MMIO_READ_EMU _IOW(KVMIO,  0xd3, struct kvm_mmio_read_emu)
++#define KVM_GET_MMIO_READ_EMU        _IOWR(KVMIO, 0xd4, struct kvm_mmio_read_emu)
++
+ #endif /* __LINUX_KVM_H */
+diff --git a/virt/kvm/Kconfig b/virt/kvm/Kconfig
+index 484d087..2ea1663 100644
+--- a/virt/kvm/Kconfig
++++ b/virt/kvm/Kconfig
+@@ -62,6 +62,20 @@ config HAVE_KVM_CPU_RELAX_INTERCEPT
+ config KVM_VFIO
+        bool
+ 
++config KVM_VFIO_MMIO_EMU
++	bool "Deterministic MMIO read-emulation for VFIO test devices (QA)"
++	depends on KVM_MMIO
++	help
++	  Opt-in QA facility (StealthVM R23 ws2b). Lets a userspace VMM register,
++	  per VM, a bounded guest-physical range and a response blob for a
++	  VFIO-assigned test device via the KVM_*_MMIO_READ_EMU VM ioctls. Guest
++	  MMIO reads inside a registered range return the blob bytes in-kernel;
++	  unregistered ranges keep stock behaviour. Only ranges that trap to KVM
++	  as MMIO are served (e.g. a VFIO PCI BAR mapped with x-no-mmap=on).
++
++	  Intended for hardware-compatibility test fixtures, not production.
++	  If unsure, say N.
++
+ config HAVE_KVM_INVALID_WAKEUPS
+        bool
+ 
+diff --git a/virt/kvm/Makefile.kvm b/virt/kvm/Makefile.kvm
+index 2c27d5d..070b2d3 100644
+--- a/virt/kvm/Makefile.kvm
++++ b/virt/kvm/Makefile.kvm
+@@ -8,6 +8,7 @@ KVM ?= ../../../virt/kvm
+ kvm-y := $(KVM)/kvm_main.o $(KVM)/eventfd.o $(KVM)/binary_stats.o
+ kvm-$(CONFIG_KVM_VFIO) += $(KVM)/vfio.o
+ kvm-$(CONFIG_KVM_MMIO) += $(KVM)/coalesced_mmio.o
++kvm-$(CONFIG_KVM_VFIO_MMIO_EMU) += $(KVM)/mmio_emu.o
+ kvm-$(CONFIG_KVM_ASYNC_PF) += $(KVM)/async_pf.o
+ kvm-$(CONFIG_HAVE_KVM_IRQ_ROUTING) += $(KVM)/irqchip.o
+ kvm-$(CONFIG_HAVE_KVM_DIRTY_RING) += $(KVM)/dirty_ring.o
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 486800a..ed352a8 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -58,6 +58,7 @@
+ #include <linux/uaccess.h>
+ 
+ #include "coalesced_mmio.h"
++#include "mmio_emu.h"
+ #include "async_pf.h"
+ #include "kvm_mm.h"
+ #include "vfio.h"
+@@ -1235,6 +1236,8 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+ 	if (r)
+ 		goto out_err_no_mmu_notifier;
+ 
++	kvm_mmio_emu_init(kvm);
++
+ 	r = kvm_coalesced_mmio_init(kvm);
+ 	if (r < 0)
+ 		goto out_no_coalesced_mmio;
+@@ -4860,6 +4863,39 @@ static long kvm_vm_ioctl(struct file *filp,
+ 		r = kvm_vm_ioctl_unregister_coalesced_mmio(kvm, &zone);
+ 		break;
+ 	}
++#endif
++#ifdef CONFIG_KVM_VFIO_MMIO_EMU
++	case KVM_REGISTER_MMIO_READ_EMU: {
++		struct kvm_mmio_read_emu emu;
++
++		r = -EFAULT;
++		if (copy_from_user(&emu, argp, sizeof(emu)))
++			goto out;
++		r = kvm_vm_ioctl_register_mmio_read_emu(kvm, &emu);
++		if (!r && copy_to_user(argp, &emu, sizeof(emu)))
++			r = -EFAULT;
++		break;
++	}
++	case KVM_UNREGISTER_MMIO_READ_EMU: {
++		struct kvm_mmio_read_emu emu;
++
++		r = -EFAULT;
++		if (copy_from_user(&emu, argp, sizeof(emu)))
++			goto out;
++		r = kvm_vm_ioctl_unregister_mmio_read_emu(kvm, &emu);
++		break;
++	}
++	case KVM_GET_MMIO_READ_EMU: {
++		struct kvm_mmio_read_emu emu;
++
++		r = -EFAULT;
++		if (copy_from_user(&emu, argp, sizeof(emu)))
++			goto out;
++		r = kvm_vm_ioctl_get_mmio_read_emu(kvm, &emu);
++		if (!r && copy_to_user(argp, &emu, sizeof(emu)))
++			r = -EFAULT;
++		break;
++	}
+ #endif
+ 	case KVM_IRQFD: {
+ 		struct kvm_irqfd data;
+diff --git a/virt/kvm/mmio_emu.c b/virt/kvm/mmio_emu.c
+new file mode 100644
+index 0000000..12a7e0b
+--- /dev/null
++++ b/virt/kvm/mmio_emu.c
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * KVM deterministic MMIO read-emulation for VFIO-assigned QA test devices.
++ *
++ * StealthVM R23 ws2b (opt-in, CONFIG_KVM_VFIO_MMIO_EMU).
++ *
++ * Purpose
++ * -------
++ * A QA operator registers a bounded guest-physical range and a response
++ * blob for a VFIO-assigned test device.  Guest MMIO reads that land fully
++ * inside a registered range return the blob bytes deterministically; every
++ * other access keeps the stock KVM behaviour.  Each rule is a
++ * struct kvm_io_device installed on KVM_MMIO_BUS, so a registered read is
++ * served in-kernel and never reaches the userspace VMM.
++ *
++ * Preconditions and scope (see Documentation in docs/r23-host-mmio-emulation.md)
++ *   - Only works for guest-physical ranges that actually TRAP to KVM as
++ *     MMIO (e.g. a VFIO PCI BAR the VMM maps with x-no-mmap=on, or a region
++ *     without VFIO_REGION_INFO_FLAG_MMAP).  An mmap'd BAR is accessed by the
++ *     CPU directly through EPT and is never observed here -- that is a
++ *     documented limitation, not a bug.
++ *   - vfio_fd is recorded as operator bookkeeping and sanity-checked as an
++ *     open fd; no reference is held and the blob never dereferences the VFIO
++ *     device, so a device teardown cannot cause a use-after-free here.  Rule
++ *     lifetime is tied to the VM (and to explicit unregister), not to VFIO
++ *     device close.
++ *
++ * Concurrency
++ *   - The rule list and handle counter are mutated only under
++ *     kvm->slots_lock (register/unregister/get), mirroring coalesced_mmio.
++ *   - The hot read/write path runs under kvm->srcu via the io-bus; the rule
++ *     and its blob are immutable after registration, so no extra locking is
++ *     needed there.
++ *   - kvm_io_bus_unregister_dev() installs the shrunk bus, waits an SRCU
++ *     grace period, then invokes our destructor, so no in-flight reader can
++ *     still touch a freed rule (fail-safe against use-after-free).
++ */
++
++#include <kvm/iodev.h>
++
++#include <linux/file.h>
++#include <linux/kernel.h>
++#include <linux/kvm_host.h>
++#include <linux/kvm.h>
++#include <linux/list.h>
++#include <linux/overflow.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#include "mmio_emu.h"
++
++/*
++ * Bounds (fail-closed).  Ranges and blobs are deliberately capped: the QA
++ * fixtures this serves are small (e.g. 128/256-byte blobs).  Mirror these in
++ * the userspace control tool (scripts/host/mmio_emulation_ctl.py).
++ */
++#define KVM_MMIO_EMU_MAX_SIZE	(16UL << 20)	/* 16 MiB range window cap  */
++#define KVM_MMIO_EMU_MAX_BLOB	(64UL << 10)	/* 64 KiB response blob cap */
++#define KVM_MMIO_EMU_ALIGN	8UL		/* base/size alignment (bytes) */
++
++#define KVM_MMIO_EMU_VALID_FLAGS \
++	(KVM_MMIO_READ_EMU_REPEAT | KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH)
++
++struct kvm_mmio_emu_rule {
++	struct kvm_io_device	dev;	/* KVM_MMIO_BUS device (must be first-ish) */
++	struct list_head	list;	/* kvm->mmio_emu_list membership */
++	struct kvm		*kvm;
++	u64			base;	/* guest-physical base */
++	u64			size;	/* range length in bytes */
++	u64			blob_len;	/* valid bytes in blob[] */
++	u64			bar_offset;	/* informational */
++	u32			flags;
++	u32			handle;	/* nonzero opaque handle */
++	s32			vfio_fd;	/* informational, no ref held */
++	u32			bar_index;	/* informational */
++	u8			blob[];	/* blob_len immutable response bytes */
++};
++
++static inline struct kvm_mmio_emu_rule *to_rule(struct kvm_io_device *dev)
++{
++	return container_of(dev, struct kvm_mmio_emu_rule, dev);
++}
++
++/* True if [a_base, a_base+a_size) intersects [b_base, b_base+b_size).
++ * Sizes are validated nonzero and non-wrapping before this is called. */
++static bool mmio_emu_overlap(u64 a_base, u64 a_size, u64 b_base, u64 b_size)
++{
++	return a_base < b_base + b_size && b_base < a_base + a_size;
++}
++
++/* True if the whole access [addr, addr+len) is contained in the rule range. */
++static bool mmio_emu_contains(const struct kvm_mmio_emu_rule *r,
++			      gpa_t addr, int len)
++{
++	u64 end;
++
++	if (len <= 0)
++		return false;
++	if (check_add_overflow((u64)addr, (u64)len, &end))
++		return false;
++	return (u64)addr >= r->base && end <= r->base + r->size;
++}
++
++/*
++ * Fill len bytes of the response, starting at byte offset off within the
++ * range, applying the overflow policy:
++ *   - offsets < blob_len     -> blob[off]
++ *   - offsets >= blob_len    -> REPEAT ? blob[off % blob_len] : 0 (zero-fill)
++ * This is byte-exact for 1/2/4/8-byte reads at any in-range offset; KVM's
++ * emulator assembles the little-endian scalar from these raw bytes, so the
++ * blob is simply the literal bytes the guest observes at each offset.
++ */
++static void mmio_emu_fill(const struct kvm_mmio_emu_rule *r, u64 off,
++			  void *val, int len)
++{
++	u8 *dst = val;
++	int i;
++
++	for (i = 0; i < len; i++) {
++		u64 pos = off + (u64)i;
++
++		if (pos < r->blob_len)
++			dst[i] = r->blob[pos];
++		else if (r->flags & KVM_MMIO_READ_EMU_REPEAT)
++			dst[i] = r->blob[pos % r->blob_len];
++		else
++			dst[i] = 0;
++	}
++}
++
++static int mmio_emu_read(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
++			 gpa_t addr, int len, void *val)
++{
++	struct kvm_mmio_emu_rule *r = to_rule(this);
++
++	/*
++	 * Serve only accesses fully inside the range.  A boundary-crossing
++	 * access is refused (-EOPNOTSUPP) so the io-bus falls through to the
++	 * stock path for the whole transaction -- we never return a
++	 * half-emulated value.
++	 */
++	if (!mmio_emu_contains(r, addr, len))
++		return -EOPNOTSUPP;
++
++	mmio_emu_fill(r, (u64)addr - r->base, val, len);
++	return 0;
++}
++
++static int mmio_emu_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this,
++			  gpa_t addr, int len, const void *val)
++{
++	struct kvm_mmio_emu_rule *r = to_rule(this);
++
++	/* Opt-in: let writes fall through to the stock path (device/VMM). */
++	if (r->flags & KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH)
++		return -EOPNOTSUPP;
++
++	/* Default: accept + discard, but only for in-range writes; a
++	 * boundary-crossing write falls through like a read does. */
++	if (!mmio_emu_contains(r, addr, len))
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
++static void mmio_emu_destructor(struct kvm_io_device *this)
++{
++	struct kvm_mmio_emu_rule *r = to_rule(this);
++
++	list_del(&r->list);
++	kfree(r);
++}
++
++static const struct kvm_io_device_ops mmio_emu_ops = {
++	.read		= mmio_emu_read,
++	.write		= mmio_emu_write,
++	.destructor	= mmio_emu_destructor,
++};
++
++void kvm_mmio_emu_init(struct kvm *kvm)
++{
++	/*
++	 * Rules are added/removed only under slots_lock and destroyed with
++	 * the MMIO bus at VM teardown, so the list head needs no separate
++	 * lock of its own (same contract as kvm->coalesced_zones).
++	 */
++	INIT_LIST_HEAD(&kvm->mmio_emu_list);
++	kvm->mmio_emu_next_handle = 0;
++}
++
++/* Pick a nonzero handle not currently in use.  Caller holds slots_lock. */
++static u32 mmio_emu_alloc_handle(struct kvm *kvm)
++{
++	struct kvm_mmio_emu_rule *r;
++	u32 h;
++	bool used;
++
++	lockdep_assert_held(&kvm->slots_lock);
++	do {
++		h = ++kvm->mmio_emu_next_handle;
++		if (h == 0)
++			h = ++kvm->mmio_emu_next_handle;
++		used = false;
++		list_for_each_entry(r, &kvm->mmio_emu_list, list) {
++			if (r->handle == h) {
++				used = true;
++				break;
++			}
++		}
++	} while (used);
++
++	return h;
++}
++
++static int mmio_emu_validate(const struct kvm_mmio_read_emu *e)
++{
++	u64 end;
++
++	if (e->flags & ~KVM_MMIO_EMU_VALID_FLAGS)
++		return -EINVAL;
++	if (e->reserved[0] || e->reserved[1])
++		return -EINVAL;
++	if (e->size == 0 || e->blob_len == 0)
++		return -EINVAL;
++	if (e->size > KVM_MMIO_EMU_MAX_SIZE || e->size > INT_MAX)
++		return -EINVAL;
++	if (e->blob_len > KVM_MMIO_EMU_MAX_BLOB || e->blob_len > e->size)
++		return -EINVAL;
++	if (!IS_ALIGNED(e->gpa, KVM_MMIO_EMU_ALIGN) ||
++	    !IS_ALIGNED(e->size, KVM_MMIO_EMU_ALIGN))
++		return -EINVAL;
++	if (check_add_overflow(e->gpa, e->size, &end))
++		return -EINVAL;
++
++	return 0;
++}
++
++int kvm_vm_ioctl_register_mmio_read_emu(struct kvm *kvm,
++					struct kvm_mmio_read_emu *e)
++{
++	struct kvm_mmio_emu_rule *r, *it;
++	int ret;
++
++	ret = mmio_emu_validate(e);
++	if (ret)
++		return ret;
++
++	/* Optional operator bookkeeping: confirm vfio_fd is an open fd.  No
++	 * reference is held (holding one would pin the device open and defeat
++	 * VMM-side device close), so this is a sanity check only. */
++	if (e->vfio_fd >= 0) {
++		struct fd f = fdget(e->vfio_fd);
++
++		if (!f.file)
++			return -EBADF;
++		fdput(f);
++	}
++
++	r = kzalloc(struct_size(r, blob, e->blob_len), GFP_KERNEL_ACCOUNT);
++	if (!r)
++		return -ENOMEM;
++
++	if (copy_from_user(r->blob, u64_to_user_ptr(e->blob_addr), e->blob_len)) {
++		kfree(r);
++		return -EFAULT;
++	}
++
++	kvm_iodevice_init(&r->dev, &mmio_emu_ops);
++	r->kvm		= kvm;
++	r->base		= e->gpa;
++	r->size		= e->size;
++	r->blob_len	= e->blob_len;
++	r->flags	= e->flags;
++	r->vfio_fd	= e->vfio_fd;
++	r->bar_index	= e->bar_index;
++	r->bar_offset	= e->bar_offset;
++
++	mutex_lock(&kvm->slots_lock);
++
++	/* Reject any overlap with an existing rule (fail-closed): overlapping
++	 * io-bus devices would make the served bytes order-dependent. */
++	list_for_each_entry(it, &kvm->mmio_emu_list, list) {
++		if (mmio_emu_overlap(it->base, it->size, r->base, r->size)) {
++			ret = -EEXIST;
++			goto out_unlock;
++		}
++	}
++
++	ret = kvm_io_bus_register_dev(kvm, KVM_MMIO_BUS, r->base, r->size,
++				      &r->dev);
++	if (ret < 0)
++		goto out_unlock;
++
++	r->handle = mmio_emu_alloc_handle(kvm);
++	list_add_tail(&r->list, &kvm->mmio_emu_list);
++	e->handle = r->handle;
++
++	mutex_unlock(&kvm->slots_lock);
++	return 0;
++
++out_unlock:
++	mutex_unlock(&kvm->slots_lock);
++	kfree(r);
++	return ret;
++}
++
++int kvm_vm_ioctl_unregister_mmio_read_emu(struct kvm *kvm,
++					  struct kvm_mmio_read_emu *e)
++{
++	struct kvm_mmio_emu_rule *r;
++	int ret = -ENOENT;
++
++	if (e->handle == 0)
++		return -EINVAL;
++
++	mutex_lock(&kvm->slots_lock);
++	list_for_each_entry(r, &kvm->mmio_emu_list, list) {
++		if (r->handle != e->handle)
++			continue;
++		/*
++		 * unregister_dev() SRCU-syncs and then runs our destructor
++		 * (list_del + kfree r), so r must not be touched afterwards.
++		 * On the rare bus-shrink ENOMEM path it tears down every
++		 * device; from userspace the rule is gone either way.
++		 */
++		kvm_io_bus_unregister_dev(kvm, KVM_MMIO_BUS, &r->dev);
++		ret = 0;
++		break;
++	}
++	mutex_unlock(&kvm->slots_lock);
++
++	return ret;
++}
++
++int kvm_vm_ioctl_get_mmio_read_emu(struct kvm *kvm,
++				   struct kvm_mmio_read_emu *e)
++{
++	void __user *ubuf = u64_to_user_ptr(e->blob_addr);
++	u64 ucap = e->blob_len;
++	struct kvm_mmio_emu_rule *r;
++	int ret = -ENOENT;
++
++	if (e->handle == 0)
++		return -EINVAL;
++
++	mutex_lock(&kvm->slots_lock);
++	list_for_each_entry(r, &kvm->mmio_emu_list, list) {
++		if (r->handle != e->handle)
++			continue;
++
++		e->gpa		= r->base;
++		e->size		= r->size;
++		e->blob_len	= r->blob_len;
++		e->flags	= r->flags;
++		e->vfio_fd	= r->vfio_fd;
++		e->bar_index	= r->bar_index;
++		e->bar_offset	= r->bar_offset;
++
++		/* Copy the blob back only if the caller supplied a buffer big
++		 * enough; otherwise report metadata (blob_len) and let the
++		 * caller resize and ask again. */
++		if (ubuf && ucap >= r->blob_len &&
++		    copy_to_user(ubuf, r->blob, r->blob_len))
++			ret = -EFAULT;
++		else
++			ret = 0;
++		break;
++	}
++	mutex_unlock(&kvm->slots_lock);
++
++	return ret;
++}
+diff --git a/virt/kvm/mmio_emu.h b/virt/kvm/mmio_emu.h
+new file mode 100644
+index 0000000..8b4bcfd
+--- /dev/null
++++ b/virt/kvm/mmio_emu.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KVM_MMIO_EMU_H__
++#define __KVM_MMIO_EMU_H__
++
++/*
++ * KVM deterministic MMIO read-emulation for VFIO-assigned QA test devices.
++ *
++ * StealthVM R23 ws2b (opt-in, CONFIG_KVM_VFIO_MMIO_EMU).
++ *
++ * A rule maps a bounded guest-physical range onto an immutable response
++ * blob and is served in-kernel as a struct kvm_io_device on KVM_MMIO_BUS,
++ * so a guest MMIO read of the range returns the blob bytes without an exit
++ * to userspace.  Rules are owned by struct kvm: they are mutated only under
++ * kvm->slots_lock and are torn down with the MMIO bus in kvm_destroy_vm(),
++ * which is the VM-close auto-cleanup path.
++ *
++ * The register/unregister/get helpers below back the KVM_*_MMIO_READ_EMU
++ * VM ioctls wired in virt/kvm/kvm_main.c; struct kvm_mmio_read_emu and the
++ * KVM_MMIO_READ_EMU_* flags are the UAPI (include/uapi/linux/kvm.h).
++ */
++
++#ifdef CONFIG_KVM_VFIO_MMIO_EMU
++
++void kvm_mmio_emu_init(struct kvm *kvm);
++int kvm_vm_ioctl_register_mmio_read_emu(struct kvm *kvm,
++					struct kvm_mmio_read_emu *emu);
++int kvm_vm_ioctl_unregister_mmio_read_emu(struct kvm *kvm,
++					  struct kvm_mmio_read_emu *emu);
++int kvm_vm_ioctl_get_mmio_read_emu(struct kvm *kvm,
++				   struct kvm_mmio_read_emu *emu);
++
++#else
++
++static inline void kvm_mmio_emu_init(struct kvm *kvm) { }
++
++#endif /* CONFIG_KVM_VFIO_MMIO_EMU */
++
++#endif /* __KVM_MMIO_EMU_H__ */
+

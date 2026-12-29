@@ -1,0 +1,205 @@
+# StealthVM R23 F8 -- v20-ich9-profile
+#
+# Subject: [PATCH v20] qemu-acpi: map q35 ICH9-family PCI IDs to a PCH profile
+#
+# Problem
+# -------
+# QEMU's q35 machine wires a fixed ICH9 south-bridge + P35 MCH north-bridge,
+# whose PCI configuration-space vendor/device IDs are 2007/2008-era constants
+# regardless of the SMBIOS/CPUID persona the rest of StealthVM renders:
+#
+#   role   device (BDF)         pristine 11.0.3 id   set at
+#   lpc    ICH9 LPC  00:1f.0    8086:2918 (ICH9_8)   hw/isa/lpc_ich9.c:898
+#   sata   ICH9 AHCI 00:1f.2    8086:2922 (82801IR)  hw/ide/ich.c:187
+#   smbus  ICH9 SMB  00:1f.3    8086:2930 (ICH9_6)   hw/i2c/smbus_ich9.c:122
+#   mch    P35 MCH   00:00.0    8086:29c0 (P35_MCH)  hw/pci-host/q35.c:687
+#
+# A guest enumerating PCI therefore reads a 2008 chipset while SMBIOS claims
+# (e.g.) a 2021 Tiger Lake-H laptop -- an internal inconsistency.  class_id,
+# revision and programming interface are left alone (guest drivers bind on
+# class/prog-if); only device_id is rewritten to the target PCH generation.
+#
+# Design (mirrors v18-waet-mode / v19-dmar-mode)
+# ----------------------------------------------
+# A header-only helper (include/hw/stealthvm-ich9-profile.h, static inline, no
+# new TU / no meson change) reads STEALTHVM_ICH9_PROFILE from the QEMU process
+# environment at class_init and returns the per-(profile,role) device_id, or
+# the pristine default when the env is unset / "off" / unknown.  modules/09
+# resolve_ich9_profile() validates the operator ICH9_PROFILE knob
+# (auto|off|<profile>) -- auto maps the declared Intel CPUID brand to a PCH
+# generation, AMD resolves to off, an unknown name fail-CLOSES -- and
+# modules/06 injects the resolved value per-domain via <qemu:env>.  With the
+# env unset every class_init returns its pristine id, so a build with this
+# patch is byte-identical to upstream (module 09 gate "-", always-apply).
+#
+# Evidence line (UltraCode): only the SMBus controller IDs are shipped in the
+# table.  Each is verifiable in the read-only reference this toolkit builds
+# against -- Linux v6.6 drivers/i2c/busses/i2c-i801.c (file:line in each row).
+# The modern LPC (00:1f.0 eSPI) and SATA (00:1f.2) per-generation IDs for
+# 500/600/700-series PCHs are NOT present in that reference, so their rows are
+# intentionally omitted and those two sites fall through to the pristine QEMU
+# default (the call sites are wired so an operator who has the datasheet value
+# can add a row with no code change).  The MCH (00:00.0) is enumerated but not
+# wired here: hw/pci-host/q35.c is also edited by the qemu-amd-pci /
+# qemu-memory patches, and the modern System-Agent host-bridge id is likewise
+# unverifiable in-repo.  See docs/r23-acpi-chipset-coverage-audit.md.
+#
+# Not verified here: no built QEMU / running guest exists in this environment,
+# so the guest-visible lspci output and any driver-binding behaviour are NOT
+# runtime-verified.  Coverage here is static only (apply-clean + hunk-count +
+# pristine-symbol + collation + header compile-shape).
+#
+# Integrator note: anchored to PRISTINE 11.0.3.  Each .c hunk adds one
+# #include after the file's existing include block and wraps the single
+# device_id assignment in its class_init; no other shipped qemu-acpi patch
+# touches lpc_ich9.c / ich.c / smbus_ich9.c, so this applies under both the
+# `sort` and `sort -V` collations the R24 F4 gate exercises.  Dry-run:
+#   git apply --check patches/qemu-acpi/v20-ich9-profile.patch   # pristine
+#
+diff --git a/include/hw/stealthvm-ich9-profile.h b/include/hw/stealthvm-ich9-profile.h
+new file mode 100644
+index 0000000..958165c
+--- /dev/null
++++ b/include/hw/stealthvm-ich9-profile.h
+@@ -0,0 +1,77 @@
++/*
++ * StealthVM R23 (v20-ich9-profile): map QEMU q35 ICH9-family PCI device IDs
++ * to a target Intel PCH profile.
++ *
++ * QEMU's q35 south/north-bridge devices expose fixed 2007/2008-era IDs no
++ * matter what SMBIOS/CPUID persona the rest of StealthVM renders:
++ *
++ *   role   device (BDF)         pristine 11.0.3 vendor:device   source
++ *   lpc    ICH9 LPC  00:1f.0    8086:2918 (ICH9_8)   hw/isa/lpc_ich9.c
++ *   sata   ICH9 AHCI 00:1f.2    8086:2922 (82801IR)  hw/ide/ich.c
++ *   smbus  ICH9 SMB  00:1f.3    8086:2930 (ICH9_6)   hw/i2c/smbus_ich9.c
++ *   (mch   P35 MCH   00:00.0    8086:29c0            hw/pci-host/q35.c)
++ *
++ * modules/06 injects STEALTHVM_ICH9_PROFILE per-domain; at class_init the
++ * device_id is rewritten to the profile value while vendor_id, class_id,
++ * revision and programming interface are left untouched.  Guest driver
++ * binding keys on class/prog-if, not device_id, so it is preserved.
++ *
++ * Only SMBus controller device IDs are shipped: they are the one ICH9-family
++ * tell whose per-PCH-generation value is verifiable against the read-only
++ * reference this toolkit is built with (Linux v6.6
++ * drivers/i2c/busses/i2c-i801.c).  The LPC (00:1f.0 eSPI) and SATA (00:1f.2)
++ * per-generation IDs for 500/600/700-series PCHs are absent from that
++ * reference, so their rows are intentionally omitted and those sites fall
++ * through to the pristine QEMU default (docs/r23-acpi-chipset-coverage-
++ * audit.md).  The MCH (00:00.0) is enumerated there but not wired: q35.c is
++ * also edited by the qemu-amd-pci / qemu-memory patches and its modern
++ * System-Agent host-bridge ID is likewise unverifiable in-repo.
++ *
++ * Env contract (resolved + validated by modules/09 resolve_ich9_profile):
++ *   unset / "" / "off"  keep the pristine QEMU id (stock behaviour)
++ *   <known profile>     map per the table below
++ *   <unknown>           keep the pristine id (fail-SAFE here; module 09
++ *                       fail-CLOSES on an unknown value before it is ever
++ *                       placed in the environment)
++ */
++#ifndef HW_STEALTHVM_ICH9_PROFILE_H
++#define HW_STEALTHVM_ICH9_PROFILE_H
++
++typedef struct StealthVmIch9Id {
++    const char *profile;
++    const char *role;
++    uint16_t device_id;
++} StealthVmIch9Id;
++
++/*
++ * Intel PCH SMBus controller device IDs.
++ * Source: Linux v6.6 drivers/i2c/busses/i2c-i801.c (line in each comment).
++ */
++static const StealthVmIch9Id stealthvm_ich9_ids[] = {
++    { "cml-h",  "smbus", 0x06a3 }, /* Comet Lake-H          i2c-i801.c:209 */
++    { "tgl-lp", "smbus", 0xa0a3 }, /* Tiger Lake-LP/U       i2c-i801.c:249 */
++    { "tgl-h",  "smbus", 0x43a3 }, /* Tiger Lake-H          i2c-i801.c:229 */
++    { "adl-s",  "smbus", 0x7aa3 }, /* Alder Lake-S  (Z690)  i2c-i801.c:236 */
++    { "adl-p",  "smbus", 0x51a3 }, /* Alder Lake-P          i2c-i801.c:232 */
++    { "rpl-s",  "smbus", 0x7a23 }, /* Raptor Lake-S (Z790)  i2c-i801.c:235 */
++    { "mtl-p",  "smbus", 0x7e22 }, /* Meteor Lake-P         i2c-i801.c:237 */
++};
++
++static inline uint16_t stealthvm_ich9_profile_id(const char *role, uint16_t def)
++{
++    const char *profile = g_getenv("STEALTHVM_ICH9_PROFILE");
++    size_t i;
++
++    if (!profile || !*profile || !strcmp(profile, "off")) {
++        return def;
++    }
++    for (i = 0; i < ARRAY_SIZE(stealthvm_ich9_ids); i++) {
++        if (!strcmp(profile, stealthvm_ich9_ids[i].profile) &&
++            !strcmp(role, stealthvm_ich9_ids[i].role)) {
++            return stealthvm_ich9_ids[i].device_id;
++        }
++    }
++    return def;
++}
++
++#endif /* HW_STEALTHVM_ICH9_PROFILE_H */
+diff --git a/hw/i2c/smbus_ich9.c b/hw/i2c/smbus_ich9.c
+index 51513e7..fb3f6cf 100644
+--- a/hw/i2c/smbus_ich9.c
++++ b/hw/i2c/smbus_ich9.c
+@@ -30,6 +30,7 @@
+ #include "hw/southbridge/ich9.h"
+ #include "qom/object.h"
+ #include "hw/acpi/acpi_aml_interface.h"
++#include "hw/stealthvm-ich9-profile.h"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(ICH9SMBState, ICH9_SMB_DEVICE)
+ 
+@@ -119,7 +120,7 @@ static void ich9_smb_class_init(ObjectClass *klass, const void *data)
+     AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
+ 
+     k->vendor_id = PCI_VENDOR_ID_INTEL;
+-    k->device_id = PCI_DEVICE_ID_INTEL_ICH9_6;
++    k->device_id = stealthvm_ich9_profile_id("smbus", PCI_DEVICE_ID_INTEL_ICH9_6);
+     k->revision = ICH9_A2_SMB_REVISION;
+     k->class_id = PCI_CLASS_SERIAL_SMBUS;
+     dc->vmsd = &vmstate_ich9_smbus;
+diff --git a/hw/ide/ich.c b/hw/ide/ich.c
+index b00987f..b93fde3 100644
+--- a/hw/ide/ich.c
++++ b/hw/ide/ich.c
+@@ -70,6 +70,7 @@
+ #include "hw/ide/pci.h"
+ #include "hw/ide/ahci-pci.h"
+ #include "ahci-internal.h"
++#include "hw/stealthvm-ich9-profile.h"
+ 
+ #define ICH9_MSI_CAP_OFFSET     0x80
+ #define ICH9_SATA_CAP_OFFSET    0xA8
+@@ -184,7 +185,7 @@ static void ich_ahci_class_init(ObjectClass *klass, const void *data)
+     k->realize = pci_ich9_ahci_realize;
+     k->exit = pci_ich9_uninit;
+     k->vendor_id = PCI_VENDOR_ID_INTEL;
+-    k->device_id = PCI_DEVICE_ID_INTEL_82801IR;
++    k->device_id = stealthvm_ich9_profile_id("sata", PCI_DEVICE_ID_INTEL_82801IR);
+     k->revision = 0x02;
+     k->class_id = PCI_CLASS_STORAGE_SATA;
+     dc->vmsd = &vmstate_ich9_ahci;
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+index 51dc680..95b03ef 100644
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -53,6 +53,7 @@
+ #include "qemu/cutils.h"
+ #include "hw/acpi/acpi_aml_interface.h"
+ #include "trace.h"
++#include "hw/stealthvm-ich9-profile.h"
+ 
+ /*****************************************************************************/
+ /* ICH9 LPC PCI to ISA bridge */
+@@ -895,7 +896,7 @@ static void ich9_lpc_class_init(ObjectClass *klass, const void *data)
+     k->config_write = ich9_lpc_config_write;
+     dc->desc = "ICH9 LPC bridge";
+     k->vendor_id = PCI_VENDOR_ID_INTEL;
+-    k->device_id = PCI_DEVICE_ID_INTEL_ICH9_8;
++    k->device_id = stealthvm_ich9_profile_id("lpc", PCI_DEVICE_ID_INTEL_ICH9_8);
+     k->revision = ICH9_A2_LPC_REVISION;
+     k->class_id = PCI_CLASS_BRIDGE_ISA;
+     /*
+

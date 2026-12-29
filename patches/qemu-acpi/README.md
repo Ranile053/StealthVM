@@ -61,7 +61,7 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
 
 ---
 
-## Apply order (v3 -> v18; v2 retired in R22 F1)
+## Apply order (v3 -> v20; v2 retired in R22 F1)
 
 Module 09 iterates `patches/qemu-acpi/*.patch` in alphanumeric filename order
 and gates each patch on an orchestrator-written sentinel
@@ -87,15 +87,18 @@ is applied first by `apply_autovirt_base()` and is **not** part of this loop.
 | `v16-ivrs-cap-mask.patch`          | R11 N4    | `.amd-acpi-apply` (m35)  | IVHD Type-10h Flags: `0x00` (QEMU tell) -> `0x5E` (real Zen4 silhouette). |
 | `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base + `amd_iommu` BDF pinned to canonical `00:00.2`. |
 | `v18-waet-mode.patch`              | R23 F7    | -- (always)              | Make the pristine `build_waet()` emission conditional on `STEALTHVM_ACPI_WAET_MODE` (`omit` drops the WAET table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). Policy resolved by module 09, wired per-domain by module 06 `<qemu:env>`. See "WAET policy" below. |
+| `v19-dmar-mode.patch`              | R23 F8    | -- (always)              | Make the pristine `build_dmar_q35()` (Intel VT-d DMAR) and `build_amd_iommu()` (AMD-Vi IVRS) emission conditional on `STEALTHVM_ACPI_DMAR_MODE` / `STEALTHVM_ACPI_IVRS_MODE` (`omit` drops the table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Table/device decoupled on purpose. Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). See "DMAR/IVRS policy" below. |
+| `v20-ich9-profile.patch`           | R23 F8    | -- (always)              | Map the q35 ICH9-family PCI `device_id` to a target Intel PCH generation via `STEALTHVM_ICH9_PROFILE` (SMBus controller id only; `vendor_id`/`class_id`/`revision`/prog-if unchanged). Header-only helper `include/hw/stealthvm-ich9-profile.h` (static inline, no new TU/meson change); unset/`off`/unknown = stock id. See "ICH9/PCH profile" below. |
 
-게이트가 없는 `v3-delta.patch` 와 `v18-waet-mode.patch` 는 언제나 적용됩니다.
-`v3-delta` 는 `autovirt-base` 위에 쌓이는 DMA-서명 베이스 오버라이드이고,
-`v18` 은 env 미설정 시 업스트림과 바이트 동일한(behavior-preserving) WAET
-조건화라서 둘 다 오케스트레이터 모듈을 안 돌려도 반드시 깔립니다 (R22 F1
-이전에는 `v2-cumulative.patch` 도 같은 역할이었으나 제거됨, 위의 "Base layer"
-섹션 참조). 게이트가 있는 패치는 해당 센티넬 파일 (`/opt/stealthvm/iommu-env`
-등) 이 디스크에 있을 때만 적용됩니다. 센티넬이 없으면 "gated" 로 로그되고
-스킵 -- 실패(skip)와는 구분됩니다.
+게이트가 없는 `v3-delta.patch`, `v18-waet-mode.patch`, `v19-dmar-mode.patch`,
+`v20-ich9-profile.patch` 는 언제나 적용됩니다. `v3-delta` 는 `autovirt-base`
+위에 쌓이는 DMA-서명 베이스 오버라이드이고, `v18`/`v19`/`v20` 은 env 미설정 시
+업스트림과 바이트 동일한(behavior-preserving) 조건화(WAET / DMAR·IVRS 방출 /
+ICH9 device_id)라서 넷 다 오케스트레이터 모듈을 안 돌려도 반드시 깔립니다
+(R22 F1 이전에는 `v2-cumulative.patch` 도 같은 역할이었으나 제거됨, 위의 "Base
+layer" 섹션 참조). 게이트가 있는 패치는 해당 센티넬 파일
+(`/opt/stealthvm/iommu-env` 등) 이 디스크에 있을 때만 적용됩니다. 센티넬이
+없으면 "gated" 로 로그되고 스킵 -- 실패(skip)와는 구분됩니다.
 
 ---
 
@@ -167,6 +170,145 @@ pristine-symbol + collation + compile-shape); the runtime timing impact of
 `QEMU_ACPI_BUILD=false` the stock system QEMU has no `v18` patch and still
 emits WAET, so `resolve_waet_policy()` warns rather than reporting a false
 "omitted".
+
+---
+
+## DMAR/IVRS policy (`v19-dmar-mode.patch`, R23 F8)
+
+Pristine QEMU 11.0.3 emits the Intel VT-d **DMAR** (`build_dmar_q35`) and the
+AMD-Vi **IVRS** (`build_amd_iommu`) unconditionally whenever an IOMMU device
+is present in the machine, from the `acpi_build()` dispatch:
+
+```c
+if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
+    acpi_add_table(table_offsets, tables_blob);
+    build_amd_iommu(tables_blob, tables->linker, ...);
+} else if (object_dynamic_cast(OBJECT(iommu), TYPE_INTEL_IOMMU_DEVICE)) {
+    acpi_add_table(table_offsets, tables_blob);
+    build_dmar_q35(tables_blob, tables->linker, ...);
+}
+```
+
+As with WAET, `acpi_add_table()` records the offset into an RSDT/XSDT slot, so
+dropping a table means suppressing the slot **and** the bytes together. On a
+physical machine the presence of a DMAR/IVRS is a platform-profile attribute;
+a box whose firmware ships no VT-d/AMD-Vi remapping unit carries no such
+table. The pre-R23-F8 queue only *shaped* the DMAR/IVRS bodies (`v4-iommu`
+Flags/RMRR/ATSR + IVRS ranges; `v11-dmar-cap-mask` VT-d CAP/ECAP;
+`v16-ivrs-cap-mask` IVHD Flags; `v17-amd-mcfg-ivrs` BDF) -- it never made the
+emission itself conditional.
+
+**C layer (the patch).** `v19` adds one self-contained static helper
+`stealthvm_iommu_acpi_should_emit(const char *mode_var)` to `acpi-build.c` and
+wraps each dispatch branch in it:
+
+| mode env (`STEALTHVM_ACPI_DMAR_MODE` / `STEALTHVM_ACPI_IVRS_MODE`) | effect |
+|---|---|
+| unset / `""` / `keep` / unknown | emit (upstream behaviour -- **default**, byte-identical output) |
+| `omit` | do **not** emit: no table bytes, no `acpi_add_table` slot, no RSDT reference |
+| residual `native` | emit (fail-safe: module 09 should have resolved it already) |
+
+The Intel branch reads `STEALTHVM_ACPI_DMAR_MODE`, the AMD branch
+`STEALTHVM_ACPI_IVRS_MODE`, so the two tables are controlled independently. The
+helper does **not** depend on the `v12a` `hw/acpi/stealthvm.c` TU; gate is `-`.
+
+**Policy + wiring (bash).** Operator knobs `ACPI_DMAR_MODE` / `ACPI_IVRS_MODE`
+(`native|omit|keep`) in `stealthvm.conf`. `modules/09`'s
+`resolve_iommu_acpi_policy()` resolves each via the shared generic
+`resolve_acpi_table_mode()`:
+
+- `keep`/`omit` pass through;
+- `native` reads the hardware-profile JSON at `STEALTHVM_HW_PROFILE_JSON`,
+  trying `acpi.present.DMAR` / `acpi.present.IVRS` first, then the rolled-up
+  `acpi.iommu_table_present`, then the legacy `hardware_profile.acpi.dmar` /
+  `…ivrs`; `true`->`keep`, `false`->`omit`. All candidates absent, a
+  non-boolean value, a parse error, or no Python all **fail closed** (`die`).
+
+Both resolved modes are written to `/opt/stealthvm/acpi-iommu-env`. `modules/06`
+sources it and injects per-domain `<qemu:env name='STEALTHVM_ACPI_DMAR_MODE'…>`
+/ `STEALTHVM_ACPI_IVRS_MODE` into the `<qemu:commandline>` block (per-VM, not
+host-global).
+
+**Trade-off (must be validated on a running guest).** Dropping the DMAR/IVRS
+while an `intel-iommu`/`amd-iommu` device is still present means the guest's
+IOMMU driver finds no remapping-unit table and will not bind. That is intended
+for a byte-match-the-dump QA profile that also has no IOMMU device, but it is a
+real, guest-visible change. No built QEMU + guest exists here, so coverage is
+**static only** (apply-clean + hunk-count + pristine-symbol + collation +
+compile-shape); the runtime driver-bind impact of `omit` is **not** verified
+here. As with WAET, `omit`/`native` only take effect under
+`QEMU_ACPI_BUILD=true`; otherwise `resolve_iommu_acpi_policy()` warns.
+
+---
+
+## ICH9/PCH profile (`v20-ich9-profile.patch`, R23 F8)
+
+QEMU's q35 machine wires a fixed ICH9 south-bridge whose PCI
+configuration-space IDs are 2007/2008-era constants regardless of the
+SMBIOS/CPUID persona the rest of StealthVM renders:
+
+| role | device (BDF) | pristine 11.0.3 id | set at |
+|------|--------------|--------------------|--------|
+| lpc   | ICH9 LPC  00:1f.0 | `8086:2918` (ICH9_8)  | `hw/isa/lpc_ich9.c:898` |
+| sata  | ICH9 AHCI 00:1f.2 | `8086:2922` (82801IR) | `hw/ide/ich.c:187` |
+| smbus | ICH9 SMB  00:1f.3 | `8086:2930` (ICH9_6)  | `hw/i2c/smbus_ich9.c:122` |
+| mch   | P35 MCH   00:00.0 | `8086:29c0` (P35_MCH) | `hw/pci-host/q35.c:687` |
+
+A guest enumerating PCI therefore reads a 2008 chipset while SMBIOS claims a
+much newer laptop/desktop -- an internal inconsistency. `v20` rewrites only
+`device_id`; `vendor_id`, `class_id`, `revision` and programming interface are
+left alone (guest drivers bind on class/prog-if, not `device_id`).
+
+**C layer (the patch).** A header-only helper
+`include/hw/stealthvm-ich9-profile.h` (static inline, **no** new TU / meson
+change) reads `STEALTHVM_ICH9_PROFILE` at `class_init` and returns the
+per-`(profile, role)` `device_id`, or the pristine default when the env is
+unset / `off` / unknown. Three class_init sites call it
+(`stealthvm_ich9_profile_id("smbus"|"sata"|"lpc", <pristine default>)`).
+
+**Evidence line (UltraCode).** Only the **SMBus** controller IDs are shipped
+in the table -- the one ICH9-family tell whose per-PCH-generation value is
+verifiable against this toolkit's read-only reference, Linux v6.6
+`drivers/i2c/busses/i2c-i801.c`:
+
+| profile | SMBus `device_id` | generation | i2c-i801.c |
+|---------|-------------------|------------|------------|
+| `cml-h`  | `0x06a3` | Comet Lake-H          | line 209 |
+| `tgl-lp` | `0xa0a3` | Tiger Lake-LP/U       | line 249 |
+| `tgl-h`  | `0x43a3` | Tiger Lake-H          | line 229 |
+| `adl-s`  | `0x7aa3` | Alder Lake-S (Z690)   | line 236 |
+| `adl-p`  | `0x51a3` | Alder Lake-P          | line 232 |
+| `rpl-s`  | `0x7a23` | Raptor Lake-S (Z790)  | line 235 |
+| `mtl-p`  | `0x7e22` | Meteor Lake-P         | line 237 |
+
+The modern **LPC** (00:1f.0 eSPI) and **SATA** (00:1f.2) per-generation IDs
+for 500/600/700-series PCHs are absent from that reference, so their rows are
+intentionally omitted and those two call sites fall through to the pristine
+QEMU default (the sites are wired so an operator with the datasheet can add a
+row with no code change). The **MCH** (00:00.0) is enumerated but **not**
+wired: `hw/pci-host/q35.c` is also edited by the `qemu-amd-pci`/`qemu-memory`
+patches and its modern System-Agent host-bridge id is likewise unverifiable
+in-repo. See `docs/r23-acpi-chipset-coverage-audit.md`.
+
+**Policy + wiring (bash).** Operator knob `ICH9_PROFILE`
+(`auto|off|<profile>`) in `stealthvm.conf`. `modules/09`'s
+`resolve_ich9_profile()`:
+
+- `off` (default) -> stock ids;
+- `auto` -> adopt the declared `STEALTHVM_PROFILE` **iff** `CPUID_VENDOR` is
+  `GenuineIntel` and that profile is in `STEALTHVM_ICH9_PROFILES`; an AMD/other
+  vendor resolves to `off` (the q35 table is Intel-PCH-only; AMD FCH is a
+  separate chipset, not mapped onto q35's ICH9 by design); an Intel persona
+  whose `STEALTHVM_PROFILE` is unmapped **fails closed**;
+- an explicit `<profile>` must be one of `STEALTHVM_ICH9_PROFILES`, else
+  **fail closed**.
+
+The resolved token is written to `/opt/stealthvm/ich9-profile-env`; `modules/06`
+injects it per-domain as `<qemu:env name='STEALTHVM_ICH9_PROFILE' …>` (skipped
+for `off`, keeping stock ids). No built QEMU / running guest exists here, so
+the guest-visible `lspci` output and driver-binding are **not** runtime-
+verified; coverage is **static only** (apply-clean + hunk-count +
+pristine-symbol + collation + header compile-shape).
 
 ---
 
@@ -292,11 +434,16 @@ F2 scope is to close the remaining `v9` divergence.
 AutoVirt base applied (the `(a)` AutoVirt-base-dependent patches fail
 without the base, as their R20 F1 / R23 preamble notes declare).
 
-**R23 F6 pristine-symbol static gate:** All 17 patches
-(`autovirt-base.patch` + the 15 scored v* + v12a helper -- renamed
-from `v12.5` in R24 F1) pass
-`tests/check-qemu-patch-pristine-symbols.sh` against the pinned
-R19 tree-wide snapshot: 707 candidate identifiers, 0 stale.  See
+**R23 F6 pristine-symbol static gate:** All patches pass
+`tests/check-qemu-patch-pristine-symbols.sh`.  At R23 F6 the set was 17
+patches (`autovirt-base.patch` + the 15 scored v* + v12a helper --
+renamed from `v12.5` in R24 F1): 707 candidate identifiers, 0 stale
+against the pinned R19 tree-wide snapshot subset.  As of **R23 F8** the
+set is **20 patches** (+ v18/v19/v20); scanning their `+line`
+identifiers yields **782 candidate identifiers, 0 stale** -- every one
+resolves against pristine 11.0.3, `autovirt-base`, or the whitelist
+(verified here against the full upstream `qemu-11.0.3` tree, 146
+autovirt-added whitelist identifiers).  See
 `docs/kvm-build-validation.md` section "QEMU patch set --
 pristine-symbol static gate (R23 F6)" for the algorithm.
 
@@ -313,10 +460,22 @@ env-collisions static gate (R24 F3)".
 R24 F6 (inline fix: `v9-mcfg-base.patch` renamed to `v12b-mcfg-base.patch`
 so it sorts after its `v12a-env-helpers.patch` dependency in both
 collations), both collations apply cleanly; R23 F7 added
-`v18-waet-mode.patch` (collation-robust by anchor design) so the gate now
-clears 17/17 in both `sort` and `sort -V`; gate RC=0.
-See `docs/kvm-build-validation.md` section "QEMU patch set --
+`v18-waet-mode.patch` and R23 F8 added `v19-dmar-mode.patch` +
+`v20-ich9-profile.patch` (all three collation-robust by anchor/new-file
+design) so the gate now clears 19/19 in both `sort` and `sort -V`; gate
+RC=0.  See `docs/kvm-build-validation.md` section "QEMU patch set --
 apply-order static gate (R24 F4)".
+
+**R23 F8 IOMMU-ACPI / ICH9 emission knobs:** `v19-dmar-mode.patch` and
+`v20-ich9-profile.patch` join `v18` as always-apply (`-` gate),
+env-gated, behaviour-preserving patches.  They lift the scored chain
+(`tests/check-qemu-acpi-chain.sh`) from 16 to **18** scored patches
+(threshold `QEMU_ACPI_MIN_PASS` 16 -> 18; `v12a` still counted separately
+as the helper) and the apply-order / pristine-symbol gates to **19
+`v*.patch`** / **20 total patches** (`autovirt-base` + 18 scored +
+`v12a` helper).  New tests `tests/check-qemu-dmar-mode.sh` and
+`tests/check-qemu-ich9-profile.sh` cover the policy wiring; see
+"DMAR/IVRS policy" and "ICH9/PCH profile" above.
 
 ### How to verify locally
 

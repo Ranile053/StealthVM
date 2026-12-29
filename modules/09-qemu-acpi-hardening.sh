@@ -29,6 +29,18 @@ SCRIPT_ACPI_DIR="$SCRIPT_DIR/scripts/acpi"
 STEALTHVM_PREFIX="${STEALTHVM_PREFIX:-/opt/stealthvm}"
 WAET_ENV_FILE="${WAET_ENV_FILE:-$STEALTHVM_PREFIX/acpi-waet-env}"
 
+# R23 F8: DMAR/IVRS emission policy + ICH9/PCH profile artifacts, consumed on
+# the SAME path as WAET (module 06 sources these to emit per-domain <qemu:env>
+# that the v19-dmar-mode / v20-ich9-profile patched QEMU reads via g_getenv).
+IOMMU_ACPI_ENV_FILE="${IOMMU_ACPI_ENV_FILE:-$STEALTHVM_PREFIX/acpi-iommu-env}"
+ICH9_PROFILE_ENV_FILE="${ICH9_PROFILE_ENV_FILE:-$STEALTHVM_PREFIX/ich9-profile-env}"
+
+# R23 F8: the ICH9/PCH SMBus profiles v20-ich9-profile.patch ships a mapping
+# for.  SINGLE SOURCE OF TRUTH shared by resolve_ich9_profile (validation +
+# auto) and documented in stealthvm.conf.example / the v20 header table.  Each
+# id is sourced from Linux v6.6 drivers/i2c/busses/i2c-i801.c (see the patch).
+STEALTHVM_ICH9_PROFILES="cml-h tgl-lp tgl-h adl-s adl-p rpl-s mtl-p"
+
 # ───────────────────────────────────────────────────────────────
 # R23 F7: resolve the operator WAET policy (native|omit|keep) into a concrete
 # runtime mode and persist it for module 06 to wire into the domain XML.
@@ -59,14 +71,16 @@ waet_pybin() {
     return 1
 }
 
-waet_native_profile_lookup() {
-    # Echo "true"/"false" from hardware_profile.acpi.waet in $1 (JSON path),
-    # or exit non-zero with an empty echo when the path/field is missing or
-    # malformed.  Uses -I (hardened: no cwd/site imports) so a planted
-    # json.py next to the profile can't hijack `import json`.
-    local json_path="$1" py
+acpi_profile_bool_lookup() {
+    # Echo "true"/"false" for the DOTTED boolean path $2 inside the hardware-
+    # profile JSON $1, or exit non-zero: 2 parse/unreadable, 3 no python,
+    # 4 path absent, 5 present-but-not-boolean.  Uses -I (hardened: no cwd/site
+    # imports) so a planted json.py next to the profile can't hijack
+    # `import json`.  Generalised in R23 F8 from the R23 F7 WAET-only lookup so
+    # WAET / DMAR / IVRS native resolution all share ONE JSON reader.
+    local json_path="$1" dotted="$2" py
     py="$(waet_pybin)" || return 3
-    "$py" -I - "$json_path" <<'PY'
+    "$py" -I - "$json_path" "$dotted" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -74,7 +88,7 @@ try:
 except (OSError, ValueError):
     sys.exit(2)
 node = doc
-for key in ("hardware_profile", "acpi", "waet"):
+for key in sys.argv[2].split("."):
     if not isinstance(node, dict) or key not in node:
         sys.exit(4)          # field absent -> caller fails closed
     node = node[key]
@@ -83,6 +97,36 @@ if isinstance(node, bool):
     sys.exit(0)
 sys.exit(5)                  # present but not a boolean
 PY
+}
+
+# R23 F8: resolve an ACPI_*_MODE=native table into keep/omit from the hardware
+# profile, fail-closed.  Sets ACPI_NATIVE_RESULT=keep|omit, or die()s.  MUST be
+# called DIRECTLY (not inside $()) so a die() exits the whole run -- the python
+# lookup is the only thing captured in $() (it never die()s, only returns rc).
+# Candidate dotted paths are tried in order; the FIRST one present decides.
+# All candidates absent -> fail-closed (never silently guess).  The canonical
+# scripts/hardware_profile.py manifest emits acpi.present.<TABLE> (and
+# acpi.iommu_table_present); the legacy hand-authored hardware_profile.acpi.*
+# mini-schema documented pre-R23-F8 is kept as a fallback candidate.
+ACPI_NATIVE_RESULT=""
+acpi_native_decide() {
+    local label="$1" knob="$2" prof="$3"; shift 3
+    local cand rc val found=""
+    for cand in "$@"; do
+        rc=0
+        val="$(acpi_profile_bool_lookup "$prof" "$cand")" || rc=$?
+        case "$rc" in
+            0) found="$val"; break ;;             # present boolean -> decide
+            4) continue ;;                        # absent -> try next candidate
+            3) die "${knob}=native: python3 없음 — JSON 프로파일을 해석할 수 없음(fail-closed). python3 설치 또는 keep|omit 로 명시." ;;
+            2) die "${knob}=native: 프로파일 JSON 파싱 실패: $prof (fail-closed)" ;;
+            5) die "${knob}=native: ${label} 프로파일 필드 '${cand}' 가 boolean 이 아님: $prof (fail-closed)" ;;
+            *) die "${knob}=native: ${label} 프로파일 조회 실패(rc=$rc): $prof (fail-closed)" ;;
+        esac
+    done
+    [[ -n "$found" ]] \
+        || die "${knob}=native: 프로파일에 ${label} 존재 여부 필드가 없음(시도: $*): $prof — 조용히 추정하지 않고 중단(fail-closed)."
+    if [[ "$found" == "true" ]]; then ACPI_NATIVE_RESULT="keep"; else ACPI_NATIVE_RESULT="omit"; fi
 }
 
 resolve_waet_policy() {
@@ -107,22 +151,21 @@ resolve_waet_policy() {
                 die "ACPI_WAET_MODE=native 인데 STEALTHVM_HW_PROFILE_JSON(하드웨어 프로파일 JSON 경로)가 설정되지 않음 — 조용히 추정하지 않고 중단(fail-closed). native 프로파일을 제공하거나 ACPI_WAET_MODE=keep|omit 로 명시하십시오."
             fi
             [[ -r "$prof" ]] || die "ACPI_WAET_MODE=native: 하드웨어 프로파일을 읽을 수 없음: $prof (fail-closed)"
-            local waet_val rc=0
-            waet_val="$(waet_native_profile_lookup "$prof")" || rc=$?
-            case "$rc" in
-                0) : ;;
-                3) die "ACPI_WAET_MODE=native: python3 없음 — JSON 프로파일을 해석할 수 없음(fail-closed). python3 설치 또는 keep|omit 로 명시." ;;
-                2) die "ACPI_WAET_MODE=native: 프로파일 JSON 파싱 실패: $prof (fail-closed)" ;;
-                4) die "ACPI_WAET_MODE=native: 프로파일에 hardware_profile.acpi.waet 필드가 없음: $prof — 조용히 추정하지 않고 중단(fail-closed)." ;;
-                *) die "ACPI_WAET_MODE=native: hardware_profile.acpi.waet 가 boolean 이 아님: $prof (fail-closed)" ;;
-            esac
+            # R23 F8 FIX: the canonical scripts/hardware_profile.py manifest
+            # records WAET presence at acpi.present.WAET -- NOT the legacy
+            # hand-authored hardware_profile.acpi.waet the R23 F7 resolver read,
+            # which no in-repo producer emits (so native ALWAYS fail-closed
+            # against a real manifest).  Try the canonical path first, then the
+            # legacy mini-schema as a fallback; all-absent / non-boolean =
+            # fail-closed (acpi_native_decide die()s in THIS scope).
+            acpi_native_decide WAET ACPI_WAET_MODE "$prof" \
+                acpi.present.WAET hardware_profile.acpi.waet
+            resolved="$ACPI_NATIVE_RESULT"
             source="native-profile"
-            if [[ "$waet_val" == "true" ]]; then
-                resolved="keep"
-                log_info "WAET=native — 프로파일 hardware_profile.acpi.waet=true → keep (모델링 머신이 WAET 보유)"
+            if [[ "$resolved" == "keep" ]]; then
+                log_info "WAET=native — 프로파일상 WAET present=true → keep (모델링 머신이 WAET 보유)"
             else
-                resolved="omit"
-                log_info "WAET=native — 프로파일 hardware_profile.acpi.waet=false → omit (모델링 머신에 WAET 없음)"
+                log_info "WAET=native — 프로파일상 WAET present=false → omit (모델링 머신에 WAET 없음)"
             fi
             ;;
         *)
@@ -157,6 +200,193 @@ resolve_waet_policy() {
     fi
     rm -f "$tmp"
     log_ok "WAET env 기록: $WAET_ENV_FILE (mode=$resolved policy=$policy source=$source)"
+}
+
+# ───────────────────────────────────────────────────────────────
+# R23 F8: generic keep|omit|native resolver for ONE ACPI-table emission knob,
+# mirroring resolve_waet_policy (WAET keeps its bespoke function because it
+# carries the PM-timer-specific warnings + its own *-env schema).  Sets the
+# globals ACPI_TABLE_RESOLVED (keep|omit -- what the patched QEMU consumes),
+# ACPI_TABLE_POLICY (operator's raw lowercased choice) and ACPI_TABLE_SOURCE
+# (default|policy|native-profile).  MUST be called directly (not in $()): the
+# native branch die()s on an unusable profile and that has to abort the run.
+#   $1 label (DMAR/IVRS, for logs)   $2 primary knob name (for messages)
+#   $3 primary knob value            $4 fallback knob value
+#   $5.. native candidate dotted JSON paths (first present wins)
+# ───────────────────────────────────────────────────────────────
+ACPI_TABLE_RESOLVED=""
+ACPI_TABLE_POLICY=""
+ACPI_TABLE_SOURCE=""
+resolve_acpi_table_mode() {
+    local label="$1" primary_knob="$2" primary_val="$3" fallback_val="$4"; shift 4
+    local policy="${primary_val:-${fallback_val:-keep}}"
+    policy="$(printf '%s' "$policy" | tr '[:upper:]' '[:lower:]')"
+    local resolved="" source="policy"
+    case "$policy" in
+        keep)
+            resolved="keep"; source="default"
+            log_info "${label}=keep — 업스트림 동작 유지 (${label} 테이블 방출)"
+            ;;
+        omit)
+            resolved="omit"
+            log_info "${label}=omit — 패치된 QEMU 가 ${label} 테이블/슬롯/RSDT 참조를 방출하지 않음"
+            ;;
+        native)
+            local prof="${STEALTHVM_HW_PROFILE_JSON:-}"
+            [[ -n "$prof" ]] || die "${primary_knob}=native 인데 STEALTHVM_HW_PROFILE_JSON(하드웨어 프로파일 JSON 경로)가 설정되지 않음 — 조용히 추정하지 않고 중단(fail-closed). native 프로파일을 제공하거나 ${primary_knob}=keep|omit 로 명시하십시오."
+            [[ -r "$prof" ]] || die "${primary_knob}=native: 하드웨어 프로파일을 읽을 수 없음: $prof (fail-closed)"
+            # Canonical scripts/hardware_profile.py manifest emits
+            # acpi.present.<TABLE>; acpi.iommu_table_present is the rolled-up
+            # fallback; the legacy hardware_profile.acpi.* mini-schema is last.
+            acpi_native_decide "$label" "$primary_knob" "$prof" "$@"
+            resolved="$ACPI_NATIVE_RESULT"
+            source="native-profile"
+            if [[ "$resolved" == "keep" ]]; then
+                log_info "${label}=native — 프로파일상 ${label} present=true → keep (모델링 머신이 ${label} 보유)"
+            else
+                log_info "${label}=native — 프로파일상 ${label} present=false → omit (모델링 머신에 ${label} 없음)"
+            fi
+            ;;
+        *)
+            die "지원하지 않는 ${primary_knob}='$policy' — native|omit|keep 중 하나여야 함(fail-closed)."
+            ;;
+    esac
+    ACPI_TABLE_RESOLVED="$resolved"
+    ACPI_TABLE_POLICY="$policy"
+    ACPI_TABLE_SOURCE="$source"
+}
+
+# ───────────────────────────────────────────────────────────────
+# R23 F8: resolve + persist the DMAR (Intel VT-d) and IVRS (AMD-Vi) IOMMU ACPI
+# emission policy for the v19-dmar-mode patched QEMU.  Both default to keep
+# (upstream behaviour; env unset => byte-identical output).  The resolved
+# keep/omit for each is written to IOMMU_ACPI_ENV_FILE; module 06 sources it
+# and injects a per-domain <qemu:env> that the v19 static helper reads.
+# ───────────────────────────────────────────────────────────────
+resolve_iommu_acpi_policy() {
+    log_step "DMAR/IVRS IOMMU ACPI 방출 정책 해석 (native|omit|keep) 및 영속화"
+
+    # Intel VT-d DMAR.  acpi.present.DMAR first, then the rolled-up
+    # acpi.iommu_table_present, then the legacy hand-authored mini-schema.
+    resolve_acpi_table_mode DMAR ACPI_DMAR_MODE \
+        "${ACPI_DMAR_MODE:-}" "${STEALTHVM_ACPI_DMAR_MODE:-}" \
+        acpi.present.DMAR acpi.iommu_table_present hardware_profile.acpi.dmar
+    local dmar_mode="$ACPI_TABLE_RESOLVED" dmar_policy="$ACPI_TABLE_POLICY" dmar_source="$ACPI_TABLE_SOURCE"
+
+    # AMD-Vi IVRS.  Same treatment; acpi.present.IVRS first.
+    resolve_acpi_table_mode IVRS ACPI_IVRS_MODE \
+        "${ACPI_IVRS_MODE:-}" "${STEALTHVM_ACPI_IVRS_MODE:-}" \
+        acpi.present.IVRS acpi.iommu_table_present hardware_profile.acpi.ivrs
+    local ivrs_mode="$ACPI_TABLE_RESOLVED" ivrs_policy="$ACPI_TABLE_POLICY" ivrs_source="$ACPI_TABLE_SOURCE"
+
+    # omit/native only take effect in the v19-patched QEMU. Warn loudly if the
+    # operator asked to drop a table but is NOT building the patched binary.
+    if [[ "$dmar_mode" == "omit" || "$ivrs_mode" == "omit" ]]; then
+        log_warn "⚠ DMAR/IVRS omit 는 실제 게스트 부팅으로 검증해야 함: IOMMU ACPI 테이블 제거는 VT-d/AMD-Vi 를 쓰는 게스트 드라이버 초기화 경로에 영향을 줌."
+        log_warn "   이 환경엔 빌드된 QEMU/게스트 부팅이 없어 정적 검증만 수행됨."
+        if [[ "${QEMU_ACPI_BUILD:-false}" != "true" ]]; then
+            log_warn "⚠ QEMU_ACPI_BUILD!=true — 시스템 QEMU 는 v19 패치가 없어 이 env 를 무시하고 DMAR/IVRS 를 계속 방출함."
+        fi
+    fi
+
+    # Persist for module 06 (0600; same treatment as the other *-env files).
+    local tmp
+    install -d -m 0755 "$STEALTHVM_PREFIX" 2>/dev/null || sudo mkdir -p "$STEALTHVM_PREFIX"
+    tmp="$(mktemp "${IOMMU_ACPI_ENV_FILE}.XXXXXX")" || die "IOMMU ACPI env 임시파일 생성 실패"
+    {
+        printf '# Generated by modules/09-qemu-acpi-hardening.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'STEALTHVM_ACPI_DMAR_MODE=%s\n'   "$dmar_mode"
+        printf 'STEALTHVM_ACPI_DMAR_POLICY=%s\n' "$dmar_policy"
+        printf 'STEALTHVM_ACPI_DMAR_SOURCE=%s\n' "$dmar_source"
+        printf 'STEALTHVM_ACPI_IVRS_MODE=%s\n'   "$ivrs_mode"
+        printf 'STEALTHVM_ACPI_IVRS_POLICY=%s\n' "$ivrs_policy"
+        printf 'STEALTHVM_ACPI_IVRS_SOURCE=%s\n' "$ivrs_source"
+    } > "$tmp"
+    if ! install -m 0600 "$tmp" "$IOMMU_ACPI_ENV_FILE" 2>/dev/null; then
+        sudo install -m 0600 "$tmp" "$IOMMU_ACPI_ENV_FILE" || die "IOMMU ACPI env 설치 실패: $IOMMU_ACPI_ENV_FILE"
+    fi
+    rm -f "$tmp"
+    log_ok "IOMMU ACPI env 기록: $IOMMU_ACPI_ENV_FILE (DMAR=$dmar_mode/$dmar_policy IVRS=$ivrs_mode/$ivrs_policy)"
+}
+
+# Pure-bash membership test against the STEALTHVM_ICH9_PROFILES word list (avoids
+# a grep subshell + any regex-metachar surprise in a profile token like adl-p).
+ich9_profile_known() {
+    local needle="$1" p
+    for p in $STEALTHVM_ICH9_PROFILES; do
+        [[ "$p" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+# ───────────────────────────────────────────────────────────────
+# R23 F8: resolve + persist the ICH9/PCH SMBus profile for the v20-ich9-profile
+# patched QEMU.  Knob STEALTHVM_ICH9_PROFILE (ICH9_PROFILE alias):
+#   off       -> stock q35 ICH9 device-ids (default; byte-identical)
+#   auto      -> adopt the declared STEALTHVM_PROFILE IFF CPUID_VENDOR is
+#                GenuineIntel; AMD/other vendor -> off (the v20 q35 table is
+#                Intel-PCH-only; AMD FCH is a separate chipset, not mapped onto
+#                q35's ICH9 by design).
+#   <profile> -> one of STEALTHVM_ICH9_PROFILES, passed through verbatim.
+# Unknown profile / auto-with-unmapped-STEALTHVM_PROFILE = fail-closed.  The
+# resolved token is written to ICH9_PROFILE_ENV_FILE; module 06 injects it and
+# the v20 header maps role+profile -> device-id (unset/off/unknown -> stock).
+# ───────────────────────────────────────────────────────────────
+resolve_ich9_profile() {
+    log_step "ICH9/PCH 프로파일 해석 (auto|off|<profile>) 및 영속화"
+    local raw="${STEALTHVM_ICH9_PROFILE:-${ICH9_PROFILE:-off}}"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+    local resolved="" source="policy"
+
+    case "$raw" in
+        off|"")
+            resolved="off"; source="default"
+            log_info "ICH9_PROFILE=off — stock QEMU ICH9 디바이스 ID 유지 (업스트림 동일)"
+            ;;
+        auto)
+            source="auto"
+            local vendor="${CPUID_VENDOR:-}" declared="${STEALTHVM_PROFILE:-}"
+            declared="$(printf '%s' "$declared" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$vendor" != "GenuineIntel" ]]; then
+                resolved="off"
+                log_info "ICH9_PROFILE=auto — CPUID_VENDOR='$vendor' 가 GenuineIntel 이 아님 → off (q35 ICH9 테이블은 Intel PCH 전용; AMD FCH 는 매핑하지 않음)"
+            elif [[ -z "$declared" ]]; then
+                die "ICH9_PROFILE=auto 인데 STEALTHVM_PROFILE 가 비어 있음 — 유도할 프로파일이 없음(fail-closed). STEALTHVM_ICH9_PROFILE 를 명시하거나 off 로 두십시오."
+            elif ich9_profile_known "$declared"; then
+                resolved="$declared"
+                log_info "ICH9_PROFILE=auto — 선언된 STEALTHVM_PROFILE='$declared' 를 ICH9 프로파일로 채택"
+            else
+                die "ICH9_PROFILE=auto 인데 STEALTHVM_PROFILE='$declared' 가 v20 ICH9 매핑에 없음(지원: $STEALTHVM_ICH9_PROFILES) — 조용히 추정하지 않고 중단(fail-closed). STEALTHVM_ICH9_PROFILE 를 명시하거나 off 로 두십시오."
+            fi
+            ;;
+        *)
+            if ich9_profile_known "$raw"; then
+                resolved="$raw"
+                log_info "ICH9_PROFILE=$raw — v20 매핑의 명시 프로파일 사용"
+            else
+                die "지원하지 않는 STEALTHVM_ICH9_PROFILE='$raw' — off|auto|{$STEALTHVM_ICH9_PROFILES} 중 하나여야 함(fail-closed)."
+            fi
+            ;;
+    esac
+
+    if [[ "$resolved" != "off" && "${QEMU_ACPI_BUILD:-false}" != "true" ]]; then
+        log_warn "⚠ ICH9_PROFILE=$resolved 는 v20 패치된 QEMU 에서만 적용됨 — QEMU_ACPI_BUILD!=true 이면 stock ICH9 ID 가 그대로 노출됨."
+    fi
+
+    # Persist for module 06 (0600; same treatment as the other *-env files).
+    local tmp
+    install -d -m 0755 "$STEALTHVM_PREFIX" 2>/dev/null || sudo mkdir -p "$STEALTHVM_PREFIX"
+    tmp="$(mktemp "${ICH9_PROFILE_ENV_FILE}.XXXXXX")" || die "ICH9 프로파일 env 임시파일 생성 실패"
+    {
+        printf '# Generated by modules/09-qemu-acpi-hardening.sh @ %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'STEALTHVM_ICH9_PROFILE=%s\n'        "$resolved"
+        printf 'STEALTHVM_ICH9_PROFILE_SOURCE=%s\n' "$source"
+    } > "$tmp"
+    if ! install -m 0600 "$tmp" "$ICH9_PROFILE_ENV_FILE" 2>/dev/null; then
+        sudo install -m 0600 "$tmp" "$ICH9_PROFILE_ENV_FILE" || die "ICH9 프로파일 env 설치 실패: $ICH9_PROFILE_ENV_FILE"
+    fi
+    rm -f "$tmp"
+    log_ok "ICH9 프로파일 env 기록: $ICH9_PROFILE_ENV_FILE (profile=$resolved source=$source)"
 }
 
 install_build_deps() {
@@ -342,6 +572,23 @@ apply_stealthvm_acpi() {
         # is self-contained (own static helper in acpi-build.c, no dependency
         # on the v12a stealthvm.c TU), so it needs no orchestrator sentinel.
         ["v18-waet-mode.patch"]="-"
+        # R23 F8: v19 makes DMAR (Intel VT-d) and IVRS (AMD-Vi) IOMMU ACPI
+        # emission conditional on STEALTHVM_ACPI_DMAR_MODE / STEALTHVM_ACPI_IVRS_MODE
+        # (resolve_iommu_acpi_policy below populates them; module 06 wires them
+        # per-domain via <qemu:env>).  Same rationale as v18: gate "-" (always
+        # apply) because with both env vars unset the acpi_build() output is
+        # byte-identical to upstream (the self-contained static helper only
+        # suppresses a table when its mode env == "omit").  No orchestrator
+        # sentinel -- it owns its helper in acpi-build.c and touches no other TU.
+        ["v19-dmar-mode.patch"]="-"
+        # R23 F8: v20 remaps the q35 ICH9/PCH SMBus PCI device-id to a declared
+        # Intel PCH generation via STEALTHVM_ICH9_PROFILE (resolve_ich9_profile
+        # below; module 06 wires it per-domain).  Gate "-": the shipped header
+        # returns the stock device-id when the env is unset/off/unknown, so an
+        # unconditional landing is byte-identical to upstream by default.  It
+        # adds a new header (include/hw/stealthvm-ich9-profile.h) and only widens
+        # three class_init device_id literals, so no orchestrator sentinel.
+        ["v20-ich9-profile.patch"]="-"
         # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
         ["v4-iommu.patch"]="$prefix/iommu-env"
         ["v5-dsdt-iommu.patch"]="$prefix/iommu-env"
@@ -623,6 +870,12 @@ main() {
     # built on a previous run (QEMU_ACPI_BUILD=false this time).  Failures here
     # (e.g. native with no profile) are fail-closed and abort before any build.
     resolve_waet_policy
+    # R23 F8: same contract -- resolve + persist the DMAR/IVRS emission policy
+    # and the ICH9/PCH profile BEFORE the build gate, so module 06 can wire the
+    # per-domain <qemu:env> for a QEMU built on a previous run.  Both are
+    # fail-closed on an unusable native/auto request and abort before any build.
+    resolve_iommu_acpi_policy
+    resolve_ich9_profile
 
     if [[ "${QEMU_ACPI_BUILD:-false}" != "true" ]]; then
         log_info "QEMU ACPI 커스텀 빌드 비활성 (stealthvm.conf: QEMU_ACPI_BUILD=true 로 변경)"
