@@ -470,6 +470,31 @@ CPUID_STRICT="true"
 # 0x1F 로 오르지 않아 무효. 잘못된 값은 preflight/XML 생성에서 fail-closed.
 CPUID_1F_MODE="auto"
 
+# ── R23: Intel SGX passthrough (선택, 기본 off) ────────────
+# 요구사항, XML/QEMU 배선, 한계: docs/sgx-passthrough.md
+#   off         : EPC 를 할당하지 않는다. host CPU 에 SGX 가 있으면 guest CPUID 에서
+#                 숨기고, 없으면 생성 XML 은 이 설정이 없던 때와 같다.
+#   passthrough : host SGX 와 virtual EPC 를 guest 에 노출한다. host 가 지원하지
+#                 않거나 확인할 수 없으면 06/07 이 중단한다(에뮬레이션 없음).
+# passthrough 는 아래 기본 프로파일과 함께 쓸 수 없다. 함께 바꿀 값:
+#   STEALTHVM_PROFILE : icx-sp, spr-sp, off 중 하나 (변경 후 모듈 00 재실행)
+#   CPUID_BRAND      : SGX 가 있는 실제 host CPU 의 브랜드 (기본값 i7-11800H 는 SGX 없음)
+SGX_MODE="off"
+
+# 아래 값은 SGX_MODE=passthrough 일 때만 쓴다.
+# guest 에 줄 EPC 크기. <정수>K|M|G, 2MiB 배수. host EPC 는 회수할 수 없는 상태로
+# VM 에 묶이므로 host 의 다른 enclave 가 쓸 양을 남겨 둘 것.
+SGX_EPC_SIZE="64M"
+# on 만 지원: libvirt 가 sgx-epc 메모리를 항상 prealloc=on 으로 만든다.
+SGX_EPC_PREALLOC="on"
+# EPC 를 붙일 guest NUMA 노드. 생성 도메인의 노드가 하나라 0 만 지원한다.
+SGX_EPC_NODE="0"
+# on 이면 guest enclave 가 PROVISIONKEY(플랫폼 고유 식별이 가능한 키)를 쓸 수 있다.
+# DCAP 원격 증명(attestation)이 필요한 VM 에서만 켤 것.
+SGX_PROVISIONKEY="off"
+# 커널 config 를 자동으로 찾지 못할 때 지정할 파일 경로 (예: /boot/config-6.6.0).
+SGX_KERNEL_CONFIG=""
+
 # ── 네트워크 (R4 D3 블랙리스트 보증: virtio 금지) ──────────
 # 화이트리스트: e1000e | rtl8139 — virtio-* 는 자동 거부
 NET_MODEL="e1000e"
@@ -643,6 +668,33 @@ STEALTHVM_SVM_MSR_FIDELITY="true"
 #          (이미 잠긴 vCPU 의 현재 0x3A 값은 다음 전원-리셋 때 반영됨)
 FEATURE_CONTROL_INIT="true"
 
+# STEALTHVM_INTEL_DEBUGCTL_FIDELITY — 패치된 kvm_intel.ko(patches/kvm/intel-debugctl-fidelity.patch)
+# 에서 Intel VMX guest의 IA32_DEBUGCTL(MSR 0x1D9) read-back 충실도를 보강. svm-msr-fidelity
+# 의 AMD !lbrv DEBUGCTL shadow 에 대응하는 Intel 측 정책이다.
+#   배경: upstream vmx_set_msr() 는 BTF/LBR 가 미지원일 때(BTF 는 vmx_get_supported_
+#         debugctl() 에 절대 포함되지 않고, LBR 은 guest LBR 가 실제 enable 된 경우만)
+#         GUEST_IA32_DEBUGCTL 에 쓸 값에서 그 비트를 지우고, vmx_get_msr() 는 VMCS 원시
+#         값을 반환한다. 따라서 guest 가 WRMSR(0x1D9, 3) 후 RDMSR 하면 #GP 없이 0 을
+#         읽는다 — 실제 BTF/LBR 하드웨어가 없다는 관찰 가능한 tell.
+#   동작(true): 커널 param 기본값 0(=strict upstream)인 debugctl_fidelity 를 1 로 켜면,
+#         per-vCPU shadow(struct vcpu_vmx.stealthvm_debugctl_shadow, 리셋 0)에 guest 가 쓴
+#         전체 값을 보관해 RDMSR 가 그대로 돌려주고, VMCS/실하드웨어에는 hw-지원
+#         부분집합만 쓴다: BTF 는 항상 마스크, LBR/FREEZE_LBRS_ON_PMI 는 LBR 가 실제
+#         enable 된 때만 하드웨어로 간다 — read-back 만을 위해 실제 LBR/BTF 하드웨어나
+#         LBR perf event 를 생성/무장하지 않는다. BTF/LBR 단독 쓰기는 #GP 없이 shadow
+#         로 round-trip; 그 외 미지원/예약 비트는 upstream #GP 유지. nested prepare_vmcs02 /
+#         pre_vmenter save / L2->L1 exit 경로와 pmu_intel 레거시 LBR-freeze 도 동일한
+#         vmx_guest_debugctl_{read,write}() 를 통해 shadow 일관성 유지(실 LBR guest 무회귀).
+#         host-initiated(마이그레이션) GET/SET 은 shadow 를 함께 온전하게 전달(migration-safe).
+#   true  → 08-kvm-patch.sh 가 패치된 kvm_intel.ko 빌드·설치 성공 후에만
+#          (STEALTHVM_KVM_BUILD=1) /etc/modprobe.d/kvm-stealthvm-intel-debugctl.conf 에
+#          'options kvm_intel debugctl_fidelity=1' 기록. 이 조각은 이 kvm_intel 키 하나만
+#          설정하므로 다른 kvm_intel 조각 병합 순서에 영향 없음. AMD host 에서는 kvm_intel
+#          미적재라 무영향(올바름: AMD DEBUGCTL 경로는 kvm-stealthvm-svm-msr.conf 담당).
+#   false → 조각 미작성/제거 + 커널 param 기본값 0 → upstream 과 동일(OFF).
+#          런타임으로 끄려면: echo 0 > /sys/module/kvm_intel/parameters/debugctl_fidelity
+STEALTHVM_INTEL_DEBUGCTL_FIDELITY="true"
+
 # ── 호스트 MMIO 판독 에뮬레이션 (opt-in, QA 전용; R23 ws2b) ──
 # VFIO 로 할당한 테스트 디바이스의 게스트 MMIO 판독을 결정적으로 재현하기
 # 위한 in-kernel 규칙(patches/host-mmio/, CONFIG_KVM_VFIO_MMIO_EMU). 등록된
@@ -693,9 +745,14 @@ KERNEL_CMDLINE_EXTRA=""      # ex: "mitigations=off transparent_hugepage=never"
 
 # R4-D4: QEMU VM-exit 제거 플래그 (문서화 목적 — 06-xml-generate.sh 가 자동 적용)
 #   -overcommit cpu-pm=on           -> KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE
-#   -cpu kvm-pv-enforce-cpuid=on    -> PV MSR (0x4B564D00-07) 광고 안 된 접근 #GP
+#   -global host-x86_64-cpu.kvm-pv-enforce-cpuid=on
+#                                   -> PV MSR (0x4B564D00-07) 광고 안 된 접근 #GP
 #   -global kvm.halt-poll-ns=200000 -> vCPU 응답성 증가
 OVERCOMMIT_CPU_PM="on"
+# on 고정. 끄는 옵션이 아니며 off/0/false 등은 모듈 06/07/11 이 오류로 거부한다.
+# 도메인 XML 의 <kvm><hidden state='on'/></kvm> 와 위 -global 인자는 06(생성),
+# 07(define/start 직전), 29(정합성)가 검사하고, 이 검사를 건너뛰는 설정은 없다.
+# 운영 점검표: docs/pv-msr-enforce-checklist.md
 KVM_PV_ENFORCE_CPUID="on"
 
 # ═══════════════════════════════════════════════════════════════
@@ -1200,7 +1257,10 @@ STEALTHVM_ABI_PREFLIGHT="1"
 #     the normal case since no module writes it) is recorded as INCOMPLETE
 #     (coherence-env: STEALTHVM_COHERENCE_OK=0 + _INCOMPLETE=...) and logged
 #     loudly, but the install continues. The verdict is never a silent "ok".
-#   1 — fail closed: any unverifiable check hard-dies the coherence gate.
+#     The hidden KVM PV enforcement check reads the domain XML from modules/06,
+#     which normally runs after 29: until 29 runs again it stays INCOMPLETE.
+#   1 — fail closed: any unverifiable check hard-dies the coherence gate. The
+#     domain XML must already exist, so run modules/06 before 29 in this mode.
 STEALTHVM_COHERENCE_STRICT="0"
 
 # ===============================================================

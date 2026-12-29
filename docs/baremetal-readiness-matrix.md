@@ -221,9 +221,20 @@ compile·link·boot·제품별 통과를 의미하지 않는다
     제거**(dead + unsound: env 가 커널에 전달된 적 없고 shadow 가 TSC-offset 과
     불일치)(`patches/kvm/README.md:49-64`, `modules/16`,
     `tests/msr-arch-fidelity-model.py`).
-  - `IA32_DEBUGCTL 0x1D9` — AMD `svm-msr-fidelity.patch`: `!lbrv` 경로에서 예약비트
-    검증 후 per-vCPU shadow 로 RDMSR 왕복 보존(`save.dbgctl` 미변경).
-    Intel 은 VMCS 로 이미 왕복 → AMD 전용(`patches/kvm/README.md:166-174`).
+  - `IA32_DEBUGCTL 0x1D9` — **AMD** `svm-msr-fidelity.patch`: `!lbrv` 경로에서
+    예약비트 검증 후 per-vCPU shadow 로 RDMSR 왕복 보존(`save.dbgctl` 미변경).
+    **Intel** `intel-debugctl-fidelity.patch`(R23.1, `kvm_intel debugctl_fidelity=1`):
+    upstream `vmx_set_msr`가 BTF/LBR 비트를 지우던 문제를 per-vCPU guest-visible
+    shadow로 보완한다. XOR-3 read-back은 보존하되 VMCS에는 BTF를 절대 쓰지 않고
+    LBR은 실제 LBR 가상화가 지원·활성일 때만 기록하며, BTF 단독 쓰기로 perf event를
+    arm하지 않는다. host-initiated/migration·nested vmcs12 경로도 shadow를 운반한다.
+    게이트 off이면 upstream과 동일하다. 정적/모델 43-check는 통과했고 실제 Intel
+    실리콘 실측은 미검증이다(`patches/kvm/README.md` R23.1 항목).
+  - `MSR_KVM_WALL_CLOCK_NEW 0x4b564d00` — 기본 hidden 프로필에서 `#GP`가 되려면
+    `<kvm><hidden state='on'/></kvm>`와 `host-x86_64-cpu.kvm-pv-enforce-cpuid=on`이
+    모두 필요하다. XML 가드(`stealthvm_pv_enforce_check_xml`)가 module 06 렌더링,
+    module 07 define/start, module 29 coherence에서 둘 다 검증하며 끄는 설정을
+    거부한다. 운영 체크리스트: `docs/pv-msr-enforce-checklist.md`.
   - `IA32_LSTAR 0xC0000082` — host-passthrough 에서 게스트 소유 syscall MSR 로
     **아키텍처적으로 왕복**(전용 shaping 없음). "IA32_LSTAR + HV-hidden contracts"
     로 계약만 명시(`install.sh:410`, `install.sh:271`).
@@ -239,7 +250,7 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   적재·게스트 실측이 남아 있다. LSTAR 는 전용 실측 없음(왕복 가정). HV MSR 는 hidden
   기본에서 미노출이므로 "Windows enlightenment 가 필요 없다"는 전제 하에서만 정합.
 - **판정**: 각 MSR 이 upstream-faithful / 선택적 #GP / 초기값 gated 모델(0x3A) /
-  AMD shadow / hidden 부재로 처리되어 **그룹 전체 일괄 "우회"가 아님**. 특히
+  AMD/Intel shadow / hidden 부재로 처리되어 **그룹 전체 일괄 "우회"가 아님**. 특히
   0x3A 의 "항상 0/unlocked" 지적은 조건부 초기값 모델로 해소됐지만 실기 검증은 남는다.
 
 ## 11. `VMCALL` / Hyper-V 하이퍼콜 인터페이스
@@ -321,6 +332,13 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   **실제 벤더 서명 EK 체인과 원격 attestation 은 미지원** — 물리 TPM passthrough
   (단일 호스트 종속) 또는 운영자가 제조사 서명 EK 를 공급해야 한다. 이는 아래
   "KVM 단독 불가" 항목.
+- **Intel SGX(선택적 passthrough, R23.1):** `SGX_MODE="passthrough"`는 Intel
+  호스트의 SGX/VMX/LC, `kvm_intel.sgx`, `/dev/sgx_vepc`·`/dev/sgx_provision`,
+  `CONFIG_X86_SGX_KVM`, libvirt ≥ 9.5.0을 사전 점검하고, libvirt 네이티브
+  `<memory model='sgx-epc'>`로 EPC를 구성한다. 기본은 off이며, off에서 호스트가
+  SGX를 노출하면 게스트 SGX CPUID를 숨긴다. **SGX는 에뮬레이션하지 않으므로
+  SGX가 없는 호스트에서는 강제로 켤 수 없다.** 실제 SGX 호스트의 passthrough와
+  enclave 실행은 미검증이며 `docs/sgx-passthrough.md`에 호스트 준비·한계를 정리했다.
 
 ## 14. ACPI 테이블 및 LAPIC 관측 (`DMAR`, `IVRS`, `WAET`, `APIC`, LAPIC MMIO)
 

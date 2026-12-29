@@ -56,6 +56,20 @@ co_incomplete() {
     CO_INCOMPLETE+=("${reason}")
     warn "INCOMPLETE: ${reason} (verdict will be recorded as incomplete; set STEALTHVM_COHERENCE_STRICT=1 to fail closed)"
 }
+
+# Load operator configuration once, before co_preflight sources the authoritative
+# profile-env. That ordering lets config supply VM_NAME/SGX_*/hardware-manifest
+# settings without overwriting STEALTHVM_PROFILE_NAME/INT/TSX values that
+# profile-env must own (the latter is sourced afterwards).
+co_load_conf() {
+    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
+    if [[ -r "${conf}" ]]; then
+        # shellcheck disable=SC1090
+        . "${conf}"
+    else
+        log "config not readable: ${conf} (using environment values)"
+    fi
+}
 co_preflight() {
     [[ "${STEALTHVM_COHERENCE_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
@@ -219,6 +233,32 @@ co_check_sysfs_live() {
     fi
     return 0
 }
+# R23: RDMSR 0x4b564d00 only raises #GP in the guest while the domain XML keeps
+# both <kvm><hidden state='on'/></kvm> and kvm-pv-enforce-cpuid=on (rule and
+# rationale: lib/common.sh stealthvm_pv_enforce_check_xml). A violating XML is
+# fatal. modules/06 writes the XML and normally runs after this gate, so on a
+# first install there is nothing to check yet: that is recorded as INCOMPLETE,
+# never as OK, until this module runs again after 06.
+co_check_pv_enforce_xml() {
+    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}" vm xml rc=0
+    # Read VM_NAME in a subshell: the conf also sets variables of this module.
+    vm=$(set +u; . "${conf}" >/dev/null 2>&1 || true; printf '%s' "${VM_NAME:-}") || vm=""
+    if [[ -z "${vm}" ]]; then
+        co_incomplete "pv-enforce check: VM_NAME not set, domain XML path unknown (hidden KVM PV enforcement UNVERIFIED)"
+        return 0
+    fi
+    xml="${STEALTHVM_PREFIX}/${vm}.xml"
+    if [[ ! -e "${xml}" ]]; then
+        co_incomplete "pv-enforce check: ${xml} missing (hidden KVM PV enforcement UNVERIFIED; run modules/06-xml-generate.sh, then this module again)"
+        return 0
+    fi
+    stealthvm_pv_enforce_check_xml "${xml}" || rc=$?
+    case "${rc}" in
+        0) log "m06 hidden KVM PV enforcement ok (${xml})" ;;
+        1) die_m "${xml} violates hidden KVM PV enforcement (reasons above); regenerate it with modules/06-xml-generate.sh" ;;
+        *) co_incomplete "pv-enforce check: could not validate ${xml} (reason above; hidden KVM PV enforcement UNVERIFIED)" ;;
+    esac
+}
 # Publish $2 as $1 with mode 0600 (root:root when privileged). The temp file is
 # created next to the target, so mv is a rename(2): readers see the old file or
 # the new one, never a partial one, and a symlink at $1 is replaced instead of
@@ -327,11 +367,6 @@ co_summary() {
 # re-applied authoritatively and key identity values must match it; tampering
 # or a module that drifted from the manifest fails closed.
 co_check_hardware_profile() {
-    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
-    if [[ -r "${conf}" ]]; then
-        # shellcheck disable=SC1090
-        . "${conf}"
-    fi
     [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]] || return 0
     declare -F hwprofile_resolve_from_env >/dev/null 2>&1 \
         || die_m "hardware manifest configured but lib/hardware-profile.sh is not loaded"
@@ -347,9 +382,49 @@ co_check_hardware_profile() {
     log "hardware manifest coherence ok (${STEALTHVM_HW_PROFILE_JSON})"
 }
 
+# SGX_MODE vs. the CPUID profile and, when one exists, the generated domain XML.
+# Host capability is checked by modules/06 and 07, not here. SGX_*, CPUID_* and
+# VM_NAME come from stealthvm.conf, sourced by co_load_conf before co_preflight
+# (which then sources the authoritative profile-env).
+co_check_sgx() {
+    if ! declare -F stealthvm_sgx_mode >/dev/null 2>&1; then
+        [[ "${SGX_MODE:-off}" == "off" ]] || die_m "sgx check: SGX_MODE=${SGX_MODE} but lib/sgx-policy.sh is not loaded"
+        return 0
+    fi
+    local mode state xml rc=0
+    mode=$(stealthvm_sgx_mode) || die_m "sgx check: invalid SGX_MODE='${SGX_MODE:-}'"
+    if [[ "${mode}" == "passthrough" ]]; then
+        stealthvm_sgx_validate_config || die_m "sgx check: invalid SGX_* settings (errors above)"
+        stealthvm_sgx_profile_check "${PROFILE_ENV_FILE}" || rc=$?
+        case "${rc}" in
+            0) log "sgx: passthrough allowed by the CPUID profile" ;;
+            2) co_incomplete "sgx check: ${PROFILE_ENV_FILE} has no STEALTHVM_PROFILE_SGX; re-run modules/00-profile-env.sh" ;;
+            *) die_m "sgx check: SGX_MODE=passthrough conflicts with the CPUID profile (errors above)" ;;
+        esac
+    fi
+
+    xml="${STEALTHVM_PREFIX}/${VM_NAME:-}.xml"
+    if [[ -z "${VM_NAME:-}" || ! -r "${xml}" ]]; then
+        log "sgx: SGX_MODE=${mode}; no domain XML to compare yet"
+        return 0
+    fi
+    state=$(stealthvm_sgx_xml_state "${xml}")
+    case "${mode}:${state}" in
+        off:none|off:hidden|passthrough:passthrough)
+            log "sgx: SGX_MODE=${mode} matches ${xml} (${state})" ;;
+        *:inconsistent)
+            die_m "sgx check: ${xml} has an SGX CPUID/EPC mismatch; re-run modules/06-xml-generate.sh" ;;
+        *)
+            # This module runs before 06, so an XML from an earlier mode is stale,
+            # not corrupt. modules/07 refuses to deploy it.
+            co_incomplete "sgx check: ${xml} was generated for another SGX_MODE (XML=${state}, conf=${mode}); re-run modules/06-xml-generate.sh" ;;
+    esac
+}
+
 main() {
     co_invalidate_prior_verdict   # AR-50: ahead of every exit, so no run leaves an old OK standing
     log "begin"
+    co_load_conf
     co_preflight
     co_check_fastpath_env
     co_check_sidechan_env
@@ -357,7 +432,10 @@ main() {
     co_check_smbios_chipset
     co_check_corpora
     co_check_sysfs_live
+    # Run after profile-env is sourced so profile/SGX/manifest facts are coherent.
+    co_check_pv_enforce_xml
     co_check_hardware_profile
+    co_check_sgx
     co_write_env
     co_summary
     log "done"

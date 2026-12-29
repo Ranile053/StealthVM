@@ -394,6 +394,37 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   재검증한다. 빈 값이면 기존 프로필 전용 동작 그대로다. 매핑은
   `templates/hardware-profile.map.json`, 상세 스키마/수집 경로는
   `docs/hardware-profile.md`.
+- **Intel VMX `IA32_DEBUGCTL`(0x1D9) read-back fidelity.** `kvm_intel` opt-in
+  `debugctl_fidelity=1`(QA 표준 설치는 module 08이 빌드·설치 성공 후 modprobe
+  fragment로 활성화; `STEALTHVM_INTEL_DEBUGCTL_FIDELITY="false"`로 opt-out)이
+  per-vCPU guest-visible shadow를 둔다. 게스트 `RDMSR/WRMSR 0x1D9`의 XOR-3
+  토글은 shadow로 그대로 되읽히지만, VMCS `GUEST_IA32_DEBUGCTL`에는 BTF(bit1)를
+  절대 기록하지 않고 LBR(bit0)/FREEZE_LBRS_ON_PMI는 실제 LBR 가상화가
+  지원·활성일 때만 기록한다. 따라서 BTF 단독/미지원 LBR 쓰기는 LBR 하드웨어나
+  perf event를 깨우지 않는다. 예약 비트는 upstream과 동일하게 #GP이며,
+  host-initiated KVM_GET/SET_MSR·migration·nested vmcs12 전환도 shadow를
+  일관되게 운반한다. 게이트 off이면 upstream과 동일하다.
+  패치: `patches/kvm/intel-debugctl-fidelity.patch`, 설계/검증:
+  `patches/kvm/README.md`, `tests/check-intel-debugctl-fidelity.sh`.
+- **숨김 KVM PV 강제 fail-closed 가드.** `RDMSR 0x4b564d00`이 베어메탈처럼
+  #GP가 되려면 `<kvm><hidden state='on'/></kvm>`와
+  `host-x86_64-cpu.kvm-pv-enforce-cpuid=on`이 둘 다 유지돼야 한다.
+  `lib/common.sh`의 `stealthvm_pv_enforce_check_xml`이 XML을 파싱해 두 조건과
+  단일 CPU/금지 override 부재를 검사하며, module 06은 렌더링 직후 교체 전에,
+  module 07은 `define`/`start`/`all` 직전에(저장된 정의 포함), module 29는 최종
+  coherence에서 검증한다. `KVM_PV_ENFORCE_CPUID`를 끄려는 설정은 오류로 거부되며,
+  운영 체크리스트는 `docs/pv-msr-enforce-checklist.md`에 있다.
+- **선택적 Intel SGX 패스스루.** `SGX_MODE="off"`(기본) 또는 `"passthrough"`.
+  passthrough는 Intel 호스트의 `sgx`/`vmx`·`sgx_lc`, `kvm_intel.sgx`,
+  `/dev/sgx_vepc`·`/dev/sgx_provision`, `CONFIG_X86_SGX_KVM`, libvirt ≥ 9.5.0,
+  EPC 용량을 사전 점검하고(확인 불가는 INCOMPLETE로 진행 차단), libvirt의
+  네이티브 `<memory model='sgx-epc'>`로 virtual EPC를 구성해 QEMU 11.0.3의
+  `memory-backend-epc` + `sgx-epc.0.memdev` 인자로 변환되게 한다. EPC 크기/노드/
+  provisionkey는 `SGX_EPC_SIZE`, `SGX_EPC_NODE`, `SGX_PROVISIONKEY`로 제어한다.
+  off 모드에서 호스트가 SGX를 노출하면 반쪽 노출을 막기 위해 게스트 SGX
+  CPUID를 명시적으로 숨긴다. 기본 프로파일(`adl-p`, i7-11800H)은 SGX가 없어
+  passthrough를 쓸 수 없고, `icx-sp`/`spr-sp`/`off` 프로파일과 해당 CPU 브랜드가
+  필요하다. 상세·호스트 준비·한계: `docs/sgx-passthrough.md`.
 - **`probe/x86-state`.** CPL3+CPL0 에서 CPUID/CR/SIDT/SGDT/RDPMC/VMREAD/XBEGIN/MSR
   거동을 JSONL 로 기록하는 저수준 프로브. **아직 KVM/실하드웨어에서 실행 안 됨**
   (TCG 에뮬만) — 첫 KVM 실행에서 RDPMC/트랜잭션/VMREAD/실 MSR 을 먼저 확인할 것.
@@ -414,10 +445,12 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
 
 | 범주 | 수행한 검증 | 미검증(경계) |
 |------|-------------|--------------|
-| KVM 패치 | priority 순서 41-패치(6.6 source 기준) pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트 | compile/link/boot, 런타임 MSR/CPUID/RDTSC 효과 |
+| KVM 패치 | priority 순서 42-패치(6.6 source 기준) pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트, Intel DEBUGCTL 43-check 게이트 | compile/link/boot, 실제 Intel/AMD 게스트의 MSR read-back·LBR/BTF 측정 |
 | QEMU-ACPI | autovirt-base + v3..v18 적용(23개 qemu-acpi 패치 hunk-count/apply-order; v18 WAET omit 컴파일·shape 모델) | QEMU 빌드·Meson·실제 게스트 ACPI 덤프, WAET omit Windows 부팅 영향 |
 | 게스트 QA 이미지 | PowerShell 5.1 구문, 114-check Bash 게이트, clean/residue 리포트 스키마·SHA-256, deploy gate 14 시나리오 | 실제 Windows 게스트에서 cleanup/sysprep/pnputil 실행 |
 | 하드웨어 매니페스트 | Python 단위 69건(2개 Windows POSIX-mode skip), 통합 15 checks(합성 매니페스트·override·fail-closed) | 실제 호스트 dump 수집 및 root 전체 모듈 실행 |
+| KVM PV enforcement | XML parser 기반 95-check 가드(생성·배포·coherence·문서), 저장 정의/start 경로 포함 | 실제 libvirt/KVM에서 RDMSR 0x4b564d00 #GP 측정 |
+| Intel SGX 패스스루 | 135-check 정적·모델 게이트(호스트 sysroot·XML 스키마·libvirt 인자 변환) | 실제 SGX 호스트의 EPC 인식·enclave 실행, libvirt/QEMU 부팅 |
 | CPU 토폴로지 | `check-apic-topology-model`(76) · `check-sku-topology-registry`(787) rc0 | 실 libvirt define→start, 게스트 cpuid 덤프 |
 | TPM | manufacturer readback 설계, EK/PCR0 주입기 존재 | **벤더 서명 EK 체인·원격 attestation(swtpm 만으로는 불가)** |
 | 타이밍 | rdtsc-flatten 회계 모델 테스트 | 공유 호스트 실측(DV-16 UNVERIFIABLE) |
@@ -454,6 +487,8 @@ OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WB
 | [docs/qa-image-finalization.md](docs/qa-image-finalization.md) · [guest/README.md](guest/README.md) | Windows QA 이미지 cleanup/verify/finalize·sysprep·host 배포 게이트 |
 | [docs/hardware-profile.md](docs/hardware-profile.md) | 하드웨어 신원 매니페스트 schema·dump/validate/env·프로젝트 매핑·로더 API |
 | [scripts/acpi/README-acpi-native-diff.md](scripts/acpi/README-acpi-native-diff.md) | 네이티브 vs 게스트 ACPI 덤프 비교 도구 사용법 |
+| [docs/pv-msr-enforce-checklist.md](docs/pv-msr-enforce-checklist.md) | 숨김 KVM PV `kvm-pv-enforce-cpuid=on` 유지·검증 운영 체크리스트 |
+| [docs/sgx-passthrough.md](docs/sgx-passthrough.md) | 선택적 Intel SGX 패스스루 요구사항·EPC/XML 배선·호스트 준비·한계 |
 
 ---
 

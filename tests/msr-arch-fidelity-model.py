@@ -19,8 +19,12 @@
 #         synchronized vCPU needs value 0. The removed multisocket patch seeded
 #         a non-zero shadow WITHOUT touching tsc_offset -> broke that invariant.
 #   0x1D9 IA32_DEBUGCTL         -- AMD !lbrv now round-trips via a per-vCPU shadow
-#         (reserved bits still #GP) instead of silently dropping the write; lbrv
-#         path and Intel (VMCS) path already round-trip.
+#         (reserved bits still #GP) instead of silently dropping the write; the
+#         AMD lbrv path already round-trips. Intel VMX does NOT round-trip BTF/LBR
+#         upstream: vmx_set_msr() drops those bits from the VMCS, so WRMSR(3)
+#         reads back 0 with no #GP. The gated intel-debugctl-fidelity.patch adds
+#         a guest-visible shadow for that; it is modelled IN FULL in the separate
+#         tests/intel-debugctl-fidelity-model.py so this gate stays meaningful.
 #   0xC0000082 IA32_LSTAR       -- canonical write round-trips (pinned, no change).
 #   0xC0010114 VM_CR            -- guest read is shaped to match CPUID SVM exposure
 #         (SVM_LOCK present / SVM_LOCK|SVM_DIS hidden); host-initiated (migration)
@@ -286,18 +290,28 @@ def amd_debugctl(lbrv, fidelity, write, read_after, host_initiated=False):
     return (wr, rd)
 
 
-def intel_debugctl(write, read_after):
-    """VMCS GUEST_IA32_DEBUGCTL round-trip: BTF/LBR silently dropped, other
-    reserved -> #GP, supported bits stored and read back."""
-    DEBUGCTLMSR_LBR = 1 << 0
-    DEBUGCTLMSR_BTF = 1 << 1
-    supported = DEBUGCTLMSR_LBR | DEBUGCTLMSR_BTF | DEBUGCTL_VALID
+def intel_debugctl_upstream(write, lbr_supported=False, bus_lock=False):
+    """ACCURATE model of upstream Intel vmx_set_msr()+vmx_get_msr() for 0x1D9
+    (fidelity gate OFF). BTF (bit1) is NEVER supported; LBR (bit0) only when
+    genuinely enabled. BTF|LBR are silently DROPPED from the VMCS (no #GP), so
+    they do NOT round-trip -- a guest WRMSR(BTF|LBR) reads back 0. Any OTHER
+    unsupported bit -> #GP. (The earlier revision of this model wrongly claimed
+    Intel round-trips BTF/LBR; it does not. The gated shadow that makes it
+    round-trip is intel-debugctl-fidelity.patch, modelled in full in
+    tests/intel-debugctl-fidelity-model.py.)"""
+    LBR = 1 << 0
+    BTF = 1 << 1
+    BUS = 1 << 2
+    FREEZE = 1 << 11
+    supported = (BUS if bus_lock else 0) | ((LBR | FREEZE) if lbr_supported else 0)
     invalid = write & ~supported
     data = write
-    # BTF/LBR are quietly masked when unsupported in this model's persona.
+    if invalid & (BTF | LBR):
+        data &= ~(BTF | LBR)
+        invalid &= ~(BTF | LBR)
     if invalid:
         return (GP, None)
-    return (OK, data & supported)
+    return (OK, data)       # vmcs_write64 then vmcs_read64 == data
 
 
 # AMD !lbrv with fidelity ON: [5:0] round-trip, reserved -> #GP.
@@ -322,13 +336,21 @@ check("0x1D9 AMD lbrv: reserved bit -> #GP (unchanged by fidelity knob)",
 check("0x1D9 AMD: fidelity knob does NOT change the lbrv path (no-op when lbrv=1)",
       amd_debugctl(lbrv=True, fidelity=True, write=0x3F, read_after=True)
       == amd_debugctl(lbrv=True, fidelity=False, write=0x3F, read_after=True))
-# Intel already round-trips.
-st, rd = intel_debugctl(write=0x3F, read_after=True)
-check("0x1D9 Intel: DEBUGCTL round-trips via VMCS (no vmx change needed)",
-      st == OK and rd == 0x3F)
-st, rd = intel_debugctl(write=(1 << 8), read_after=True)
-check("0x1D9 Intel: unsupported/reserved -> #GP",
-      st == GP)
+# Intel upstream does NOT round-trip BTF/LBR: WRMSR(3) is accepted (no #GP) but
+# reads back 0 -- the observable tell the gated fidelity patch addresses.
+st, rd = intel_debugctl_upstream(write=0x3)   # BTF|LBR
+check("0x1D9 Intel upstream: WRMSR(BTF|LBR) accepted, NO #GP", st == OK)
+check("0x1D9 Intel upstream: reads back 0 (BTF/LBR dropped, NOT a round-trip)",
+      rd == 0)
+# A genuinely unsupported bit (e.g. BTS 0x80) still #GPs, as upstream.
+check("0x1D9 Intel upstream: unsupported bit (BTS 0x80) -> #GP",
+      intel_debugctl_upstream(write=(1 << 7))[0] == GP)
+# With genuine LBR support, LBR alone round-trips (and reaches real hardware).
+st, rd = intel_debugctl_upstream(write=0x1, lbr_supported=True)
+check("0x1D9 Intel upstream: LBR round-trips ONLY with genuine LBR support",
+      st == OK and rd == 0x1)
+# The gated intel-debugctl-fidelity.patch makes WRMSR(3) read back 3 while
+# keeping BTF/LBR out of hardware: see tests/intel-debugctl-fidelity-model.py.
 
 # =====================================================================
 # 0xC0000082  IA32_LSTAR  (pin round-trip; no code change)

@@ -380,6 +380,141 @@ require_cmd() {
 }
 
 # =============================================================================
+# R23 — hidden KVM PV enforcement 가드 (도메인 XML, fail-closed)
+# =============================================================================
+#
+# guest 의 RDMSR 0x4b564d00 (MSR_KVM_WALL_CLOCK_NEW) 이 #GP 가 되려면 도메인에
+# <kvm><hidden state='on'/></kvm> 와 kvm-pv-enforce-cpuid=on 이 함께 있어야 한다.
+# 빠져도 VM 은 정상 기동하므로, 생성(06)·배포(07)·정합성(29)이 같은 검사를 쓴다.
+#
+# 통과 규칙 (전부 만족해야 하고, 확인할 수 없으면 실패):
+#   1) well-formed XML 이고 루트가 <domain>. XML 파서로 읽으므로 주석 처리된
+#      요소는 없는 것으로 본다.
+#   2) /domain/features/kvm/hidden 이 하나 이상이고 모두 state='on'.
+#   3) /domain/cpu 가 하나이고 mode='host-passthrough'. 4)의 -global 은 QEMU 의
+#      host-x86_64-cpu 클래스에만 적용되므로 다른 mode 에서는 효과가 없다.
+#   4) /domain/qemu:commandline/qemu:arg 의 value 를 문서 순서로 볼 때
+#      '-global' 바로 다음 값이
+#      'host-x86_64-cpu.kvm-pv-enforce-cpuid=on' 과 완전히 일치 (대소문자·공백
+#      포함). qemu: 는 접두사가 아니라 네임스페이스 URI 로 판정한다(libvirt 동일).
+#   5) 그 밖에 kvm-pv-enforce-cpuid 를 언급하는 인자가 없다. =off/=0/=false 뿐
+#      아니라 다른 표기도 거부한다 (-global 은 나중 값이 앞의 =on 을 덮는다).
+#   6) raw '-cpu' 인자가 없다. libvirt 의 -cpu 를 통째로 대체해 kvm=off 가
+#      사라진다 (CPU-DUAL-001, tests/check-cpu-single.sh).
+#
+# 운영 점검표: docs/pv-msr-enforce-checklist.md
+
+# 인자: <python> <xml>. 통과면 PV_ENFORCE_OK, 아니면 사유를 한 줄에 하나씩 출력.
+# 종료코드: 0 통과 | 1 위반 | 2 읽기 실패. 출력은 locale 과 무관하게 ASCII 다.
+_stealthvm_pv_enforce_scan() {
+    "$1" -I - "$2" <<'PYEOF'
+import sys
+import xml.etree.ElementTree as ET
+
+QEMU_NS = "http://libvirt.org/schemas/domain/qemu/1.0"
+PROP = "kvm-pv-enforce-cpuid"
+WANT = "host-x86_64-cpu." + PROP + "=on"
+
+
+def finish(rc, lines):
+    text = "".join(line + "\n" for line in lines)
+    sys.stdout.buffer.write(text.encode("ascii", "backslashreplace"))
+    sys.exit(rc)
+
+
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except OSError as exc:
+    finish(2, ["cannot read file: %s" % exc])
+except Exception as exc:
+    finish(1, ["not well-formed XML: %s" % exc])
+
+if root.tag != "domain":
+    finish(1, ["root element is <%s>, expected <domain>" % root.tag])
+
+bad = []
+
+hidden = root.findall("features/kvm/hidden")
+if root.find("features/kvm") is None:
+    bad.append("missing <kvm> in <features>: need <kvm><hidden state='on'/></kvm>")
+elif not hidden:
+    bad.append("missing <hidden> in <features><kvm>: need <hidden state='on'/>")
+for node in hidden:
+    if node.get("state") != "on":
+        bad.append("<kvm><hidden> has state=%r: need state='on'" % node.get("state"))
+
+modes = [node.get("mode") for node in root.findall("cpu")]
+if modes != ["host-passthrough"]:
+    bad.append("<cpu> mode is %s: need exactly one mode='host-passthrough', "
+               "otherwise -global host-x86_64-cpu.* has no effect" % (modes or "missing"))
+
+args = [node.get("value", "")
+        for node in root.findall("q:commandline/q:arg", {"q": QEMU_NS})]
+mentioned = False
+for i, arg in enumerate(args):
+    if PROP in arg.lower().replace("_", "-"):
+        mentioned = True
+        if arg != WANT:
+            bad.append("qemu:arg %r: the only accepted form is %r" % (arg, WANT))
+        elif i == 0 or args[i - 1] != "-global":
+            bad.append("qemu:arg %r is not directly preceded by '-global'" % arg)
+    elif arg in ("-cpu", "--cpu"):
+        bad.append("raw qemu:arg %r replaces libvirt's -cpu and drops kvm=off" % arg)
+if not mentioned:
+    bad.append("missing qemu:arg '-global' + %r (under <domain>, xmlns:qemu=%r)"
+               % (WANT, QEMU_NS))
+
+if bad:
+    finish(1, bad)
+finish(0, ["PV_ENFORCE_OK"])
+PYEOF
+}
+
+# 도메인 XML 파일 하나를 위 규칙으로 검사하고 결과를 stderr 에 남긴다.
+# 인자: <xml-file> [표시 이름]
+# 반환: 0 통과 | 1 위반(깨진 XML 포함) | 2 검증 불가(파일·python3 없음 등).
+# 호출자는 0 이 아니면 진행하지 않아야 한다.
+stealthvm_pv_enforce_check_xml() {
+    local file="${1:-}" label="${2:-${1:-(경로 없음)}}" cand line out="" rc
+    if [[ ! -f "$file" || ! -r "$file" ]]; then
+        log_err "PV enforce 가드: XML 을 읽을 수 없어 검증 불가 — ${label}"
+        return 2
+    fi
+    # python3 라는 이름만 있고 동작하지 않는 경우(스텁, xml 모듈이 빠진 설치)가 있어
+    # 종료코드 0 만으로는 통과로 보지 않고, 결과를 내지 못하면 다음 후보를 쓴다.
+    for cand in python3 python; do
+        rc=0
+        out="$(_stealthvm_pv_enforce_scan "$cand" "$file" 2>/dev/null)" || rc=$?
+        if (( rc == 0 )) && [[ "$out" == "PV_ENFORCE_OK" ]]; then
+            log_ok "PV enforce 가드 통과: ${label}"
+            return 0
+        fi
+        if (( rc == 1 )) && [[ -n "$out" ]]; then
+            log_err "PV enforce 가드 위반 — ${label}"
+            while IFS= read -r line; do
+                printf '        - %s\n' "$line" >&2
+            done <<< "$out"
+            log_err "이 상태로 기동하면 guest 의 RDMSR 0x4b564d00 이 #GP 대신 값을 반환할 수 있습니다 — docs/pv-msr-enforce-checklist.md"
+            return 1
+        fi
+    done
+    log_err "PV enforce 가드: 검사를 실행하지 못해 검증 불가 (python3 과 xml.etree 필요) — ${label}"
+    [[ -z "$out" ]] || printf '        - %s\n' "$out" >&2
+    return 2
+}
+
+# KVM_PV_ENFORCE_CPUID 는 끌 수 있는 옵션이 아니다. 06 은 이 값과 무관하게 항상
+# =on 을 내보내므로, 끄려는 값을 말없이 무시하지 않고 오류로 거부한다.
+# 미설정·빈 값은 on 이다.
+stealthvm_pv_enforce_require_knob() {
+    local v="${KVM_PV_ENFORCE_CPUID:-on}"
+    case "${v,,}" in
+        on|1|true|yes) return 0 ;;
+    esac
+    die "KVM_PV_ENFORCE_CPUID='${v}' 는 지원하지 않습니다 — hidden KVM PV 프로필에서 kvm-pv-enforce-cpuid 는 on 고정이며 끄는 옵션은 없습니다. stealthvm.conf 에서 on 으로 되돌리세요 (docs/pv-msr-enforce-checklist.md)."
+}
+
+# =============================================================================
 # R14 M24 — profile-env schema (optional source)
 # =============================================================================
 #
@@ -414,5 +549,11 @@ fi
 if [[ -r "${_stealthvm_common_dir}/tsx-policy.sh" ]]; then
     # shellcheck source=tsx-policy.sh
     . "${_stealthvm_common_dir}/tsx-policy.sh"
+fi
+# Intel SGX passthrough policy (stealthvm_sgx_*), used by modules 06/07/11/29.
+# Same contract; a module that finds it missing refuses SGX_MODE != off.
+if [[ -r "${_stealthvm_common_dir}/sgx-policy.sh" ]]; then
+    # shellcheck source=sgx-policy.sh
+    . "${_stealthvm_common_dir}/sgx-policy.sh"
 fi
 unset _stealthvm_common_dir
