@@ -344,6 +344,22 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   (sidechan-msrs / tsx-ctrl-write-shadow). **정직한 한계**: KVM 은 per-guest XBEGIN
   #UD 를 만들 수 없다 — 완전 패리티는 호스트 TSX off(`tsx=off`)가 필요하며,
   preflight 가 호스트 TSX 상태를 탐지해 경고하되 **보장하지 않는다**.
+- **Intel `IA32_FEATURE_CONTROL` 초기값 모델링.** `patches/kvm/feature-control-init.patch`
+  (모듈 08 priority 등록)가 VMX hidden 프로필에서는 최소 `LOCKED`(0x1)를, guest 에
+  nested VMX 가 실제로 노출되는 프로필에서는 `LOCKED|VMX_OUTSIDE_SMX`(0x5)를 초기
+  RDMSR 값으로 제공한다. guest 의 LOCK 이후 WRMSR 는 upstream #GP 를 유지하고,
+  host-initiated/migration 쓰기와 QEMU 의 reset-time host-write-0 경로를 보존한다.
+  SGX/SGX-LC/LMCE 능력 비트가 guest 에 노출된 경우처럼 초기값을 안전하게 고정할 수
+  없는 상태는 fail-closed 로 upstream 0 을 유지한다. 기본
+  `FEATURE_CONTROL_INIT=true` 는 빌드·설치 성공 후 `feature_control_init=1`
+  modprobe 조각으로 활성화된다. AMD 에서는 0x3A 가 구현되지 않아 기존처럼 #GP 이다.
+  정적·C 모델 검증만 완료했고 실제 `kvm.ko` 빌드·게스트 RDMSR 실측은 미검증이다.
+- **하이브리드 P+E APIC 토폴로지.** stock QEMU 11.0.3/libvirt 에서는 per-core SMT
+  폭 차등·CPUID 0x1A·비대칭 APIC-ID 레이아웃을 생성할 경로가 없어 하이브리드
+  SKU 는 계속 `CPUID_STRICT=true` 에서 fail-closed 로 차단한다. 진단 메시지에
+  QEMU `hw/i386/x86.c`, `hw/core/machine-smp.c`, `target/i386/cpu.c` 근거를 추가하고
+  `tests/check-hybrid-fail-closed.sh` 로 “가짜 대칭/가짜 0x1F” 회귀를 금지한다.
+  상세는 `docs/r23-apic-topology.md` 의 하이브리드 절을 참조.
 - **`probe/x86-state`.** CPL3+CPL0 에서 CPUID/CR/SIDT/SGDT/RDPMC/VMREAD/XBEGIN/MSR
   거동을 JSONL 로 기록하는 저수준 프로브. **아직 KVM/실하드웨어에서 실행 안 됨**
   (TCG 에뮬만) — 첫 KVM 실행에서 RDPMC/트랜잭션/VMREAD/실 MSR 을 먼저 확인할 것.
@@ -364,7 +380,7 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
 
 | 범주 | 수행한 검증 | 미검증(경계) |
 |------|-------------|--------------|
-| KVM 패치 | priority 순서 39-패치 pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트 | compile/link/boot, 런타임 MSR/CPUID/RDTSC 효과 |
+| KVM 패치 | priority 순서 41-패치(6.6 source 기준) pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트 | compile/link/boot, 런타임 MSR/CPUID/RDTSC 효과 |
 | QEMU-ACPI | autovirt-base + v3..v17 적용(glob 15/15, sort -V 16/16); pristine-symbol 게이트 | compile, Meson, 게스트 ACPI 덤프 |
 | CPU 토폴로지 | `check-apic-topology-model`(76) · `check-sku-topology-registry`(787) rc0 | 실 libvirt define→start, 게스트 cpuid 덤프 |
 | TPM | manufacturer readback 설계, EK/PCR0 주입기 존재 | **벤더 서명 EK 체인·원격 attestation(swtpm 만으로는 불가)** |

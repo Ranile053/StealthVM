@@ -203,6 +203,25 @@ extern unsigned int stealthvm_amd_cppc_highest;
 extern bool         stealthvm_cpuid_timing_passthrough;
 
 /*
+ * ---- R23 feature-control-init: firmware-like Intel IA32_FEATURE_CONTROL ----
+ *
+ * Gate for the firmware-like 0x3A (MSR_IA32_FEAT_CTL) power-on seeding in
+ * arch/x86/kvm/vmx/vmx.c (patches/kvm/feature-control-init.patch).  When set, a
+ * guest's initial RDMSR(0x3A) reads a locked value (FEAT_CTL_LOCKED, plus
+ * FEAT_CTL_VMX_ENABLED_OUTSIDE_SMX when nested VMX is exposed) instead of the
+ * raw VMX reset value 0, as real platform firmware would leave it.  Idempotent,
+ * fail-closed (stays at upstream 0 if SGX/SGX-LC/LMCE are exposed); guest
+ * post-lock WRMSR keeps upstream #GP and host-initiated migration writes are
+ * preserved.  AMD has no 0x3A and never reads this knob.
+ *
+ * Storage/EXPORT/module_param live in arch/x86/kvm/stealthvm_params.c (R13 G4
+ * single source of truth); vmx.c is the sole in-tree consumer and declares the
+ * extern inline (R11 D2 persona pattern).  Default 0 == strict upstream.
+ * sysfs: /sys/module/kvm/parameters/feature_control_init
+ */
+extern bool         stealthvm_feature_control_init;
+
+/*
  * ---- Accessor helpers ----
  *
  * stealthvm_amd_persona_enabled() is defined by R11 D2 in

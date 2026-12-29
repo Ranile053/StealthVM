@@ -499,6 +499,34 @@ STEALTHVM_VMCALL_FALLBACK_UD="true"
 #          런타임으로 끄려면: echo 0 > /sys/module/kvm_amd/parameters/vm_cr_fidelity 등
 STEALTHVM_SVM_MSR_FIDELITY="true"
 
+# FEATURE_CONTROL_INIT — 패치된 kvm.ko(patches/kvm/feature-control-init.patch)
+# 에서 Intel IA32_FEATURE_CONTROL(MSR 0x3A)의 guest 초기값을 물리 펌웨어처럼
+# "잠금(locked)" 상태로 제시.
+#   배경: upstream v6.6 는 struct vcpu_vmx.msr_ia32_feature_control 를 0 으로 두고
+#         __vmx_vcpu_reset() 도 이를 seed 하지 않아, guest 가 직접 쓰기 전까지
+#         RDMSR(0x3A)=0(미잠금·VMX 비활성)을 읽는다. 실제 하드웨어는 펌웨어가
+#         부팅 시 0x3A 를 잠그므로(FEAT_CTL_LOCKED, VT-x 활성 시 +OUTSIDE_SMX),
+#         0 은 "실제 펌웨어 없음" 의 관찰 가능한 tell 이 된다.
+#   동작(true): 커널 param 기본값 0(=strict upstream)인 feature_control_init 을 1 로
+#         켠다. guest VMX 노출이 확정되는 가장 이른 지점(vmx_vcpu_after_set_cpuid)에서
+#         FEAT_CTL_LOCKED 를 seed 하고, nested VMX 가 노출되면 VMXON-outside-SMX
+#         (정확히 VMXON_NEEDED_FEATURES)도 함께 켜 nested VMXON 이 계속 동작한다.
+#         VMX 를 숨긴 프로필은 LOCK 만, VMX 능력비트 없음. QEMU 가 VMX-노출 guest
+#         에 대해 리셋마다 보내는 host write 0x3A=0 이후 다시 재적용되어 유지된다.
+#   안전장치: 0x3A==0 일 때만 seed(멱등) → guest 쓰기/마이그레이션 복원값을 덮지
+#         않음. SGX/SGX-LC/LMCE 가 guest 에 노출되면 잠그지 않고 upstream 0 을
+#         유지(fail-closed) — 해당 능력의 enable 비트 쓰기를 막지 않기 위함.
+#         잠금 후 guest WRMSR 는 upstream #GP 유지, host-initiated(마이그레이션)
+#         쓰기는 그대로 동작. AMD 는 0x3A 없음 → 무영향(ignore_msrs=0 에서 #GP).
+#   true  → 08-kvm-patch.sh 가 패치된 kvm.ko 빌드·설치 성공 후에만
+#          (STEALTHVM_KVM_BUILD=1) /etc/modprobe.d/kvm-stealthvm-feature-control.conf 에
+#          'options kvm feature_control_init=1' 기록(kvm.ko 재장전 시 ON). 이 조각은
+#          이 kvm 키 하나만 설정하므로 다른 kvm-stealthvm*.conf 조각 병합 순서에 영향 없음.
+#   false → 조각 미작성/제거 + 커널 param 기본값 0 → upstream reset-0 과 동일(OFF).
+#          런타임으로 끄려면: echo 0 > /sys/module/kvm/parameters/feature_control_init
+#          (이미 잠긴 vCPU 의 현재 0x3A 값은 다음 전원-리셋 때 반영됨)
+FEATURE_CONTROL_INIT="true"
+
 # ── 다운로드 소스 무결성 + 패치 적용 안전 (SV-031 / SV-062) ─
 # 모듈 08(커널)·09(QEMU)는 wget 로 받은 소스 tarball 을 압축 해제 전에
 # pinned SHA-256 으로 검증합니다(공급망 변조 대비 fail-closed). pin 은
