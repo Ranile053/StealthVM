@@ -1,0 +1,48 @@
+{
+  "cpu.vendor": "CPUID_VENDOR",
+  "cpu.brand": "CPUID_BRAND",
+  "cpu.sockets": "VM_SOCKETS",
+  "cpu.physical_cores": "VM_CORES",
+  "cpu.threads_per_core": "VM_THREADS",
+
+  "smbios.bios_vendor": "SMBIOS_BIOS_VENDOR",
+  "smbios.bios_version": "SMBIOS_BIOS_VERSION",
+  "smbios.bios_date": "SMBIOS_BIOS_DATE",
+  "smbios.system_manufacturer": "SMBIOS_SYS_MANUFACTURER",
+  "smbios.system_product": "SMBIOS_SYS_PRODUCT",
+  "smbios.system_version": "SMBIOS_SYS_VERSION",
+  "smbios.system_serial": "SMBIOS_SYS_SERIAL",
+  "smbios.system_uuid": "SMBIOS_SYS_UUID",
+  "smbios.board_manufacturer": "SMBIOS_BOARD_MANUFACTURER",
+  "smbios.board_product": "SMBIOS_BOARD_PRODUCT",
+  "smbios.board_version": "SMBIOS_BOARD_VERSION",
+  "smbios.board_serial": "SMBIOS_BOARD_SERIAL",
+  "smbios.board_asset_tag": "SMBIOS_BOARD_ASSET",
+  "smbios.chassis_manufacturer": "SMBIOS_CHASSIS_MANUFACTURER",
+  "smbios.chassis_version": "SMBIOS_CHASSIS_VERSION",
+  "smbios.chassis_serial": "SMBIOS_CHASSIS_SERIAL",
+  "smbios.chassis_type": "SMBIOS_CHASSIS_TYPE",
+  "smbios.chassis_asset_tag": "SMBIOS_CHASSIS_ASSET",
+
+  "nic.interface": "STEALTHVM_HW_NIC_INTERFACE",
+  "nic.oui": "NIC_MAC_OUI",
+  "nic.permanent_mac": "STEALTHVM_HW_NIC_PERMANENT_MAC",
+
+  "tpm.present": "STEALTHVM_HW_TPM_PRESENT",
+  "tpm.manufacturer": "TPM_MANUFACTURER",
+  "tpm.model": "TPM_MODEL",
+  "tpm.firmware": "TPM_FIRMWARE_VERSION",
+
+  "disks.0.model": "STEALTHVM_HW_DISK_MODEL",
+  "disks.0.serial": "STEALTHVM_HW_DISK_SERIAL",
+  "disks.0.wwid": "STEALTHVM_HW_DISK_WWID",
+  "disks.0.bus": "STEALTHVM_HW_DISK_BUS",
+
+  "acpi.oem_id": "STEALTHVM_HW_ACPI_OEM_ID",
+  "acpi.oem_table_id": "STEALTHVM_HW_ACPI_OEM_TABLE_ID",
+  "acpi.iommu_table_present": "STEALTHVM_HW_ACPI_IOMMU_PRESENT",
+  "acpi.present.WAET": "STEALTHVM_HW_ACPI_WAET",
+  "acpi.present.DMAR": "STEALTHVM_HW_ACPI_DMAR",
+  "acpi.present.IVRS": "STEALTHVM_HW_ACPI_IVRS",
+  "acpi.present.APIC": "STEALTHVM_HW_ACPI_APIC"
+}

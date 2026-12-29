@@ -62,33 +62,35 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 
 ## 3. 게스트 레지스트리 지표 (VMware Tools / VBox GA / Hyper-V IS / Parallels Tools)
 
-- **상태: 게스트 이미지 의존**
-- **근거**: `guest/cleanup.ps1:132-180`(VBox `SOFTWARE\Oracle\VirtualBox*`,
-  VMware `SOFTWARE\VMware, Inc.\VMware Tools`·`Services\vmci/vmhgfs/VMTools`,
-  SPICE, QEMU ACPI enum 제거) + `guest/verify.ps1:235-253`(동일 키 점검).
-  cleanup 은 기본 **인벤토리(읽기 전용)**, 실제 삭제는 `-Apply` opt-in
-  (`guest/cleanup.ps1:13-19,41-44`), 부팅 임계 저장소 드라이버는 항상 보존
-  (`cleanup.ps1:54-76,157-166`).
-- **미해결**: Parallels Tools 레지스트리 키는 cleanup/verify 목록에 **없다**
-  (VBox/VMware/Hyper-V counters 만). 그리고 이 축은 호스트가 아니라 **게스트에서
-  스크립트를 실제로 실행**해야 효과가 있다 — KVM/QEMU 가 강제할 수 없다.
-- **판정**: 애초에 VMware/VBox/Parallels 게스트 툴을 설치하지 않은 깨끗한 이미지면
-  해당 키가 없다. 기존 이미지를 전환하는 경우 cleanup.ps1 `-Apply` 로 제거하되
-  Parallels 는 수동 보강 필요. 호스트 보장 불가(게스트 이미지 의존).
+- **상태: 게스트 이미지 의존 (기본 finalization 파이프라인으로 강제됨)**
+- **근거**: `guest/cleanup.ps1` + `guest/lib/GuestResidue.ps1`이 VMware Tools,
+  VirtualBox Guest Additions, Parallels Tools, 불필요한 Hyper-V Integration
+  Services 및 Uninstall/Services/Enum/DriverStore 레지스트리 잔재를 공통 모델로
+  수집·제거한다. 기본 진입점 `guest/finalize-qa-image.ps1`은 cleanup을
+  `-Apply`(always-apply)로 수행하고 strict verify 후 JSON 리포트를 생성하며,
+  잔재가 남으면 비영 종료코드로 실패한다. module 07은 최신·동일 VM 바인딩의
+  clean 리포트(`STEALTHVM_QA_FINALIZE_REPORT`) 없이는 배포를 거부한다
+  (`docs/qa-image-finalization.md`, `guest/README.md`).
+- **미해결**: 이 축은 호스트가 아니라 **게스트에서 파이프라인을 실제로 실행**해야
+  효과가 있으며 KVM/QEMU가 강제할 수 없다. 실제 Windows에서 cleanup/sysprep/
+  `pnputil` 실행은 아직 미검증이다.
+- **판정**: 깨끗한 이미지 + finalization 리포트가 기본 요구사항이 됐다. 기존
+  이미지도 sysprep 전에 파이프라인을 실행하고, host deploy gate가 clean 리포트를
+  확인해야 한다. 호스트 단독 보장은 불가(게스트 이미지 의존).
 
 ## 4. 게스트 디바이스/파이프 이름 (`\\.\VBoxMiniRdrDN`, `\\.\pipe\VBoxTrayIPC`, `\\.\vmci`, `\\.\prl_pci`)
 
-- **상태: 게스트 이미지 의존**
-- **근거**: 이 디바이스/파이프는 **게스트에 설치된 VBox/VMware/Parallels 게스트
-  드라이버**가 만든다. StealthVM 는 그 드라이버를 설치하지 않으며, QEMU/KVM 도 이
-  이름을 만들지 않는다. `guest/cleanup.ps1:144`(`Services\vmci`),
-  `guest/verify.ps1:242`(`Services\vmci`), `259-260`(드라이버 `vmci`,`VBoxGuest` 등
-  로드 여부) 가 잔존물을 점검/제거.
-- **미해결**: `\\.\prl_pci`(Parallels), `\\.\pipe\VBoxTrayIPC` 는 verify/cleanup 의
-  명시 목록에 없다 — 해당 툴이 설치돼 있었다면 수동 확인 필요. 깨끗한 KVM 게스트는
-  구조상 이 이름이 없다.
-- **판정**: KVM/QEMU 가 생성하지 않으므로 clean 이미지에서는 부재(사실상 통과).
-  단, 이는 호스트가 아니라 "게스트에 그 툴이 없다"는 사실에서 나오는 결과다.
+- **상태: 게스트 이미지 의존 (공통 residue 모델·finalization gate 포함)**
+- **근거**: `guest/lib/GuestResidue.ps1`의 커버리지가 VMware/VirtualBox/Parallels/
+  Hyper-V IS 제품·서비스·드라이버 바이너리, PnP `VEN_1AF4/1B36/80EE/15AD`·ACPI
+  QEMU/VBox enum, ghost(비존재) PnP 디바이스, DriverStore 미사용 드라이버를
+  포함한다. 부팅 스토리지(`viostor/vioscsi/storvsc` 등)와 활성 NIC 드라이버는
+  fail-safe로 보호한다. finalization이 적용 후 strict verify로 잔재 0을 요구한다.
+- **미해결**: QEMU/VBox/VMware 잔존물 제거는 실제 Windows에서의 실행 검증이 필요하다.
+  host-controlled 디바이스 이름/모델(예: QEMU 기본 문자열)은 게스트 내부에서
+  바꿀 수 없으므로 하드웨어 프로필/host XML에서 맞춰야 한다.
+- **판정**: clean 이미지에서는 구조상 부재이며, 기존 이미지는 finalization
+  파이프라인이 제거·검증한다. KVM/QEMU 단독 책임은 아니며 게스트 이미지 의존.
 
 ## 5. NIC MAC OUI 프리픽스 및 NIC 하드닝
 
@@ -322,17 +324,18 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 
 ## 14. ACPI 테이블 및 LAPIC 관측 (`DMAR`, `IVRS`, `WAET`, `APIC`, LAPIC MMIO)
 
-- **상태: 부분 · 실측 필요**
+- **상태: 부분 · 실측 필요 (WAET 정책 선택 가능, 네이티브 diff 도구 추가)**
 - **근거**: `modules/09-qemu-acpi-hardening.sh` + `patches/qemu-acpi/*`
-  (autovirt-base + v3..v17, QEMU **11.0.3** 고정). DMAR/IVRS 범위·Flags 는 env
+  (autovirt-base + v3..v18, QEMU **11.0.3** 고정). DMAR/IVRS 범위·Flags 는 env
   기반 v4/v5/v11/v16/v17, MADT x2APIC v7, OEM uniformity v10, BERT+PPTT v12,
-  SRAT x2APIC v8(`patches/qemu-acpi/README.md:71-88`). WAET 은 **pristine QEMU 가
-  이미 byte-identical(Flags=0x02) 로 방출**하므로 v3-delta 에서 의도적으로 드롭
-  (`docs/r24-release-notes.md:95-99`, R24 F5). 적용 상태: autovirt-base 적용 시
-  module-09 glob 순서 15/15 PASS, `sort -V` 16/16(R24 F6 이후)
-  (`patches/qemu-acpi/README.md:165-242`).
-- **미해결/미검증**: **적용(apply)-전용** 검증이다 — compile·Meson·boot·실제 게스트
-  ACPI 덤프는 **미검증**(`docs/kvm-build-validation.md:1-14,434-454`). 연구 문서는
+  SRAT x2APIC v8. v18-waet-mode 패치는 `ACPI_WAET_MODE=keep|omit|native`에 따라
+  `build_waet()`와 RSDT 등록을 조건부화하며 module 06이 도메인별 `<qemu:env>`로
+  QEMU에 전달한다. `native`는 hardware manifest의 `acpi.present.WAET`를 읽고
+  누락/비불리언이면 fail-closed다. `scripts/acpi/acpi-native-diff.py`가 실제
+  네이티브/게스트 ACPI 덤프의 signature/OEM/length/checksum/hash 차이를 비교한다.
+- **미해결/미검증**: **적용(apply)-전용 및 C 모델 검증**이다 — QEMU build·Meson·
+  boot·실제 게스트 ACPI 덤프와 WAET omit의 Windows PM 타이머 영향은 **미검증**
+  (`docs/kvm-build-validation.md:1-14,434-454`). 연구 문서는
   ACPI 지문이 *"줄어들 뿐 제거되지 않는다"* 고 명시
   (`docs/research/ACPI-SECURITY-ADDENDUM.md`), AutoVirt 베이스의 모순 persona·
   fw_cfg `"QEMU"`(port 0x510)·`OSYS` 버그 등 2차 상관 지문이 남을 수 있음

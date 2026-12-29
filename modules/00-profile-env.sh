@@ -45,6 +45,12 @@ if [[ -r "${STEALTHVM_CONF}" ]]; then
     . "${STEALTHVM_CONF}"
 fi
 
+# Optional host-dump hardware identity manifest: authoritative when configured.
+if declare -F hwprofile_resolve_from_env >/dev/null 2>&1 && [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]]; then
+    : "${STEALTHVM_HW_PROFILE_MAP:=${STEALTHVM_ROOT}/templates/hardware-profile.map.json}"
+    hwprofile_resolve_from_env || die "하드웨어 프로필 매니페스트 적용 실패 — STEALTHVM_HW_PROFILE_JSON/MAP과 파일 권한 확인"
+fi
+
 MODULE_NAME="00-profile-env"
 MODULE_TAG="[profile-env]"
 log()   { printf '%s %s %s\n'       "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*"; }

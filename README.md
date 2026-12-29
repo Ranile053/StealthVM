@@ -360,6 +360,40 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   QEMU `hw/i386/x86.c`, `hw/core/machine-smp.c`, `target/i386/cpu.c` 근거를 추가하고
   `tests/check-hybrid-fail-closed.sh` 로 “가짜 대칭/가짜 0x1F” 회귀를 금지한다.
   상세는 `docs/r23-apic-topology.md` 의 하이브리드 절을 참조.
+- **Windows QA 이미지 finalization 파이프라인.** `guest/finalize-qa-image.ps1` 이
+  기본 진입점으로 cleanup을 `-Apply`(always-apply)하고 strict verify까지 수행하며,
+  잔재가 남으면 비영(0) 종료코드로 실패한다. VMware/VBox/Parallels/Hyper-V IS 잔재,
+  고스트 PnP 디바이스, 미사용 드라이버/서비스/레지스트리 항목을 제거하되 부팅
+  스토리지·활성 NIC 드라이버는 fail-safe로 보호한다. JSON 리포트는
+  `overall_pass`, residue 목록, 보호 항목, evidence SHA-256을 포함하며 비밀/제품키/
+  MachineGuid는 기록하지 않는다. 게스트 배포(module 07)는 최신·동일 VM 바인딩의
+  clean 리포트(`STEALTHVM_QA_FINALIZE_REPORT`)를 요구하며 누락/불일치/노후/not-clean
+  시 fail-closed. `unattend.xml.template`·`sysprep-generalize.ps1`는 새 컴퓨터 이름과
+  machine GUID를 `sysprep /generalize`로 재생성하는 순서를 강제한다. 상세:
+  `docs/qa-image-finalization.md`, `guest/README.md`.
+- **ACPI WAET 정책 + 네이티브 ACPI diff.** `ACPI_WAET_MODE=keep|omit|native`를
+  제공한다. `patches/qemu-acpi/v18-waet-mode.patch`가 QEMU 11.0.3의
+  `build_waet()` 호출과 RSDT 등록을 조건부로 만들고, module 09가 정책을 해석해
+  `/opt/stealthvm/acpi-waet-env`에 기록하며, module 06이 도메인별
+  `<qemu:env name='STEALTHVM_ACPI_WAET_MODE' .../>`로 QEMU에 전달한다.
+  `native`는 `STEALTHVM_HW_PROFILE_JSON`의 `hardware_profile.acpi.waet` 불리언을
+  읽어 `keep`/`omit`으로 해석하며 파일/필드 누락·비불리언이면 fail-closed다.
+  `scripts/acpi/acpi-native-diff.py`는 실제 네이티브/게스트 ACPI 덤프를 테이블
+  서명·OEM ID·길이·체크섬·바이트 해시로 비교한다(동적 테이블 allowlist 지원,
+  스킵 시 비영). WAET 생략은 Windows PM 타이머 보정에 영향을 줄 수 있어 실기
+  Windows 부팅·부하 검증 항목으로 남겨 두었다.
+- **호스트 덤프 기반 하드웨어 신원 매니페스트.** `scripts/hardware_profile.py
+  dump|validate|env`가 Linux sysfs/tools에서 CPU·SMBIOS·ACPI table presence(WAET·
+  DMAR·IVRS 포함)·NIC(MAC/OUI)·TPM·disk·GPU/audio/USB controller를 수집해
+  JSON 스키마 버전 1 매니페스트로 만들고, 누락값은 `null`+warning으로만 기록한다.
+  `STEALTHVM_HW_PROFILE_JSON`을 지정하면 `lib/common.sh`의 `load_config()`가
+  설정 파일을 읽은 **뒤** `lib/hardware-profile.sh`를 통해 매니페스트를 다시 적용해
+  `CPUID_*`, `VM_SOCKETS/CORES/THREADS`, `SMBIOS_*`, `NIC_MAC_OUI`, `TPM_*` 및
+  `STEALTHVM_HW_*` provenance 값을 authoritative하게 export하고, module 29가 최종
+  `hwprofile_strict_check`로 CPUID/SMBIOS/NIC/TPM/disk/ACPI WAET·DMAR·IVRS 값을
+  재검증한다. 빈 값이면 기존 프로필 전용 동작 그대로다. 매핑은
+  `templates/hardware-profile.map.json`, 상세 스키마/수집 경로는
+  `docs/hardware-profile.md`.
 - **`probe/x86-state`.** CPL3+CPL0 에서 CPUID/CR/SIDT/SGDT/RDPMC/VMREAD/XBEGIN/MSR
   거동을 JSONL 로 기록하는 저수준 프로브. **아직 KVM/실하드웨어에서 실행 안 됨**
   (TCG 에뮬만) — 첫 KVM 실행에서 RDPMC/트랜잭션/VMREAD/실 MSR 을 먼저 확인할 것.
@@ -381,7 +415,9 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
 | 범주 | 수행한 검증 | 미검증(경계) |
 |------|-------------|--------------|
 | KVM 패치 | priority 순서 41-패치(6.6 source 기준) pristine linux-6.6 clean 적용; 심볼-충돌 static 게이트 | compile/link/boot, 런타임 MSR/CPUID/RDTSC 효과 |
-| QEMU-ACPI | autovirt-base + v3..v17 적용(glob 15/15, sort -V 16/16); pristine-symbol 게이트 | compile, Meson, 게스트 ACPI 덤프 |
+| QEMU-ACPI | autovirt-base + v3..v18 적용(23개 qemu-acpi 패치 hunk-count/apply-order; v18 WAET omit 컴파일·shape 모델) | QEMU 빌드·Meson·실제 게스트 ACPI 덤프, WAET omit Windows 부팅 영향 |
+| 게스트 QA 이미지 | PowerShell 5.1 구문, 114-check Bash 게이트, clean/residue 리포트 스키마·SHA-256, deploy gate 14 시나리오 | 실제 Windows 게스트에서 cleanup/sysprep/pnputil 실행 |
+| 하드웨어 매니페스트 | Python 단위 69건(2개 Windows POSIX-mode skip), 통합 15 checks(합성 매니페스트·override·fail-closed) | 실제 호스트 dump 수집 및 root 전체 모듈 실행 |
 | CPU 토폴로지 | `check-apic-topology-model`(76) · `check-sku-topology-registry`(787) rc0 | 실 libvirt define→start, 게스트 cpuid 덤프 |
 | TPM | manufacturer readback 설계, EK/PCR0 주입기 존재 | **벤더 서명 EK 체인·원격 attestation(swtpm 만으로는 불가)** |
 | 타이밍 | rdtsc-flatten 회계 모델 테스트 | 공유 호스트 실측(DV-16 UNVERIFIABLE) |
@@ -415,6 +451,9 @@ OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WB
 | [docs/r22-release-notes.md](docs/r22-release-notes.md) · [r23](docs/r23-release-notes.md) · [r24](docs/r24-release-notes.md) | qemu-acpi 패치셋 정리/rename, static 게이트 |
 | [patches/kvm/README.md](patches/kvm/README.md) · [patches/qemu-acpi/README.md](patches/qemu-acpi/README.md) | 패치 apply-order/의존성/적용 상태 |
 | [probe/x86-state/README.md](probe/x86-state/README.md) | 저수준 x86 상태 프로브 사용법·검증 상태 |
+| [docs/qa-image-finalization.md](docs/qa-image-finalization.md) · [guest/README.md](guest/README.md) | Windows QA 이미지 cleanup/verify/finalize·sysprep·host 배포 게이트 |
+| [docs/hardware-profile.md](docs/hardware-profile.md) | 하드웨어 신원 매니페스트 schema·dump/validate/env·프로젝트 매핑·로더 API |
+| [scripts/acpi/README-acpi-native-diff.md](scripts/acpi/README-acpi-native-diff.md) | 네이티브 vs 게스트 ACPI 덤프 비교 도구 사용법 |
 
 ---
 

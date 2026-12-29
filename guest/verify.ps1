@@ -7,7 +7,70 @@
 # AR-67: Runtime = Windows PowerShell 5.1+ (Desktop). File encoding = UTF-8 WITH
 # BOM, required so the Windows PowerShell loader reads the non-ASCII (Korean /
 # box-drawing) text in this file correctly on every system locale.
+
+param(
+    # -ResidueStrict runs a focused pass/fail scan over the SAME residue set the
+    # cleanup/finalize pipeline removes (lib\GuestResidue.ps1), and exits
+    # non-zero if any non-allowlisted residue remains. This is the machine
+    # gate used by the finalize orchestrator. Without it, the script keeps its
+    # original broad "looks-like-bare-metal" interactive scan unchanged.
+    [switch]$ResidueStrict,
+    # Optional documented residue allowlist (one entry/line, '#' comments).
+    [string]$AllowlistPath = "",
+    # Optional: also emit the strict result as a JSON report to this path.
+    [string]$JsonOut = ""
+)
+
 $ErrorActionPreference = "SilentlyContinue"
+
+# ── Strict residue mode (item 3): same residue set as cleanup ──────────────
+# Returns 0 = clean, 1 = residue remains, 2 = could not run. An explicit,
+# documented allowlist (-AllowlistPath) is the ONLY way residue is excused;
+# using it is recorded (mode.allowlist_used) in the JSON report when -JsonOut.
+if ($ResidueStrict) {
+    $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+    $model = Join-Path $here "lib\GuestResidue.ps1"
+    if (-not (Test-Path $model)) { Write-Host "[ERROR] shared model not found: $model" -ForegroundColor Red; exit 2 }
+    . $model
+
+    $allow = @()
+    try { $allow = @(Read-VmcAllowlist -Path $AllowlistPath) } catch { Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+
+    Write-Host ""
+    Write-Host "================================================" -ForegroundColor Cyan
+    Write-Host "  StealthVM STRICT residue verification" -ForegroundColor Cyan
+    Write-Host "================================================" -ForegroundColor Cyan
+    if ($allow.Count -gt 0) { Write-Host ("  Allowlist: {0} entry(ies)" -f $allow.Count) -ForegroundColor DarkCyan }
+
+    $inv = Get-VmcResidueInventory -Allowlist $allow
+    $residue = @($inv.items | Where-Object { $_.present -and $_.removable })
+    $protected = @($inv.items | Where-Object { $_.present -and $_.protected })
+
+    Write-Host ("  protected (kept): {0}" -f $protected.Count) -ForegroundColor DarkYellow
+    foreach ($p in $protected) { Write-Host ("    [KEPT] {0}: {1} — {2}" -f $p.category, $p.target, $p.reason) -ForegroundColor DarkYellow }
+
+    if ($residue.Count -eq 0) {
+        Write-Host "  [PASS] no residue remains" -ForegroundColor Green
+    } else {
+        Write-Host ("  [FAIL] {0} residue item(s) remain:" -f $residue.Count) -ForegroundColor Red
+        foreach ($r in $residue) { Write-Host ("    [RESIDUE] {0}: {1} ({2})" -f $r.category, $r.target, $r.evidence) -ForegroundColor Red }
+    }
+
+    if ($JsonOut) {
+        try {
+            $rep = New-VmcFinalizeReport -HostInfo (Get-VmcHostInfo) `
+                -Identity @{ vm_name=$env:COMPUTERNAME; vm_uuid=""; image_id=""; identity_source="verify-strict" } `
+                -Items $inv.items -Actions @() -Protection $inv.protection `
+                -HostControlled @() -Allowlist $allow -CleanupApplied $false -StrictVerify $true
+            Write-VmcJsonFile -Object $rep -Path $JsonOut -Depth 12
+            Write-Host ("  JSON: {0}" -f $JsonOut) -ForegroundColor DarkCyan
+        } catch { Write-Host "[WARN] JSON emit failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+
+    Write-Host "================================================" -ForegroundColor Cyan
+    if ($residue.Count -eq 0) { exit 0 } else { exit 1 }
+}
+# ── end strict mode; the original broad interactive scan follows ───────────
 
 function Write-Check {
     param([string]$Name, [string]$Value, [bool]$IsClean)
