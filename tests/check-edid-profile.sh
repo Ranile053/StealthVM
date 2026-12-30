@@ -10,14 +10,16 @@
 #      masking (no plaintext in logs).
 #   4. Module end-to-end in a temp dir: output EDID + manifest created with the
 #      right permissions, no plaintext serial/seed leak, deterministic across
-#      runs, and default-disabled => no-op (no artifacts).
+#      runs, and default-disabled => no-op (no artifacts). Every run must report its
+#      own status, and files left by an earlier run never count as its result.
 #   5. Wiring sanity: install.sh dispatches module 40; conf.example documents
 #      the knobs; module 06 default-off metadata is byte-unchanged.
 #
 # Pure model/static -- NO hardware. python3/python difference handled; a
 # non-functional python stub => SETUP-FAIL(2), never a false pass.
 #
-# Exit: 0 ok | 1 a check failed | 2 setup error.
+# Exit: 0 ok | 1 a check failed | 2 setup error, or an input of [5] is missing, so
+# nothing failed but not everything was checked.
 
 set -Eeuo pipefail
 
@@ -34,6 +36,7 @@ err()  { printf 'FAIL: %s\n' "$*" >&2; }
 pass() { printf 'ok  : %s\n' "$*"; }
 
 fails=0
+missing=()
 note_fail() { err "$*"; fails=$(( fails + 1 )); }
 
 for f in "$TOOL" "$MODEL" "$MODULE"; do
@@ -52,6 +55,7 @@ info "python: $PY ($("$PY" -I -c 'import sys;print(".".join(map(str,sys.version_
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/edid-gate.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
+source tests/sandbox-tools.sh; deny_host_tools "$WORK/denied"   # H3
 
 # ---------------------------------------------------------------------------
 # 1. Python model test
@@ -183,9 +187,28 @@ else
 fi
 
 # determinism across runs.
-cp "$EDIDF" "$WORK/first.edid"
-STEALTHVM_ROOT="$REPO_ROOT" STEALTHVM_CONF="$WORK/on.conf" bash "$MODULE" >/dev/null 2>&1 || true
-if cmp -s "$WORK/first.edid" "$EDIDF"; then pass "deterministic across runs"; else note_fail "non-deterministic output"; fi
+# The first result is moved away, so what is compared can only come from the second run.
+mkdir "$WORK/first"
+mv "$EDIDF" "$MANF" "$WORK/first/" || note_fail "the first run left no pair to compare with"
+rc=0
+STEALTHVM_ROOT="$REPO_ROOT" STEALTHVM_CONF="$WORK/on.conf" bash "$MODULE" >"$WORK/second.log" 2>&1 || rc=$?
+if (( rc == 0 )) && [[ -s "$MANF" ]] && cmp -s "$WORK/first/${EDIDF##*/}" "$EDIDF"; then
+    pass "deterministic across runs"
+else
+    note_fail "second run: exit $rc, or its output is missing or different: $(tail -n 2 "$WORK/second.log")"
+fi
+
+# a run that fails must say so, even though the files of the last good run are there.
+printf 'not an EDID' > "$WORK/broken.edid"
+{ cat "$WORK/on.conf"; printf 'EDID_BASE_FILE="%s"\n' "$WORK/broken.edid"; } > "$WORK/broken.conf"
+before="$(sha256sum "$EDIDF" "$MANF")"
+rc=0
+STEALTHVM_ROOT="$REPO_ROOT" STEALTHVM_CONF="$WORK/broken.conf" bash "$MODULE" >"$WORK/broken.log" 2>&1 || rc=$?
+if (( rc != 0 )) && ! grep -q "완료:" "$WORK/broken.log" && [[ "$(sha256sum "$EDIDF" "$MANF")" == "$before" ]]; then
+    pass "a failed run is reported and keeps the previous pair"
+else
+    note_fail "failed run: exit $rc, or it changed the previous pair: $(tail -n 2 "$WORK/broken.log")"
+fi
 
 # default-disabled => no-op.
 cat > "$WORK/off.conf" <<EOF
@@ -195,8 +218,13 @@ STEALTHVM_SEED="x"
 EDID_OUTPUT_DIR="$WORK/off-out"
 STEALTHVM_RUN_DIR="$WORK/off-run"
 EOF
-STEALTHVM_ROOT="$REPO_ROOT" STEALTHVM_CONF="$WORK/off.conf" bash "$MODULE" >/dev/null 2>&1 || true
-if [[ -d "$WORK/off-out" ]]; then note_fail "disabled run produced output (not a no-op)"; else pass "default-disabled no-op"; fi
+rc=0
+STEALTHVM_ROOT="$REPO_ROOT" STEALTHVM_CONF="$WORK/off.conf" bash "$MODULE" >"$WORK/off.log" 2>&1 || rc=$?
+if (( rc == 0 )) && grep -q "no-op" "$WORK/off.log" && [[ ! -e "$WORK/off-out" && ! -e "$WORK/off-run" ]]; then
+    pass "default-disabled no-op"
+else
+    note_fail "disabled run: exit $rc, or it wrote files, or it stopped before saying no-op: $(tail -n 2 "$WORK/off.log")"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Wiring sanity
@@ -209,13 +237,19 @@ grep -q 'EDID_PROFILE_ENABLE' "$REPO_ROOT/stealthvm.conf.example" && pass "conf.
     || note_fail "conf.example missing EDID knobs"
 # module 06: the metadata line must be byte-identical to its pre-feature form
 # when the feature is off (edid_meta expands to empty).
-if grep -q '<stealthvm:r4>D1+D2+D3+D4</stealthvm:r4>${edid_meta}' "$REPO_ROOT/modules/06-xml-generate.sh"; then
+if [[ ! -r "$REPO_ROOT/modules/06-xml-generate.sh" ]]; then
+    missing+=("modules/06-xml-generate.sh")
+elif grep -q '<stealthvm:r4>D1+D2+D3+D4</stealthvm:r4>${edid_meta}' "$REPO_ROOT/modules/06-xml-generate.sh"; then
     pass "module 06 EDID metadata is gated (edid_meta, empty when off)"
 else
     note_fail "module 06 metadata wiring not found"
 fi
 
 echo ""
+if (( fails == 0 && ${#missing[@]} )); then
+    printf 'NOT COMPLETE: nothing failed, but these files are missing, so their checks did not run: %s\n' "${missing[*]}" >&2
+    exit 2
+fi
 if (( fails == 0 )); then
     pass "check-edid-profile: all checks clean"
     exit 0

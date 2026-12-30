@@ -19,13 +19,13 @@
 #       modules/19-rdtsc-shaping.sh plumbs them + the master gate, gated on
 #       KVM_PATCH for the kernel-module write paths.
 #
-#   DYNAMIC (runs when a C compiler is available)
+#   DYNAMIC (needs a C compiler; without one the script ends with 77)
 #     * extracts the inserted C block verbatim from the patch and compiles +
 #       runs tests/rdtsc-flatten-accounting.c, which asserts workload exclusion,
 #       monotonicity, nonnegative serializing deltas, the WRMSR/RDMSR shadow
 #       window, and the safety-gate no-ops.
 #
-# Exit: 0 clean, 1 failure, 2 setup/could-not-verify.
+# Exit: 0 clean, 1 failure, 2 setup/could-not-verify, 77 dynamic tier not run.
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -141,8 +141,9 @@ done
 
 if [[ -z "${CC}" ]]; then
 	printf 'skip: no C compiler (cc/gcc/clang) -- dynamic checks not run\n'
-	(( fail == 0 )) && { ok "rdtsc-flatten-accounting: static checks clean"; exit 0; }
-	exit 1
+	(( fail == 0 )) || exit 1
+	printf 'SKIP: only the static checks ran (exit 77 = not verified, NOT a pass)\n' >&2
+	exit 77
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/rdtsc-flatten-test.XXXXXX")"

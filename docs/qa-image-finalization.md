@@ -14,15 +14,17 @@ deployment on a clean, VM-bound finalization report.
 | File | Side | Role |
 |------|------|------|
 | `guest/lib/GuestResidue.ps1` | guest | Single source of truth: vendor signatures, enumeration, boot/NIC protection, removal engine, pure report builder + canonical sha256. |
-| `guest/finalize-qa-image.ps1` | guest | **Default image-build entry point.** Always applies cleanup, runs strict verify, writes a JSON report, exits non-zero on residue. |
-| `guest/cleanup.ps1` | guest | Interactive cleanup. Read-only by default; `-Apply` to remove. Uses the shared model. |
+| `guest/lib/GuestMaintenance.ps1` | guest | Event log, WMI and Setup log actions. Separate options only, with backup and approval reference. |
+| `guest/finalize-qa-image.ps1` | guest | **Default image-build entry point.** Always applies cleanup, runs strict verify, writes a JSON report, exits non-zero on residue or an incomplete observation. |
+| `guest/cleanup.ps1` | guest | Interactive cleanup. Read-only by default; `-Apply` to remove the listed residue. Uses the shared model. |
 | `guest/verify.ps1` | guest | Interactive broad scan (default) **plus** `-ResidueStrict` machine gate over the shared residue set. |
-| `guest/sysprep-generalize.ps1` | guest | Identity reset: clears Setup/provisioning logs, runs `sysprep /generalize`. Can require a clean finalize report first. |
+| `guest/sysprep-generalize.ps1` | guest | Identity reset: runs `sysprep /generalize`. Can require a clean finalize report first. Keeps all logs unless asked. |
 | `guest/unattend.xml.template` | guest | Specialize-time new ComputerName + product key; generalize-time device re-detect; OOBE skip. |
 | `modules/07-deploy.sh` | host | Deploy module with the **finalization gate** (`require_finalization_report`). |
 | `stealthvm.conf.example` | host | Gate knobs (default-on + documented opt-out). |
 | `tests/check-guest-finalize-pipeline.sh` | host | Static + functional gate (wired into `install.sh --self-check`). |
-| `tests/check-finalize-report-schema.py` | host | Report schema + no-secret + independent sha recompute. |
+| `tests/check-guest-residue-model.sh` | Windows | Runs the guest scripts on a simulated guest (Windows PowerShell 5.1). |
+| `tests/check-finalize-report-schema.py` | host | Report schema, counts, no-secret, independent sha recompute. |
 
 The same `Get-VmcResidueInventory` function backs cleanup's apply set **and**
 strict verify's pass/fail set, so "what is removed" and "what is checked" are
@@ -32,27 +34,48 @@ provably identical.
 
 ```powershell
 # Default: ALWAYS applies cleanup, strict-verifies, writes a report, fails on residue.
-powershell -ExecutionPolicy Bypass -File guest\finalize-qa-image.ps1 `
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File guest\finalize-qa-image.ps1 `
     -ReportDir C:\StealthVM\reports `
     -VmName    "win11-qa" `
     -VmUuid    "12345678-90ab-cdef-1234-567890abcdef"   # = host SMBIOS_SYS_UUID (binding)
 
-# exit 0 = clean (image finalized) | 1 = residue remains | 2 = could not run
-# prints: REPORT_PATH=C:\StealthVM\reports\qa-finalize-win11-qa-YYYYMMDD-HHMMSS.json
+# exit 0 = clean (image finalized) | 1 = residue remains
+# exit 2 = could not run, report not saved, or an observation was incomplete
+# prints: REPORT_PATH=C:\StealthVM\reports\qa-finalize-win11-qa-YYYYMMDD-HHMMSS-<8 hex>.json
 ```
+
+A run never replaces an existing report. An exit code of 2 after the `[APPLY]`
+line means that residue may already have been removed; the message says so.
 
 Then copy that JSON to the host path configured in `STEALTHVM_QA_FINALIZE_REPORT`.
 
 Interactive/manual use is still supported:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File guest\cleanup.ps1            # read-only inventory
-powershell -ExecutionPolicy Bypass -File guest\cleanup.ps1 -Apply     # remove
-powershell -ExecutionPolicy Bypass -File guest\verify.ps1 -ResidueStrict   # pass/fail, exit!=0 on residue
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File guest\cleanup.ps1            # read-only inventory
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File guest\cleanup.ps1 -Apply     # remove
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File guest\verify.ps1 -ResidueStrict   # pass/fail, exit!=0 on residue
 ```
 
-A documented allowlist excuses specific residue (one entry per line, `#`
-comments; entry = service/INF/key/instance-id/ProductCode, or `vendor:<name>`):
+`cleanup.ps1` exits 1 if a removal failed and 2 if something could not be
+observed. `-Apply` changes only the residue it lists; see `guest/README.md` for
+the separate event log and WMI options.
+
+A documented allowlist excuses specific residue (one entry per line; `#` starts a
+comment at the start of a line or after a space):
+
+| Entry | Keeps |
+|---|---|
+| service name | the service and its driver file |
+| driver file name or full path, `oemN.inf`, ProductCode | that item |
+| `vendor:<name>` | everything of `virtio`, `qemu`, `vmware`, `virtualbox`, `parallels` or `hyperv` |
+| full registry path (`HKLM\...`, `HKLM:\...`, `HKEY_LOCAL_MACHINE\...`) | the key with everything below it. The path of a parent key or of a subkey also keeps the key. `*` stands for part of one path segment. |
+| device instance ID (`PCI\VEN_...`) | the ghost device and its key under `Enum` |
+
+Registry entries are compared with the actual key that would be deleted. If an
+entry might mean a key but that is not certain, for example only `VEN_15AD&DEV_0740`,
+the key is kept and reported as an incomplete observation, so the image is not
+finalized until the entry has the full path.
 
 ```powershell
 guest\finalize-qa-image.ps1 -ReportDir ... -AllowlistPath C:\StealthVM\allow.txt
@@ -109,11 +132,18 @@ volume or the driver backing an active NIC:
 1. Boot-start services (`Start=0/1`) for `viostor`/`vioscsi`/`storvsc`.
 2. The service resolved from the system drive → physical disk → PnP parent
    controller.
-3. Services behind any NIC with link **Up**.
-4. **Fail-safe:** if any of the above cannot be determined, *every* storage/net
-   service in the signature set is preserved and `detection_uncertain=true` is
-   recorded in the report. The pipeline can never silently delete a boot/active
-   driver.
+3. Services behind every NIC, unless its status is `Disconnected`, `Disabled`,
+   `Not Present` or `Down`.
+4. The drivers of all devices above that disk and those NICs, and the registry
+   keys of these devices.
+5. **Fail-safe:** if a lookup for 1-3 fails or returns an empty device ID or
+   service name, **nothing at all is removed**. The candidates are recorded as
+   `kept-undeterminable`, the reasons are listed in `incomplete_observations`,
+   `detection_uncertain` and `mode.cleanup_applied` show it, and finalize exits 2.
+
+A driver file is kept as long as its service is still installed. Uninstalling a
+product runs the vendor's uninstaller, which decides itself which drivers it
+removes.
 
 The `VEN_1AF4` PCI enum key is preserved whole when virtio storage is
 boot-critical (the boot subkey cannot be isolated safely).
@@ -124,8 +154,18 @@ Fixed schema `stealthvm.qa-finalize` v1.0 (see
 `tests/fixtures/sample-finalize-report.json`). Key fields: `generated_utc`,
 `host` (hostname, os_caption/version/build/arch, ps_version), `image_identity`
 (vm_name, vm_uuid, image_id, identity_source), `mode`, `checks[]`,
+`incomplete_observations[]`, `cleanup_summary`,
 `residue_items[]`, `protected_items[]`, `cleanup_actions[]`, `protected_devices`,
 `host_controlled_devices[]`, `summary`, `overall_pass`, and `evidence_sha256`.
+
+`overall_pass` is true only if no residue remains **and** `summary.unknown` is 0.
+A lookup that failed is listed in `incomplete_observations`, and its category has
+the result `unknown` instead of `clean`. `cleanup_actions` and `cleanup_summary`
+record what the removal step reported, including failed commands; the verdict
+comes from the scan after it. `sysprep-generalize.ps1 -RequireFinalizeReport`
+accepts only a report with these fields, the right types and a clean result.
+Reports written before these fields existed always say `unknown: 0`, so create
+a new one instead of relying on an old one.
 
 `evidence_sha256` = SHA-256 (UTF-8) of newline-joined records of identity +
 per-check structured verdicts (id, category, result, residue_count,
@@ -178,28 +218,29 @@ are refused for redefinition. The start path checks the saved image if present.
 
 ## Tests
 
-- `tests/check-guest-finalize-pipeline.sh` — static coverage (defaults→Apply,
-  strict verify, fail-closed exit codes, registry/device/boot-protection markers,
-  schema fields, no-secret reads, host-gate wiring) **plus** functional tests:
-  the Python schema gate on the fixture and 14 host deploy-gate scenarios
+- `tests/check-guest-finalize-pipeline.sh` — static checks (defaults, coverage,
+  the list of places that may change the guest, execution policy, no-secret
+  reads, host-gate wiring) **plus** functional tests: the Python schema gate on
+  the fixture and on damaged copies of it, and 14 host deploy-gate scenarios
   (clean/missing/empty/not-clean/stale/wrong-name/wrong-uuid/bad-schema/
   name-only-refused/name-only-allowed/identity-bound/identity-mismatch/two opt-outs).
-  Wired into `install.sh --self-check`.
-- `tests/check-finalize-report-schema.py` — schema + type validation, forbidden
-  secret-key/value scan, and an independent `evidence_sha256` recompute.
+  A gate that crashes does not count as a refusal. Wired into
+  `install.sh --self-check`. Exit 2 = an input file is missing, 77 = no Python.
+- `tests/check-guest-residue-model.sh` — runs copies of all guest scripts with
+  Windows PowerShell 5.1 on a simulated guest: failed and empty lookups, the
+  registry allowlist, failed removals, exit codes, report files, log and WMI
+  options, sysprep preconditions. Also starts the first-boot command of the
+  unattend template. Exits 77 where Windows PowerShell 5.1 is not available, so
+  run it on a Windows machine before a release.
+- `tests/check-finalize-report-schema.py` — types of all fields, agreement of
+  lists, counts and verdict, forbidden secret-key/value scan, and an independent
+  `evidence_sha256` recompute.
 - `tests/gen-sample-finalize-report.ps1` — regenerates the committed fixture from
   the pure report builder.
 
-### What is verified here vs. on a real guest
+### What is not verified
 
-Verified in this environment: PowerShell 5.1 **parser/syntax** checks on every
-`.ps1`; the **pure** report builder, canonicalization and SHA-256 (executed);
-the Python schema/secret/sha gate; the host deploy-gate logic (executed against
-synthetic reports); Bash/Python syntax.
-
-**Not verified here (requires a real Windows guest):** actual device/registry/
-DriverStore enumeration and removal, product uninstall, `pnputil`/`sysprep`
-execution, and boot/active-NIC detection against real hardware. Those paths are
-written defensively (fail-safe preservation) but must be validated on a Windows
-guest before production use. `pwsh` (PowerShell 7) is not installed here; checks
-used Windows PowerShell 5.1, the documented runtime.
+The simulated guest replaces the registry, PnP, `pnputil`, `sc.exe`, `wevtutil`,
+`winmgmt`, `mofcomp`, the uninstallers and Sysprep. Their real behaviour, a
+reboot after cleanup and the first boot after `/generalize` need a run on an
+actual Windows guest before production use.

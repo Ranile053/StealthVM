@@ -197,7 +197,7 @@ stealthvm_persona_from_profile() {
 #
 #   Return 0 iff (name, int) is a valid canonical pair under the table
 #   above. Used by preflight gates (module 29 coherence check, module 28
-#   profile-env sanity check) to catch drift between what module 11 wrote
+#   profile-env sanity check) to catch drift between what module 00 wrote
 #   and what a downstream reader expects.
 #
 #   Example:
@@ -329,4 +329,43 @@ stealthvm_require_vendor_rewrite_active() {
         return 1
     fi
     return 0
+}
+
+# --- Paths of the generated env files ----------------------------------------
+# stealthvm_profile_env_resolve
+#
+#   STEALTHVM_PROFILE_ENV_FILE and PROFILE_ENV_FILE are two names for one
+#   setting. Set both to the path in use (default ${STEALTHVM_PREFIX}/profile-env).
+#   Return 1 when they name different files: one module would then check one
+#   file while another reads or rewrites the other.
+stealthvm_profile_env_resolve() {
+    : "${STEALTHVM_PROFILE_ENV_FILE:=${PROFILE_ENV_FILE:-${STEALTHVM_PREFIX:-/opt/stealthvm}/profile-env}}"
+    : "${PROFILE_ENV_FILE:=${STEALTHVM_PROFILE_ENV_FILE}}"
+    [[ "${PROFILE_ENV_FILE}" == "${STEALTHVM_PROFILE_ENV_FILE}" ]] && return 0
+    printf 'profile-env: STEALTHVM_PROFILE_ENV_FILE=%s and PROFILE_ENV_FILE=%s differ; set only one of them\n' \
+        "${STEALTHVM_PROFILE_ENV_FILE}" "${PROFILE_ENV_FILE}" >&2
+    return 1
+}
+
+# stealthvm_unit_path_ok <path>
+#
+#   The modules write env file paths into systemd units and into the scripts
+#   those units start. Return 1 for a path that would need quoting there.
+stealthvm_unit_path_ok() {
+    [[ "$1" =~ ^/[A-Za-z0-9._/+@:-]+$ ]] && return 0
+    printf 'path %q cannot be used in a systemd unit (allowed: letters, digits and ._/+@:-)\n' "$1" >&2
+    return 1
+}
+
+# stealthvm_install_rendered <mode> <src> <dst> <default-path> <path>
+#
+#   Install a bundled file as root:root with <path> in place of <default-path>,
+#   so the unit, its script and the module all use the same env file.
+#   Check <path> with stealthvm_unit_path_ok first.
+stealthvm_install_rendered() {
+    local tmp rc=0
+    tmp="$(mktemp)" || return 1
+    { sed "s|$4|$5|g" "$2" > "${tmp}" && install -m "$1" -o root -g root "${tmp}" "$3"; } || rc=1
+    rm -f "${tmp}"
+    return "${rc}"
 }

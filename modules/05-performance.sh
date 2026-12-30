@@ -283,17 +283,18 @@ PY
 
 # M-15: 이전 버전이 만들던 stealthvm.slice 는 도메인 XML 이 쓰지 않았고, VM 을 넣으면
 # AllowedCPUs 에 HOST_CPUS 가 없어 emulator 핀 설정과 충돌했다. 핀은 06 의 XML 이 맡는다.
-# 이 도구가 만든 내용 그대로이고 쓰이지 않을 때만 지운다.
+# M6: 이 도구가 지금 설정으로 만들었을 내용과 값까지 같고, systemd 가 inactive 라고 답할 때만 지운다.
+# 출처나 상태를 확인할 수 없으면 남겨 두고 알린다.
 remove_unused_slice() {
-    local unit=/etc/systemd/system/stealthvm.slice text
-    local ours=$'[Unit]\nDescription=StealthVM CPU Isolation Slice\nBefore=slices.target\n\n[Slice]\nAllowedCPUs=\nAllowedMemoryNodes='
-    if ! sudo test -f "$unit"; then return 0; fi
+    local unit=/etc/systemd/system/stealthvm.slice text state
+    local ours=$'[Unit]\nDescription=StealthVM CPU Isolation Slice\nBefore=slices.target\n\n[Slice]\n'"AllowedCPUs=$GUEST_CPUS"$'\nAllowedMemoryNodes=0'
+    [[ "$(stealthvm_path_state "$unit")" != absent ]] || return 0
     text="$(sudo cat -- "$unit")" || die "$unit 읽기 실패"
-    text="$(sed -E 's/^(AllowedCPUs|AllowedMemoryNodes)=[0-9,-]+$/\1=/' <<<"$text")"
+    state="$(sudo systemctl is-active stealthvm.slice)" || true   # inactive 도 0 이 아닌 코드로 끝난다
     if [[ "$text" != "$ours" ]]; then
-        log_warn "$unit 이 이 도구가 만든 내용과 달라 남겨 둠"
-    elif sudo systemctl is-active --quiet stealthvm.slice; then
-        log_warn "stealthvm.slice 가 사용 중이라 남겨 둠 — VM 을 끈 뒤 05 를 다시 실행하면 정리됩니다"
+        log_warn "$unit 이 이 도구가 지금 설정으로 만들었을 내용과 달라 남겨 둠 — 쓰지 않는다면 직접 지우세요"
+    elif [[ "$state" != inactive ]]; then
+        log_warn "stealthvm.slice 의 상태가 '${state:-확인할 수 없음}' 이라 남겨 둠 — VM 을 끈 뒤 05 를 다시 실행하면 정리됩니다"
     else
         sudo rm -f -- "$unit" && sudo systemctl daemon-reload || die "$unit 정리 실패"
         log_info "쓰이지 않던 stealthvm.slice 를 정리함"
@@ -309,15 +310,12 @@ remove_unused_slice() {
 setup_kernel_cmdline() {
     log_step "커널 커맨드라인 — TSC 안정화 / isolcpus / kvm.tdp_mmu"
 
-    local grub=/etc/default/grub size="${HUGEPAGE_SIZE:-1G}" rc=0
+    local grub=/etc/default/grub rc=0
     local -a params=() extra=()
     if [[ "${KERNEL_CMDLINE_PATCH:-false}" == "true" ]]; then
         params=(tsc=reliable clocksource=tsc nowatchdog kvm.tdp_mmu=Y)
-        if [[ "${ISOLATE_CPUS:-false}" == "true" ]]; then
-            params+=("isolcpus=$GUEST_CPUS" "nohz_full=$GUEST_CPUS" "rcu_nocbs=$GUEST_CPUS")
-        fi
-        check_hugepage_count
-        params+=("hugepagesz=$size" "hugepages=${HUGEPAGE_COUNT:-16}" "default_hugepagesz=$size")
+        add_isolation_params
+        add_hugepage_params
         read -ra extra <<<"${KERNEL_CMDLINE_EXTRA:-}"
         params+=(${extra[@]+"${extra[@]}"})
     else

@@ -101,10 +101,37 @@ Userspace control + validation: `scripts/host/mmio_emulation_ctl.py`
 `HOST_MMIO_EMULATION=true`). The actual `KVM_REGISTER_MMIO_READ_EMU` ioctl is
 issued by a privileged applier that holds the KVM VM fd.
 
+## Staging files
+
+Rules live as `rule-<handle>.json` plus `manifest.json` in the interface
+directory (default `/run/stealthvm/mmio-emu`).
+
+* Module 39 calls `apply`, which replaces its rules and the manifest **all or
+  nothing**. If a step fails, the previous files are put back and the command
+  fails. If the process is killed, the next command puts them back. If even that
+  is impossible, the error names the `.backup-*` directory with the originals.
+* `manifest.json` lists under `managed` the rule files that `apply` wrote.
+  `apply` and `clean` (used when the module is disabled) only remove those, and
+  only while their content is unchanged. Rules added with `register`, or edited
+  by hand, stay; a new rule that overlaps one of them is refused.
+* All commands take a lock on the directory, so two of them never pick the same
+  handle. `interface_dir` in the manifest is the real, absolute location.
+* A manifest from an older version has no `managed` list. The tool cannot tell
+  whose rules those are, so it refuses to touch them: check the files, then move
+  `manifest.json` and the rules that module 39 wrote out of the directory.
+
+The tool and the offline model check the same limits as the kernel, but they
+cannot see a running VM. **A staged rule is not a registered rule**: the kernel
+can still refuse it, for example for an invalid `vfio_fd` or an overlap with a rule
+that is already registered.
+
 ## Verification status
 
-* `git apply --check -p1` against a pristine v6.6 copy: **PASS** (see
-  `tests/check-host-mmio-emulation.sh`).
+* `git apply --check -p1` against a pristine v6.6 copy: checked by
+  `tests/check-host-mmio-emulation.sh`, but only if it finds such a tree
+  (`STEALTHVM_PRISTINE_LINUX=<path>` or `reference/linux`; the Makefile must say
+  6.6.0 and the files must be unmodified). Without one the test exits 77, which
+  means **not verified**, not passed. An earlier run was recorded as a pass.
 * Kernel **build / module load / runtime** against a guest: **NOT exercised**
   in this environment (no kernel toolchain, no `/dev/kvm`, no GPU/VFIO hardware).
   Treat the C as source-level reviewed, not runtime-verified.

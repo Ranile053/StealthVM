@@ -12,6 +12,17 @@ cd "$ROOT" || exit 2
 PASS=0; FAIL=0
 ok()   { printf 'ok   - %s\n' "$1"; PASS=$((PASS+1)); }
 bad()  { printf 'FAIL - %s\n       %s\n' "$1" "${2:-}"; FAIL=$((FAIL+1)); }
+# A subshell inside `if` or before `&&` runs without `set -e`, even if it sets it itself, so
+# only its last command counts. Every case below therefore runs as a plain command that
+# reports the assertion that stopped it, and one of these looks at its exit status.
+passes() { if (( $1 == 0 )); then ok "$2"; else bad "$2" "exit $1: $(tail -n 3 "$3")"; fi; }
+# A case that must be refused prints "ready" before the call under test. It must get that
+# far, exit non-zero and give the expected message.
+refuses() {   # STATUS LABEL OUT ERR MESSAGE
+    if (( $1 != 0 )) && grep -qx ready "$3" && grep -qE -- "$5" "$4"; then ok "$2"
+    else bad "$2" "exit $1, want a refusal with '$5': $(tail -n 3 "$3" "$4")"; fi
+}
+STRICT='set -Eeuo pipefail; trap '\''echo "stopped at: $BASH_COMMAND" >&2'\'' ERR'
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -61,16 +72,15 @@ else
 fi
 
 (
-    set -euo pipefail
+    eval "$STRICT"
     source "$ROOT/lib/hardware-profile.sh"
     hwprofile_apply_env "$MANIFEST" "$MAP" "$TMP/hardware-profile.env"
     [[ -n "${CPUID_BRAND:-}" && -n "${SMBIOS_SYS_MANUFACTURER:-}" ]]
     [[ "${STEALTHVM_HW_ACPI_WAET:-}" == "false" ]]
     [[ "${STEALTHVM_HW_ACPI_DMAR:-}" == "true" ]]
     [[ "${STEALTHVM_HW_DISK_MODEL:-}" != "" ]]
-) >"$TMP/loader.out" 2>"$TMP/loader.err" \
-    && ok "hwprofile_apply_env exports mapped identity variables" \
-    || bad "hwprofile_apply_env exports mapped identity variables" "$(cat "$TMP/loader.err")"
+) >"$TMP/loader.out" 2>"$TMP/loader.err"
+passes $? "hwprofile_apply_env exports mapped identity variables" "$TMP/loader.err"
 [[ -s "$TMP/hardware-profile.env" ]] \
     && ok "manifest env file was written" \
     || bad "manifest env file was written"
@@ -94,7 +104,7 @@ STEALTHVM_HW_PROFILE_ENV="__ENVFILE__"
 EOF
 sed -i "s|__MANIFEST__|$MANIFEST|; s|__MAP__|$MAP|; s|__ENVFILE__|$TMP/load.env|" "$TMP/test.conf"
 (
-    set -euo pipefail
+    eval "$STRICT"
     export STEALTHVM_ROOT="$ROOT"
     source "$ROOT/lib/common.sh"
     load_config "$TMP/test.conf" >/dev/null
@@ -108,14 +118,13 @@ PY
     [[ "$CPUID_VENDOR" != "AuthenticAMD" ]]
     [[ "$VM_CORES" != "2" ]]
     [[ "$SMBIOS_SYS_MANUFACTURER" != "Sentinel Systems" ]]
-) >"$TMP/load.out" 2>"$TMP/load.err" \
-    && ok "load_config applies manifest after config and overrides conflicting identity" \
-    || bad "load_config applies manifest after config and overrides conflicting identity" "$(cat "$TMP/load.err")"
+) >"$TMP/load.out" 2>"$TMP/load.err"
+passes $? "load_config applies manifest after config and overrides conflicting identity" "$TMP/load.err"
 
 # The entry points set neither STEALTHVM_ROOT nor a mapping, and may start anywhere.
 sed -i '/^STEALTHVM_HW_PROFILE_\(MAP\|ENV\)=/d' "$TMP/test.conf"
 (
-    set -euo pipefail
+    eval "$STRICT"
     unset STEALTHVM_ROOT STEALTHVM_HW_PROFILE_MAP STEALTHVM_HW_PROFILE_ENV
     export STEALTHVM_PREFIX="$TMP/prefix"
     cd "$TMP"
@@ -124,9 +133,8 @@ sed -i '/^STEALTHVM_HW_PROFILE_\(MAP\|ENV\)=/d' "$TMP/test.conf"
     [[ "$CPUID_BRAND" != Sentinel* && "$SMBIOS_CPU_VERSION" == "$CPUID_BRAND" ]]
     (( VM_VCPUS == VM_SOCKETS * VM_CORES * VM_THREADS ))
     [[ ! -e "$TMP/prefix" ]]
-) >"$TMP/anywhere.out" 2>"$TMP/anywhere.err" \
-    && ok "load_config works from any directory, writes no file and gives a coherent topology" \
-    || bad "load_config works from any directory, writes no file and gives a coherent topology" "$(tail -3 "$TMP/anywhere.err")"
+) >"$TMP/anywhere.out" 2>"$TMP/anywhere.err"
+passes $? "load_config works from any directory, writes no file and gives a coherent topology" "$TMP/anywhere.err"
 
 # ── empty knob preserves legacy values ─────────────────────────────────────
 cat > "$TMP/legacy.conf" <<'EOF'
@@ -136,15 +144,14 @@ VM_CORES="2"
 STEALTHVM_HW_PROFILE_JSON=""
 EOF
 (
-    set -euo pipefail
+    eval "$STRICT"
     export STEALTHVM_ROOT="$ROOT"
     source "$ROOT/lib/common.sh"
     load_config "$TMP/legacy.conf" >/dev/null
     [[ "$CPUID_BRAND" == "Legacy CPU" ]]
     [[ "$CPUID_VENDOR" == "LegacyVendor" ]]
-) >"$TMP/legacy.out" 2>"$TMP/legacy.err" \
-    && ok "empty manifest knob preserves legacy config behavior" \
-    || bad "empty manifest knob preserves legacy config behavior" "$(cat "$TMP/legacy.err")"
+) >"$TMP/legacy.out" 2>"$TMP/legacy.err"
+passes $? "empty manifest knob preserves legacy config behavior" "$TMP/legacy.err"
 
 # ── invalid manifest fails closed ───────────────────────────────────────────
 printf '{ not json' > "$TMP/bad.json"
@@ -154,30 +161,27 @@ STEALTHVM_HW_PROFILE_JSON="$TMP/bad.json"
 STEALTHVM_HW_PROFILE_MAP="$MAP"
 STEALTHVM_HW_PROFILE_ENV="$TMP/bad.env"
 EOF
-if (
-    set -euo pipefail
+(
+    eval "$STRICT"
     export STEALTHVM_ROOT="$ROOT"
     source "$ROOT/lib/common.sh"
-    load_config "$TMP/bad.conf" >/dev/null 2>&1
-); then
-    bad "invalid manifest fails closed" "load_config returned success"
-else
-    ok "invalid manifest fails closed"
-fi
+    echo ready
+    load_config "$TMP/bad.conf"
+) >"$TMP/bad.out" 2>"$TMP/bad.err"
+refuses $? "invalid manifest fails closed" "$TMP/bad.out" "$TMP/bad.err" "manifest is invalid; nothing exported"
 
 # ── strict check catches tampering ─────────────────────────────────────────
-if (
-    set -euo pipefail
+(
+    eval "$STRICT"
     source "$ROOT/lib/hardware-profile.sh"
     hwprofile_apply_env "$MANIFEST" "$MAP" "-"
+    fields=(CPUID_BRAND CPUID_VENDOR SMBIOS_SYS_MANUFACTURER STEALTHVM_HW_ACPI_WAET)
+    hwprofile_strict_check "$MANIFEST" "$MAP" "${fields[@]}"   # the untouched values must pass
+    echo ready
     CPUID_BRAND="Tampered CPU"
-    hwprofile_strict_check "$MANIFEST" "$MAP" CPUID_BRAND CPUID_VENDOR \
-        SMBIOS_SYS_MANUFACTURER STEALTHVM_HW_ACPI_WAET
-) >"$TMP/strict.out" 2>"$TMP/strict.err"; then
-    bad "hwprofile_strict_check rejects tampered mapped value" "returned success"
-else
-    ok "hwprofile_strict_check rejects tampered mapped value"
-fi
+    hwprofile_strict_check "$MANIFEST" "$MAP" "${fields[@]}"
+) >"$TMP/strict.out" 2>"$TMP/strict.err"
+refuses $? "hwprofile_strict_check rejects tampered mapped value" "$TMP/strict.out" "$TMP/strict.err" "mismatch: CPUID_BRAND differs"
 
 # ── no shell syntax errors ─────────────────────────────────────────────────
 for f in lib/hardware-profile.sh lib/common.sh tests/check-hardware-profile-integration.sh; do

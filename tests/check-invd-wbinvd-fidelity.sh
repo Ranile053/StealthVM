@@ -30,7 +30,8 @@
 # kvm.ko actually flushes the cache and that the WBINVD RDTSC delta is realistic
 # on hardware. The report records that boundary honestly.
 #
-# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree).
+# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree, or one
+#       without asm/smp.h, so the flush helper was not checked).
 # Tree resolution mirrors check-kvm-cpuid16-forward.sh.
 set -Eeuo pipefail
 
@@ -148,10 +149,12 @@ awk '/int kvm_emulate_invd\(/{g=1} g&&/kvm_emulate_as_nop\(vcpu\)/{print "nop";e
 grep -q 'return kvm_arch_has_noncoherent_dma(vcpu->kvm);' "$PRIS" \
     || err "pristine need_emulate_wbinvd() is not kvm_arch_has_noncoherent_dma()"
 SMP="${TREE}/arch/x86/include/asm/smp.h"
+skipped=0
 if [[ -r "$SMP" ]]; then
     grep -q 'wbinvd_on_all_cpus(void)' "$SMP" \
         || err "wbinvd_on_all_cpus() not declared in asm/smp.h (helper unavailable)"
 else
+    skipped=1
     printf 'note: %s not readable -- wbinvd_on_all_cpus() declaration not re-checked\n' "$SMP"
 fi
 
@@ -193,6 +196,10 @@ else
 fi
 
 echo ""
+if (( fail == 0 && skipped )); then
+    printf 'SKIP: helper declaration not checked (exit 77 = not verified, NOT a pass)\n' >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "R23 INVD/WBINVD gate PASS (static + source + apply; kvm.ko build/boot NOT exercised)"
     exit 0

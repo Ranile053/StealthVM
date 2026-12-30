@@ -15,6 +15,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
+source "$SCRIPT_DIR/lib/resource-checks.sh"
 
 # ── initramfs 생성기 설정 ───────────────────────────────────
 # /etc/modules-load.d 는 root 전환 이후에 읽히므로 initramfs 내용에는 영향이
@@ -119,136 +120,6 @@ verify_vfio_initramfs() {
     fi
 }
 
-# 모델 ID는 같은 모델의 다른 카드까지 묶는다. 부팅 시 ID를 등록하지 않고,
-# 명시한 주소가 동일 host에서 안전한 후보인지 먼저 확인한다.
-#   GPU·오디오      ID, 부팅 GPU 여부, IOMMU 그룹에 다른 장치가 없는지
-#   NVMe·NIC·USB    종류, host 가 쓰는 디스크나 기본 경로인지, 그룹의 나머지도 지정됐는지
-# 종료 코드 3은 IOMMU 가 꺼져 있어 그룹만 확인하지 못했다는 뜻이다.
-check_vfio_devices() {
-    python3 -I - /sys/bus/pci/devices / "${GPU_PCI:-}" "${GPU_VENDOR_ID:-}" "${GPU_DEVICE_ID:-}" \
-        "${GPU_AUDIO_PCI:-}" "${GPU_AUDIO_DEVICE_ID:-}" "${NVME_PCI:-}" "${NIC_PCI:-}" "${USB_PCI:-}" <<'PY'
-from pathlib import Path
-import errno, os, re, sys
-
-root, fs, gpu, vendor, device, audio, audio_id, nvme, nic, usb = sys.argv[1:]
-root, fs = Path(root), Path(fs)
-KINDS = {"NVME_PCI": ("0x01", "storage controller"), "NIC_PCI": ("0x02", "network controller"),
-         "USB_PCI": ("0x0c03", "USB controller")}
-
-def bdf(addr):
-    m = re.fullmatch(r"(?:([\da-f]{1,4}):)?([\da-f]{1,2}):([\da-f]{1,2})\.([0-7])", addr.lower(), re.ASCII)
-    if not m or int(m[3], 16) > 31:
-        sys.exit(f"invalid PCI address: {addr}")
-    return f"{(m[1] or '0'):0>4}:{m[2]:0>2}:{m[3]:0>2}.{m[4]}"
-
-def lookup(addr):
-    pci = root / addr
-    if not pci.is_dir():
-        sys.exit(f"no such PCI device: {requested.get(addr, 'group member')}={addr}")
-    return pci
-
-def group_of(addr):
-    group = {p.name for p in (lookup(addr) / "iommu_group/devices").iterdir()}
-    if addr not in group:
-        sys.exit(f"unconfirmed IOMMU group ownership: {addr}")
-    return group
-
-def disk_use(name):
-    """A mounted, swapped-on, RAID or LVM member disk refuses an exclusive open, whichever partition is used."""
-    try:
-        os.close(os.open(fs / "dev" / name.replace("!", "/"), os.O_RDONLY | os.O_EXCL))
-    except OSError as error:
-        if error.errno == errno.EBUSY:
-            return f"/dev/{name} is mounted or held by the host"
-        if error.errno not in (errno.ENXIO, getattr(errno, "ENOMEDIUM", 123)):
-            return f"/dev/{name} could not be checked ({error.strerror})"
-
-def default_routes():
-    names = set()
-    for line in (fs / "proc/net/route").read_text().splitlines()[1:]:
-        field = line.split()
-        if len(field) > 7 and field[1] == field[7] == "00000000" and int(field[3], 16) & 1:
-            names.add(field[0])
-    ipv6 = fs / "proc/net/ipv6_route"
-    for line in ipv6.read_text().splitlines() if ipv6.exists() else []:
-        field = line.split()
-        if len(field) == 10 and field[1] == "00" and not int(field[8], 16) & 0x200 and field[9] != "lo":
-            names.add(field[9])
-    return names
-
-def host_use(pci):
-    """Say how the host uses the disks and network interfaces below a PCI device, or return None."""
-    disks, nics, controllers = set(), set(), set()
-    for path, dirs, files in os.walk(pci):
-        here = Path(path)
-        if "queue" in dirs and "dev" in files:
-            disks.add(here.name)
-        if here.name == "net":
-            nics.update(dirs)
-        if here.parent.name == "nvme":
-            controllers.add(here.name)
-    for subsystem in (fs / "sys/class/nvme-subsystem").glob("*"):  # NVMe multipath keeps its disks here
-        if any((subsystem / name).exists() for name in controllers):
-            disks.update(p.name for p in subsystem.iterdir() if (p / "queue").is_dir() and (p / "dev").is_file())
-    for name in sorted(disks):
-        if use := disk_use(name):
-            return use
-    routes = default_routes() if nics else set()
-    for name in sorted(nics):
-        seen, pending = set(), [name]
-        while pending:  # a bridge or bond on top of the interface can own the route
-            current = pending.pop()
-            if current in routes:
-                return f"the default route uses {name}" + (f" through {current}" if current != name else "")
-            if current not in seen:
-                seen.add(current)
-                pending += [p.name[6:] for p in (fs / "sys/class/net" / current).glob("upper_*")]
-
-requested = {}
-for name, addr in (("GPU_PCI", gpu), ("GPU_AUDIO_PCI", audio), ("NVME_PCI", nvme), ("NIC_PCI", nic), ("USB_PCI", usb)):
-    if addr and requested.setdefault(bdf(addr), name) != name:
-        sys.exit("duplicate PCI assignment")
-if not gpu and (vendor or device or audio or audio_id):
-    sys.exit("GPU_PCI missing for GPU ID or audio configuration")
-if not requested:
-    sys.exit(0)
-if bool(audio) != bool(audio_id):
-    sys.exit("GPU_AUDIO_PCI and GPU_AUDIO_DEVICE_ID must be set together")
-try:
-    iommu = any((entry / "iommu_group").exists() for entry in root.iterdir())
-    selected = {bdf(gpu): device} if gpu else {}
-    if audio:
-        selected[bdf(audio)] = audio_id
-    for addr, dev_id in selected.items():
-        if not re.fullmatch(r"[\da-fA-F]{4}:[\da-fA-F]{4}", f"{vendor}:{dev_id}", re.ASCII):
-            sys.exit(f"missing or invalid GPU vendor/device ID: {addr}")
-        pci = lookup(addr)
-        ids = [(pci / field).read_text().strip().lower() for field in ("vendor", "device")]
-        if ids != ["0x" + vendor.lower(), "0x" + dev_id.lower()]:
-            sys.exit(f"GPU ID mismatch: {addr}")
-        if (addr == bdf(gpu) or (pci / "boot_vga").exists()) and (pci / "boot_vga").read_text().strip() != "0":
-            sys.exit(f"refusing host boot GPU: {addr}")
-        if iommu and not group_of(addr) <= selected.keys():
-            sys.exit(f"unconfirmed IOMMU group ownership: {addr}")
-    for addr, name in requested.items():
-        if name not in KINDS:
-            continue
-        pci, (prefix, kind) = lookup(addr), KINDS[name]
-        found = (pci / "class").read_text().strip().lower()
-        if not found.startswith(prefix):
-            sys.exit(f"{name}={addr} is not a {kind} (class {found})")
-        if use := host_use(pci):
-            sys.exit(f"{name}={addr} is in use: {use}")
-        others = {m for m in group_of(addr) if m not in requested} if iommu else set()
-        others = {m for m in others if not (lookup(m) / "class").read_text().startswith("0x0604")}  # PCI bridges stay
-        if others:
-            sys.exit(f"{name}={addr} shares its IOMMU group with {', '.join(sorted(others))}")
-except (OSError, ValueError) as error:
-    sys.exit(f"cannot check the PCI devices: {error}")
-sys.exit(0 if iommu else 3)
-PY
-}
-
 main() {
     local action="${1:-apply}" vfio_rc=0
     case "$action" in
@@ -274,21 +145,13 @@ main() {
         arch|debian|fedora) ;;
         *) die "initramfs VFIO 설정을 지원하지 않는 배포판: ${DISTRO} — 호스트를 변경하지 않고 중단합니다." ;;
     esac
-    source "$SCRIPT_DIR/lib/resource-checks.sh"
     check_page_size
 
     log_step "IOMMU 커널 파라미터 설정"
     local -a params=("${CPU_TYPE}_iommu=on" "iommu=pt")
-    if [[ "${ISOLATE_CPUS:-false}" == "true" ]]; then
-        [[ -n "${GUEST_CPUS:-}" ]] || die "CPU 격리에는 명시적인 GUEST_CPUS 필요"
-        check_cpu_placement
-        params+=("isolcpus=$GUEST_CPUS" "nohz_full=$GUEST_CPUS" "rcu_nocbs=$GUEST_CPUS")
-    fi
-    if [[ "${HUGEPAGE_SIZE:-}" == "1G" ]]; then
-        grep -qw pdpe1gb /proc/cpuinfo || die "1G hugepages 미지원 — 자동 폴백 없음"
-        check_hugepage_count
-        params+=("hugepagesz=1G" "hugepages=${HUGEPAGE_COUNT:-16}" "default_hugepagesz=1G")
-    fi
+    add_isolation_params
+    # 1G 페이지는 부팅할 때만 예약할 수 있다. 2M 은 05 가 요청하거나 관리자가 예약한다.
+    if [[ "${HUGEPAGE_SIZE:-1G}" == "1G" ]]; then add_hugepage_params; fi
     # 이 목록이 02 가 원하는 전부다. 이전 실행이 넣었지만 여기 없는 값은 제거된다 (M-17).
     apply_grub_params "${params[@]}" || die "GRUB 설정 실패 — 후속 쓰기 중단"
 

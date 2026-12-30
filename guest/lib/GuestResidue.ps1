@@ -151,109 +151,234 @@ $script:VmcDeviceIdFragments = @("VEN_1AF4","VEN_1B36","VEN_80EE","VEN_15AD","QE
 
 function Get-VmcVendorList { return @("virtio","qemu","vmware","virtualbox","parallels","hyperv") }
 
+function Invoke-VmcNative {
+    # Runs a native command and returns @{ rc; text }. rc is $null when the
+    # command could not be started. Windows PowerShell 5.1 turns redirected
+    # stderr into a terminating error under "Stop", so that is relaxed here.
+    param([string]$Command,[string[]]$Arguments = @())
+    $ErrorActionPreference = "Continue"
+    try {
+        $text = & $Command @Arguments 2>&1 | Out-String
+        return [pscustomobject]@{ rc = $LASTEXITCODE; text = $text.Trim() }
+    } catch {
+        return [pscustomobject]@{ rc = $null; text = $_.Exception.Message }
+    }
+}
+
 # ---------------------------------------------------------------
-# 2. Protection layer. Determines which service names must NEVER be
-#    removed because they currently back the system/boot volume or an
-#    active NIC. FAIL-SAFE: if detection is uncertain, every
-#    storage+net service is treated as protected and the uncertainty
-#    is surfaced (recorded in the report), so the pipeline can never
-#    silently delete a boot/active driver.
+# 2. Protection layer. Finds the services and device nodes in use by the
+#    system disk and by active NICs. FAIL-SAFE: a lookup that throws or
+#    returns an empty id or service is recorded in uncertain_reasons and
+#    sets detection_uncertain. While that is not exactly $false,
+#    Invoke-VmcRemoval changes NOTHING.
 # ---------------------------------------------------------------
 
-function Test-VmcBootStartService {
-    # Boot (0) / System (1) start => loaded by boot loader / early kernel.
+function Get-VmcServiceStartState {
+    # boot    : Start 0/1, loaded by the boot loader / early kernel
+    # later   : the service exists and starts later
+    # absent  : the service key is confirmed missing
+    # unknown : the lookup failed or the key has no usable Start value
     param([string]$Name)
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
     try {
-        $start = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -Name Start -ErrorAction Stop).Start
-        return ($start -eq 0 -or $start -eq 1)
-    } catch { return $false }
+        if (-not (Test-Path -LiteralPath $key -ErrorAction Stop)) { return "absent" }
+        $start = (Get-ItemProperty -LiteralPath $key -Name Start -ErrorAction Stop).Start
+    } catch { return "unknown" }
+    if ($start -isnot [int]) { return "unknown" }
+    if ($start -eq 0 -or $start -eq 1) { return "boot" }
+    return "later"
+}
+
+function Add-VmcDeviceChain {
+    # Appends @{ id; service } for the device and every parent up to the root
+    # to -Chain. Throws when a step fails before the root is reached; what was
+    # found until then stays in -Chain.
+    param([string]$InstanceId,$Chain)
+    $id = $InstanceId
+    for ($depth = 0; $depth -lt 32; $depth++) {
+        if ([string]::IsNullOrWhiteSpace($id)) { throw "empty device id at level $depth" }
+        if ($id -like 'HTREE\*') { return }
+        $dev = Get-PnpDevice -InstanceId $id -ErrorAction Stop
+        if (-not $dev) { throw "device not found at level $depth" }
+        $Chain.Add([pscustomobject]@{ id = $id; service = [string]$dev.Service })
+        $id = [string](Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data
+    }
+    throw "device chain does not end"
 }
 
 function Get-VmcProtectedServiceSet {
-    # Returns [ordered]@{ services = @{svc=reason}; boot_storage=@();
-    #   active_nic=@(); detection_uncertain = $bool }
+    # Returns [ordered]@{ services = @{svc=reason}; boot_storage = @();
+    #   active_nic = @(); in_use_devices = @(instance ids);
+    #   detection_uncertain = $bool; uncertain_reasons = @() }
     $prot = @{}
     $bootStorage = New-Object System.Collections.Generic.List[string]
     $activeNic   = New-Object System.Collections.Generic.List[string]
-    $uncertain = $false
+    $inUse       = New-Object System.Collections.Generic.List[string]
+    $reasons     = New-Object System.Collections.Generic.List[string]
 
-    function _add($map, $name, $reason) {
-        if (-not $name) { return }
-        $k = $name.ToString().ToLowerInvariant()
-        if (-not $map.ContainsKey($k)) { $map[$k] = $reason }
+    function _protect($name, $reason) {
+        if ([string]::IsNullOrWhiteSpace($name)) { return }
+        $k = ([string]$name).ToLowerInvariant()
+        if (-not $prot.ContainsKey($k)) { $prot[$k] = $reason }
     }
-
-    # (a) Explicit boot-start virtio/Hyper-V storage: unconditional guard.
-    foreach ($svc in @("viostor","vioscsi","storvsc")) {
-        if (Test-VmcBootStartService $svc) {
-            _add $prot $svc "boot-start storage service (Start=0/1)"
-            $bootStorage.Add($svc.ToLowerInvariant())
-        }
-    }
-
-    # (b) Service that actually backs the system/boot volume, resolved
-    #     from the system drive -> physical disk -> PnP parent -> service.
-    try {
-        $sysLetter = ($env:SystemDrive).TrimEnd(':')
-        $part = Get-Partition -DriveLetter $sysLetter -ErrorAction Stop
-        $diskNo = $part.DiskNumber
-        $disk = Get-CimInstance Win32_DiskDrive -ErrorAction Stop |
-            Where-Object { $_.Index -eq $diskNo }
-        if ($disk -and $disk.PNPDeviceID) {
-            $dev = Get-PnpDevice -InstanceId $disk.PNPDeviceID -ErrorAction Stop
-            # the disk's own service, then its parent controller's service
-            foreach ($svcName in @($dev.Service)) { _add $prot $svcName "service backing system/boot disk"; if ($svcName){$bootStorage.Add($svcName.ToLowerInvariant())} }
-            try {
-                $parentId = (Get-PnpDeviceProperty -InstanceId $disk.PNPDeviceID -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data
-                if ($parentId) {
-                    $pdev = Get-PnpDevice -InstanceId $parentId -ErrorAction Stop
-                    foreach ($svcName in @($pdev.Service)) { _add $prot $svcName "storage controller backing system/boot disk"; if ($svcName){$bootStorage.Add($svcName.ToLowerInvariant())} }
-                }
-            } catch { }
-        } else { $uncertain = $true }
-    } catch { $uncertain = $true }
-
-    # (c) Services backing any currently-active NIC (link up).
-    try {
-        $ups = Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' }
-        if ($ups) {
-            foreach ($a in $ups) {
-                try {
-                    $pdev = Get-PnpDevice -InstanceId $a.PnPDeviceID -ErrorAction Stop
-                    foreach ($svcName in @($pdev.Service)) { _add $prot $svcName "driver backing active NIC '$($a.Name)'"; if ($svcName){$activeNic.Add($svcName.ToLowerInvariant())} }
-                } catch { $uncertain = $true }
+    # The first -Required levels must name their service: the device itself and,
+    # for a disk, its controller. Bus drivers above may legitimately have none.
+    function _use($instanceId, $what, $required, $names) {
+        $chain = New-Object System.Collections.Generic.List[object]
+        try { Add-VmcDeviceChain -InstanceId $instanceId -Chain $chain }
+        catch { $reasons.Add("${what}: $($_.Exception.Message)") }
+        for ($i = 0; $i -lt $chain.Count; $i++) {
+            $inUse.Add($chain[$i].id)
+            $svc = $chain[$i].service
+            if ($i -lt $required) {
+                if ([string]::IsNullOrWhiteSpace($svc)) { $reasons.Add("${what}: no service name at level $i"); continue }
+                $names.Add($svc.ToLowerInvariant())
             }
+            _protect $svc "driver in use by $what"
         }
-    } catch { $uncertain = $true }
+        if ($chain.Count -lt $required) { $reasons.Add("${what}: controller not resolved") }
+    }
 
-    # (d) FAIL-SAFE: on any uncertainty, protect every storage+net service
-    #     in the signature set so an undetectable boot/active driver cannot
-    #     be deleted.
-    if ($uncertain) {
+    # (a) Boot-start virtio/Hyper-V storage: unconditional guard.
+    foreach ($svc in @("viostor","vioscsi","storvsc")) {
+        switch (Get-VmcServiceStartState $svc) {
+            "boot"    { _protect $svc "boot-start storage service (Start=0/1)"; $bootStorage.Add($svc) }
+            "unknown" { _protect $svc "fail-safe: start type could not be read"; $reasons.Add("start type of service $svc could not be read") }
+        }
+    }
+
+    # (b) System volume -> disk -> every device above it.
+    try {
+        $diskNo = (Get-Partition -DriveLetter ([string]$env:SystemDrive).TrimEnd(':') -ErrorAction Stop).DiskNumber
+        $disk = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop | Where-Object { $null -ne $diskNo -and $_.Index -eq $diskNo })
+        if ($disk.Count -ne 1) { throw "system disk not identified" }
+        _use $disk[0].PNPDeviceID "system disk" 2 $bootStorage
+    } catch { $reasons.Add("system disk: $($_.Exception.Message)") }
+
+    # (c) Every NIC that is not known to be inactive.
+    try {
+        foreach ($nic in @(Get-NetAdapter -ErrorAction Stop)) {
+            if (@("Disconnected","Disabled","Not Present","Down") -contains [string]$nic.Status) { continue }
+            _use $nic.PnPDeviceID "active NIC '$($nic.Name)'" 1 $activeNic
+        }
+    } catch { $reasons.Add("active NIC: $($_.Exception.Message)") }
+
+    # (d) On any uncertainty also label every storage+net service in the
+    #     signature set, so the report shows what was preserved and why.
+    if ($reasons.Count -gt 0) {
         foreach ($s in $script:VmcServices) {
             if ($s.role -eq 'storage' -or $s.role -eq 'net') {
-                _add $prot $s.name "fail-safe: boot/NIC detection uncertain, storage/net preserved"
+                _protect $s.name "fail-safe: boot/NIC observation uncertain, storage/net preserved"
             }
         }
     }
 
-    $out = [ordered]@{
+    return [ordered]@{
         services            = $prot
         boot_storage        = @($bootStorage | Select-Object -Unique)
         active_nic          = @($activeNic   | Select-Object -Unique)
-        detection_uncertain = $uncertain
+        in_use_devices      = @($inUse       | Select-Object -Unique)
+        detection_uncertain = ($reasons.Count -gt 0)
+        uncertain_reasons   = $reasons.ToArray()
     }
-    return $out
+}
+
+function Test-VmcProtectionComplete {
+    # True only for an explicit detection_uncertain = $false.
+    param($Protection)
+    if ($Protection -isnot [System.Collections.IDictionary]) { return $false }
+    $v = $Protection['detection_uncertain']
+    return ($v -is [bool] -and -not $v)
 }
 
 # ---------------------------------------------------------------
-# 3. Enumeration. Produces residue items (present artifacts) with the
-#    protection verdict already applied. Allowlist entries (by target
-#    or vendor) are marked allowlisted => not residue, not removed.
+# 3. Allowlist matching. Registry entries are compared with the key that
+#    would be deleted, not with the search rule that found it. Deleting a
+#    key deletes everything below it, so an entry for a parent or for a
+#    subkey also keeps the key. When an entry may refer to the key but that
+#    cannot be decided, the verdict is "unclear" and the tree is preserved.
+# ---------------------------------------------------------------
+
+function Test-VmcAllowlisted {
+    # Exact comparison with any name of the target, or vendor:<name>.
+    param([string[]]$Allowlist,[string[]]$Target,[string]$Vendor)
+    foreach ($a in @($Allowlist)) {
+        if ([string]::IsNullOrWhiteSpace($a)) { continue }
+        $x = $a.Trim().Trim('"')
+        if ($x -like 'vendor:*') { if ($Vendor -and ($Vendor -eq $x.Substring(7).Trim())) { return $true } ; continue }
+        foreach ($t in @($Target)) { if ($t -and ($t -eq $x)) { return $true } }
+    }
+    return $false
+}
+
+function ConvertTo-VmcRegistryPath {
+    # One spelling for HKLM keys: provider prefix removed, long hive name,
+    # numbered control sets treated as the current one. '' = not an HKLM path.
+    param([string]$Path)
+    $p = ([string]$Path).Trim().Trim('"') -replace '^(Microsoft\.PowerShell\.Core\\)?Registry::', ''
+    if ($p -notmatch '^(?:HKLM:?|HKEY_LOCAL_MACHINE)(?:\\+(.*))?$') { return "" }
+    $rest = if ($Matches.ContainsKey(1)) { $Matches[1] } else { "" }
+    $parts = @(@("HKEY_LOCAL_MACHINE") + $rest.Split('\') | Where-Object { $_ })
+    if ($parts.Count -gt 2 -and $parts[1] -eq 'SYSTEM' -and $parts[2] -match '^ControlSet\d{3}$') { $parts[2] = 'CurrentControlSet' }
+    return ($parts -join '\')
+}
+
+function Test-VmcPathOverlap {
+    # True when one path contains the other or both are equal. Segments of
+    # -Entry may contain wildcards.
+    param([string[]]$Key,[string[]]$Entry)
+    for ($i = 0; $i -lt [Math]::Min($Key.Count, $Entry.Count); $i++) {
+        if ($Key[$i] -ne $Entry[$i] -and $Key[$i] -notlike $Entry[$i]) { return $false }
+    }
+    return $true
+}
+
+function Get-VmcRegistryVerdict {
+    # match | none | unclear for deleting the key -Path with this allowlist.
+    param([string[]]$Allowlist,[string]$Path)
+    $entries = @($Allowlist | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -notlike 'vendor:*' })
+    if ($entries.Count -eq 0) { return "none" }
+    $full = ConvertTo-VmcRegistryPath $Path
+    if (-not $full) { return "unclear" }
+    $key = $full.Split('\')
+    $verdict = "none"
+    foreach ($e in $entries) {
+        try {
+            $abs = ConvertTo-VmcRegistryPath $e
+            if ($abs) {
+                if (Test-VmcPathOverlap $key $abs.Split('\')) { return "match" }
+                # '*' for a whole segment may have been meant to span several.
+                $head = $abs.Split('*')[0]
+                if ($abs -match '\\\*+\\' -and $full.StartsWith($head, [StringComparison]::OrdinalIgnoreCase)) { $verdict = "unclear" }
+                continue
+            }
+            if ($e -match '^(HK|[A-Za-z]:|Registry::|Microsoft\.PowerShell)') { continue }   # another hive or a file
+            $parts = @($e.Split('\') | Where-Object { $_ })
+            if ($parts.Count -gt 1) {
+                # A device instance id, or a path written relative to HKLM.
+                foreach ($base in @('HKLM\SYSTEM\CurrentControlSet\Enum\', 'HKLM\')) {
+                    if (Test-VmcPathOverlap $key (ConvertTo-VmcRegistryPath ($base + $e)).Split('\')) { return "match" }
+                }
+            }
+            for ($i = 1; $i -lt $key.Count; $i++) {
+                if ($parts.Count -eq 1 -and $i -ne $key.Count - 1) { continue }   # a bare name can only be the key itself
+                if (Test-VmcPathOverlap $key[$i..($key.Count - 1)] $parts) { $verdict = "unclear" }
+            }
+        } catch { $verdict = "unclear" }   # e.g. a malformed wildcard
+    }
+    return $verdict
+}
+
+# ---------------------------------------------------------------
+# 4. Enumeration. Produces residue items (present artifacts) with the
+#    protection verdict already applied. Allowlisted items are neither
+#    residue nor removed. Everything that could not be observed is listed
+#    in .incomplete, so an empty result is never mistaken for a clean one.
 # ---------------------------------------------------------------
 
 function _VmcItem {
-    param($Category,$Vendor,$Role,$Name,$Target,$Evidence,$Protected,$Reason,$Allowlisted)
+    param($Category,$Vendor,$Role,$Name,$Target,$Evidence,$Protected,$Reason,$Allowlisted,$Service = "")
     [pscustomobject][ordered]@{
         category    = $Category
         vendor      = $Vendor
@@ -267,26 +392,23 @@ function _VmcItem {
         reason      = $Reason
         # removable = present AND not protected AND not allowlisted
         removable   = (-not $Protected) -and (-not $Allowlisted)
+        service     = $Service
     }
 }
 
-function Test-VmcAllowlisted {
-    param([string[]]$Allowlist,[string]$Target,[string]$Vendor)
-    if (-not $Allowlist) { return $false }
-    foreach ($a in $Allowlist) {
-        if ([string]::IsNullOrWhiteSpace($a)) { continue }
-        $x = $a.Trim()
-        if ($x -like 'vendor:*') { if ($Vendor -and ($Vendor -eq $x.Substring(7).Trim())) { return $true } ; continue }
-        if ($Target -and ($Target.ToLowerInvariant() -eq $x.ToLowerInvariant())) { return $true }
-    }
-    return $false
+function Get-VmcDriverStoreBlocks {
+    # One text block per DriverStore package. Throws when pnputil fails.
+    $r = Invoke-VmcNative "pnputil" @("/enum-drivers")
+    if ($r.rc -ne 0 -and $r.rc -ne 259) { throw "pnputil /enum-drivers exited $($r.rc)" }   # 259 = no more items
+    return @([regex]::Split($r.text, '(?:\r?\n[ \t]*){2,}') | Where-Object { $_ })
 }
 
 function Get-VmcResidueInventory {
     <#
       .SYNOPSIS  Enumerate present VM-tool residue with protection applied.
       .OUTPUTS   [pscustomobject] with .items (residue objects), .protection
-                 (protected service set), .allowlist_used, .allowlist.
+                 (protected service set), .incomplete (what could not be
+                 observed), .allowlist_used, .allowlist.
       This is the ONE function both cleanup (-Apply target selection) and
       strict verify (pass/fail) call, guaranteeing an identical residue set.
     #>
@@ -295,6 +417,16 @@ function Get-VmcResidueInventory {
     $prot = Get-VmcProtectedServiceSet
     $protSvc = $prot.services
     $items = New-Object System.Collections.Generic.List[object]
+    $incomplete = New-Object System.Collections.Generic.List[object]
+    function _incomplete($cat, $detail) {
+        $incomplete.Add([pscustomobject][ordered]@{ category = $cat; detail = [string]$detail })
+    }
+    function _errors($cat, $what, $errs) {
+        foreach ($e in @($errs)) {
+            if ($e.CategoryInfo.Category -ne 'ObjectNotFound') { _incomplete $cat "${what}: $($e.Exception.Message)" }
+        }
+    }
+    foreach ($r in $prot.uncertain_reasons) { _incomplete "protection" $r }
 
     $isProt = {
         param($svcName,$role)
@@ -306,77 +438,122 @@ function Get-VmcResidueInventory {
         }
         return @($false, "")
     }
-
-    # 3a. Installed product suites (read-only Uninstall hive).
-    $uninstallRoots = @(
-        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
-    )
-    $installed = @(Get-ItemProperty $uninstallRoots -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName })
-    foreach ($suite in $script:VmcProductSuites) {
-        foreach ($p in $installed) {
-            if ($p.DisplayName -like "*$($suite.pattern)*") {
-                $code = $p.PSChildName
-                $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $code -Vendor $suite.vendor
-                $items.Add( (_VmcItem "product" $suite.vendor "other" $p.DisplayName $code `
-                    "Uninstall key $code" $false "" $al) )
+    # Applies the registry verdict for the key behind an item to its
+    # protection ($pv) and allowlist state. Returns @(protected, reason, allowlisted).
+    $byKey = {
+        param($cat,$key,$pv,$al)
+        if ($pv[0] -or $al) { return @($pv[0], $pv[1], $al) }
+        switch (Get-VmcRegistryVerdict -Allowlist $Allowlist -Path $key) {
+            "match"   { return @($false, "", $true) }
+            "unclear" {
+                _incomplete $cat "cannot tell whether an allowlist entry refers to $key; write the full HKLM path"
+                return @($true, "ambiguous allowlist entry -> preserved", $false)
             }
         }
+        return @($false, "", $false)
     }
 
-    # 3b. Services.
-    foreach ($s in $script:VmcServices) {
-        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.name)"
-        if (Test-Path $key) {
-            $start = $null
-            try { $start = (Get-ItemProperty -Path $key -Name Start -ErrorAction Stop).Start } catch {}
-            $pv = & $isProt $s.name $s.role
-            $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $s.name -Vendor $s.vendor
-            $items.Add( (_VmcItem "service" $s.vendor $s.role $s.name $s.name `
-                "Services\$($s.name) (Start=$start)" $pv[0] $pv[1] $al) )
+    # 4a. Installed product suites (read-only Uninstall hive).
+    $installed = @()
+    foreach ($root in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
+        $errs = @()
+        try { $installed += @(Get-ItemProperty -Path "$root\*" -ErrorAction SilentlyContinue -ErrorVariable errs) }
+        catch { _incomplete "product" "${root}: $($_.Exception.Message)" }
+        _errors "product" $root $errs
+    }
+    foreach ($p in $installed) {
+        # Many entries have no DisplayName; strict mode rejects a direct read.
+        $display = $p.PSObject.Properties['DisplayName']
+        if (-not $display -or -not $display.Value) { continue }
+        foreach ($suite in $script:VmcProductSuites) {
+            if ($display.Value -notlike "*$($suite.pattern)*") { continue }
+            $code = $p.PSChildName
+            $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $code -Vendor $suite.vendor
+            $items.Add( (_VmcItem "product" $suite.vendor "other" $display.Value $code `
+                "Uninstall key $code" $false "" $al) )
+            break
         }
     }
 
-    # 3c. Driver binaries.
+    # 4b. Services.
+    $seen = @{}
+    foreach ($s in $script:VmcServices) {
+        if ($seen.ContainsKey($s.name)) { continue }   # service names ignore case
+        $seen[$s.name] = $true
+        $state = Get-VmcServiceStartState $s.name
+        if ($state -eq "absent") { continue }
+        $pv = & $isProt $s.name $s.role
+        $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $s.name -Vendor $s.vendor
+        $pv = & $byKey "service" "HKLM:\SYSTEM\CurrentControlSet\Services\$($s.name)" $pv $al
+        if ($state -eq "unknown" -and -not $pv[0] -and -not $pv[2]) {
+            _incomplete "service" "start type of $($s.name) could not be read"
+            $pv = @($true, "start type could not be read -> preserved", $false)
+        }
+        $items.Add( (_VmcItem "service" $s.vendor $s.role $s.name $s.name `
+            "Services\$($s.name) (start: $state)" $pv[0] $pv[1] $pv[2] $s.name) )
+    }
+
+    # 4c. Driver binaries. A binary follows its service: allowlisting the
+    #     service keeps the file it needs.
     foreach ($d in $script:VmcDriverFiles) {
         $path = Join-Path $env:SystemRoot "System32\drivers\$($d.file)"
-        if (Test-Path $path) {
-            $pv = & $isProt $d.svc $d.role
-            $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $d.file -Vendor $d.vendor
-            $items.Add( (_VmcItem "driver" $d.vendor $d.role $d.file $path `
-                "driver binary $path (svc=$($d.svc))" $pv[0] $pv[1] $al) )
-        }
+        try { if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue } }
+        catch { _incomplete "driver" "${path}: $($_.Exception.Message)"; continue }
+        $pv = & $isProt $d.svc $d.role
+        $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target @($d.file, $path, $d.svc) -Vendor $d.vendor
+        $items.Add( (_VmcItem "driver" $d.vendor $d.role $d.file $path `
+            "driver binary $path (svc=$($d.svc))" $pv[0] $pv[1] $al $d.svc) )
     }
 
-    # 3d. Registry keys.
+    # 4d. Registry keys. The parent is listed instead of using a wildcard
+    #     path, because a wildcard hides "access denied".
     foreach ($r in $script:VmcRegistryKeys) {
-        $hits = @(Get-Item $r.path -ErrorAction SilentlyContinue)
+        $cut = $r.path.LastIndexOf('\')
+        $parent = $r.path.Substring(0, $cut); $leaf = $r.path.Substring($cut + 1)
+        $errs = @(); $hits = @()
+        try {
+            $hits = @(Get-ChildItem -LiteralPath $parent -ErrorAction SilentlyContinue -ErrorVariable errs |
+                Where-Object { $_.PSChildName -like $leaf })
+        } catch { _incomplete "registry" "${parent}: $($_.Exception.Message)" }
+        _errors "registry" $parent $errs
         foreach ($h in $hits) {
-            $pv = & $isProt $null $r.role
+            $pv = @($false, "")
+            $full = ConvertTo-VmcRegistryPath $h.PSPath
+            if (-not $full) {
+                _incomplete "registry" "unusable path for $($r.path)"
+                $pv = @($true, "key path could not be resolved -> preserved")
+            }
+            foreach ($id in $prot.in_use_devices) {
+                if ($full -and (Test-VmcPathOverlap $full.Split('\') "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\$id".Split('\'))) {
+                    $pv = @($true, "device node in use by the system disk or an active NIC"); break
+                }
+            }
             # VirtIO PCI enum may hold the boot controller subkey -> if any
             # virtio storage is protected, preserve the whole VEN_1AF4 enum.
-            if (($r.vendor -eq 'virtio') -and ($h.PSPath -match 'VEN_1AF4') -and (($prot.boot_storage.Count -gt 0) -or $prot.detection_uncertain)) {
+            if (($r.vendor -eq 'virtio') -and (($prot.boot_storage -contains 'viostor') -or ($prot.boot_storage -contains 'vioscsi') -or $prot.detection_uncertain)) {
                 $pv = @($true, "boot-critical VirtIO storage enum (cannot isolate boot subkey)")
             }
-            $al = Test-VmcAllowlisted -Allowlist $Allowlist -Target $r.path -Vendor $r.vendor
+            $al = Test-VmcAllowlisted -Allowlist $Allowlist -Vendor $r.vendor
+            $pv = & $byKey "registry" $h.PSPath $pv $al
             $items.Add( (_VmcItem "registry" $r.vendor $r.role $r.note $h.PSPath `
-                "registry $($h.PSPath)" $pv[0] $pv[1] $al) )
+                "registry $($h.PSPath)" $pv[0] $pv[1] $pv[2]) )
         }
     }
 
-    # 3e. DriverStore packages (pnputil). Protect any storage/net-looking
+    # 4e. DriverStore packages (pnputil). Protect any storage/net-looking
     #     package when boot/NIC is protected or detection is uncertain.
     try {
-        $blocks = pnputil /enum-drivers 2>$null | Select-String -Pattern $script:VmcDriverStorePattern -Context 4,8
-        foreach ($m in @($blocks)) {
-            $block = (@($m.Context.PreContext) + @($m.Line) + @($m.Context.PostContext)) -join "`n"
-            $oem = ([regex]::Match($block, "oem\d+\.inf")).Value
-            if (-not $oem) {
+        foreach ($block in @(Get-VmcDriverStoreBlocks)) {
+            if ($block -notmatch $script:VmcDriverStorePattern) { continue }
+            $oem = @([regex]::Matches($block, '(?i)\boem\d+\.inf\b') | ForEach-Object { $_.Value.ToLowerInvariant() } | Select-Object -Unique)
+            if ($oem.Count -ne 1) {
+                _incomplete "driverstore" "a matching package has no single oem*.inf name"
                 $items.Add( (_VmcItem "driverstore" "unknown" "other" "unresolved INF" "unknown" `
                     "pnputil block without resolvable oem*.inf" $true "unresolved INF -> preserved (status undeterminable)" $false) )
                 continue
             }
+            $oem = $oem[0]
             $vendor = "unknown"
             if ($block -match "VirtIO|Red.?Hat|QEMU|qemu") { $vendor = "virtio" }
             elseif ($block -match "VMware") { $vendor = "vmware" }
@@ -391,9 +568,9 @@ function Get-VmcResidueInventory {
             $items.Add( (_VmcItem "driverstore" $vendor "other" $oem $oem `
                 "DriverStore package $oem" $protFlag $reason $al) )
         }
-    } catch { }
+    } catch { _incomplete "driverstore" $_.Exception.Message }
 
-    # 3f. Ghost (non-present) device nodes matching VM vendor IDs.
+    # 4f. Ghost (non-present) device nodes matching VM vendor IDs.
     try {
         $env:DEVMGR_SHOW_NONPRESENT_DEVICES = 1
         $ghosts = @(Get-PnpDevice -ErrorAction Stop | Where-Object { $_.Present -eq $false })
@@ -410,21 +587,23 @@ function Get-VmcResidueInventory {
             # ghosts are non-present by definition -> safe to remove, but a
             # ghost that shares a service with a protected driver is preserved.
             $pv = & $isProt $g.Service "other"
+            $pv = & $byKey "ghost" "HKLM:\SYSTEM\CurrentControlSet\Enum\$id" $pv $al
             $items.Add( (_VmcItem "ghost" $vendor "other" $g.FriendlyName $id `
-                "non-present PnP node $id" $pv[0] $pv[1] $al) )
+                "non-present PnP node $id" $pv[0] $pv[1] $pv[2]) )
         }
-    } catch { }
+    } catch { _incomplete "ghost" $_.Exception.Message }
 
     [pscustomobject][ordered]@{
         items          = $items.ToArray()
         protection     = $prot
+        incomplete     = $incomplete.ToArray()
         allowlist      = @($Allowlist)
         allowlist_used = (@($Allowlist | Where-Object { $_ -and $_.Trim() }).Count -gt 0)
     }
 }
 
 # ---------------------------------------------------------------
-# 4. Host-controlled device naming report (cannot be changed from the
+# 5. Host-controlled device naming report (cannot be changed from the
 #    guest). Device friendly names come from PCI/ACPI IDs set by the
 #    hypervisor; the hardware IDs are immutable inside the guest.
 # ---------------------------------------------------------------
@@ -444,28 +623,29 @@ function Get-VmcHostControlledDevices {
                 })
             }
         }
-    } catch { }
+    } catch {
+        $out.Add([pscustomobject][ordered]@{ name = "(not observed)"; instance_id = ""; note = "listing present devices failed: $($_.Exception.Message)" })
+    }
     return $out.ToArray()
 }
 
 # ---------------------------------------------------------------
-# 5. PURE helpers (no host access): allowlist parsing, report build,
-#    canonical evidence, sha256. Unit-testable off-guest.
+# 6. PURE helpers (no host access): allowlist parsing, report build and
+#    check, canonical evidence, sha256. Unit-testable off-guest.
 # ---------------------------------------------------------------
 
 function Read-VmcAllowlist {
-    # Reads an allowlist file: one entry per line, '#' comments, blanks
-    # ignored. Entry = a target (service/inf/path/code/instanceid) or
-    # 'vendor:<name>'. Returns string[].
+    # Reads an allowlist file: one entry per line, blanks ignored. '#' starts
+    # a comment at the start of a line or after a space; elsewhere it belongs
+    # to the entry (device ids contain it). Entry = a target (service/inf/
+    # path/key/code/instanceid) or 'vendor:<name>'. Returns string[].
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return @() }
-    if (-not (Test-Path $Path)) { throw "allowlist not found: $Path" }
+    if (-not (Test-Path -LiteralPath $Path)) { throw "allowlist not found: $Path" }
     $lines = Get-Content -LiteralPath $Path -ErrorAction Stop
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($l in $lines) {
-        $t = $l
-        $hash = $t.IndexOf('#'); if ($hash -ge 0) { $t = $t.Substring(0,$hash) }
-        $t = $t.Trim()
+        $t = ($l -replace '(^|\s)#.*$', '').Trim()
         if ($t.Length -gt 0) { $out.Add($t) }
     }
     return $out.ToArray()
@@ -503,6 +683,8 @@ function New-VmcFinalizeReport {
       Build the fixed-schema report object from already-collected data.
       PURE: no host access, so it is unit-testable off-guest with synthetic
       input (the Python gate validates the emitted JSON + recomputes the hash).
+      overall_pass needs residue_items = 0 AND unknown = 0. cleanup_actions and
+      cleanup_summary say what the removal engine did; they never decide it.
       SECRETS POLICY: this function has no access to and never records product
       keys, passwords, the Windows MachineGuid, or account data. vm_uuid is the
       CALLER-SUPPLIED VM/image identity used purely for host-gate binding.
@@ -517,10 +699,18 @@ function New-VmcFinalizeReport {
         [string[]]$Allowlist = @(),
         [bool]$CleanupApplied = $true,
         [bool]$StrictVerify = $true,
-        [string]$ToolVersion = "R23"
+        [string]$ToolVersion = "R23",
+        [object[]]$Incomplete = @()  # category + detail of what could not be observed
     )
 
-    $vendors = Get-VmcVendorList
+    $detUncertain = -not (Test-VmcProtectionComplete $Protection)
+    $incompleteOut = @($Incomplete | Where-Object { $_ } | ForEach-Object {
+        [ordered]@{ category = [string]$_.category; detail = [string]$_.detail }
+    })
+    if ($detUncertain -and @($incompleteOut | Where-Object { $_.category -eq 'protection' }).Count -eq 0) {
+        $incompleteOut += [ordered]@{ category = "protection"; detail = "services of the system disk or an active NIC were not determined" }
+    }
+
     $categories = @("product","service","driver","registry","driverstore","ghost")
     $checks = New-Object System.Collections.Generic.List[object]
     $residueTotal = 0; $protectedTotal = 0
@@ -531,7 +721,8 @@ function New-VmcFinalizeReport {
         $protected = @($present | Where-Object { $_.protected })
         $residueTotal += $residue.Count
         $protectedTotal += $protected.Count
-        $result = if ($residue.Count -gt 0) { "residue" } else { "clean" }
+        $missing = @($incompleteOut | Where-Object { $_.category -eq $cat }).Count
+        $result = if ($residue.Count -gt 0) { "residue" } elseif ($missing -gt 0) { "unknown" } else { "clean" }
         $ev = (@($residue | ForEach-Object { $_.target }) -join ", ")
         $checks.Add([pscustomobject][ordered]@{
             id              = "residue.$cat"
@@ -551,10 +742,10 @@ function New-VmcFinalizeReport {
         categories_residue = @($checks | Where-Object { $_.result -eq 'residue' }).Count
         residue_items      = $residueTotal
         protected_items    = $protectedTotal
-        unknown            = 0
+        unknown            = $incompleteOut.Count
     }
 
-    $overallPass = ($residueTotal -eq 0)
+    $overallPass = ($residueTotal -eq 0) -and ($incompleteOut.Count -eq 0)
 
     $residueItemsOut = @($Items | Where-Object { $_.present -and $_.removable } | ForEach-Object {
         [ordered]@{ category=$_.category; vendor=$_.vendor; name=$_.name; target=$_.target; evidence=$_.evidence }
@@ -562,6 +753,11 @@ function New-VmcFinalizeReport {
     $protectedItemsOut = @($Items | Where-Object { $_.present -and $_.protected } | ForEach-Object {
         [ordered]@{ category=$_.category; vendor=$_.vendor; name=$_.name; target=$_.target; reason=$_.reason }
     })
+
+    $actionCounts = [ordered]@{}
+    foreach ($a in @("removed","failed","would-remove","kept-protected","kept-allowlisted","kept-undeterminable")) {
+        $actionCounts[$a.Replace('-','_')] = @($Actions | Where-Object { $_ -and $_.action -eq $a }).Count
+    }
 
     $idObj = [ordered]@{
         vm_name         = [string]$Identity.vm_name
@@ -576,9 +772,8 @@ function New-VmcFinalizeReport {
     # Precompute scalars so no pipeline/cast runs inside the hashtable literal
     # (keeps error attribution precise and avoids literal-context quirks).
     $allowlistUsed = (@($Allowlist | Where-Object { $_ -and ([string]$_).Trim() }).Count -gt 0)
-    $detUncertain  = [bool]$Protection.detection_uncertain
-    $bootStorageSvc = @($Protection.boot_storage)
-    $activeNicSvc   = @($Protection.active_nic)
+    $bootStorageSvc = @(); $activeNicSvc = @()
+    if ($Protection) { $bootStorageSvc = @($Protection['boot_storage']); $activeNicSvc = @($Protection['active_nic']) }
 
     $report = [ordered]@{
         schema          = "stealthvm.qa-finalize"
@@ -603,9 +798,11 @@ function New-VmcFinalizeReport {
             detection_uncertain = $detUncertain
         }
         checks            = $checks.ToArray()
+        incomplete_observations = @($incompleteOut)
         residue_items     = @($residueItemsOut)
         protected_items   = @($protectedItemsOut)
         cleanup_actions   = @($Actions)
+        cleanup_summary   = $actionCounts
         protected_devices = [ordered]@{
             boot_storage_services = $bootStorageSvc
             active_nic_services   = $activeNicSvc
@@ -625,6 +822,33 @@ function New-VmcFinalizeReport {
     return $report
 }
 
+function Get-VmcReportProblems {
+    # Why a parsed finalize report must not authorize the next step. Empty
+    # result = clean and complete. Types are checked, because in PowerShell a
+    # non-empty string such as "false" counts as true.
+    param($Report)
+    $get = {
+        param($o,$name)
+        if ($null -eq $o) { return $null }
+        $p = $o.PSObject.Properties[$name]
+        if ($p) { return ,$p.Value }
+        return $null
+    }
+    if ((& $get $Report 'schema') -cne 'stealthvm.qa-finalize') { "not a StealthVM finalize report"; return }
+    if ((& $get $Report 'schema_version') -cne '1.0') { "unsupported schema_version" }
+    $pass = & $get $Report 'overall_pass'
+    if ($pass -isnot [bool]) { "overall_pass is not a boolean" }
+    elseif (-not $pass) { "overall_pass is false" }
+    $summary = & $get $Report 'summary'
+    foreach ($n in @('residue_items','unknown')) {
+        $v = & $get $summary $n
+        if ($v -isnot [int] -and $v -isnot [long]) { "summary.$n is not an integer" }
+        elseif ($v -ne 0) { "summary.$n is $v" }
+    }
+    $u = & $get (& $get $Report 'mode') 'detection_uncertain'
+    if ($u -isnot [bool] -or $u) { "mode.detection_uncertain is not false" }
+}
+
 function Get-VmcHostInfo {
     $os = $null
     try { $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch {}
@@ -639,13 +863,15 @@ function Get-VmcHostInfo {
 }
 
 # ---------------------------------------------------------------
-# 6. Removal engine. Used by BOTH cleanup.ps1 -Apply and
+# 7. Removal engine. Used by BOTH cleanup.ps1 -Apply and
 #    finalize-qa-image.ps1 so the apply path and the finalize path
 #    remove the exact same residue set under the exact same
 #    protection rules. Returns action records for the report.
 #      action: removed | would-remove | failed | kept-protected |
 #              kept-allowlisted | kept-undeterminable
 #    -Apply:$false  => dry-run (would-remove), changes nothing.
+#    With an incomplete protection result no candidate is touched, in
+#    either mode.
 # ---------------------------------------------------------------
 function Invoke-VmcRemoval {
     param(
@@ -656,6 +882,17 @@ function Invoke-VmcRemoval {
     function _act($cat,$target,$action,$detail) {
         $actions.Add([pscustomobject][ordered]@{ category=$cat; target=$target; action=$action; detail=$detail })
     }
+    # Records a finished uninstall/removal command by its exit code.
+    function _byCode($cat,$target,$what,$code,$text = "") {
+        if (@(0,3010,1641) -contains $code) { _act $cat $target "removed" "$what (rc=$code)" }   # 3010/1641: reboot needed
+        elseif ($null -eq $code) { _act $cat $target "failed" "$what gave no exit code: $text" }
+        else { _act $cat $target "failed" "$what rc=${code}: $text" }
+    }
+
+    $complete = Test-VmcProtectionComplete $Inventory.protection
+    # Services that stay installed. Their binaries must stay too, because a
+    # boot-start service without its file can stop Windows from starting.
+    $svcKept = @{}
 
     # Order: products -> services -> driver binaries -> driverstore ->
     # registry -> ghost. (Uninstall products first so their services/files
@@ -666,9 +903,14 @@ function Invoke-VmcRemoval {
 
     foreach ($cat in $order) {
         foreach ($it in $byCat[$cat]) {
+            if ($cat -eq "service") { $svcKept[$it.target.ToLowerInvariant()] = $true }
             if ($it.protected)   { _act $cat $it.target "kept-protected"   $it.reason; continue }
             if ($it.allowlisted) { _act $cat $it.target "kept-allowlisted" "operator allowlist"; continue }
             if (-not $it.removable) { _act $cat $it.target "kept-undeterminable" $it.reason; continue }
+            if (-not $complete) { _act $cat $it.target "kept-undeterminable" "services of the system disk or an active NIC were not determined"; continue }
+            if ($cat -eq "driver" -and $Apply -and $svcKept.ContainsKey($it.service.ToLowerInvariant())) {
+                _act $cat $it.target "kept-undeterminable" "service $($it.service) is still installed"; continue
+            }
 
             if (-not $Apply) { _act $cat $it.target "would-remove" $it.evidence; continue }
 
@@ -677,45 +919,44 @@ function Invoke-VmcRemoval {
                     "product" {
                         # Prefer a quiet uninstall string; fall back to msiexec
                         # when the target looks like an MSI ProductCode GUID.
-                        $done = $false
                         $uq = $null
                         try { $uq = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($it.target)" -ErrorAction Stop).QuietUninstallString } catch {}
                         if (-not $uq) { try { $uq = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$($it.target)" -ErrorAction Stop).QuietUninstallString } catch {} }
                         if ($uq) {
-                            Start-Process -FilePath "cmd.exe" -ArgumentList "/c", $uq -Wait -NoNewWindow -ErrorAction Stop
-                            _act $cat $it.target "removed" "QuietUninstallString"; $done = $true
-                        }
-                        if (-not $done -and ($it.target -match '^\{[0-9A-Fa-f-]+\}$')) {
+                            # /s with outer quotes keeps the quotes inside the command.
+                            $p = Start-Process -FilePath "cmd.exe" -ArgumentList ('/d /s /c "' + $uq + '"') -Wait -PassThru -NoNewWindow -ErrorAction Stop
+                            _byCode $cat $it.target "QuietUninstallString" $p.ExitCode
+                        } elseif ($it.target -match '^\{[0-9A-Fa-f-]+\}$') {
                             $p = Start-Process -FilePath "msiexec.exe" -ArgumentList "/x", $it.target, "/qn", "/norestart" -Wait -PassThru -NoNewWindow -ErrorAction Stop
-                            if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) { _act $cat $it.target "removed" "msiexec /x (rc=$($p.ExitCode))" }
-                            else { _act $cat $it.target "failed" "msiexec rc=$($p.ExitCode)" }
-                            $done = $true
-                        }
-                        if (-not $done) { _act $cat $it.target "failed" "no QuietUninstallString and target is not an MSI ProductCode" }
+                            _byCode $cat $it.target "msiexec /x" $p.ExitCode
+                        } else { _act $cat $it.target "failed" "no QuietUninstallString and target is not an MSI ProductCode" }
                     }
                     "service" {
+                        # An uninstaller above may already have removed it.
+                        if ((Get-VmcServiceStartState $it.target) -eq "absent") {
+                            _act $cat $it.target "removed" "removed with its product"
+                            $svcKept.Remove($it.target.ToLowerInvariant()); break
+                        }
                         try { Stop-Service $it.target -Force -ErrorAction Stop } catch {}
-                        $o = sc.exe delete $it.target 2>&1
-                        if ($LASTEXITCODE -eq 0) { _act $cat $it.target "removed" "sc delete" }
-                        else { _act $cat $it.target "failed" "sc delete: $o" }
+                        $r = Invoke-VmcNative "sc.exe" @("delete", $it.target)
+                        _byCode $cat $it.target "sc delete" $r.rc $r.text
+                        if ($r.rc -eq 0) { $svcKept.Remove($it.target.ToLowerInvariant()) }
                     }
                     "driver" {
-                        Remove-Item -LiteralPath $it.target -Force -ErrorAction Stop
+                        if (Test-Path -LiteralPath $it.target -ErrorAction Stop) { Remove-Item -LiteralPath $it.target -Force -ErrorAction Stop }
                         _act $cat $it.target "removed" "driver binary deleted"
                     }
                     "driverstore" {
-                        $o = pnputil /delete-driver $it.target /uninstall /force 2>&1
-                        if ($LASTEXITCODE -eq 0) { _act $cat $it.target "removed" "pnputil /delete-driver /uninstall" }
-                        else { _act $cat $it.target "failed" "pnputil: $o" }
+                        $r = Invoke-VmcNative "pnputil" @("/delete-driver", $it.target, "/uninstall", "/force")
+                        _byCode $cat $it.target "pnputil /delete-driver /uninstall" $r.rc $r.text
                     }
                     "registry" {
-                        Remove-Item -LiteralPath $it.target -Recurse -Force -ErrorAction Stop
+                        if (Test-Path -LiteralPath $it.target -ErrorAction Stop) { Remove-Item -LiteralPath $it.target -Recurse -Force -ErrorAction Stop }
                         _act $cat $it.target "removed" "registry key deleted"
                     }
                     "ghost" {
-                        $o = pnputil /remove-device "$($it.target)" 2>&1
-                        if ($LASTEXITCODE -eq 0) { _act $cat $it.target "removed" "pnputil /remove-device" }
-                        else { _act $cat $it.target "failed" "pnputil /remove-device (needs Win10 1903+/devcon): $o" }
+                        $r = Invoke-VmcNative "pnputil" @("/remove-device", "$($it.target)")
+                        _byCode $cat $it.target "pnputil /remove-device (needs Win10 1903+)" $r.rc $r.text
                     }
                 }
             } catch {
@@ -727,17 +968,30 @@ function Invoke-VmcRemoval {
 }
 
 # ---------------------------------------------------------------
-# 7. JSON writer. Windows PowerShell 5.1 Set-Content -Encoding UTF8
+# 8. JSON writer. Windows PowerShell 5.1 Set-Content -Encoding UTF8
 #    emits a UTF-8 BOM, which standard JSON parsers (incl. the host
 #    gate's python json.load) reject. Write UTF-8 WITHOUT BOM.
 # ---------------------------------------------------------------
 function Write-VmcJsonFile {
+    # Writes a temporary file next to -Path, reads it back and moves it into
+    # place, so -Path never holds a partial report. Throws on any failure.
+    # -NoClobber also fails when -Path already exists.
     param(
         [Parameter(Mandatory)] $Object,
         [Parameter(Mandatory)] [string]$Path,
-        [int]$Depth = 12
+        [int]$Depth = 12,
+        [switch]$NoClobber
     )
     $json = $Object | ConvertTo-Json -Depth $Depth
     $enc = New-Object System.Text.UTF8Encoding($false)   # $false => no BOM
-    [System.IO.File]::WriteAllText($Path, $json, $enc)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $tmp = "$full.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [System.IO.File]::WriteAllText($tmp, $json, $enc)
+        if ([System.IO.File]::ReadAllText($tmp, $enc) -cne $json) { throw "written report differs from its source: $tmp" }
+        if ($NoClobber -or -not [System.IO.File]::Exists($full)) { [System.IO.File]::Move($tmp, $full) }
+        else { [System.IO.File]::Replace($tmp, $full, [NullString]::Value) }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) }
+    }
 }

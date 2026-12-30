@@ -22,8 +22,8 @@
 #      default id, a mapped (profile,smbus) -> its device id, and an unmapped
 #      role (lpc/sata) -> default.  Skipped (reported, not failed) with no CC.
 #
-# Exit: 0 all runnable checks pass; 1 a check failed; 2 setup error.
-# The compiler tier auto-skips; it never turns absence into a pass.
+# Exit: 0 all three tiers pass; 1 a check failed; 2 setup error; 77 no C
+# compiler, so tier C did not run (NOT a pass, even if A and B are clean).
 
 set -Eeuo pipefail
 
@@ -106,10 +106,12 @@ grep -Eq '^ICH9_PROFILE=' "$CONF" \
 
 # ── C. Compile + behaviour of the SHIPPED header (best-effort) ─────────────
 CC=""
+skipped=0
 for c in "${CC_OVERRIDE:-}" cc gcc clang; do
     [[ -n "$c" ]] && command -v "$c" >/dev/null 2>&1 && { CC="$c"; break; }
 done
 if [[ -z "$CC" ]]; then
+    skipped=1
     note "C: no C compiler (cc/gcc/clang) -- compile+behaviour tier SKIPPED (not a pass)"
 else
     WORK="$(mktemp -d "${TMPDIR:-/tmp}/ich9-shape.XXXXXX")"
@@ -176,6 +178,10 @@ EOF
 fi
 
 echo
+if (( fail == 0 && skipped )); then
+    printf 'SKIP: qemu-ich9-profile gate: tier C not run (exit 77 = not verified, NOT a pass)\n' >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "ICH9-profile gate PASS"
     exit 0

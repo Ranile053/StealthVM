@@ -33,7 +33,7 @@ is() {
 # The corpus as modules/00 runs it, without any STEALTHVM_* variable
 corpus() { env -i PATH="$PATH" bash "$CORPUS" "$@" 2>&1 | tr -d '\r'; }
 # names FILE: the variables that a file sets
-names() { tr -d '\r' < "$1" | sed -n 's/^\([A-Za-z_]*\)=.*/\1/p' | LC_ALL=C sort | paste -sd' ' -; }
+names() { tr -d '\r' < "$1" | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' | LC_ALL=C sort | paste -sd' ' -; }
 
 AMD_FIELDS=(CCDS CORES_PER_CCD FAMILY MODEL PATCH_LEVEL RAPL_TDP SMT STEPPING TDP_UW)
 numbers() {
@@ -44,6 +44,7 @@ numbers() {
     done
 }
 
+is "names with digits are not overlooked" "$(names <(printf 'A=1\nexport L3_KB=2\n  V9_X1=3\n# NO1=4\n'))" "A L3_KB V9_X1"
 is "row values that read a STEALTHVM_* variable" \
     "$(tr -d '\r' < "$CORPUS" | grep -cE '^ *STEALTHVM_[A-Z0-9_]+="?\$\{?STEALTHVM_')" 0
 

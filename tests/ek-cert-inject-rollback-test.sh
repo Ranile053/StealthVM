@@ -1,123 +1,141 @@
 #!/usr/bin/env bash
 # tests/ek-cert-inject-rollback-test.sh -- StealthVM R23 Astra2 (AR-60)
 #
-# Regression harness for templates/tpm/ek-cert-inject.sh's transactional NV
-# cert writer. The Astra2 gate_gap noted that nothing "injected per-command
-# failures in a mock NV store or checked original preservation". This test does
-# exactly that: it stubs the tpm2_nv* commands over a fake NV store, sources the
-# injector in its LIB_ONLY mode (no real swtpm/TPM), and asserts that:
-#   A. a fresh index is written;
-#   B. re-injecting an identical cert is idempotent (no destroy/rewrite);
-#   C. replacing a differing cert succeeds;
-#   D. a FAILED replace ROLLS BACK -- the original cert is preserved (the AR-60
-#      data-loss case);
-#   E. a failed write to a previously-undefined index removes the partial
-#      (returns to the pre-run undefined state);
-#   F. an unsnapshot-able existing index is refused WITHOUT being destroyed.
+# Regression harness for templates/tpm/ek-cert-inject.sh's transactional NV cert
+# writer. It stubs the tpm2_* commands over a fake NV store, sources the injector
+# in its LIB_ONLY mode (no real swtpm/TPM) and injects one failure per case.
+# Every case checks the exit code, the NV content AND attributes, and the backup.
 #
-# Exit: 0 all pass, 1 any assertion failed.
+# Exit: 0 all pass, 1 any assertion failed, 2 injector missing.
 set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INJECTOR="$REPO_ROOT/templates/tpm/ek-cert-inject.sh"
-[[ -f "$INJECTOR" ]] || { echo "FAIL: injector not found: $INJECTOR" >&2; exit 1; }
+[[ -f "$INJECTOR" ]] || { echo "FAIL: injector not found: $INJECTOR" >&2; exit 2; }
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-export NVSTORE="$WORK/nvstore"; mkdir -p "$NVSTORE"
-export TMPDIR="$WORK/tmp"; mkdir -p "$TMPDIR"
+WORK="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "${WORK:?}"' EXIT
+NVSTORE="$WORK/nvstore" TPM_DIR="$WORK/tpmstate" TMPDIR="$WORK/tmp" CALLS="$WORK/calls"
+mkdir -p "$NVSTORE" "$TPM_DIR" "$TMPDIR"
 
 pass=0; fail=0
-ok()   { echo "PASS: $*"; pass=$((pass+1)); }
-bad()  { echo "FAIL: $*" >&2; fail=$((fail+1)); }
-
-# --- fake NV store helpers --------------------------------------------------
-nvstore_put()   { printf '%s' "$2" > "$NVSTORE/$1.der"; printf '%s' "${#2}" > "$NVSTORE/$1.size"; }
-nvstore_has()   { [[ -f "$NVSTORE/$1.size" ]]; }
-nvstore_der()   { [[ -f "$NVSTORE/$1.der" ]] && cat "$NVSTORE/$1.der" || printf '<none>'; }
-nvstore_reset() { rm -rf "$NVSTORE"; mkdir -p "$NVSTORE"; }
+IDX="0x01C00002"
+OLD_ATTRS=0x22060002   # ownerwrite|ownerread|authread|no_da|written, not the attributes of a new index
 
 # --- tpm2 stubs (functions take precedence over PATH at call time) ----------
-# Failure injection via env:
-#   FAIL_NVWRITE_MATCH  : nvwrite returns 1 when the input file contains this text
-#   FAIL_NVREAD         : =1 makes nvread (snapshot/verify) fail
-#   FAIL_NVDEFINE_MATCH : nvdefine returns 1 when -s size equals this
-_argval() { # $1=flag, rest=args -> echoes the value after the flag
-    local want="$1"; shift
-    while [[ $# -gt 0 ]]; do [[ "$1" == "$want" ]] && { echo "$2"; return 0; }; shift; done
+# FAIL is a list of words; a stub fails when its word is in the list:
+#   readpublic getcap read write-new write-old define-new define-old undefine sync
+_fails() { [[ " ${FAIL:-} " == *" $1 "* ]]; }
+_arg() { local want="$1"; shift; while (( $# )); do [[ "$1" == "$want" ]] && { echo "$2"; return 0; }; shift; done; }
+_kind() { [[ "$1" == "${#OLD}" ]] && echo old || echo new; }   # by size: the certificates differ in length
+tpm2_nvreadpublic() {
+    ! _fails readpublic && [[ -f "$NVSTORE/$1.der" ]] || return 1
+    printf '%s:\n  name: 000b\n  hash algorithm:\n    friendly: sha256\n    value: 0xB\n  attributes:\n    friendly: x\n    value: %s\n  size: %s\n' \
+        "$1" "$(cat "$NVSTORE/$1.attrs")" "$(cat "$NVSTORE/$1.size")"
+    [[ -z "${POLICY:-}" ]] || printf '  authorization policy: %s\n' "$POLICY"
 }
-tpm2_nvreadpublic() { local i="$1"; nvstore_has "$i" || return 1; echo "  size: $(cat "$NVSTORE/$i.size")"; }
+tpm2_getcap() {
+    [[ "$1" == handles-nv-index ]] && ! _fails getcap || return 1
+    [[ -z "${GETCAP_OUT:-}" ]] || { echo "$GETCAP_OUT"; return 0; }
+    printf -- '- 0x1500015\n'
+    [[ ! -f "$NVSTORE/$IDX.der" ]] || printf -- '- 0x%X\n' "$((IDX))"
+}
 tpm2_nvread() {
-    local i="$1"; shift; local out; out="$(_argval -o "$@")"
-    [[ "${FAIL_NVREAD:-0}" == "1" ]] && return 1
-    nvstore_has "$i" || return 1
-    cp "$NVSTORE/$i.der" "$out"
+    local out; out="$(_arg -o "$@")"
+    ! _fails read && [[ -f "$NVSTORE/$1.der" ]] || return 1
+    cp "$NVSTORE/$1.der" "$out"
+    if _fails read-short; then printf 'OLD' >"$out"; fi
+    if _fails read-changes; then   # every read returns other data of the right size
+        echo x >>"$WORK/reads"
+        printf '%0*d' "$(cat "$NVSTORE/$1.size")" "$(wc -l <"$WORK/reads")" >"$out"
+    fi
 }
 tpm2_nvdefine() {
-    local i="$1"; shift; local s; s="$(_argval -s "$@")"
-    [[ -n "${FAIL_NVDEFINE_MATCH:-}" && "$s" == "${FAIL_NVDEFINE_MATCH}" ]] && return 1
-    printf '%s' "$s" > "$NVSTORE/$i.size"; : > "$NVSTORE/$i.der"
+    local size attrs; size="$(_arg -s "$@")" attrs="$(_arg -a "$@")"
+    echo "define $(_kind "$size") $attrs" >>"$CALLS"
+    if [[ "${KILL_AT:-}" == define ]]; then kill -KILL "$BASHPID"; fi
+    ! _fails "define-$(_kind "$size")" && [[ ! -f "$NVSTORE/$1.der" ]] || return 1
+    [[ "$attrs" == 0x* ]] || attrs=0x42060001
+    : >"$NVSTORE/$1.der"; echo "$size" >"$NVSTORE/$1.size"; echo "$attrs" >"$NVSTORE/$1.attrs"
 }
 tpm2_nvwrite() {
-    local i="$1"; shift; local in; in="$(_argval -i "$@")"
-    if [[ -n "${FAIL_NVWRITE_MATCH:-}" ]] && grep -q "${FAIL_NVWRITE_MATCH}" "$in" 2>/dev/null; then return 1; fi
-    nvstore_has "$i" || return 1
-    cp "$in" "$NVSTORE/$i.der"
+    local in; in="$(_arg -i "$@")"
+    ! _fails "write-$(_kind "$(stat -c%s "$in")")" && [[ -f "$NVSTORE/$1.der" ]] || return 1
+    cp "$in" "$NVSTORE/$1.der"
+    printf '0x%X\n' "$(( $(cat "$NVSTORE/$1.attrs") | 0x20000000 ))" >"$NVSTORE/$1.attrs"
 }
-tpm2_nvundefine() { local i="$1"; rm -f "$NVSTORE/$i.size" "$NVSTORE/$i.der"; return 0; }
-export -f tpm2_nvreadpublic tpm2_nvread tpm2_nvdefine tpm2_nvwrite tpm2_nvundefine _argval nvstore_has 2>/dev/null || true
+tpm2_nvundefine() {
+    local index="${1:?}"
+    echo "undefine" >>"$CALLS"
+    ! _fails undefine && [[ -f "$NVSTORE/$index.der" ]] || return 1
+    rm -f -- "${NVSTORE:?}/${index:?}.der" "${NVSTORE:?}/${index:?}.size" "${NVSTORE:?}/${index:?}.attrs"
+}
+
+sync() { ! _fails sync; }   # flushing one file does not work on every test host
 
 # load the injector's functions only (no swtpm / real TPM)
 # shellcheck disable=SC1090
 STEALTHVM_EK_INJECT_LIB_ONLY=1 . "$INJECTOR"
+set +e +o pipefail
 
-IDX="0x01C00002"
-der_file() { printf '%s' "$1" > "$WORK/new.der"; echo "$WORK/new.der"; }
-run_inject() { # content size -> runs inject in a SUBSHELL (die exits); echoes rc
-    local c="$1" s="$2" f; f="$(der_file "$c")"
-    ( inject_nv_cert "$IDX" "$f" "$s" "TEST" ) >/dev/null 2>&1; echo $?
+OLD="OLD-CERT" NEW="NEW-CERTIFICATE"
+absent() {
+    rm -rf -- "${NVSTORE:?}" "${TPM_DIR:?}" "${WORK:?}/reads"
+    mkdir -p "$NVSTORE" "$TPM_DIR"; : >"$CALLS"
+}
+present() { absent; printf '%s' "$OLD" >"$NVSTORE/$IDX.der"; echo "${#OLD}" >"$NVSTORE/$IDX.size"; echo "$OLD_ATTRS" >"$NVSTORE/$IDX.attrs"; }
+inject() {   # CERT [VAR=value...]: runs the injector in a subshell, because die exits
+    printf '%s' "$1" >"$WORK/new.der"; shift
+    rc=0
+    ( (( $# == 0 )) || declare -g "$@"
+      set -euo pipefail
+      inject_nv_cert "$IDX" "$WORK/new.der" "$(stat -c%s "$WORK/new.der")" TEST ) >"$WORK/out" 2>&1 || rc=$?
+}
+holds() { [[ -f "$NVSTORE/$IDX.der" && "$(cat "$NVSTORE/$IDX.der")" == "$1" ]]; }
+original() { holds "$OLD" && (( $(cat "$NVSTORE/$IDX.attrs") == OLD_ATTRS )); }
+untouched() { original && [[ ! -s "$CALLS" ]]; }
+no_backup() { [[ -z "$(ls -A "$TPM_DIR" 2>/dev/null)" ]]; }
+# kept_backup [quiet]: the original is on disk and, unless quiet, the output names the file
+kept_backup() {
+    local b; b="$(ls "$TPM_DIR"/ek-nv-backup-*.der)" || return 1
+    [[ "$(cat "$b")" == "$OLD" ]] && grep -q "value: $OLD_ATTRS" "$b.public" && { [[ -n "${1:-}" ]] || grep -qF "$b" "$WORK/out"; }
+}
+expect() {   # LABEL CONDITION
+    if eval "$2"; then echo "PASS: $1"; pass=$((pass+1)); return; fi
+    echo "FAIL: $1 (rc=$rc, nv=$(cat "$NVSTORE/$IDX.der" 2>/dev/null || echo '<none>'), attrs=$(cat "$NVSTORE/$IDX.attrs" 2>/dev/null))" >&2
+    sed 's/^/      /' "$WORK/out" "$CALLS" >&2
+    fail=$((fail+1))
 }
 
-echo "=== A: fresh index + success ==="
-nvstore_reset
-rc=$(run_inject "CERT-A" 6)
-{ [[ "$rc" == "0" ]] && [[ "$(nvstore_der "$IDX")" == "CERT-A" ]]; } \
-    && ok "fresh write (rc=$rc, store=CERT-A)" || bad "fresh write rc=$rc store=$(nvstore_der "$IDX")"
+absent;  inject "$NEW";                      expect "new index is written" '(( rc == 0 )) && holds "$NEW" && no_backup'
+present; inject "$OLD";                      expect "identical certificate: nothing is rewritten" '(( rc == 0 )) && untouched && no_backup'
+present; inject "$NEW";                      expect "other certificate: replaced, backup removed" '(( rc == 0 )) && holds "$NEW" && no_backup'
+for word in define-new write-new; do
+    present; inject "$NEW" FAIL="$word";     expect "$word fails: certificate and attributes restored" '(( rc != 0 )) && original && no_backup'
+    absent;  inject "$NEW" FAIL="$word";     expect "$word fails on a new index: index is gone again" '(( rc != 0 )) && [[ ! -e "$NVSTORE/$IDX.der" ]]'
+done
 
-echo "=== B: idempotent re-inject of identical cert ==="
-nvstore_reset; nvstore_put "$IDX" "CERT-A"
-cp="$NVSTORE/$IDX.der"; before="$(cat "$cp")"
-rc=$(run_inject "CERT-A" 6)
-{ [[ "$rc" == "0" ]] && [[ "$(nvstore_der "$IDX")" == "CERT-A" ]]; } \
-    && ok "idempotent (rc=$rc, unchanged)" || bad "idempotent rc=$rc store=$(nvstore_der "$IDX")"
+# A failed lookup is not absence: no change at all.
+present; inject "$NEW" FAIL="readpublic";    expect "index listed but unreadable: refused" '(( rc != 0 )) && untouched'
+present; inject "$NEW" FAIL="readpublic getcap"; expect "lookup and index list fail: refused" '(( rc != 0 )) && untouched'
+present; inject "$NEW" FAIL="readpublic" GETCAP_OUT="WARN: retry"; expect "index list not understood: refused" '(( rc != 0 )) && untouched'
+absent;  inject "$NEW" FAIL="getcap";        expect "absence cannot be confirmed: refused" '(( rc != 0 )) && [[ ! -s "$CALLS" ]]'
 
-echo "=== C: replace differing cert, success ==="
-nvstore_reset; nvstore_put "$IDX" "CERT-A"
-rc=$(run_inject "CERT-B" 6)
-{ [[ "$rc" == "0" ]] && [[ "$(nvstore_der "$IDX")" == "CERT-B" ]]; } \
-    && ok "replace ok (rc=$rc, store=CERT-B)" || bad "replace rc=$rc store=$(nvstore_der "$IDX")"
+# No verified backup, no removal.
+for word in read read-short read-changes sync; do
+    present; inject "$NEW" FAIL="$word";     expect "$word: refused, original untouched" '(( rc != 0 )) && untouched && no_backup'
+done
+present; rmdir "$TPM_DIR"; inject "$NEW";    expect "no place for the backup: refused" '(( rc != 0 )) && untouched'
+present; inject "$NEW" POLICY=ABCDEF;        expect "index with a policy cannot be restored: refused" '(( rc != 0 )) && untouched && no_backup'
+present; echo 0x22060000 >"$NVSTORE/$IDX.attrs"
+inject "$NEW";                               expect "index without write permission: refused" '(( rc != 0 )) && holds "$OLD" && [[ ! -s "$CALLS" ]]'
 
-echo "=== D: replace FAILS mid-write -> rollback preserves original (AR-60 core) ==="
-nvstore_reset; nvstore_put "$IDX" "CERT-A"
-rc=$(FAIL_NVWRITE_MATCH="CERT-B" run_inject "CERT-B" 6)
-{ [[ "$rc" != "0" ]] && [[ "$(nvstore_der "$IDX")" == "CERT-A" ]]; } \
-    && ok "failed replace rolled back (rc=$rc, original CERT-A preserved)" \
-    || bad "rollback: rc=$rc store=$(nvstore_der "$IDX") (expected non-zero + CERT-A)"
-
-echo "=== E: fresh index + write fails -> partial removed (back to undefined) ==="
-nvstore_reset
-rc=$(FAIL_NVWRITE_MATCH="CERT-B" run_inject "CERT-B" 6)
-{ [[ "$rc" != "0" ]] && ! nvstore_has "$IDX"; } \
-    && ok "partial cleaned (rc=$rc, index undefined)" \
-    || bad "partial: rc=$rc defined=$(nvstore_has "$IDX" && echo yes || echo no)"
-
-echo "=== F: existing index unsnapshot-able -> refuse without destroying ==="
-nvstore_reset; nvstore_put "$IDX" "CERT-A"
-rc=$(FAIL_NVREAD=1 run_inject "CERT-B" 6)
-{ [[ "$rc" != "0" ]] && [[ "$(nvstore_der "$IDX")" == "CERT-A" ]]; } \
-    && ok "refused unsnapshot-able replace (rc=$rc, CERT-A intact)" \
-    || bad "refuse: rc=$rc store=$(nvstore_der "$IDX")"
+# The backup stays until the replacement or the restored original is verified.
+present; inject "$NEW" FAIL="undefine";      expect "removal refused: original stays, no new definition" '(( rc != 0 )) && original && no_backup && ! grep -q "^define" "$CALLS"'
+present; inject "$NEW" FAIL="define-new define-old"; expect "restore fails at define: backup kept and named" '(( rc != 0 )) && kept_backup'
+present; inject "$NEW" FAIL="write-new write-old";   expect "restore fails at write: backup kept and named" '(( rc != 0 )) && kept_backup'
+present; inject "$NEW" KILL_AT=define;       expect "killed after removal: backup is on disk" '(( rc != 0 )) && kept_backup quiet'
 
 echo "------------------------------------------------------------"
 echo "ek-cert-inject rollback: PASS=$pass FAIL=$fail"
-[[ "$fail" -eq 0 ]] || exit 1
+(( fail == 0 )) || exit 1

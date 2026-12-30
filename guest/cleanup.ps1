@@ -1,11 +1,17 @@
 ﻿# ===============================================================
 #  StealthVM 게스트 클린업 스크립트 (guest cleanup)
 #  Windows 게스트 내에서 실행 — VM 게스트 도구/드라이버 잔여물 제거
-#  관리자 권한 필수: powershell -ExecutionPolicy Bypass -File cleanup.ps1
+#  관리자 권한 필수: powershell -NoProfile -ExecutionPolicy RemoteSigned -File cleanup.ps1
 #
 #  기본 동작은 읽기 전용 인벤토리(아무것도 바꾸지 않음). 실제 제거는
 #  -Apply 를 명시해야 수행. 무인 이미지 빌드에서는 cleanup 을 직접 쓰지
 #  말고 finalize-qa-image.ps1 (항상 -Apply) 를 사용하세요.
+#
+#  -Apply 는 아래 목록에 표시된 잔여물만 제거합니다. 일반 이벤트 로그와 WMI 는
+#  잔여물이 아니므로 별도 옵션(-ClearEventLog, -RecompileWmiMof)으로만 바뀌고,
+#  이때 백업 폴더와 승인 번호가 필요합니다.
+#
+#  종료 코드: 0 완료 | 1 일부 작업 실패 | 2 실행 불가 또는 일부 항목을 확인하지 못함
 # ===============================================================
 
 #Requires -RunAsAdministrator
@@ -26,14 +32,33 @@ param(
     # Optional documented residue allowlist (one entry per line, '#' comments;
     # entry = target name/INF/key/instance-id, or 'vendor:<name>'). Allowlisted
     # residue is reported but never removed.
-    [string]$AllowlistPath = ""
+    [string]$AllowlistPath = "",
+
+    # General Windows maintenance, not residue removal. Each action needs its
+    # own option together with -Apply, -MaintenanceBackupDir and -ApprovalRef.
+    # -ClearEventLog takes the names of the logs to back up and clear;
+    # -RecompileWmiMof backs up the WMI repository and runs mofcomp on
+    # System32\wbem\*.mof.
+    [string[]]$ClearEventLog = @(),
+    [switch]$RecompileWmiMof,
+    [string]$MaintenanceBackupDir = "",
+    [string]$ApprovalRef = ""
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
+trap { Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
 
 # Load the shared residue model (single source of truth).
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $here "lib\GuestResidue.ps1")
+. (Join-Path $here "lib\GuestMaintenance.ps1")
+
+# "powershell -File" passes a,b as one string.
+$ClearEventLog = @($ClearEventLog | ForEach-Object { "$_".Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$maintenanceDir = ""
+if ($Apply -and ($ClearEventLog.Count -gt 0 -or $RecompileWmiMof)) {
+    $maintenanceDir = New-VmcMaintenanceDir -BackupDir $MaintenanceBackupDir -ApprovalRef $ApprovalRef   # refuses before any change
+}
 
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Cyan
@@ -59,9 +84,10 @@ $prot = $inv.protection
 Write-Host "[ Protected drivers (never removed) ]" -ForegroundColor Cyan
 Write-Host ("  boot storage services : {0}" -f ((@($prot.boot_storage) -join ", "))) -ForegroundColor DarkYellow
 Write-Host ("  active NIC services   : {0}" -f ((@($prot.active_nic)   -join ", "))) -ForegroundColor DarkYellow
-if ($prot.detection_uncertain) {
-    Write-Host "  [WARN] boot/NIC detection uncertain — all storage/net drivers preserved (fail-safe)" -ForegroundColor Red
+if (-not (Test-VmcProtectionComplete $prot)) {
+    Write-Host "  [BLOCKED] services of the system disk or an active NIC were not determined; nothing is removed (fail-safe)" -ForegroundColor Red
 }
+foreach ($o in $inv.incomplete) { Write-Host ("  [UNKNOWN] {0}: {1}" -f $o.category, $o.detail) -ForegroundColor Red }
 Write-Host ""
 
 # ── VM 게스트 도구/드라이버 잔여물 (VMware/VBox/Parallels/Hyper-V/virtio/QEMU) ──
@@ -73,7 +99,8 @@ if ($present.Count -eq 0) {
     Write-Host "  (none found)" -ForegroundColor Green
 }
 
-$actions = Invoke-VmcRemoval -Inventory $inv -Apply:$Apply
+$actions = @(Invoke-VmcRemoval -Inventory $inv -Apply:$Apply)
+$failed = @($actions | Where-Object { $_.action -eq "failed" }).Count
 foreach ($a in $actions) {
     switch ($a.action) {
         "would-remove"        { Write-Host ("[WOULD REMOVE] {0}: {1}" -f $a.category, $a.target) -ForegroundColor DarkCyan }
@@ -88,7 +115,7 @@ Write-Host ""
 
 # ── 호스트가 제어하는 디바이스 이름 (게스트에서 변경 불가) 보고 ─────
 Write-Host "[ Host-controlled device names (cannot be changed from the guest) ]" -ForegroundColor Cyan
-$hostCtl = Get-VmcHostControlledDevices
+$hostCtl = @(Get-VmcHostControlledDevices)
 if ($hostCtl.Count -eq 0) {
     Write-Host "  (none detected)" -ForegroundColor Green
 } else {
@@ -97,64 +124,50 @@ if ($hostCtl.Count -eq 0) {
 }
 Write-Host ""
 
-# ── 이벤트 로그 (잔여물 아님 — 기본 보존, 포렌식/운영 이력 유지) ─────
-# AR-09: event-log channels carry general forensic/operational history, so they
-# are NOT wiped by default. The default path reports each channel read-only; a
-# channel is cleared only under -Apply, and any failure is reported.
+# ── 일반 유지보수 (잔여물 아님 — 별도 옵션으로만 실행) ─────────
+# AR-09: event logs carry general forensic/operational history and the MOF
+# files general WMI state, so -Apply alone never changes them.
 # NOTE (item 4): clearing logs does NOT reset the machine GUID. Identity reset
 # is done by sysprep /generalize — see guest/sysprep-generalize.ps1.
-Write-Host "[ Event Log (not residue; preserved by default) ]" -ForegroundColor Cyan
-$logsToInspect = @(
-    "Microsoft-Windows-Hyper-V-VmSwitch-Operational",
-    "Microsoft-Windows-Kernel-PnP/Configuration"
-)
-foreach ($logName in $logsToInspect) {
-    if (-not $Apply) {
-        try {
-            $info = [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogInformation(
-                $logName, [System.Diagnostics.Eventing.Reader.PathType]::LogName)
-            Write-Host ("[INVENTORY] Event log: {0} ({1} records)" -f $logName, $info.RecordCount) -ForegroundColor DarkCyan
-        } catch {
-            Write-Host "[UNKNOWN] Event log: $logName : $($_.Exception.Message)" -ForegroundColor DarkYellow
-        }
-        continue
-    }
+Write-Host "[ General maintenance (not residue; preserved by default) ]" -ForegroundColor Cyan
+if ($ClearEventLog.Count -eq 0 -and -not $RecompileWmiMof) {
+    Write-Host "  (not requested: event logs and WMI are left as they are)" -ForegroundColor Green
+}
+foreach ($logName in $ClearEventLog) {
+    if (-not $Apply) { Write-Host "[WOULD CLEAR] Event log: $logName (backup first)" -ForegroundColor DarkCyan; continue }
     try {
-        [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.ClearLog($logName)
-        Write-Host "[CLEARED] Event log: $logName" -ForegroundColor Yellow
-    } catch {
-        Write-Host "[FAILED]  Event log: $logName : $($_.Exception.Message)" -ForegroundColor Red
-    }
+        $backup = Clear-VmcEventLog -Name $logName -Dir $maintenanceDir
+        Write-Host "[CLEARED] Event log: $logName (backup: $backup)" -ForegroundColor Yellow
+    } catch { $failed++; Write-Host "[FAILED]  $($_.Exception.Message)" -ForegroundColor Red }
 }
-Write-Host ""
-
-# ── WMI 저장소 (잔여물 아님 — 기본 건강검진만) ──────────────
-# AR-09: recompiling every *.mof touches general (non-VM) WMI state, so it is
-# NOT done by default. Default path runs a read-only repository health check;
-# the global recompile happens only under -Apply, with per-file failures reported.
-Write-Host "[ WMI repository ]" -ForegroundColor Cyan
-if (-not $Apply) {
-    $verify = winmgmt /verifyrepository 2>&1
-    Write-Host ("[INVENTORY] WMI repository: {0}" -f (($verify | Out-String).Trim())) -ForegroundColor DarkCyan
-} else {
-    Write-Host "  WMI MOF recompile... (opt-in)" -ForegroundColor DarkGray
-    $mofFailures = 0
-    Get-ChildItem "$env:SystemRoot\System32\wbem\*.mof" -ErrorAction SilentlyContinue | ForEach-Object {
-        $mofOut = mofcomp.exe $_.FullName 2>&1
-        if ($LASTEXITCODE -ne 0) { $mofFailures++; Write-Host "[FAILED]  mofcomp: $($_.Name) : $mofOut" -ForegroundColor Red }
-    }
-    if ($mofFailures -eq 0) { Write-Host "[OK] WMI recompile complete" -ForegroundColor Green }
-    else { Write-Host "[WARN] WMI recompile ($mofFailures failure(s) above)" -ForegroundColor Red }
+if ($RecompileWmiMof -and -not $Apply) {
+    Write-Host "[WOULD RECOMPILE] WMI MOF files (repository backup first)" -ForegroundColor DarkCyan
+} elseif ($RecompileWmiMof) {
+    try {
+        $mofFailures = @(Update-VmcWmiMof -Dir $maintenanceDir)
+        $failed += $mofFailures.Count
+        foreach ($m in $mofFailures) { Write-Host "[FAILED]  mofcomp: $m" -ForegroundColor Red }
+        if ($mofFailures.Count -eq 0) { Write-Host "[OK] WMI recompile complete" -ForegroundColor Green }
+    } catch { $failed++; Write-Host "[FAILED]  $($_.Exception.Message)" -ForegroundColor Red }
 }
 
-# ── 완료 ───────────────────────────────────────────────────
+# ── 결과 ───────────────────────────────────────────────────
+$removed = @($actions | Where-Object { $_.action -eq "removed" }).Count
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Cyan
-if ($Apply) {
+if ($Apply) { Write-Host ("  Removed: {0}, failed: {1}, not observed: {2}" -f $removed, $failed, $inv.incomplete.Count) -ForegroundColor Gray }
+else { Write-Host ("  Inventory only, no changes were made. Not observed: {0}" -f $inv.incomplete.Count) -ForegroundColor Gray }
+if ($failed -gt 0) {
+    Write-Host "  [FAIL] cleanup is NOT complete; see the FAILED lines above" -ForegroundColor Red
+} elseif ($inv.incomplete.Count -gt 0) {
+    Write-Host "  [INCOMPLETE] see the UNKNOWN lines above" -ForegroundColor Red
+} elseif ($Apply) {
     Write-Host "  Cleanup complete. Reboot recommended." -ForegroundColor Green
     Write-Host "  재부팅 후 verify.ps1 -ResidueStrict 로 결과 확인" -ForegroundColor Green
 } else {
-    Write-Host "  Inventory complete. No changes were made (read-only)." -ForegroundColor Green
     Write-Host "  Re-run with -Apply to remove the items listed above." -ForegroundColor Green
 }
 Write-Host "================================================" -ForegroundColor Cyan
+if ($failed -gt 0) { exit 1 }
+if ($inv.incomplete.Count -gt 0) { exit 2 }
+exit 0

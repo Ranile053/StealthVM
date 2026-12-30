@@ -7,8 +7,11 @@
 #
 #  상태 보존 (H-08): tpm2-00.permall 에는 EK/SRK 와 guest 가 봉인한 비밀이 있다.
 #    - 있는지는 쓰기와 같은 권한(sudo)으로 확인하고, 확인할 수 없으면 중단한다.
-#    - STEALTHVM_TPM_REINIT=1 일 때만 다시 초기화한다. 그 밖에는 지우거나 덮어쓰지 않는다.
-#    - 잠금 파일은 건드리지 않는다. 다른 swtpm 이 쓰는 중이면 swtpm_setup 이 거절한다.
+#    - 실행할 때 환경 변수로 STEALTHVM_TPM_REINIT=1 을 줄 때만 다시 초기화한다. 설정 파일에 적힌
+#      값은 승인으로 보지 않는다 (H4, load_config).
+#    - 새 상태는 임시 디렉터리에서 완성한 뒤 제자리에 놓는다. 그 전에 실패하면 기존 상태가
+#      그대로 남고, 다른 swtpm 이 상태를 쓰는 중이면 바꾸지 않는다 (M10).
+#    - 완료 표시는 그 상태의 사본을 검사해 통과했을 때만 남긴다 (M10).
 #
 #  R4-D4:
 #    - vendor_id 계산을 전역 헬퍼로 이관 (patch_swtpm_source scoping 버그 수정)
@@ -51,26 +54,6 @@ swtpm_setup_supports() {
     [[ "$help" == *"$1"* ]]
 }
 
-# 상태를 바꾸는 명령과 같은 권한으로 경로를 확인해 present 또는 absent 를 출력한다.
-# "볼 수 없음"은 "없음"이 아니다. 어느 쪽인지 모르면 실패한다.
-tpm_path_state() {
-    local rc=0
-    sudo python3 -I -c '
-import os, sys
-try:
-    os.lstat(sys.argv[1])
-except FileNotFoundError:
-    sys.exit(10)
-except OSError as error:
-    print(error, file=sys.stderr)
-    sys.exit(11)' "$1" || rc=$?
-    case "$rc" in
-        0)  echo present ;;
-        10) echo absent ;;
-        *)  log_err "존재 여부를 확인할 수 없음 (rc=$rc): $1"; return 1 ;;
-    esac
-}
-
 # --patch-source 로 설치한 libtpms 가 있으면 그것으로 실행한다.
 with_tpm_library() {
     if [[ -e "$LIBTPMS_PREFIX/lib/libtpms.so.0" ]]; then
@@ -80,24 +63,65 @@ with_tpm_library() {
     fi
 }
 
-# 마무리 단계. 상태가 새것이든 보존한 것이든 같은 절차를 쓴다. 0 = 완료, 1 = 불일치
+# 마무리 단계. 상태가 새것이든 보존한 것이든 같은 절차를 쓴다. 0 = 완료 또는 도구 없음, 1 = 실패
 finish_tpm_setup() {
     local tpm_dir="$1" vendor_id="$2" manufacturer="$3" vrc=0
-    # AR-07: 검증을 통과했을 때만 완료로 표시한다. 77 은 도구가 없어 확인하지 못한 것이다.
-    verify_tpm_manufacturer "$vendor_id" "$manufacturer" || vrc=$?
+    local marker="$1/.stealthvm-tpm-complete"
+    # AR-07: 검증을 통과했을 때만 완료로 표시한다. 예전에 통과해서 남긴 표시는 이 상태가 잘못됐다고
+    # 확인됐을 때만 지운다. 검증을 못 한 것은 표시를 지울 근거도, 남길 근거도 아니다.
+    verify_tpm_state "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
     case "$vrc" in
-        0)  sudo touch -- "$tpm_dir/.stealthvm-tpm-complete" || die "완료 표시 기록 실패: $tpm_dir"
-            log_ok "TPM 설정 완료 (제조사 검증 통과): $tpm_dir" ;;
-        77) log_warn "제조사 검증 불가 — 상태는 보존하되 완료로 표시하지 않음. 다음 실행에서 다시 검증합니다" ;;
-        *)  log_err "swtpm 의 TPM_PT_MANUFACTURER 가 설정과 다름 — vTPM 상태는 그대로 두었습니다"
+        0)  sudo touch -- "$marker" || die "완료 표시 기록 실패: $tpm_dir"
+            log_ok "TPM 설정 완료 (상태와 제조사 검증 통과): $tpm_dir" ;;
+        77) log_warn "vTPM 검증 불가 — 상태는 보존하되 완료로 표시하지 않음. 다음 실행에서 다시 검증합니다" ;;
+        1)  sudo rm -f -- "$marker" || die "완료 표시 제거 실패: $marker"
+            log_err "vTPM 을 완료로 볼 수 없음 — 상태는 그대로 두었습니다: $tpm_dir. 아직 쓰지 않은 vTPM 이면 이번 실행에만 STEALTHVM_TPM_REINIT=1 을 주어 다시 만드세요"
+            return 1 ;;
+        *)  log_err "vTPM 을 검증하지 못함 — 상태와 완료 표시는 그대로 두었습니다: $tpm_dir"
             return 1 ;;
     esac
 }
 
+# 임시 디렉터리에서 완성한 상태 파일을 제자리에 놓는다. 인자: 새 파일, 상태 파일, new|replace
+# swtpm 은 실행하는 동안 .lock 에 쓰기 잠금을 건다. 같은 잠금을 얻지 못하면 바꾸지 않는다. 실행 중인
+# swtpm 은 메모리의 옛 상태로 새 파일을 다시 덮어쓰게 된다. 잠금 파일은 만들거나 지우지 않는다.
+install_tpm_state() {
+    sudo python3 -I - "$@" <<'PY'
+import errno, fcntl, os, sys
+new, state, mode = sys.argv[1:]
+folder = os.path.dirname(state)
+try:
+    try:
+        lock = os.open(os.path.join(folder, ".lock"), os.O_RDWR)
+    except FileNotFoundError:
+        pass  # no swtpm has used this directory
+    else:
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                sys.exit("another swtpm is using this vTPM state; stop its VM first")
+            raise
+    if mode == "new":
+        os.link(new, state)  # refuses to replace a state that appeared in the meantime
+    else:
+        try:
+            os.unlink(os.path.join(folder, ".stealthvm-tpm-complete"))
+        except FileNotFoundError:
+            pass
+        os.replace(new, state)
+except OSError as error:
+    sys.exit(f"cannot install the new vTPM state: {error}")
+PY
+}
+
+tpm_stage=""
+cleanup_tpm_stage() { [[ -z "$tpm_stage" ]] || sudo rm -rf -- "$tpm_stage"; }
+
 setup_swtpm() {
     local manufacturer="${TPM_MANUFACTURER:-IFX}" model="${TPM_MODEL:-SLB9670}"
     local reinit="${STEALTHVM_TPM_REINIT:-0}"
-    local vendor_id tpm_dir state marker setup_rc=0
+    local vendor_id tpm_dir state marker setup_rc=0 vrc=0 setup_mode=new
     local -a args=()
 
     # 이름이 비면 TPM_DIR 이 모든 VM 의 상위 디렉터리를 가리키게 된다.
@@ -110,33 +134,42 @@ setup_swtpm() {
 
     log_step "vTPM 상태 확인: $tpm_dir"
     # SV-034: 여기서 "없음"이 확실하지 않으면 아무것도 바꾸지 않는다.
-    state="$(tpm_path_state "$tpm_dir/tpm2-00.permall")" \
+    state="$(stealthvm_path_state "$tpm_dir/tpm2-00.permall")" \
         || die "기존 vTPM 이 있는지 알 수 없어 중단합니다 — 아무것도 바꾸지 않음"
-    marker="$(tpm_path_state "$tpm_dir/.stealthvm-tpm-complete")" \
+    marker="$(stealthvm_path_state "$tpm_dir/.stealthvm-tpm-complete")" \
         || die "vTPM 완료 표시를 확인할 수 없어 중단합니다 — 아무것도 바꾸지 않음"
 
-    if [[ "$state" == present && "$reinit" != 1 ]]; then
+    if [[ "$state" != absent && "$reinit" != 1 ]]; then   # 다른 곳을 가리키는 링크도 기존 상태다
         # AR-07: 상태 파일이 있다고 설정이 끝난 것은 아니다. 완료 표시가 없으면 상태를
         # 보존한 채 마무리 단계만 다시 한다.
         if [[ "$marker" == absent ]]; then
             log_warn "기존 vTPM 에 완료 표시가 없음 — 상태를 보존하고 마무리 단계만 다시 수행"
+            if [[ -n "${TPM_EK_CERT_PATH:-}${TPM_PCR0_REFERENCE_PATH:-}" ]]; then
+                # 초기화가 끝나지 않은 상태에 인증서를 넣으면 완성된 것처럼 보이므로 먼저 확인한다.
+                verify_tpm_state "$tpm_dir" "$vendor_id" "$manufacturer" || vrc=$?
+                (( vrc == 0 || vrc == 77 )) || die "vTPM 상태를 확인하지 못해 인증서와 PCR0 를 넣지 않습니다 — 상태는 그대로 두었습니다: $tpm_dir"
+            fi
             if [[ -n "${TPM_EK_CERT_PATH:-}" ]]; then inject_ek_cert "$tpm_dir"; fi
             if [[ -n "${TPM_PCR0_REFERENCE_PATH:-}" ]]; then seed_pcr0_reference "$tpm_dir"; fi
         fi
-        log_info "기존 vTPM 상태 보존 (다시 초기화하려면 STEALTHVM_TPM_REINIT=1 — EK/SRK/봉인 비밀 소실)"
+        log_info "기존 vTPM 상태 보존 (다시 초기화하려면 이번 실행에만 STEALTHVM_TPM_REINIT=1 — EK/SRK/봉인 비밀 소실)"
         finish_tpm_setup "$tpm_dir" "$vendor_id" "$manufacturer"
         return
     fi
 
     # 새로 만든 디렉터리의 소유자만 정한다. 기존 디렉터리의 소유권은 바꾸지 않는다.
-    if [[ "$(tpm_path_state "$tpm_dir")" == absent ]]; then
+    if [[ "$(stealthvm_path_state "$tpm_dir")" == absent ]]; then
         sudo bash -c 'umask 022; mkdir -p -- "$1"' bash "$tpm_dir" || die "TPM 디렉터리 생성 실패: $tpm_dir"
         sudo chown tss:tss "$tpm_dir" 2>/dev/null || sudo chown "$(id -u):$(id -g)" "$tpm_dir" \
             || die "TPM 디렉터리 소유자 설정 실패: $tpm_dir"
     fi
 
     log_step "swtpm 초기화"
-    args=(--tpm2 --tpmstate "$tpm_dir" --create-ek-cert --create-platform-cert)
+    # swtpm_setup 은 첫 단계에서 상태 파일을 만들므로, 도중에 실패하면 반만 된 상태가 남는다.
+    trap cleanup_tpm_stage EXIT
+    tpm_stage="$(sudo mktemp -d "$tpm_dir/.stealthvm-init.XXXXXX")" \
+        && sudo chown --reference="$tpm_dir" "$tpm_stage" || die "임시 vTPM 디렉터리 생성 실패: $tpm_dir"
+    args=(--tpm2 --tpmstate "$tpm_stage" --create-ek-cert --create-platform-cert)
     # swtpm_setup 의 표준 배포본에는 아래 두 옵션이 없다. 있을 때만 넘긴다 (M-24).
     if swtpm_setup_supports --tpm-manufacturer; then
         args+=(--tpm-manufacturer "$manufacturer")
@@ -146,20 +179,19 @@ setup_swtpm() {
     if swtpm_setup_supports --tpm-model; then args+=(--tpm-model "$model"); fi
     # --allow-signing 은 EK 템플릿을 signing 가능으로 만들어 TCG EK-Credential-Profile 과
     # 어긋나므로 R4 에서는 제거
-    if [[ "$state" == present ]]; then
+    if [[ "$state" != absent ]]; then
         log_warn "STEALTHVM_TPM_REINIT=1 — 기존 vTPM 을 다시 초기화합니다. EK/SRK/봉인 비밀은 되돌릴 수 없습니다"
-        args+=(--overwrite)   # 없으면 swtpm_setup 이 기존 상태를 보고 스스로 거절한다
-    fi
-    if [[ "$marker" == present ]]; then
-        sudo rm -f -- "$tpm_dir/.stealthvm-tpm-complete" || die "이전 완료 표시 제거 실패"
     fi
     with_tpm_library swtpm_setup "${args[@]}" 2>&1 \
         | while IFS= read -r line; do log_info "  $line"; done || setup_rc=${PIPESTATUS[0]}
     if (( setup_rc != 0 )); then
-        log_err "swtpm_setup 실패 (rc=$setup_rc) — 위 출력과 $tpm_dir 의 권한(tss 계정)을 확인하세요"
+        log_err "swtpm_setup 실패 (rc=$setup_rc) — 위 출력과 $tpm_dir 의 권한(tss 계정)을 확인하세요. 만들던 상태는 버렸고 기존 상태는 그대로입니다"
         return 1
     fi
-    [[ "$(tpm_path_state "$tpm_dir/tpm2-00.permall")" == present ]] || die "swtpm_setup 이 상태 파일을 만들지 않음: $tpm_dir"
+    sudo test -s "$tpm_stage/tpm2-00.permall" || die "swtpm_setup 이 상태 파일을 만들지 않음 — 기존 상태는 그대로입니다"
+    if [[ "$state" != absent ]]; then setup_mode=replace; fi
+    install_tpm_state "$tpm_stage/tpm2-00.permall" "$tpm_dir/tpm2-00.permall" "$setup_mode" \
+        || die "새 vTPM 상태를 설치하지 못함 — 기존 상태는 그대로입니다: $tpm_dir"
     log_ok "swtpm 초기화 완료: $tpm_dir"
 
     # R4-D4: EK-cert 주입 (사용자가 TPM_EK_CERT_PATH 제공 시)
@@ -270,27 +302,19 @@ seed_pcr0_reference() {
 }
 
 # ─────────────────────────────────────────────────────────────
-#  R4-D4: TPM_PT_MANUFACTURER 검증
+#  R4-D4/M10: vTPM 상태와 TPM_PT_MANUFACTURER 검증
 # ─────────────────────────────────────────────────────────────
-# 제조사 값은 상태가 아니라 libtpms 가 정한다. 그래서 VM 의 상태를 열지 않고 빈 임시
-# 상태로 확인한다. 0 = 일치, 77 = 도구가 없어 확인 불가, 그 밖 = 불일치나 실행 실패.
-verify_tpm_manufacturer() {
-    local expected_vid="$1" expected_mfr="$2" out mfr_hex
-    log_step "TPM_PT_MANUFACTURER 검증 (tpm2_getcap --tcti=swtpm)"
-
-    # AR-07: "tools absent" must NOT read as "verified OK".
-    if ! command -v tpm2_getcap >/dev/null 2>&1 || ! command -v swtpm >/dev/null 2>&1; then
-        log_warn "tpm2-tools 또는 swtpm 미설치 — 검증 불가(NOT verified). 프로덕션에서는 설치 필수"
-        return 77
-    fi
-
+# 임시 swtpm 을 띄워 고정 속성과 NV 인덱스 목록을 출력한다. 인자: 올려 볼 상태 파일. 비우면 빈
+# TPM 이다. VM 의 파일은 열지 않고 root 만 읽는 사본을 쓴다. 프로세스와 사본은 이 셸이 지운다.
+query_tpm() {
     # swtpm TCTI 는 path=P 에서 명령을 P 로, 제어를 P.ctrl 로 보낸다. 소켓을 둘 다 열고
-    # 준비될 때까지 기다린다. 임시 프로세스와 디렉터리는 이 셸이 정리한다.
-    out="$(with_tpm_library bash -s <<'SH'
+    # 준비될 때까지 기다린다.
+    with_tpm_library bash -s -- "$1" <<'SH'
 set -euo pipefail
 dir="$(mktemp -d "${TMPDIR:-/tmp}/vmtpm.XXXXXX")" child=""
 trap 'if [[ -n "$child" ]]; then kill -- "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -rf -- "$dir"' EXIT
 mkdir -- "$dir/state"
+if [[ -n "$1" ]]; then cp -- "$1" "$dir/state/tpm2-00.permall"; fi
 swtpm socket --tpm2 --tpmstate dir="$dir/state" --flags not-need-init,startup-clear \
     --server type=unixio,path="$dir/tpm" --ctrl type=unixio,path="$dir/tpm.ctrl" >"$dir/log" 2>&1 </dev/null &
 child=$!
@@ -304,22 +328,52 @@ if [[ ! -S "$dir/tpm" || ! -S "$dir/tpm.ctrl" ]]; then
     cat -- "$dir/log" >&2
     exit 1
 fi
-TPM2TOOLS_TCTI="swtpm:path=$dir/tpm" tpm2_getcap properties-fixed </dev/null
+export TPM2TOOLS_TCTI="swtpm:path=$dir/tpm"
+tpm2_getcap properties-fixed </dev/null
+tpm2_getcap handles-nv-index </dev/null
 SH
-)" || { log_err "임시 TPM 검증 실패"; return 1; }
+}
+
+# 완료 표시의 근거는 그 상태 자체에서 얻는다. 빈 TPM 의 결과로는 이 상태가 온전한지 알 수 없다.
+#   0   상태를 읽을 수 있고, 제조사가 맞고, swtpm_setup 이 넣는 EK 인증서가 있다
+#   1   부분 생성됐거나 손상됐거나 제조사가 다르다
+#   2   도구는 있지만 빈 TPM 도 실행되지 않아 상태를 판단할 수 없다
+#   77  도구가 없다. AR-07: "tools absent" must NOT read as "verified OK".
+verify_tpm_state() {
+    local state="$1/tpm2-00.permall" expected_vid="$2" expected_mfr="$3" out mfr_hex
+    log_step "vTPM 상태와 TPM_PT_MANUFACTURER 검증 (tpm2_getcap --tcti=swtpm)"
+
+    if ! sudo test -f "$state" || ! sudo test -s "$state"; then
+        log_err "vTPM 상태 파일이 비었거나 일반 파일이 아님 — 초기화가 끝나지 않았습니다: $state"
+        return 1
+    fi
+    if ! command -v tpm2_getcap >/dev/null 2>&1 || ! command -v swtpm >/dev/null 2>&1; then
+        log_warn "tpm2-tools 또는 swtpm 미설치 — 검증 불가(NOT verified). 프로덕션에서는 설치 필수"
+        return 77
+    fi
+    if ! out="$(query_tpm "$state")"; then
+        if ! query_tpm "" >/dev/null; then
+            log_err "임시 TPM 을 실행하지 못함 — 이 host 의 swtpm 과 tpm2-tools 를 확인하세요"
+            return 2
+        fi
+        log_err "swtpm 이 이 vTPM 상태를 읽지 못함 — 초기화가 끝나지 않았거나 손상됐습니다: $state"
+        return 1
+    fi
 
     mfr_hex="$(awk '/TPM2?_PT_MANUFACTURER/{getline; print $NF}' <<<"$out")"
     # strip 0x prefix if present
     mfr_hex="${mfr_hex#0[xX]}"
-    [[ -n "$mfr_hex" ]] || { log_err "tpm2_getcap 응답 파싱 실패: $out"; return 1; }
-
-    if [[ "${mfr_hex,,}" == "${expected_vid,,}" ]]; then
-        log_ok "TPM_PT_MANUFACTURER=0x${mfr_hex} (= ${expected_mfr} / 기대값)"
-        return 0
-    else
+    [[ -n "$mfr_hex" ]] || { log_err "tpm2_getcap 응답 파싱 실패: $out"; return 2; }
+    if [[ "${mfr_hex,,}" != "${expected_vid,,}" ]]; then
         log_err "TPM_PT_MANUFACTURER=0x${mfr_hex} (기대: 0x${expected_vid} / ${expected_mfr})"
         return 1
     fi
+    # TCG EK Credential Profile 의 인증서 인덱스 (RSA 2048~4096, ECC P256~P521, SM2)
+    if ! grep -qiE '0x0*1c000(02|0a|1[2468ace])$' <<<"$out"; then
+        log_err "vTPM 에 EK 인증서가 없음 — swtpm_setup 이 끝나기 전에 멈춘 상태입니다: $state"
+        return 1
+    fi
+    log_ok "TPM_PT_MANUFACTURER=0x${mfr_hex} (= ${expected_mfr} / 기대값), EK 인증서 있음"
 }
 
 main() {

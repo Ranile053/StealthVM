@@ -31,8 +31,9 @@ PowerShell 스크립트가 게스트-내부 아티팩트를 다룬다. 두 계�
 | CPUID 0x0B/0x1F 토폴로지 | SKU 레지스트리 + `x-force-cpuid-0x1f`(하이브리드 strict fail-closed) | 06, 11 (`lib/sku-topology.sh`) |
 | CPUID 0x15/0x16 · RDTSC · INVD/WBINVD | 패치된 kvm.ko (forwarding / host-gap 보정 / 호스트 전역 flush 기본 비활성) | 08, 19 |
 | MSR #GP / 그룹별 fidelity | `ignore_msrs=0` + msr-gp-shaping, AMD VM_CR/DEBUGCTL, HV MSR | 01, 25, 28, 08 |
-| 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS Type 0..22 위조 + OVMF ACPI OEM + QEMU ACPI v3..v18 | 03, 09, 10, 31, 35 |
+| 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS Type 0..22 위조 + OVMF ACPI OEM + QEMU ACPI v3..v20 (WAET/DMAR/IVRS/ICH9 정책 포함) | 03, 09, 10, 31, 35 |
 | 하드웨어 passthrough (GPU/NVMe/NIC/USB) | VFIO full passthrough + virtio 블랙리스트 | 02, 06, 12 |
+| host MMIO 판독 에뮬 / VM별 EDID | VFIO MMIO read blob(opt-in, QA) + HDMI 더미 EDID 재작성 | 39, 40 |
 | 타이밍 | CPU 핀닝/hugepages + TSC 10 ppm 게이트 + rdtsc-flatten | 05, 16, 19 |
 | TPM / 측정부팅 | swtpm 제조사 위조 + EK/PCR0 + OVMF Secure Boot 요청 (키 등록·부팅 별도 검증) | 03, 04, 13 |
 | HV persona / 중첩 | TLFS v8/v9 persona(모듈 30: 기본 `STEALTHVM_HV_V9_ENABLE=1`, 단 `KVM_PATCH=true` 전까지 strict NO-OP), nested enlightenment(모듈 32: 노브 기본 전부 OFF) | 17, 30, 32 |
@@ -68,6 +69,8 @@ sudo ./install.sh --full
 `KVM_PATCH=true`와 `STEALTHVM_KVM_BUILD=1`은 08을 별도로 실행했을 때의 설정이다.
 완료 메시지로 커널 빌드·설치·적재나 게스트 부팅을 입증할 수 없다.
 
+최초 OS 설치 ISO는 `stealthvm.conf.example`의 `WINDOWS_ISO` 또는 `--full` 실행 중 입력으로 지정한다. 기존 QA finalize 리포트가 있으면 ISO가 설정돼 있어도 일반 배포를 수행하며, OS를 새로 설치하려면 `--full --reinstall`을 명시한다. 호스트 TPM passthrough(`STEALTHVM_ALLOW_TPM_PASSTHROUGH`), 외부 swtpm 소켓(`STEALTHVM_TPM_EXTERNAL`), OVMF VARS 템플릿·machine type·디스크 크기 같은 운영 노브도 같은 예시 파일에 한국어 주석과 안전한 기본값으로 정리돼 있다.
+
 `bash install.sh --self-check`와 `bash install.sh --consistency check`는 같은 검사 20개를 집계한다.
 `QEMU_ACPI_VERIFY_TREE`가 지정되면 체인 적용 시험 한 개를 추가한다.
 종료 코드 0은 요청한 검사 통과, 1은 실패·필수 파일 누락, 2는 검증 미완료다.
@@ -75,9 +78,10 @@ sudo ./install.sh --full
 Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 중단하고 2에서는 경고 후 계속한다.
 개별 도구의 선택적 하위 검사도 로그에서 확인한다. [빌드 증빙 규약](docs/kvm-build-validation.md)을 참조한다.
 
-`patches/kvm`의 42개는 모듈 08의 우선 목록과 일치한다.
-QEMU 패치 25개(ACPI 20, AMD PCI 2, memory 2, SMBIOS 1)는 총 92개 hunk다.
-`patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는 적용 성공 횟수를 뜻하지 않는다.
+`patches/kvm`에는 42개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
+fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 25개(ACPI 20, AMD PCI 2,
+memory 2, SMBIOS 1)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
+적용 성공 횟수를 뜻하지 않는다.
 
 다음 회귀 시험은 대역과 임시 파일을 사용한다. 실제 서비스와 커널 동작은 별도 증빙이 필요하다.
 
@@ -119,20 +123,22 @@ StealthVM/
 │   ├── common.sh              # 공통 유틸(log_module_start / require_cmd 등, R13)
 │   ├── sku-topology.sh        # R23 SKU 레지스트리 (0x0B/0x1F 토폴로지 단일 진실원천)
 │   └── tsx-policy.sh          # TSX_CTRL(0x122) ↔ guest CPUID RTM/HLE 정합 결정기
-├── modules/                   # 00..38 (install.sh glob 순서로 실행; 00 이 먼저)
+├── modules/                   # 00..40 (install.sh glob 순서로 실행; 00 이 먼저)
 │   ├── 00-profile-env.sh      # STEALTHVM_PROFILE_* 유도 (11 에서 추출, R13)
 │   ├── 01..07                 # base/IOMMU-VFIO/OVMF/TPM/성능/XML 생성/배포
 │   ├── 08-kvm-patch.sh        # patches/kvm 적용 + kvm.ko 재빌드/설치 (fail-closed)
-│   ├── 09-qemu-acpi-hardening.sh  # QEMU 11.0.3 ACPI 패치 적용 (autovirt-base + v3..v17)
+│   ├── 09-qemu-acpi-hardening.sh  # QEMU 11.0.3 ACPI 패치 적용 (autovirt-base + v3..v20)
 │   ├── 10..13                 # SMBIOS/CPUID/NIC/TPM 심화 (R4)
 │   ├── 14..18                 # 메모리레이아웃/PMU-LBR/타이밍/HV-MSR/IOMMU-ACPI (R5–R6.1)
 │   ├── 19..23                 # RDTSC shaping/PCI 토폴로지/preempt-timer/pcihp/VM-UUID (R7–R8.1)
 │   ├── 24..29                 # fastpath-nested/perf-MSR#GP/AppArmor/anchor-migration/sidechan/coherence (R9–R10)
 │   ├── 30..32                 # HV v9 persona/ACPI deep tables/HV nested (R10–R12)
-│   └── 33..38                 # AMD SMBIOS/MSR/ACPI/platform/IBS/RAPL persona (R11–R20)
+│   ├── 33..38                 # AMD SMBIOS/MSR/ACPI/platform/IBS/RAPL persona (R11–R20)
+│   └── 39..40                 # host MMIO 판독 에뮬(opt-in, QA) / VM별 HDMI 더미 EDID (R23)
 ├── patches/
 │   ├── kvm/                   # linux 6.6 커널 패치 (apply-order = patches/kvm/README.md)
-│   ├── qemu-acpi/             # autovirt-base + v3..v17 ACPI 패치 (QEMU 11.0.3)
+│   ├── qemu-acpi/             # autovirt-base + v3..v20 ACPI 패치 (QEMU 11.0.3)
+│   ├── host-mmio/             # VFIO MMIO read-emulation 커널 패치 (CONFIG_KVM_VFIO_MMIO_EMU)
 │   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
 │   ├── qemu-smbios/           # v1-amd-genoa 등 SMBIOS
 │   └── qemu-amd-pci/          # amd-root-complex + amd-psp
@@ -240,7 +246,7 @@ IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택�
 ### 13 — TPM / 타이밍 심화
 별도 설정 경로다. 04에서 만든 상태가 기본 게스트에 연결됐거나 제조사 서명·측정 부팅이 검증됐다는 의미는 없다. 07은 외부 런처를 호출하지 않는다.
 
-### 14–38 — 심화/번들 모듈 (R5–R20)
+### 14–40 — 심화/번들 모듈 (R5–R23)
 
 메뉴 letter(대화형) 또는 `--module <name>` 으로 실행합니다. 상세 설계는 각 라운드
 문서(`docs/`) 및 `patches/*/README.md` 참조.
@@ -257,6 +263,8 @@ IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택�
 | 30–31 | R10 · `k` | Hyper-V TLFS v9 persona(기본 `STEALTHVM_HV_V9_ENABLE=1`; `KVM_PATCH=true` 전까지 strict NO-OP, 끄려면 `STEALTHVM_HV_V9_ENABLE=0`) · ACPI deep tables v7–v12(QEMU) |
 | 32 | R12 · `m` | Hyper-V nested enlightenment(sysfs `hv_*`, **기본 전부 OFF**) |
 | 33–38 | R11–R20 · `l` | AMD Zen4/Zen5 persona: SMBIOS/MSR/ACPI(SRAT/HMAT/PPTT/IVRS)/platform/IBS/RAPL |
+| 39 | R23 · `--module` | host MMIO 판독 에뮬레이션(opt-in `HOST_MMIO_EMULATION`, QA 전용; `CONFIG_KVM_VFIO_MMIO_EMU` + 규칙 스테이징). 전용 메뉴·자동 번들 없음 |
+| 40 | R23 · `n` | VM별 HDMI 더미 EDID 프로파일 재작성(opt-in `EDID_PROFILE_ENABLE`; EDID 1.4/CTA-861 유효, host 소비자용 산출물) |
 
 **TSC 대조** · 16은 CPUID.15 유도값과 `CPUID_TSC_FREQ` 차이를 올림해 기본 10 ppm을 넘으면 중단한다. 설정이 비면 비교를 건너뛴다. 06은 같은 부팅에서 24시간 이내 생성된 동일 주파수·허용치의 기록만 사용한다. 없거나 오래되면 XML에서 `frequency`를 생략하고 미검증으로 표시한다. 실제 시계 정확도는 측정하지 않는다.
 
@@ -404,12 +412,23 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   `build_waet()` 호출과 RSDT 등록을 조건부로 만들고, module 09가 정책을 해석해
   `/opt/stealthvm/acpi-waet-env`에 기록하며, module 06이 도메인별
   `<qemu:env name='STEALTHVM_ACPI_WAET_MODE' .../>`로 QEMU에 전달한다.
-  `native`는 `STEALTHVM_HW_PROFILE_JSON`의 `hardware_profile.acpi.waet` 불리언을
-  읽어 `keep`/`omit`으로 해석하며 파일/필드 누락·비불리언이면 fail-closed다.
-  `scripts/acpi/acpi-native-diff.py`는 실제 네이티브/게스트 ACPI 덤프를 테이블
-  서명·OEM ID·길이·체크섬·바이트 해시로 비교한다(동적 테이블 allowlist 지원,
-  스킵 시 비영). WAET 생략은 Windows PM 타이머 보정에 영향을 줄 수 있어 실기
-  Windows 부팅·부하 검증 항목으로 남겨 두었다.
+  `native`는 `STEALTHVM_HW_PROFILE_JSON`의 `acpi.present.WAET` 불리언(레거시
+  `hardware_profile.acpi.waet` 폴백)을 읽어 `keep`/`omit`으로 해석하며
+  파일/필드 누락·비불리언이면 fail-closed다. `scripts/acpi/acpi-native-diff.py`는
+  실제 네이티브/guest ACPI 덤프를 테이블 서명·OEM ID·길이·체크섬·바이트 해시로
+  비교한다(동적 테이블 allowlist 지원, 스킵 시 비영). WAET 생략은 Windows PM 타이머
+  보정에 영향을 줄 수 있어 실기 Windows 부팅·부하 검증 항목으로 남겨 두었다.
+- **DMAR/IVRS IOMMU + ICH9/PCH 칩셋 ACPI 정책 (R23 F8).** `ACPI_DMAR_MODE` /
+  `ACPI_IVRS_MODE=keep|omit|native`(`patches/qemu-acpi/v19-dmar-mode.patch`)가
+  Intel VT-d / AMD-Vi 테이블 방출을 테이블별로 조건화하고, `native`는 위
+  매니페스트의 `acpi.present.{DMAR,IVRS}`(또는 `acpi.iommu_table_present`)를 읽어
+  해석한다. `ICH9_PROFILE`(`off|auto|<profile>`,
+  `patches/qemu-acpi/v20-ich9-profile.patch`)은 q35 ICH9 사우스브리지의 SMBus
+  `device_id`만 대상 PCH 세대(cml-h/tgl-lp/tgl-h/adl-s/adl-p/rpl-s/mtl-p)로
+  바꾼다(vendor/class/revision/prog-if 유지). 모두 module 09가 env로 해석하고
+  module 06이 도메인별 `<qemu:env>`로 per-VM 주입하며, 패치된
+  `QEMU_ACPI_BUILD=true` 빌드에서만 적용된다. 상세:
+  `docs/r23-acpi-chipset-coverage-audit.md`.
 - **호스트 덤프 기반 하드웨어 신원 매니페스트.** `scripts/hardware_profile.py
   dump|validate|env`가 Linux sysfs/tools에서 CPU·SMBIOS·ACPI table presence(WAET·
   DMAR·IVRS 포함)·NIC(MAC/OUI)·TPM·disk·GPU/audio/USB controller를 수집해
@@ -453,6 +472,24 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   CPUID를 명시적으로 숨긴다. 기본 프로파일(`adl-p`, i7-11800H)은 SGX가 없어
   passthrough를 쓸 수 없고, `icx-sp`/`spr-sp`/`off` 프로파일과 해당 CPU 브랜드가
   필요하다. 상세·호스트 준비·한계: `docs/sgx-passthrough.md`.
+- **host MMIO 판독 에뮬레이션 (모듈 39, opt-in QA 전용).** `HOST_MMIO_EMULATION=true`
+  이면 `modules/39-host-mmio-emulation.sh`가 `HOST_MMIO_EMULATION_RULES`(gpa/size/blob
+  + 선택 flags/vfio_fd/bdf/bar/sha256)를 커널과 동일 규칙으로 fail-closed 검증해
+  interface 디렉터리(`/run/stealthvm/mmio-emu`)에 원자적으로 스테이징하고 JSON
+  매니페스트를 만든다. 실제 커널 등록(`KVM_REGISTER_MMIO_READ_EMU` ioctl)은 VM fd 를
+  쥔 특권 applier 가 수행하며, 전제는 `CONFIG_KVM_VFIO_MMIO_EMU=y` + 대상 구간이 KVM
+  으로 트랩되는 MMIO(예: vfio-pci `x-no-mmap=on`). 전용 메뉴·자동 번들 없음(`--module
+  39-host-mmio-emulation.sh`). 상세: `docs/r23-host-mmio-emulation.md`,
+  `patches/host-mmio/README.md`.
+- **VM별 HDMI 더미 EDID 프로파일 (모듈 40, opt-in).** `EDID_PROFILE_ENABLE=true`
+  (메뉴 `n`)이면 `modules/40-edid-profile.sh`가 물리 HDMI 더미 플러그의 기저 EDID 를
+  받아 VM 할당 GPU 시리얼을 신원 시드로 삼아 EDID 1.4/CTA-861 유효한 모니터 신원
+  (0xFF 시리얼 디스크립터 + 32비트 시리얼)을 결정적으로 재작성한다(엔진
+  `scripts/edid/vm_edid_profile.py`, 표준 라이브러리만). VFIO 풀 passthrough 에 EDID
+  를 주입하는 일반 QEMU 인자는 없으므로 산출물은 host 소비자용 파일이며(커널
+  `drm.edid_firmware`/커넥터 `edid_override`), module 06 은 도메인 metadata 에 경로만
+  참조로 기록한다. GPU 시리얼/시드는 비밀 취급(로그·매니페스트에 sha256/마스킹만).
+  상세: `docs/r23-edid-profile-generator.md`.
 - **`probe/x86-state`.** CPL3+CPL0 에서 CPUID/CR/SIDT/SGDT/RDPMC/VMREAD/XBEGIN/MSR
   거동을 JSONL 로 기록하는 저수준 프로브. **아직 KVM/실하드웨어에서 실행 안 됨**
   (TCG 에뮬만) — 첫 KVM 실행에서 RDPMC/트랜잭션/VMREAD/실 MSR 을 먼저 확인할 것.
@@ -508,6 +545,9 @@ OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WB
 | [scripts/acpi/README-acpi-native-diff.md](scripts/acpi/README-acpi-native-diff.md) | 네이티브 vs 게스트 ACPI 덤프 비교 도구 사용법 |
 | [docs/pv-msr-enforce-checklist.md](docs/pv-msr-enforce-checklist.md) | 숨김 KVM PV `kvm-pv-enforce-cpuid=on` 유지·검증 운영 체크리스트 |
 | [docs/sgx-passthrough.md](docs/sgx-passthrough.md) | 선택적 Intel SGX 패스스루 요구사항·EPC/XML 배선·호스트 준비·한계 |
+| [docs/r23-host-mmio-emulation.md](docs/r23-host-mmio-emulation.md) · [docs/r23-edid-profile-generator.md](docs/r23-edid-profile-generator.md) | host MMIO 판독 에뮬(모듈 39)·VM별 EDID 프로파일(모듈 40) 설계·배선·한계 |
+| [docs/r23-acpi-chipset-coverage-audit.md](docs/r23-acpi-chipset-coverage-audit.md) | DMAR/IVRS 방출 정책 + ICH9/PCH `device_id` 매핑 커버리지(R23 F8) |
+| [docs/core-modules-migration.md](docs/core-modules-migration.md) · [docs/domain-xml-and-deploy.md](docs/domain-xml-and-deploy.md) | 코어 모듈 재구성 이관 노트 · 도메인 XML 생성/배포(06·07) 경로 |
 
 ---
 
@@ -802,8 +842,8 @@ Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFI
 
 ### Apply order
 
-- **KVM patches:** anchor-migration → nested-vmx-msr-mask-spr → nested-vmx-preempt-disable → tsx-ctrl-write-shadow → mcu-opt-ctrl-shadow → hv-reference-tsc → hv-stimer-defaults → hv-synic-simp-siefp → hv-cpuid-40000005-6 → hv-crash-ctl.
-- **QEMU ACPI patches:** autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12-bert-pptt → v12a-env-helpers → v12b-mcfg-base → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs.
+- **KVM patches:** 모듈 08 `apply_r1_r12_patches()` 의 고정 `priority` 배열 순서로 fail-closed 적용(총 42개). 앞머리는 `kconfig-hv-stealth` → `00-stealthvm-params-def`(Kconfig 게이트 + 단일 정의 extern TU)이고, 이어 HV nested/evmcs/enlighten → mtrr/smm/pmu-lbr/rdtsc/tsc-deadline → hv-persona-full → hv-reference-tsc … AMD corpus → anchor-migration → nested-vmx/sidechan/tsx/mcu → cpuid-timing-passthrough/feature-control-init 순으로 이어지며, 꼬리는 `… → svm-msr-fidelity → intel-debugctl-fidelity`(Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow)로 끝난다. 번호가 매겨진 1..42 전체 순서는 [patches/kvm/README.md](patches/kvm/README.md) 참고.
+- **QEMU ACPI patches** (모듈 09 적용 순서 = `sort -V`, `autovirt-base` 는 루프 이전에 선적용): autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12a-env-helpers → v12b-mcfg-base → v12-bert-pptt → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs → v18-waet-mode → v19-dmar-mode → v20-ich9-profile. 마지막 세 개(v18/v19/v20)는 게이트 `-`(항상 적용)이며, env 미설정 시 상류와 바이트 동일하다.
 
 ## R11 — AMD Zen4/Zen5 persona corpus
 

@@ -3,8 +3,9 @@
 #
 # Runs `07-deploy.sh hook` from a copy in throwaway directories, then fires
 # libvirt events at the hook it generated. Host paths in the copy are rewritten
-# to point into the sandbox, and sudo, systemctl, cpupower and pkill are stubs,
-# so no host file, service or process is touched.
+# to point into the sandbox, and sudo, systemctl, cpupower and pkill are stubs.
+# Nothing else that changes the host is on PATH (sandbox-tools.sh), so no host
+# file, service or process is touched.
 #
 #   target  no TPM or governor changes for the target or another guest,
 #           whatever characters the name contains and whatever a stray
@@ -14,12 +15,13 @@
 #           every guest, with its arguments, stdin and exit status intact
 #   hidden  the same when only sudo can see the hook, as with a 0700 /etc/libvirt;
 #           nothing is overwritten when sudo cannot tell or cannot read
+#   link    a hook that is a symbolic link is refused, and so is a preserved copy
 #   off     an administrator hook that is not executable stays switched off
 #   sample  templates/hooks/qemu, which is installed by hand, records the events of
 #           the VM that it names, and is kept like an administrator hook
 #
 # Usage: check-deploy-hook-isolation.sh [path/to/07-deploy.sh]
-# Exit:  0 pass | 1 fail | 2 setup error
+# Exit:  0 pass | 1 fail | 2 setup error | 77 no usable python (skip)
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -29,8 +31,16 @@ MOD07="${1:-${REPO_ROOT}/modules/07-deploy.sh}"
 setup_err() { printf 'FAIL: setup: %s\n' "$*" >&2; exit 2; }
 [[ -r "$MOD07" ]] || setup_err "missing $MOD07"
 
+PY=""
+for f in python3 python; do   # on Windows, python3 can be a stub that only opens the store
+    if "$f" -I -c '' >/dev/null 2>&1; then PY="$(command -v "$f")"; break; fi
+done
+[[ -n "$PY" ]] || { echo "SKIP: python 3 is required" >&2; exit 77; }
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/deploy-hook.XXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
+# shellcheck source=sandbox-tools.sh
+source "$SCRIPT_DIR/sandbox-tools.sh"
 
 # ── Sandbox ──────────────────────────────────────────────────────────────────
 # Sets S (root) and H (the generated hook). Every stubbed action appends its
@@ -38,13 +48,21 @@ trap 'rm -rf -- "$WORK"' EXIT
 sandbox() {
     S="$WORK/$1"; H="$S/etc/libvirt/hooks/qemu"
     local mod="$S/repo/modules/07-deploy.sh" f
-    mkdir -p "$S/bin" "$S/repo/modules" "$S/repo/lib" "$S/etc/libvirt/hooks" "$S/opt/stealthvm"
-    for f in common identity; do tr -d '\r' <"$REPO_ROOT/lib/$f.sh" >"$S/repo/lib/$f.sh"; done
+    mkdir -p "$S/repo/modules" "$S/repo/lib" "$S/etc/libvirt/hooks" "$S/opt/stealthvm"
+    strict_tools "$S" || setup_err "cannot build the command allowlist"
+    for f in common identity resource-checks; do tr -d '\r' <"$REPO_ROOT/lib/$f.sh" >"$S/repo/lib/$f.sh"; done
     printf '#!/bin/sh\nexec "$@"\n' >"$S/bin/sudo"
     printf '#!/bin/sh\necho "$*" >>"%s/systemctl"\n' "$S" >"$S/bin/systemctl"
     cat >"$S/bin/pkill" <<STUB
 #!/bin/sh
 printf '%s\n' "\${0##*/}\${*:+ \$*}" >>"$S/actions"
+STUB
+    # Python for Windows needs a native path for the file that it looks up.
+    cat >"$S/bin/python3" <<STUB
+#!/usr/bin/env bash
+args=("\$@")
+if command -v cygpath >/dev/null; then args[\$#-1]="\$(cygpath -m "\${!#}")"; fi
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' exec "$PY" "\${args[@]}"
 STUB
     cp "$S/bin/pkill" "$S/bin/cpupower"
     cp "$S/bin/pkill" "$S/opt/stealthvm/start-swtpm.sh"
@@ -59,7 +77,8 @@ STUB
 # generate CONFIG -- (re)install the hook with CONFIG as stealthvm.conf
 generate() {
     printf '%s\n' "$1" >"$S/repo/stealthvm.conf"
-    env -i HOME="$S" PATH="$S/bin:$PATH" bash "$S/repo/modules/07-deploy.sh" hook >>"$S/log" 2>&1 \
+    env -i HOME="$S" PATH="$S/bin:$S/tools" BASH_ENV="$S/bash_env" \
+        bash "$S/repo/modules/07-deploy.sh" hook >>"$S/log" 2>&1 \
         || { tail -n 6 "$S/log"; return 1; }
 }
 
@@ -68,7 +87,7 @@ generate() {
 event() {
     local rc=0 did
     : >"$S/actions"
-    env -i PATH="$S/bin:$PATH" "$H" "$1" "$2" begin - <<<'<domain/>' >>"$S/log" 2>&1 || rc=$?
+    env -i PATH="$S/bin:$S/tools" BASH_ENV="$S/bash_env" "$H" "$1" "$2" begin - <<<'<domain/>' >>"$S/log" 2>&1 || rc=$?
     did="$(<"$S/actions")"
     [[ "$rc" == "$3" && "$did" == "$4" ]] && return 0
     printf "guest '%s' %s: exit %s, did [%s]; want exit %s, [%s]\n" "$1" "$2" "$rc" "$did" "$3" "$4" >>"$S/log"
@@ -168,7 +187,7 @@ STUB
     printf '#!/bin/sh\n# administrator hook\n' >"$real"
     chmod +x "$real"
     cp -p "$real" "$S/original"
-    for denied in test cat; do
+    for denied in python3 cat; do
         echo "$denied" >"$S/denied"
         if generate 'VM_NAME=lab-vm' >/dev/null; then echo "FAIL: hidden: installed although sudo $denied fails"; fi
         expect "hidden: the hook is not overwritten when sudo $denied fails" cmp -s "$S/original" "$real"
@@ -179,6 +198,24 @@ STUB
     expect "hidden: a hook that only sudo sees is preserved" cmp -s "$S/original" "$real.stealthvm-preserved"
     expect "hidden: ... and the new hook is installed" grep -q '^VM_NAME=lab-vm$' "$real"
     expect "hidden: no temporary file is left" test "$(ls -A "${real%/*}" | wc -l)" -eq 2
+}
+t_link() {
+    sandbox link
+    export MSYS=winsymlinks:sys   # Git Bash copies the file otherwise
+    local link
+    echo '# managed elsewhere' >"$S/target"
+    for link in "$H" "$H.stealthvm-preserved"; do
+        ln -s "$S/target" "$link"
+        # Python for Windows does not see these links, so its answer is simulated.
+        if [[ -n "$(command -v cygpath)" ]]; then
+            printf '#!/usr/bin/env bash\n[[ ! -L "${!#}" ]] || exit 12\n[[ -e "${!#}" ]] || exit 10\n' >"$S/bin/python3"
+        fi
+        if generate 'VM_NAME=lab-vm' >/dev/null; then echo "FAIL: link: installed over ${link##*/}"; fi
+        expect "link: ${link##*/} that is a symbolic link is refused" grep -qF "링크 교체 거부: $link" "$S/log"
+        expect "link: ... and stays" test -L "$link"
+        rm -f -- "${link:?}"
+    done
+    expect "link: the target is unchanged" grep -qx '# managed elsewhere' "$S/target"
 }
 t_off() {
     sandbox off
@@ -209,9 +246,14 @@ t_sample() {
 echo "module 07 hook-isolation gate: $MOD07"
 declare -A pid=()
 fail=0
-scenarios=(target empty chain hidden off sample)
+scenarios=(target empty chain hidden link off sample)
+scenario() {
+    local calls
+    "t_$1"
+    if calls="$(strict_violations)"; then echo "FAIL: $1: called outside the sandbox: $calls"; fi
+}
 for t in "${scenarios[@]}"; do
-    "t_$t" >"$WORK/$t.out" 2>&1 &
+    scenario "$t" >"$WORK/$t.out" 2>&1 &
     pid[$t]=$!
 done
 for t in "${scenarios[@]}"; do

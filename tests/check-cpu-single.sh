@@ -150,7 +150,7 @@ trap 'rm -f "$RENDER"' EXIT
     # Minimal environment so the CPU region renders with realistic values.
     printf '%s\n' 'VM_NAME=testvm'
     printf '%s\n' 'vm_uuid=00000000-0000-0000-0000-000000000000'
-    printf '%s\n' 'ovmf_code=/usr/share/OVMF/OVMF_CODE.fd'
+    printf '%s\n' 'OVMF_CODE=/usr/share/OVMF/OVMF_CODE.fd'
     printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""'
     printf '%s\n' 'hp_num=1; hp_unit=GiB; tsc_frequency=" frequency=\"2304000000\""'

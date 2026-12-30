@@ -207,7 +207,7 @@ RENDER="$tmp/render.sh"
     awk '$0 ~ /^xml_escape\(\) \{/{g=1;next} g&&$0=="}"{exit} g{print}' "$MOD06"
     printf '%s\n' '}'
     printf '%s\n' 'VM_NAME=testvm; vm_uuid=00000000-0000-0000-0000-000000000000'
-    printf '%s\n' 'ovmf_code=/usr/share/OVMF/OVMF_CODE.fd'
+    printf '%s\n' 'OVMF_CODE=/usr/share/OVMF/OVMF_CODE.fd'
     printf '%s\n' 'nvram_xml="<nvram>/var/lib/libvirt/qemu/nvram/testvm_VARS.fd</nvram>"'
     printf '%s\n' 'cpupin_xml=""; devices_xml=""; smbios_extra=""; vendor_feature_frag=""; tpm_backend_block=""'
     printf '%s\n' 'hp_num=1; hp_unit=GiB; tsc_frequency=""; machine_type=pc-q35-8.2; iommu_xml=""'

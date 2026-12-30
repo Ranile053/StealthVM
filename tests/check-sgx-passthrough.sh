@@ -42,6 +42,7 @@ done
 # ── sandbox ────────────────────────────────────────────────────────────────
 SBX="$(mktemp -d "${TMPDIR:-/tmp}/sgx-gate.XXXXXX")"
 trap 'rm -rf "$SBX"' EXIT
+source tests/sandbox-tools.sh; deny_host_tools "$SBX/denied"   # H3
 mkdir -p "$SBX/repo" "$SBX/bin" "$SBX/run" "$SBX/env" "$SBX/ovmf"
 printf 'code\n' > "$SBX/ovmf/OVMF_CODE.fd"
 printf 'vars\n' > "$SBX/ovmf/OVMF_VARS.fd"

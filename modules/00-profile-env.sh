@@ -20,10 +20,15 @@
 #   STEALTHVM_PROFILE_ENV_VALIDATE  (default 1) -- run the corpus validator
 #                                                  across modules/*.sh and
 #                                                  refuse on cross-row drift
-#   STEALTHVM_PROFILE_ENV_FILE      (default /opt/stealthvm/profile-env)
+#   STEALTHVM_PROFILE_ENV_FILE      (default /opt/stealthvm/profile-env). modules/06
+#                                    calls the same file PROFILE_ENV_FILE; load_config
+#                                    refuses two different values.
 #
-# Order (M-21): every check that can fail runs before the first write, so a
-# failed run leaves the previous profile-env, and nothing else, in place.
+# Order (M-21, M3): profile-env and, with STEALTHVM_HW_PROFILE_JSON, the manifest's env
+# file are the required outputs. Both are completed and checked in temporary files
+# before either replaces the previous one, and a failure of the second replacement
+# undoes the first. So a failed run leaves the previous files in place. The summary is
+# only a record: if it cannot be written, 00 warns and succeeds.
 #
 # R13: extracted verbatim from templates/profile-corpus.sh (B11 fix).
 # Only addition: explicit sourcing of lib/profile-env.sh so the canonical
@@ -42,11 +47,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # stealthvm.conf is optional at this very-first-module stage (install.sh
 # may not have copied .example into place yet in a fresh checkout);
 # tolerate its absence but still prefer its values when present.
-STEALTHVM_CONF="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
-if [[ -e "${STEALTHVM_CONF}" ]]; then
+# M2: it is the file that every other module reads. load_config refuses a
+# STEALTHVM_CONF that names another one, because only 00 would follow it.
+if [[ -e "${STEALTHVM_ROOT}/stealthvm.conf" || -n "${STEALTHVM_CONF:-}" ]]; then
     # Same loader as every other module: conf.d fragments and the optional
-    # hardware manifest are applied too (in memory; see pe_write_hw_env).
-    load_config "${STEALTHVM_CONF}"
+    # hardware manifest are applied too (in memory; see pe_stage_hw_env).
+    load_config "${STEALTHVM_ROOT}/stealthvm.conf"
+else
+    stealthvm_resolve_profile_env_path
 fi
 
 MODULE_NAME="00-profile-env"
@@ -60,7 +68,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
 : "${STEALTHVM_PROFILE_ENV_ENABLE:=1}"
 : "${STEALTHVM_PROFILE_ENV_VALIDATE:=1}"
-: "${STEALTHVM_PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${STEALTHVM_PROFILE:=adl-p}"
 
 CORPUS="${STEALTHVM_ROOT}/templates/profile-corpus.sh"
@@ -83,7 +90,7 @@ pe_resolve_profile() {
     # runs before CPU detection (modules/11), so host-CPUID-derived auto
     # selection is unavailable here; the corpus has no 'auto' row either.
     # Reject it with actionable guidance BEFORE any host change (this runs
-    # before pe_write_env) instead of dying with an opaque "cannot resolve".
+    # before pe_stage_env) instead of dying with an opaque "cannot resolve".
     case "${raw,,}" in
         auto)
             die_m "STEALTHVM_PROFILE='auto' 는 profile-env 단계(modules/00)에서 지원하지 않습니다. \
@@ -109,8 +116,12 @@ pe_profile_is_amd() {
     esac
 }
 
-pe_write_env() {
-    local canon="$1" tmp body lock
+# Temporary files of this run. What was not published disappears with the shell.
+PE_NEW_ENV="" PE_NEW_HW="" PE_OLD_ENV=""
+pe_cleanup() { rm -f -- ${PE_NEW_ENV:+"${PE_NEW_ENV}"} ${PE_NEW_HW:+"${PE_NEW_HW}"} ${PE_OLD_ENV:+"${PE_OLD_ENV}"}; }
+
+pe_stage_env() {
+    local canon="$1" body
     install -d -m 0755 -o root -g root "$(dirname "${STEALTHVM_PROFILE_ENV_FILE}")"
     # Generate body via the corpus formatter so this writer stays
     # single-purpose (no variable-name duplication across files). The
@@ -122,16 +133,14 @@ pe_write_env() {
     # config knobs into profile-env (a cross-generation leak: downstreams then
     # source a stale snapshot that can diverge from a later config edit). The
     # corpus takes the profile as an ARGUMENT and needs none of those vars as
-    # input, so strip every inherited exported STEALTHVM_* from the child
-    # except the corpus overlay-path knobs. Only the persona the corpus itself
+    # input, so strip every inherited exported STEALTHVM_* from the child. That
+    # includes the overlay path STEALTHVM_PROFILE_CORPUS_INTEL: it has done its
+    # work when ${canon} was resolved. Only the persona the corpus itself
     # derives then lands in profile-env.
     local -a __strip=()
     local __v
     while IFS= read -r __v; do
-        case "${__v}" in
-            STEALTHVM_PROFILE_CORPUS_INTEL|STEALTHVM_PROFILE_CORPUS_AMD) continue ;;
-            STEALTHVM_*) __strip+=( -u "${__v}" ) ;;
-        esac
+        __strip+=( -u "${__v}" )
     done < <(compgen -e | grep '^STEALTHVM_' || true)
     body=$(env ${__strip[@]+"${__strip[@]}"} bash "${CORPUS}" env "${canon}") \
         || die_m "corpus env emit failed for ${canon}"
@@ -142,44 +151,73 @@ pe_write_env() {
     # afterwards, so an AMD profile (whose body intentionally omits the Intel
     # VMX/ARCH_CAP fields) failed the hardcoded 8-var Intel check *after* the
     # bad file was already live -- and a later run then mistook that invalid
-    # file for a valid cache. A failed render/verify is now removed and never
-    # activated; the previous good profile-env is left untouched.
-    tmp=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX") \
+    # file for a valid cache. A failed render/verify is never activated; the
+    # previous good profile-env is left untouched.
+    PE_NEW_ENV=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX") \
         || die_m "cannot create temp next to ${STEALTHVM_PROFILE_ENV_FILE}"
-    chmod 0600 "${tmp}"
-    chown root:root "${tmp}" 2>/dev/null || true
-    printf '%s\n' "${body}" > "${tmp}"
+    chmod 0600 "${PE_NEW_ENV}"
+    chown root:root "${PE_NEW_ENV}" 2>/dev/null || true
+    printf '%s\n' "${body}" > "${PE_NEW_ENV}"
 
-    if ! pe_verify_body "${tmp}" "${canon}"; then
-        rm -f "${tmp}"
-        die_m "rendered profile-env for '${canon}' failed schema verification; \
+    pe_verify_body "${PE_NEW_ENV}" "${canon}" \
+        || die_m "rendered profile-env for '${canon}' failed schema verification; \
 live file left unchanged (see stderr)"
-    fi
     # M-09: mark the VM this shared env belongs to; module 06 refuses a file
     # stamped for another VM. Marking after verification keeps the profile
     # schema check untouched.
-    printf 'STEALTHVM_ENV_VM=%q\n' "${VM_NAME:-}" >> "${tmp}"
+    printf 'STEALTHVM_ENV_VM=%q\n' "${VM_NAME:-}" >> "${PE_NEW_ENV}"
+}
 
-    # Serialise the atomic replace so two concurrent module-00 runs cannot
-    # interleave a half-written file. flock on a sibling lockfile; degrade to
-    # an unlocked rename if flock is unavailable (still atomic per-op). 0600
-    # is load-bearing: a world-readable persona file is itself an operator-
-    # detection surface, so the temp is pre-chmodded and rename preserves it.
-    lock="${STEALTHVM_PROFILE_ENV_FILE}.lock"
+# M-01: 00 is the only writer of the manifest's env file. load_config applies the
+# manifest in memory, so modules that run without root do not need to write below
+# /opt/stealthvm. A manifest with only ACPI values has no env file.
+PE_HW_FILE="${STEALTHVM_HW_PROFILE_ENV:-${STEALTHVM_PREFIX}/hardware-profile.env}"
+pe_stage_hw_env() {
+    [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" && "${PE_HW_FILE}" != - ]] || return 0
+    [[ ! -L "${PE_HW_FILE}" && ( ! -e "${PE_HW_FILE}" || -f "${PE_HW_FILE}" ) ]] \
+        || die_m "refusing to replace ${PE_HW_FILE}: not a regular file"
+    mkdir -p "$(dirname "${PE_HW_FILE}")" && PE_NEW_HW=$(mktemp "${PE_HW_FILE}.XXXXXX") \
+        || die_m "cannot create temp next to ${PE_HW_FILE}"
+    stealthvm_apply_hw_profile "${PE_NEW_HW}"
+    if [[ ! -s "${PE_NEW_HW}" ]]; then
+        rm -f -- "${PE_NEW_HW}"
+        PE_NEW_HW=""
+    fi
+}
+
+pe_publish() {
+    local canon="$1" lock="${STEALTHVM_PROFILE_ENV_FILE}.lock"
+    # Serialise the replacement so two concurrent module-00 runs cannot mix
+    # their files. flock on a sibling lockfile; degrade to unlocked renames if
+    # flock is unavailable (still atomic per-op). 0600 is load-bearing: a
+    # world-readable persona file is itself an operator-observation surface, so
+    # the temp is pre-chmodded and rename preserves it.
     if have flock; then
         exec 9>"${lock}" || die_m "cannot open lock ${lock}"
         flock 9          || die_m "cannot acquire lock ${lock}"
     fi
+    if [[ -n "${PE_NEW_HW}" && -e "${STEALTHVM_PROFILE_ENV_FILE}" ]]; then
+        PE_OLD_ENV=$(mktemp "${STEALTHVM_PROFILE_ENV_FILE}.XXXXXX") \
+            && cp -p -- "${STEALTHVM_PROFILE_ENV_FILE}" "${PE_OLD_ENV}" \
+            || die_m "cannot keep a copy of ${STEALTHVM_PROFILE_ENV_FILE}; nothing was replaced"
+    fi
     # Atomic replace: rename within the same directory (mode/owner already
     # set on the temp). mv -f is a single rename(2), unlike install's copy.
-    if ! mv -f "${tmp}" "${STEALTHVM_PROFILE_ENV_FILE}"; then
-        rm -f "${tmp}"
-        die_m "atomic replace of ${STEALTHVM_PROFILE_ENV_FILE} failed"
+    mv -fT -- "${PE_NEW_ENV}" "${STEALTHVM_PROFILE_ENV_FILE}" \
+        || die_m "atomic replace of ${STEALTHVM_PROFILE_ENV_FILE} failed"
+    if [[ -n "${PE_NEW_HW}" ]] && ! mv -fT -- "${PE_NEW_HW}" "${PE_HW_FILE}"; then
+        if [[ -n "${PE_OLD_ENV}" ]]; then
+            mv -fT -- "${PE_OLD_ENV}" "${STEALTHVM_PROFILE_ENV_FILE}"
+        else
+            rm -f -- "${STEALTHVM_PROFILE_ENV_FILE}"
+        fi || die_m "cannot replace ${PE_HW_FILE} and cannot undo ${STEALTHVM_PROFILE_ENV_FILE}: run 00 again before any other module"
+        die_m "cannot replace ${PE_HW_FILE}; the previous profile-env is back in place"
     fi
-    if have flock; then
-        exec 9>&- 2>/dev/null || true
-    fi
+    # Only close the descriptor here. A redirection on this exec would stay in
+    # effect and hide every later message (M3).
+    if have flock; then exec 9>&-; fi
     log "wrote ${STEALTHVM_PROFILE_ENV_FILE} (0600 root:root) profile=${canon} (verified)"
+    if [[ -n "${PE_NEW_HW}" ]]; then log "wrote ${PE_HW_FILE} from ${STEALTHVM_HW_PROFILE_JSON}"; fi
 }
 
 # pe_verify_body <file> <canon>
@@ -251,28 +289,21 @@ temporarily bypass (NOT recommended)."
     fi
 }
 
-# M-01: the only writer of the manifest's env file. load_config applies the
-# manifest in memory, so modules that run without root do not need to write
-# below /opt/stealthvm.
-pe_write_hw_env() {
-    [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]] || return 0
-    stealthvm_apply_hw_profile \
-        "${STEALTHVM_HW_PROFILE_ENV:-${STEALTHVM_PREFIX}/hardware-profile.env}"
-}
-
+# Returns 1 if the summary could not be replaced. Called with errexit off.
 pe_summary() {
-    local canon="$1"
-    mkdir -p "${STEALTHVM_RUN_DIR}"
-    {
-        printf 'module: %s\n' "${MODULE_NAME}"
-        printf 'timestamp: %s\n' "$(date -Iseconds)"
-        printf 'profile_input: %s\n' "${STEALTHVM_PROFILE}"
-        printf 'profile_canonical: %s\n' "${canon}"
-        printf 'profile_env_file: %s\n' "${STEALTHVM_PROFILE_ENV_FILE}"
-        printf 'corpus: %s\n' "${CORPUS}"
-        printf 'validator: %s\n' "${STEALTHVM_PROFILE_ENV_VALIDATE}"
-    } > "${SUMMARY_FILE}"
-    chmod 0600 "${SUMMARY_FILE}"
+    local canon="$1" tmp
+    mkdir -p "${STEALTHVM_RUN_DIR}" && tmp=$(mktemp "${SUMMARY_FILE}.XXXXXX") || return 1
+    if ! printf '%s\n' \
+        "module: ${MODULE_NAME}" \
+        "timestamp: $(date -Iseconds)" \
+        "profile_input: ${STEALTHVM_PROFILE}" \
+        "profile_canonical: ${canon}" \
+        "profile_env_file: ${STEALTHVM_PROFILE_ENV_FILE}" \
+        "corpus: ${CORPUS}" \
+        "validator: ${STEALTHVM_PROFILE_ENV_VALIDATE}" > "${tmp}" || ! mv -fT -- "${tmp}" "${SUMMARY_FILE}"; then
+        rm -f -- "${tmp}"
+        return 1
+    fi
     log "summary at ${SUMMARY_FILE}"
 }
 
@@ -281,13 +312,14 @@ main() {
     pe_preflight
     local canon
     canon=$(pe_resolve_profile)
-    # M-21: validate the modules first. pe_write_env then verifies the candidate
-    # body against the profile's vendor schema before it replaces the live file
-    # (AR-12), so nothing after that point can reject the new profile-env.
+    # M-21/AR-12/M3: everything that can reject the new files comes before pe_publish.
     pe_validate_modules "${canon}"
-    pe_write_env "${canon}"
-    pe_write_hw_env
-    pe_summary "${canon}"
+    trap pe_cleanup EXIT
+    pe_stage_env "${canon}"
+    pe_stage_hw_env
+    pe_publish "${canon}"
+    pe_summary "${canon}" \
+        || warn "cannot write ${SUMMARY_FILE}; the files above are complete, but an older summary does not describe them"
     log "done"
 }
 

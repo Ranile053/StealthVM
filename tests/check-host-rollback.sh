@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 # R23-06/07. Exercise only the two cleanup paths in a disposable tree.
 # sudo, depmod, modinfo and the service manager never run on this host.
+#
+#   KVM     install_and_reload() of modules/08 inside its host swap. A step that
+#           fails restores modules, index and modprobe.d fragments; a module set
+#           that is not proven to be one complete build for this host is refused
+#           before anything is touched.
+#   anchor  am_uninstall() of modules/27 and the SET path of its libvirt hook.
+#
+# Exit: 0 pass | 1 fail | 77 the KVM part passed, but the anchor sources are not in
+# this copy (NOT a pass)
 set -Eeuo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/host-rollback.XXXXXX")
 trap 'command rm -rf -- "$work"' EXIT
+source "$root/tests/sandbox-tools.sh"; deny_host_tools "$work/denied"   # H3
 fail() { echo "FAIL: $*" >&2; exit 1; }
 log_info() { :; }
 log_ok() { :; }
@@ -16,30 +26,33 @@ die() { echo "$*" >&2; exit 1; }
 die_m() { die "$@"; }
 have() { [[ $1 == systemctl ]]; }
 
-# Copy function definitions only. There is no production path override.
-tr -d '\r' < "$root/modules/08-kvm-patch.sh" |
-    sed -n '/^install_and_reload() {/,/^}/p' |
-    sed 's|/lib/modules/|$case_dir/lib/modules/|g' > "$work/install.sh"
-tr -d '\r' < "$root/modules/27-anchor-migration.sh" |
-    sed -n '/^am_uninstall() {/,/^}/p' > "$work/uninstall.sh"
+# Copy definitions only. There is no production path override.
+kvm_functions=(arm_rollback disarm_rollback save_host_file restore_host_file begin_host_swap
+    rollback_host_swap commit_host_swap verify_kvm_set install_and_reload)
+tr -d '\r' < "$root/modules/08-kvm-patch.sh" > "$work/08.sh"
+{
+    sed -n '/^KVM_[A-Z_]*=/p; /^declare -A KVM_/p' "$work/08.sh"
+    for name in "${kvm_functions[@]}"; do sed -n "/^$name() {/,/^}/p" "$work/08.sh"; done
+} | sed 's|/lib/modules/|$case_dir/lib/modules/|g' > "$work/install.sh"
 source "$work/install.sh"
-source "$work/uninstall.sh"
-declare -F install_and_reload am_uninstall >/dev/null || fail "missing functions"
+declare -F "${kvm_functions[@]}" >/dev/null || fail "missing functions"
 
 KERNEL_VERSION=test
-modinfo() { echo "$KERNEL_VERSION"; }
 resolve_backup_parent() { KVM_BACKUP_PARENT="$case_dir/backup"; }
+detect_cpu() { [[ $mode != unknown-cpu ]] || die "unknown CPU"; CPU_TYPE=intel; }
 sudo() {
     local cmd=$1 dest=${!#} arg
     shift
     for arg in "$@"; do
         [[ $arg != /* || $arg == "$case_dir/"* ]] || die "outside sandbox: $arg"
     done
+    # Everything that changes a file under updates/ leaves a trace.
+    [[ $cmd != @(install|cp|rm) || $dest != "$updates/"* ]] || echo "$cmd $dest" >> "$case_dir/touched"
     case $cmd in
         depmod)
             [[ $* == "-a $KERNEL_VERSION" ]] || die "unexpected depmod arguments"
             echo depmod >> "$case_dir/actions"
-            if [[ ! -f "$case_dir/attempted" || $mode == index-error ]]; then
+            if [[ $mode != complete && ( ! -f "$case_dir/attempted" || $mode == index-error ) ]]; then
                 touch "$case_dir/attempted"
                 echo broken > "$case_dir/index"
                 return 1
@@ -61,27 +74,66 @@ sudo() {
             [[ $mode != remove-error ]] || return 1
             command rm "$@"
             ;;
-        mkdir|mktemp) command "$cmd" "$@" ;;
+        modinfo)
+            case "$*" in
+                "-F vermagic "*) [[ $mode != no-vermagic ]] || return 1; echo "$KERNEL_VERSION SMP" ;;
+                "-k $KERNEL_VERSION -F filename "*) echo "$updates/$dest.ko" ;;
+                *) die "unexpected modinfo arguments" ;;
+            esac
+            ;;
+        mkdir|mktemp|test|cmp|sha256sum) command "$cmd" "$@" ;;
         *) die "unexpected command: $cmd" ;;
     esac
 }
 
-for mode in kvm.ko kvm-intel.ko kvm-amd.ko depmod index-error restore-error remove-error; do
+# record <module...>: what build_kvm_module leaves behind after building these.
+record() { ( cd "$srcdir" && { echo "# release=$KERNEL_VERSION"; sha256sum "$@"; } > "$KVM_BUILD_RECORD" ); }
+
+# A host with an older generation (no kvm-intel.ko, two of the fragments) and a
+# tree with a complete new build.
+new_case() {
     case_dir="$work/$mode"
     STEALTHVM_KERNEL_SRC="$case_dir/source"
     srcdir="$STEALTHVM_KERNEL_SRC/arch/x86/kvm"
     updates="$case_dir/lib/modules/$KERNEL_VERSION/updates"
-    mkdir -p "$srcdir" "$updates"
+    conf="$case_dir/modprobe.d"
+    CPUID16_MODPROBE_CONF="$conf/cpuid16.conf"
+    VMCALL_UD_MODPROBE_CONF="$conf/vmcall.conf"
+    SVM_MSR_FIDELITY_MODPROBE_CONF="$conf/svm-msr.conf"
+    FEATCTL_MODPROBE_CONF="$conf/feature-control.conf"
+    INTEL_DEBUGCTL_MODPROBE_CONF="$conf/intel-debugctl.conf"
+    mkdir -p "$srcdir" "$updates" "$conf"
     for name in kvm.ko kvm-intel.ko kvm-amd.ko; do
         echo "new $name" > "$srcdir/$name"
         [[ $name == kvm-intel.ko ]] || echo "old $name" > "$updates/$name"
     done
+    record kvm.ko kvm-intel.ko kvm-amd.ko
+    echo "old cpuid16" > "$CPUID16_MODPROBE_CONF"
+    echo "old svm-msr" > "$SVM_MSR_FIDELITY_MODPROBE_CONF"
     cp -r "$updates" "$case_dir/original"
+    cp -r "$conf" "$case_dir/original.conf"
     cat "$updates"/*.ko > "$case_dir/index"
     cp "$case_dir/index" "$case_dir/index.before"
     : > "$case_dir/actions"
+    : > "$case_dir/touched"
+}
+
+# The build arm of main() without the build itself: the fragments go first, one of
+# them that did not exist is already written again.
+swap() {
     rc=0
-    ( install_and_reload ) > "$case_dir/log" 2>&1 || rc=$?
+    (
+        begin_host_swap
+        command rm -f "$CPUID16_MODPROBE_CONF" "$SVM_MSR_FIDELITY_MODPROBE_CONF"
+        echo "new vmcall" > "$VMCALL_UD_MODPROBE_CONF"
+        install_and_reload
+        commit_host_swap
+    ) > "$case_dir/log" 2>&1 || rc=$?
+}
+
+for mode in kvm.ko kvm-intel.ko kvm-amd.ko depmod index-error restore-error remove-error; do
+    new_case
+    swap
     [[ $rc == 1 ]] || fail "$mode: unexpected status $rc"
     if [[ $mode == *.ko ]]; then
         [[ ! -s "$case_dir/actions" ]] || fail "$mode: index was touched"
@@ -91,14 +143,64 @@ for mode in kvm.ko kvm-intel.ko kvm-amd.ko depmod index-error restore-error remo
         [[ $(wc -l < "$case_dir/actions") == 2 ]] || fail "$mode: missing index retry"
     fi
     if [[ $mode == *-error ]]; then
-        grep -q '롤백 불완전' "$case_dir/log" || fail "$mode: recovery error hidden"
+        grep -q 'KVM 모듈·색인 롤백 불완전' "$case_dir/log" || fail "$mode: recovery error hidden"
     else
         diff -r "$case_dir/original" "$updates" || fail "$mode: module mismatch"
         cmp "$case_dir/index.before" "$case_dir/index" || fail "$mode: index mismatch"
-        grep -q '롤백 완료' "$case_dir/log" || fail "$mode: rollback missing"
+        grep -q 'KVM 모듈·색인 롤백 완료' "$case_dir/log" || fail "$mode: rollback missing"
+    fi
+    # The load options have their own result, whatever became of the modules.
+    if [[ $mode == remove-error ]]; then
+        grep -q 'modprobe 설정 롤백 불완전' "$case_dir/log" || fail "$mode: fragment left behind silently"
+    else
+        diff -r "$case_dir/original.conf" "$conf" || fail "$mode: fragment mismatch"
+        grep -q 'modprobe 설정 롤백 완료' "$case_dir/log" || fail "$mode: fragment rollback missing"
     fi
     echo "ok: rollback $mode"
 done
+
+# No proof of a complete set from one build: refused before the first change.
+for mode in no-record no-common no-vendor vanished rebuilt leftover other-release no-vermagic unknown-cpu; do
+    new_case
+    case $mode in
+        no-record) rm "$srcdir/$KVM_BUILD_RECORD" ;;
+        no-common) rm "$srcdir/kvm.ko"; record kvm-intel.ko kvm-amd.ko ;;
+        no-vendor) rm "$srcdir/kvm-intel.ko"; record kvm.ko kvm-amd.ko ;;
+        vanished) rm "$srcdir/kvm-intel.ko" ;;
+        rebuilt) echo "from another build" > "$srcdir/kvm-intel.ko" ;;
+        leftover) record kvm.ko kvm-intel.ko ;;
+        other-release) sed -i 's/^# release=.*/# release=older/' "$srcdir/$KVM_BUILD_RECORD" ;;
+    esac
+    swap
+    [[ $rc == 1 ]] || fail "$mode: unexpected status $rc"
+    grep -q '설치 거부' "$case_dir/log" || fail "$mode: refused for another reason"
+    [[ ! -s "$case_dir/touched" && ! -s "$case_dir/actions" ]] || fail "$mode: touched the release path"
+    diff -r "$case_dir/original" "$updates" || fail "$mode: module mismatch"
+    diff -r "$case_dir/original.conf" "$conf" || fail "$mode: fragment mismatch"
+    echo "ok: refused $mode"
+done
+
+mode=complete
+new_case
+swap
+[[ $rc == 0 ]] || { cat "$case_dir/log"; fail "$mode: unexpected status $rc"; }
+for name in kvm.ko kvm-intel.ko kvm-amd.ko; do
+    cmp "$srcdir/$name" "$updates/$name" || fail "$mode: $name not installed"
+done
+cat "$updates"/*.ko | cmp - "$case_dir/index" || fail "$mode: index mismatch"
+[[ ! -e "$CPUID16_MODPROBE_CONF" && -e "$VMCALL_UD_MODPROBE_CONF" ]] || fail "$mode: rolled back after the commit"
+echo "ok: install $mode"
+
+anchor="$root/modules/27-anchor-migration.sh"
+hook="$root/templates/libvirt-hooks/qemu.d/85-stealthvm-anchor.sh"
+if [[ ! -r $anchor || ! -r $hook ]]; then
+    echo "SKIP: the anchor cases did not run, ${anchor#"$root/"} or ${hook#"$root/"} is missing" >&2
+    echo "      (exit 77 = not verified, NOT a pass)" >&2
+    exit 77
+fi
+tr -d '\r' < "$anchor" | sed -n '/^am_uninstall() {/,/^}/p' > "$work/uninstall.sh"
+source "$work/uninstall.sh"
+declare -F am_uninstall >/dev/null || fail "missing functions"
 
 systemctl() {
     local unit=${!#}

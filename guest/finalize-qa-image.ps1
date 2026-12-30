@@ -7,7 +7,10 @@
 #    2. Runs STRICT residue verification over the SAME residue set.
 #    3. Writes a machine-readable JSON report to -ReportDir and prints
 #       its path.
-#    4. Exits NON-ZERO if any non-allowlisted residue remains.
+#    4. Exits NON-ZERO if any non-allowlisted residue remains or if
+#       anything could not be observed.
+#  If the services of the system disk or of an active NIC cannot be
+#  determined, step 1 removes NOTHING and the result is exit 2.
 #
 #  Runtime: Windows PowerShell 5.1+ (Desktop). Encoding: UTF-8 WITH BOM
 #  (AR-67). Must run elevated.
@@ -18,9 +21,10 @@
 #      -> unattend specialize / first-boot finalize + verify
 #
 #  Exit codes:
-#    0  clean: cleanup applied, strict verify found no residue
+#    0  clean: strict verify was complete and found no residue
 #    1  residue remains after cleanup (image NOT finalized)
-#    2  could not run (missing dependency / report dir unwritable / not admin)
+#    2  could not run, could not save the report, or an observation was
+#       incomplete (image NOT finalized; residue may remain as well)
 # ===============================================================
 
 #Requires -RunAsAdministrator
@@ -53,7 +57,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Die2([string]$msg) { Write-Error $msg; exit 2 }
+# Write-Error would end the script with exit code 1 under "Stop".
+function Die2([string]$msg) { [Console]::Error.WriteLine("[ERROR] $msg"); exit 2 }
+$stage = "nothing was changed"
+trap { Die2 "unexpected error ($stage): $($_.Exception.Message)" }
 
 # --- locate and load the shared residue model -------------------
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -63,7 +70,7 @@ if (-not (Test-Path $model)) { Die2 "shared model not found: $model" }
 
 # --- prepare report dir -----------------------------------------
 try {
-    if (-not (Test-Path $ReportDir)) { New-Item -ItemType Directory -Path $ReportDir -Force -ErrorAction Stop | Out-Null }
+    if (-not (Test-Path -LiteralPath $ReportDir)) { New-Item -ItemType Directory -Path $ReportDir -Force -ErrorAction Stop | Out-Null }
     $probe = Join-Path $ReportDir (".vmc-write-probe-{0}.tmp" -f ([guid]::NewGuid().ToString("N")))
     Set-Content -LiteralPath $probe -Value "probe" -ErrorAction Stop
     Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
@@ -88,8 +95,10 @@ if ($VerifyOnly) {
     $actions = Invoke-VmcRemoval -Inventory $preInv -Apply:$false   # dry-run record only
 } else {
     Write-Host "[APPLY] removing VM-tool residue (boot/active drivers protected)..." -ForegroundColor Yellow
+    $applied = Test-VmcProtectionComplete $preInv.protection
+    if ($applied) { $stage = "cleanup was applied, its result was not verified" }
+    else { Write-Host "[BLOCKED] services of the system disk or an active NIC were not determined; nothing is removed" -ForegroundColor Red }
     $actions = Invoke-VmcRemoval -Inventory $preInv -Apply:$true
-    $applied = $true
 }
 
 # --- 2. strict verification over the SAME residue set -----------
@@ -116,19 +125,24 @@ $report = New-VmcFinalizeReport `
     -Allowlist $allow `
     -CleanupApplied $applied `
     -StrictVerify $true `
-    -ToolVersion $ToolVersion
+    -ToolVersion $ToolVersion `
+    -Incomplete $postInv.incomplete
 
+# Two names can become the same safe name within one second, so the file name
+# also has a random part and an existing report is never replaced.
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
 $safeVm = ($VmName -replace '[^0-9A-Za-z_.-]', '_')
-$reportPath = Join-Path $ReportDir ("qa-finalize-{0}-{1}.json" -f $safeVm, $stamp)
+$reportPath = Join-Path $ReportDir ("qa-finalize-{0}-{1}-{2}.json" -f $safeVm, $stamp, [guid]::NewGuid().ToString("N").Substring(0, 8))
 # ConvertTo-Json depth must cover nested arrays/objects.
-Write-VmcJsonFile -Object $report -Path $reportPath -Depth 12
+try { Write-VmcJsonFile -Object $report -Path $reportPath -Depth 12 -NoClobber }
+catch { Die2 "report was not saved ($stage): $($_.Exception.Message)" }
 
 Write-Host ""
-Write-Host ("[SUMMARY] residue_items={0} protected_items={1} categories_residue={2} detection_uncertain={3}" -f `
-    $report.summary.residue_items, $report.summary.protected_items, $report.summary.categories_residue, $report.mode.detection_uncertain) -ForegroundColor Gray
-if ($report.protected_devices.detection_uncertain) {
-    Write-Host "[WARN] boot/NIC detection was uncertain — storage/net drivers were PRESERVED (fail-safe). Verify identity manually." -ForegroundColor Yellow
+Write-Host ("[SUMMARY] residue_items={0} protected_items={1} unknown={2} removed={3} failed={4} cleanup_applied={5}" -f `
+    $report.summary.residue_items, $report.summary.protected_items, $report.summary.unknown, `
+    $report.cleanup_summary.removed, $report.cleanup_summary.failed, $report.mode.cleanup_applied) -ForegroundColor Gray
+foreach ($o in $report.incomplete_observations) {
+    Write-Host ("[UNKNOWN] {0}: {1}" -f $o.category, $o.detail) -ForegroundColor Yellow
 }
 
 # Machine-readable path line (stable prefix for callers/log scrapers).
@@ -139,6 +153,9 @@ Write-Output $reportPath
 if ($report.overall_pass) {
     Write-Host "[PASS] no residue remains — image finalized." -ForegroundColor Green
     exit 0
+} elseif ($report.summary.unknown -gt 0) {
+    Write-Host "[INCOMPLETE] not everything could be observed — image NOT finalized (see report)." -ForegroundColor Red
+    exit 2
 } else {
     Write-Host "[FAIL] residue remains after cleanup — image NOT finalized (see report)." -ForegroundColor Red
     exit 1

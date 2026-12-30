@@ -44,8 +44,12 @@ if [[ ! -d "${SYSFS}" ]]; then
   # that would create this sysfs could never be produced. Instead, treat the
   # absence as "pass-1 / patched kvm.ko not loaded yet": stage a build+apply
   # request and defer the MSR writes to a second pass (after m08 rebuild+reload).
-  install -d -m 0755 "${STEALTHVM_PREFIX}" 2>/dev/null || true
-  : > "${MSR_APPLY_SENTINEL}" 2>/dev/null && chmod 0644 "${MSR_APPLY_SENTINEL}" 2>/dev/null || true
+  # Without the request file module 08 builds a kernel without the patch, so a
+  # request that could not be written is an error, not a deferred step.
+  if ! { install -d -m 0755 "${STEALTHVM_PREFIX}" && : > "${MSR_APPLY_SENTINEL}" && chmod 0644 "${MSR_APPLY_SENTINEL}"; }; then
+    log_err "${MODULE_NAME}: could not write the build/apply request ${MSR_APPLY_SENTINEL}; nothing is staged"
+    exit 73
+  fi
   log_warn "${MODULE_NAME}: ${SYSFS} absent (patched kvm.ko not loaded yet) — pass-1: staged build/apply request at ${MSR_APPLY_SENTINEL}, deferring MSR shaping"
   log_info "${MODULE_NAME}: re-run module 34 after module 08 rebuilds + reloads kvm.ko (amd-msr-corpus.patch) to apply the shaping (pass-2)"
   exit 0

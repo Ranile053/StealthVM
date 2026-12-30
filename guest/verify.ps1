@@ -1,7 +1,7 @@
 ﻿# ═══════════════════════════════════════════════════════════════
 #  StealthVM 게스트 검증 스크립트
 #  Windows 게스트 내에서 실행 — VM 탐지 벡터 점검
-#  관리자 권한으로 실행: powershell -ExecutionPolicy Bypass -File verify.ps1
+#  관리자 권한으로 실행: powershell -NoProfile -ExecutionPolicy RemoteSigned -File verify.ps1
 # ═══════════════════════════════════════════════════════════════
 
 # AR-67: Runtime = Windows PowerShell 5.1+ (Desktop). File encoding = UTF-8 WITH
@@ -24,10 +24,13 @@ param(
 $ErrorActionPreference = "SilentlyContinue"
 
 # ── Strict residue mode (item 3): same residue set as cleanup ──────────────
-# Returns 0 = clean, 1 = residue remains, 2 = could not run. An explicit,
+# Returns 0 = clean, 1 = residue remains, 2 = could not run, an observation was
+# incomplete, or the requested JSON report could not be saved. An explicit,
 # documented allowlist (-AllowlistPath) is the ONLY way residue is excused;
 # using it is recorded (mode.allowlist_used) in the JSON report when -JsonOut.
 if ($ResidueStrict) {
+    $ErrorActionPreference = "Stop"
+    trap { Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
     $here = Split-Path -Parent $MyInvocation.MyCommand.Path
     $model = Join-Path $here "lib\GuestResidue.ps1"
     if (-not (Test-Path $model)) { Write-Host "[ERROR] shared model not found: $model" -ForegroundColor Red; exit 2 }
@@ -49,8 +52,12 @@ if ($ResidueStrict) {
     Write-Host ("  protected (kept): {0}" -f $protected.Count) -ForegroundColor DarkYellow
     foreach ($p in $protected) { Write-Host ("    [KEPT] {0}: {1} — {2}" -f $p.category, $p.target, $p.reason) -ForegroundColor DarkYellow }
 
-    if ($residue.Count -eq 0) {
+    foreach ($o in $inv.incomplete) { Write-Host ("    [UNKNOWN] {0}: {1}" -f $o.category, $o.detail) -ForegroundColor Magenta }
+
+    if ($residue.Count -eq 0 -and $inv.incomplete.Count -eq 0) {
         Write-Host "  [PASS] no residue remains" -ForegroundColor Green
+    } elseif ($residue.Count -eq 0) {
+        Write-Host ("  [INCOMPLETE] no residue seen, but {0} observation(s) failed" -f $inv.incomplete.Count) -ForegroundColor Red
     } else {
         Write-Host ("  [FAIL] {0} residue item(s) remain:" -f $residue.Count) -ForegroundColor Red
         foreach ($r in $residue) { Write-Host ("    [RESIDUE] {0}: {1} ({2})" -f $r.category, $r.target, $r.evidence) -ForegroundColor Red }
@@ -61,13 +68,15 @@ if ($ResidueStrict) {
             $rep = New-VmcFinalizeReport -HostInfo (Get-VmcHostInfo) `
                 -Identity @{ vm_name=$env:COMPUTERNAME; vm_uuid=""; image_id=""; identity_source="verify-strict" } `
                 -Items $inv.items -Actions @() -Protection $inv.protection `
-                -HostControlled @() -Allowlist $allow -CleanupApplied $false -StrictVerify $true
+                -HostControlled @() -Allowlist $allow -CleanupApplied $false -StrictVerify $true `
+                -Incomplete $inv.incomplete
             Write-VmcJsonFile -Object $rep -Path $JsonOut -Depth 12
             Write-Host ("  JSON: {0}" -f $JsonOut) -ForegroundColor DarkCyan
-        } catch { Write-Host "[WARN] JSON emit failed: $($_.Exception.Message)" -ForegroundColor Yellow }
+        } catch { Write-Host "[ERROR] JSON report was not saved: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
     }
 
     Write-Host "================================================" -ForegroundColor Cyan
+    if ($inv.incomplete.Count -gt 0) { exit 2 }
     if ($residue.Count -eq 0) { exit 0 } else { exit 1 }
 }
 # ── end strict mode; the original broad interactive scan follows ───────────

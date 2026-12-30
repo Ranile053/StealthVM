@@ -5,15 +5,19 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
 load_config "$SCRIPT_DIR/stealthvm.conf"
+# passthrough 장치 검사(check_vfio_devices)는 02 와 같은 것을 쓴다.
+source "$SCRIPT_DIR/lib/resource-checks.sh"
 
 DOMAIN_XML="/opt/stealthvm/${VM_NAME}.xml"
+# 설정대로면 VM 이 쓸 디스크 파일. NVMe 를 통째로 넘기면 없다.
+DISK_IMAGE="/var/lib/libvirt/images/${VM_NAME}.qcow2"
 
 # ── R23: QA 이미지 finalization 게이트 (default-on) ─────────────────────────
 # A normal QA deployment REQUIRES a clean guest finalization report produced by
 # guest/finalize-qa-image.ps1 (cleanup applied + strict residue verify passed).
-# The gate refuses to deploy when the configured report is missing, stale, not
-# clean, or bound to a DIFFERENT VM/host — so a report from another VM can never
-# be silently accepted. Opt-out for legacy/manual images is explicit and
+# The gate refuses to deploy when the configured report is missing, incomplete,
+# contradictory, stale, not clean, or bound to a DIFFERENT VM/host — so a report
+# from another VM can never be silently accepted. Opt-out for legacy/manual images is explicit and
 # documented (STEALTHVM_QA_FINALIZE_GATE=0 or STEALTHVM_ALLOW_UNFINALIZED_IMAGE=1);
 # disabling the report never disables the independent domain checks.
 #
@@ -25,39 +29,105 @@ DOMAIN_XML="/opt/stealthvm/${VM_NAME}.xml"
 #   STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING default 0; allow name-only when no UUID/identity
 #   STEALTHVM_ALLOW_UNFINALIZED_IMAGE    legacy/manual opt-out (same effect as GATE=0)
 
-# >>>STEALTHVM_FINALIZE_GATE_BEGIN (tests/check-guest-finalize-pipeline.sh sources this block)
+# >>>STEALTHVM_FINALIZE_GATE_BEGIN (tests/check-finalize-gate.sh runs this block)
 # Emit KEY=VALUE facts parsed from a finalize report (always exits 0; errors are
 # reported as error=... lines so `set -e` never aborts the caller).
+# M15: the required structure and the evidence value are those of
+# tests/check-finalize-report-schema.py. The evidence value reveals a report that was
+# edited or put together from two runs. It does not show who wrote the report.
 _finalize_report_facts() {
     local report="$1"
     local py=""
     if command -v python3 >/dev/null 2>&1; then py="python3"
     elif command -v python >/dev/null 2>&1; then py="python"; fi
     [[ -n "$py" ]] || { echo "error=no-python"; return 0; }
-    "$py" -I -c '
-import json,sys,datetime
-p=sys.argv[1]
-def emit(k,v): print("%s=%s"%(k,v))
+    "$py" -I - "$report" <<'PY' 2>/dev/null || echo "error=python-failed"
+import datetime, hashlib, json, sys
+
+TOP = {
+    "schema": str, "schema_version": str, "generated_utc": str, "tool": str, "tool_version": str,
+    "host": dict, "image_identity": dict, "mode": dict, "checks": list, "residue_items": list,
+    "protected_items": list, "cleanup_actions": list, "protected_devices": dict,
+    "host_controlled_devices": list, "host_controlled_notes": list, "summary": dict,
+    "overall_pass": bool, "canonicalization": str, "evidence_sha256": str,
+}
+FIELDS = {
+    "host": "hostname os_caption os_version os_build os_arch ps_version",
+    "image_identity": "vm_name vm_uuid image_id identity_source",
+    "mode": "cleanup_applied strict_verify allowlist_used allowlist_entries detection_uncertain",
+    "protected_devices": "boot_storage_services active_nic_services detection_uncertain",
+    "summary": "categories_total categories_clean categories_residue residue_items protected_items unknown",
+}
+COUNTS = "present_count residue_count protected_count"
+
+def emit(key, value):
+    print(f"{key}={value}")
+
+def refuse(why):
+    emit("error", why)
+    sys.exit(0)
+
+def require(obj, names, where):
+    if not isinstance(obj, dict):
+        refuse(f"{where} is not an object")
+    for name in names.split():
+        if name not in obj:
+            refuse(f"{where}.{name} missing")
+
+def counts(obj, names, where):
+    for name in names.split():
+        if type(obj[name]) is not int or obj[name] < 0:   # a JSON true is also an int here
+            refuse(f"{where}.{name} is not a count")
+
+sys.stdout.reconfigure(encoding="utf-8")
 try:
-    with open(p,encoding="utf-8") as fh: d=json.load(fh)
+    with open(sys.argv[1], encoding="utf-8-sig") as fh:
+        d = json.load(fh)
 except Exception:
-    emit("error","parse"); sys.exit(0)
-if not isinstance(d,dict): emit("error","notobj"); sys.exit(0)
-emit("schema", d.get("schema",""))
-emit("overall_pass", str(d.get("overall_pass",False)).lower())
-ii=d.get("image_identity",{}) or {}
-emit("vm_name", ii.get("vm_name",""))
-emit("vm_uuid", ii.get("vm_uuid",""))
-emit("image_id", ii.get("image_id",""))
-g=d.get("generated_utc","")
-emit("generated_utc", g)
+    refuse("not valid JSON")
+if not isinstance(d, dict):
+    refuse("not a JSON object")
+emit("schema", str(d.get("schema")).partition("\n")[0])
+if d.get("schema") != "stealthvm.qa-finalize":
+    sys.exit(0)
+for name, kind in TOP.items():
+    if type(d.get(name)) is not kind:
+        refuse(f"{name} missing or not of type {kind.__name__}")
+if d["schema_version"] != "1.0":
+    refuse("unsupported schema_version")
+for name, names in FIELDS.items():
+    require(d[name], names, name)
+identity, summary, checks = d["image_identity"], d["summary"], d["checks"]
+counts(summary, FIELDS["summary"], "summary")
+for i, check in enumerate(checks):
+    require(check, "id category result " + COUNTS, f"checks[{i}]")
+    counts(check, COUNTS, f"checks[{i}]")
+for name in ("vm_name", "vm_uuid", "image_id"):
+    identity[name] = value = "" if identity[name] is None else identity[name]
+    if not isinstance(value, str) or any(ord(c) < 32 for c in value):
+        refuse(f"image_identity.{name} is not plain text")
+
+rows = [["identity", identity["vm_name"], identity["vm_uuid"], identity["image_id"]]]
+rows += [["check"] + [c[k] for k in ("id", "category", "result", "residue_count", "protected_count")] for c in checks]
+rows += [["summary"] + [summary[k] for k in FIELDS["summary"].split()]]
+text = "\n".join("\x1f".join(map(str, row)) for row in rows)
+if hashlib.sha256(text.encode()).hexdigest() != d["evidence_sha256"]:
+    refuse("evidence_sha256 does not match the content")
+if d["overall_pass"] and (not checks or d["residue_items"] or summary["residue_items"]
+                          or summary["categories_residue"] or any(c["residue_count"] for c in checks)):
+    refuse("overall_pass contradicts the listed residue")
 try:
-    gt=datetime.datetime.strptime(g,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    age=(datetime.datetime.now(datetime.timezone.utc)-gt).total_seconds()/3600.0
-    emit("age_hours", "%.3f"%age)
-except Exception:
-    emit("age_hours","-1")
-' "$report" 2>/dev/null || echo "error=python-failed"
+    made = datetime.datetime.strptime(d["generated_utc"], "%Y-%m-%dT%H:%M:%SZ")
+except ValueError:
+    refuse("generated_utc is not a UTC time")
+age = datetime.datetime.now(datetime.timezone.utc) - made.replace(tzinfo=datetime.timezone.utc)
+
+emit("overall_pass", "true" if d["overall_pass"] else "false")
+for name in ("vm_name", "vm_uuid", "image_id"):
+    emit(name, identity[name])
+emit("generated_utc", d["generated_utc"])
+emit("age_hours", "%.3f" % (age.total_seconds() / 3600))
+PY
 }
 
 require_finalization_report() {
@@ -74,7 +144,7 @@ require_finalization_report() {
     local facts schema overall vm_name vm_uuid image_id generated age err
     facts="$(_finalize_report_facts "$report")"
     err="$(printf '%s\n'     "$facts" | sed -n 's/^error=//p' | head -1)"
-    [[ -z "$err" ]] || die "finalization 리포트 파싱 실패($err): $report (python3 필요 또는 JSON 손상)"
+    [[ -z "$err" ]] || die "finalization 리포트를 인정할 수 없음($err): $report — guest 에서 finalize-qa-image.ps1 로 다시 만들고 끝까지 복사하세요 (host 에는 python3 가 필요합니다)"
     schema="$(printf '%s\n'    "$facts" | sed -n 's/^schema=//p'       | head -1)"
     overall="$(printf '%s\n'   "$facts" | sed -n 's/^overall_pass=//p' | head -1)"
     vm_name="$(printf '%s\n'   "$facts" | sed -n 's/^vm_name=//p'      | head -1)"
@@ -88,15 +158,15 @@ require_finalization_report() {
 
     # Staleness (authoritative timestamp travels inside the report).
     local max_age="${STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS:-168}"
-    if [[ "$age" == "-1" || -z "$age" ]]; then
-        die "리포트 생성시각 파싱 실패(generated_utc=$generated) — 신선도 검증 불가: $report"
-    fi
+    [[ "$max_age" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS='$max_age' — 시간 수를 숫자로 지정하세요"
+    [[ -n "$age" ]] || die "리포트 생성시각을 알 수 없음 — 신선도 검증 불가: $report"
     # float compare via awk
     if awk -v a="$age" -v m="$max_age" 'BEGIN{exit !(a>m)}'; then
         die "finalization 리포트가 오래됨(${age}h > ${max_age}h) — 이미지 재-finalize 필요: $report"
     fi
-    if awk -v a="$age" 'BEGIN{exit !(a<-0.05)}'; then
-        log_warn "리포트 생성시각이 미래($generated) — 호스트/게스트 시계 확인"
+    # Five minutes cover clock drift. A later time would keep the report "fresh" for longer than max_age.
+    if awk -v a="$age" 'BEGIN{exit !(a*60 < -5)}'; then
+        die "리포트 생성시각이 미래입니다(generated_utc=$generated) — guest 의 시간대와 host·guest 시계를 맞추고 다시 finalize 하세요: $report"
     fi
 
     # Identity binding: never accept a report from another VM/host.
@@ -131,11 +201,28 @@ require_finalization_report() {
 }
 # <<<STEALTHVM_FINALIZE_GATE_END
 
-# ── R23: hidden KVM PV enforcement 가드 (끄는 옵션 없음) ────────────────────
-# `virsh define` 은 $DOMAIN_XML 파일을, `virsh start` 는 libvirt 에 저장된 정의를
-# 쓴다. 파일만 고쳤거나, virsh edit 으로 바꿨거나, 예전 정의가 남아 있으면 둘이
-# 다르므로 각 명령이 실제로 쓰는 쪽을 검사한다. 규칙: lib/common.sh
-# stealthvm_pv_enforce_check_xml. 복구 절차: docs/pv-msr-enforce-checklist.md.
+# ── 도메인 XML 검사 ─────────────────────────────────────────
+# `virsh define` 은 $DOMAIN_XML 파일을, `virsh start` 는 libvirt 에 저장된 정의나 managed save
+# 이미지에 든 XML 을 쓴다. 파일이나 설정만 고쳤거나, virsh edit 으로 바꿨거나, 예전 정의가 남아
+# 있으면 서로 다르므로 각 명령이 실제로 쓰는 쪽을 검사한다 (M13).
+definition=""         # libvirt 가 시작할 정의의 사본
+definition_label=""   # 메시지에 적을 출처
+read_start_definition() {
+    local saved
+    local -a dump=(dumpxml --inactive "$VM_NAME")
+    definition_label="libvirt 에 저장된 '$VM_NAME' 정의"
+    saved="$(sudo virsh list --all --name --with-managed-save)" \
+        || die "managed save 목록 조회 실패 — '$VM_NAME' 을 무엇으로 시작할지 몰라 검증 불가"
+    if grep -Fxq -- "$VM_NAME" <<< "$saved"; then
+        dump=(managedsave-dumpxml "$VM_NAME")
+        definition_label="'$VM_NAME' managed save 이미지"
+    fi
+    definition="$(mktemp "${TMPDIR:-/tmp}/stealthvm-definition.XXXXXX")" || die "임시 파일 생성 실패 — 검증 불가"
+    sudo virsh "${dump[@]}" > "$definition" || die "XML 을 읽지 못해 검증 불가 — ${definition_label}"
+}
+
+# R23: hidden KVM PV enforcement 가드 (끄는 옵션 없음). 규칙: lib/common.sh stealthvm_pv_enforce_check_xml.
+# 복구 절차: docs/pv-msr-enforce-checklist.md.
 require_pv_enforce_file() {
     stealthvm_pv_enforce_require_knob
     stealthvm_pv_enforce_check_xml "$DOMAIN_XML" \
@@ -144,55 +231,58 @@ require_pv_enforce_file() {
 
 require_pv_enforce_defined() {
     stealthvm_pv_enforce_require_knob
-    local live saved label="libvirt 에 저장된 '$VM_NAME' 정의" rc=0
-    local -a dump=(dumpxml --inactive "$VM_NAME")
-    # managed save 이미지가 있으면 virsh start 는 저장된 정의가 아니라 이미지에
-    # 들어 있는 XML 로 복원한다.
-    saved="$(sudo virsh list --all --name --with-managed-save)" \
-        || die "managed save 목록 조회 실패 — PV enforce 검증 불가, '$VM_NAME' 을 시작하지 않음"
-    if grep -Fxq -- "$VM_NAME" <<< "$saved"; then
-        dump=(managedsave-dumpxml "$VM_NAME")
-        label="'$VM_NAME' managed save 이미지"
-    fi
-    live="$(mktemp "${TMPDIR:-/tmp}/stealthvm-pv-enforce.XXXXXX")" || die "임시 파일 생성 실패 — PV enforce 검증 불가"
-    if sudo virsh "${dump[@]}" > "$live"; then
-        stealthvm_pv_enforce_check_xml "$live" "$label" || rc=$?
-        if (( rc == 0 )); then check_domain_xml "$live" active || rc=$?; fi
-    else
-        rc=2
-        log_err "PV enforce 가드: XML 을 읽지 못해 검증 불가 — ${label}"
-    fi
-    rm -f "$live"
-    (( rc == 0 )) || die "hidden KVM PV enforcement 가드 실패 — '$VM_NAME' 을 시작하지 않음 (검사 대상: ${label}). 복구 절차: docs/pv-msr-enforce-checklist.md"
+    read_start_definition
+    stealthvm_pv_enforce_check_xml "$definition" "$definition_label" \
+        || die "hidden KVM PV enforcement 가드 실패 — '$VM_NAME' 을 시작하지 않음 (검사 대상: ${definition_label}). 복구 절차: docs/pv-msr-enforce-checklist.md"
 }
 
-# 쓰기와 같은 권한(sudo)으로 경로가 있는지 확인한다: 0 = 있음, 1 = 없음.
+# M14: 쓰기와 같은 권한(sudo)으로 경로가 있는지 확인한다: 0 = 있음, 1 = 없음.
 # 어느 쪽인지 확인할 수 없으면 중단한다. 볼 수 없는 것을 없는 것으로 보지 않는다.
+# 결과는 path_state(present, link, absent)에도 남는다.
+path_state=""
 root_path_exists() {
-    if sudo test -e "$1" || sudo test -L "$1"; then return 0; fi
-    sudo test ! -e "$1" || die "$1 이 있는지 확인할 수 없습니다 — sudo 권한을 확인하세요"
-    return 1
+    path_state="$(stealthvm_path_state "$1")" || die "$1 이 있는지 확인할 수 없습니다 — sudo 권한과 파일 시스템을 확인하세요"
+    [[ "$path_state" != absent ]]
 }
 
-# 이름 조회 실패를 "도메인 없음"으로 해석하지 않는다. 기존 도메인은
-# 비활성 정의와 실제 파일 기반 NVRAM을 모두 확보한 뒤에만 재정의한다.
+# XML 을 현재 설정과 대조한다 (H1). ROLE 에 따라 출력이 다르다.
+#   candidate  define 할 파일. PCI 장치가 설정과 정확히 같아야 한다. 디스크를 출력한다.
+#   start      시작할 정의. 설정한 PCI 장치가 모두 있어야 한다. virsh edit 으로 더한 장치는 받아들이고,
+#              host 가 쓰는지는 check_host_devices 가 본다. 디스크를 출력한다.
+#   backup     교체할 정의. 디스크와 장치는 바뀔 수 있다. NVRAM 경로를 출력한다.
+#   devices    신원만 확인하고 PCI 장치의 주소를 출력한다.
 check_domain_xml() {
-    local xml="$1" role="$2"
-    [[ "${SMBIOS_SYS_UUID:-}" =~ ^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$ ]] || return 1
-    python3 -I - "$xml" "$role" "$VM_NAME" "${SMBIOS_SYS_UUID:-}" "${NVME_PCI:-}" \
-        "${TPM_TYPE:-swtpm}" "${STEALTHVM_TPM_EXTERNAL:-0}" "${STEALTHVM_ALLOW_TPM_PASSTHROUGH:-0}" <<'PY'
-import sys, uuid, xml.etree.ElementTree as ET
-path, role, name, expected, nvme, tpm, external, allow = sys.argv[1:]
+    python3 -I - "$1" "$2" "$VM_NAME" "$SMBIOS_SYS_UUID" \
+        "${TPM_TYPE:-swtpm}" "${STEALTHVM_TPM_EXTERNAL:-0}" "${STEALTHVM_ALLOW_TPM_PASSTHROUGH:-0}" \
+        "GPU_PCI=${GPU_PCI:-}" "GPU_AUDIO_PCI=${GPU_PCI:+${GPU_AUDIO_PCI:-}}" "NVME_PCI=${NVME_PCI:-}" \
+        "NIC_PCI=${NIC_PCI:-}" "USB_PCI=${USB_PCI:-}" <<'PY'
+import re, sys, uuid, xml.etree.ElementTree as ET
+path, role, name, expected, tpm, external, allow, *settings = sys.argv[1:]
 root = ET.parse(path).getroot()
 if root.tag != "domain" or len(root.findall("name")) != 1 or root.findtext("name") != name:
     sys.exit("domain name mismatch")
 if len(root.findall("uuid")) != 1 or uuid.UUID(root.findtext("uuid")) != uuid.UUID(expected):
     sys.exit("domain UUID mismatch")
-if role == "candidate" and not nvme:
-    disks = root.findall("devices/disk[@device='disk']/source")
-    if len(disks) != 1 or not disks[0].get("file"):
-        sys.exit("configured disk path mismatch")
-    print(disks[0].get("file"))
+
+# <hostdev>, <interface type='hostdev'> and <disk type='nvme'> all name the host device like this.
+devices = {"%04x:%02x:%02x.%x" % tuple(int(a.get(k, "0"), 16) for k in ("domain", "bus", "slot", "function"))
+           for a in root.findall("devices/*/source/address[@slot]")}
+if role == "devices":
+    print(*sorted(devices))
+    sys.exit(0)
+
+backends = root.findall("devices/tpm/backend")
+if tpm == "swtpm" and external == "0":
+    owner = "emulator"
+elif tpm == "passthrough" and allow == "1":
+    owner = "passthrough"
+else:
+    sys.exit("TPM owner unverified: external or unauthorized backend")
+if len(root.findall("devices/tpm")) != 1 or len(backends) != 1 or backends[0].get("type") != owner:
+    sys.exit("TPM backend mismatch")
+if owner == "passthrough" and backends[0].find("device[@path='/dev/tpm0']") is None:
+    sys.exit("TPM device mismatch")
+
 if role == "backup":
     stores = root.findall("os/nvram")
     if stores:
@@ -203,103 +293,68 @@ if role == "backup":
             sys.exit("unsupported NVRAM storage")
         print(value)
     sys.exit(0)
-devices = root.findall("devices/tpm")
-backends = root.findall("devices/tpm/backend")
-if tpm == "swtpm" and external == "0":
-    owner = "emulator"
-elif tpm == "passthrough" and allow == "1":
-    owner = "passthrough"
-else:
-    sys.exit("TPM owner unverified: external or unauthorized backend")
-if len(devices) != 1 or len(backends) != 1 or backends[0].get("type") != owner:
-    sys.exit("TPM backend mismatch")
-if owner == "passthrough" and backends[0].find("device[@path='/dev/tpm0']") is None:
-    sys.exit("TPM device mismatch")
+
+wanted = {}
+for setting in settings:
+    key, _, addr = setting.partition("=")
+    if addr:
+        m = re.fullmatch(r"(?:([\da-f]{1,4}):)?([\da-f]{1,2}):([\da-f]{1,2})\.([0-7])", addr.lower(), re.ASCII)
+        if not m:
+            sys.exit(f"invalid PCI address: {setting}")
+        wanted["%04x:%02x:%02x.%x" % tuple(int(part or "0", 16) for part in m.groups())] = key
+missing = [f"{wanted[addr]}={addr}" for addr in wanted if addr not in devices]
+if missing:
+    sys.exit("configured but not in the definition: " + ", ".join(missing))
+if role == "candidate" and devices - wanted.keys():
+    sys.exit("in the definition but not configured: " + ", ".join(sorted(devices - wanted.keys())))
+for disk in root.findall("devices/disk"):
+    if disk.get("device", "disk") not in ("cdrom", "floppy"):
+        source = disk.find("source")
+        print((source is not None and source.get("file")) or f"<{disk.get('type')} disk>")
 PY
 }
 
+# 설정만 file 디스크와 NVMe 사이에서 바꾸거나 주소만 바꾸면 예전 정의의 디스크에 설치하거나 부팅하게
+# 된다. 디스크를 만들고, 정의하고, 시작하기 전에 거부한다 (H1).
 check_candidate() {
-    local image
-    image="$(check_domain_xml "$DOMAIN_XML" candidate)" || die "후보 XML 식별자 또는 TPM 소유권 오류"
-    [[ -n "${NVME_PCI:-}" || "$image" == "/var/lib/libvirt/images/${VM_NAME}.qcow2" ]] || die "디스크 경로 불일치"
+    local disks want="$DISK_IMAGE"
+    [[ -z "${NVME_PCI:-}" ]] || want=""
+    disks="$(check_domain_xml "$DOMAIN_XML" candidate)" \
+        || die "$DOMAIN_XML 이 현재 설정과 다릅니다 — 06-xml-generate.sh 를 다시 실행하세요"
+    [[ "$disks" == "$want" ]] \
+        || die "$DOMAIN_XML 의 디스크(${disks:-없음})가 현재 설정(${want:-NVMe $NVME_PCI})과 다릅니다 — 06-xml-generate.sh 를 다시 실행하세요"
 }
 
-# passthrough 할 PCI 장치를 host 가 쓰고 있으면 중단한다. 도메인 XML 은 표준 입력이다.
-# managed='yes' 라서 VM 을 시작하면 libvirt 가 장치를 host 에서 떼어 낸다. 주소나 host
-# 상태는 02 와 06 을 실행한 뒤에도 바뀐다. ZFS 처럼 /proc 에 장치가 드러나지 않는 사용은
-# 찾지 못한다. STEALTHVM_HOST_ROOT 는 시험용이다.
-check_host_devices() {
-    local sys="${STEALTHVM_HOST_ROOT:-}/sys" proc="${STEALTHVM_HOST_ROOT:-}/proc"
-    local wanted busy routes bdf dev path name node number driver failed=0
-    wanted="$(python3 -I -c '
-import sys, xml.etree.ElementTree as ET
-for a in ET.parse(sys.stdin.buffer).getroot().findall("devices/hostdev[@type=\"pci\"]/source/address"):
-    print("%04x:%02x:%02x.%x" % tuple(int(a.get(k, "0"), 16) for k in ("domain", "bus", "slot", "function")))
-')" || die "XML 에서 passthrough 장치를 읽을 수 없습니다"
-    [[ -n "$wanted" ]] || return 0
-
-    # 마운트한 장치 번호와 원본 이름, 스왑, 기본 경로의 인터페이스
-    busy=" $(awk '{ print $3; for (i = 7; i < NF; i++) if ($i == "-") { print $(i + 2); break } }' "$proc/self/mountinfo" \
-        | sed 's#.*/##' | tr '\n' ' ')" || die "마운트 목록을 읽을 수 없습니다"
-    busy+="$(awk 'NR > 1 { print $1 }' "$proc/swaps" | sed 's#.*/##' | tr '\n' ' ') " || die "스왑 목록을 읽을 수 없습니다"
-    # 여러 디스크로 만든 btrfs 는 마운트 목록에 한 장치만 나온다.
-    for path in "$sys"/fs/btrfs/*/devices/*; do busy+="${path##*/} "; done
-    routes=" $(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1 }' "$proc/net/route" | tr '\n' ' ')" \
-        || die "라우팅 표를 읽을 수 없습니다"
-    if [[ -r "$proc/net/ipv6_route" ]]; then
-        routes+="$(awk '$1 ~ /^0+$/ && $2 == "00" && $NF != "lo" { print $NF }' "$proc/net/ipv6_route" | tr '\n' ' ') "
+check_start_definition() {
+    local disks has=0 want=1
+    if (( ! installing )) && grep -Fq -- "$INSTALL_MARK" "$definition"; then
+        die "${definition_label}는 최초 설치용입니다 — '07-deploy.sh all' 로 최종 정의를 적용하세요"
     fi
-
-    for bdf in $wanted; do
-        dev="$sys/bus/pci/devices/$bdf"
-        if [[ ! -d "$dev" ]]; then
-            log_err "$bdf: host 에 없는 PCI 장치입니다"
-            failed=1
-            continue
-        fi
-        while IFS= read -r path; do
-            name="${path##*/}"
-            if [[ "$path" == */net/"$name" ]]; then
-                # 브리지나 본딩에 속한 NIC 는 상위 인터페이스가 기본 경로를 가진다.
-                node="$(sed -n 's/^INTERFACE=//p' "$path/master/uevent" 2>/dev/null)" || node=""
-                node="${node:-$name}"
-                if [[ "$routes" == *" $name "* || "$routes" == *" $node "* ]]; then
-                    log_err "$bdf: host 의 기본 경로가 이 NIC($name)를 씁니다"
-                    failed=1
-                fi
-                continue
-            fi
-            # NVMe multipath 는 PCI 아래에 nvme0c0n1, /sys/class/block 에 nvme0n1 로 보인다.
-            if [[ "$name" =~ ^(nvme[0-9]+)c[0-9]+(n[0-9]+)$ ]]; then name="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"; fi
-            for node in "$sys/class/block/$name" "$sys/class/block/$name/$name"*; do
-                [[ -r "$node/dev" ]] || continue
-                read -r number < "$node/dev"
-                if [[ "$busy" == *" $number "* || "$busy" == *" ${node##*/} "* || -n "$(ls -A "$node/holders" 2>/dev/null)" ]]; then
-                    log_err "$bdf: host 가 이 저장 장치(${node##*/})를 쓰고 있습니다 (마운트, 스왑, LVM, 암호화 또는 RAID)"
-                    failed=1
-                fi
-            done
-        done < <(find "$dev/" -mindepth 1 -type d \( -path '*/block/*' -o -path '*/net/*' -o -name 'nvme*n[0-9]*' \) -prune)
-
-        # VFIO 는 그룹의 모든 장치가 host 드라이버에서 떨어져 있어야 그룹을 연다.
-        if [[ ! -d "$dev/iommu_group/devices" ]]; then
-            log_err "$bdf: IOMMU 그룹이 없습니다 — BIOS 와 커널에서 IOMMU 를 켜야 합니다 (modules/02-iommu-vfio.sh)"
-            failed=1
-            continue
-        fi
-        for path in "$dev/iommu_group/devices/"*; do
-            name="${path##*/}"
-            [[ $'\n'"$wanted"$'\n' != *$'\n'"$name"$'\n'* ]] || continue
-            driver="$(sed -n 's/^DRIVER=//p' "$sys/bus/pci/devices/$name/uevent")" || driver="?"
-            case "$driver" in
-                ""|vfio-pci|pci-stub|pcieport) ;;
-                *) log_err "$bdf: 같은 IOMMU 그룹의 $name 을 host 드라이버 '$driver' 가 쓰고 있습니다"; failed=1 ;;
-            esac
-        done
-    done
-    (( failed == 0 )) || die "passthrough 장치를 넘길 수 없습니다 — 배포 차단"
+    disks="$(check_domain_xml "$definition" start)" \
+        || die "${definition_label}가 현재 설정과 다릅니다 — 06-xml-generate.sh 와 07-deploy.sh all 로 다시 적용하세요"
+    if grep -Fxq -- "$DISK_IMAGE" <<< "$disks"; then has=1; fi
+    [[ -z "${NVME_PCI:-}" ]] || want=0
+    (( has == want )) \
+        || die "${definition_label}의 디스크(${disks:-없음})가 현재 설정과 다릅니다 — 06-xml-generate.sh 와 07-deploy.sh all 로 다시 적용하세요"
 }
 
+# H2: managed='yes' 라서 VM 을 시작하면 libvirt 가 PCI 장치를 host 에서 떼어 낸다. 주소나 host 상태는
+# 02 와 06 을 실행한 뒤에도 바뀌므로 인자로 받은 XML 의 장치를 02 와 같은 검사로 다시 확인한다.
+check_host_devices() {
+    local devices rc=0
+    devices="$(check_domain_xml "$1" devices)" || die "XML 에서 passthrough 장치를 읽을 수 없습니다: $1"
+    [[ -n "$devices" ]] || return 0
+    # shellcheck disable=SC2086  # 공백으로 나눈 PCI 주소
+    check_vfio_devices $devices || rc=$?
+    case "$rc" in
+        0) ;;
+        3) die "IOMMU 그룹이 없습니다 — BIOS 와 커널에서 IOMMU 를 켜야 합니다 (modules/02-iommu-vfio.sh)" ;;
+        *) die "passthrough 장치를 넘길 수 없습니다 — 배포 차단" ;;
+    esac
+}
+
+# 이름 조회 실패를 "도메인 없음"으로 해석하지 않는다. 기존 도메인은
+# 비활성 정의와 실제 파일 기반 NVRAM을 모두 확보한 뒤에만 재정의한다.
 existing_domain() {
     local names ids state current
     names="$(sudo virsh list --all --name)" || die "도메인 목록 조회 실패"
@@ -326,7 +381,7 @@ backup_domain() {
     fi
     local copy
     copy="$(mktemp)" || die "백업 확인용 파일 생성 실패"
-    if ! sudo cat "$bdir/domain.xml" >"$copy" || ! check_domain_xml "$copy" active || ! vars_fd="$(check_domain_xml "$copy" backup)"; then
+    if ! sudo cat "$bdir/domain.xml" >"$copy" || ! vars_fd="$(check_domain_xml "$copy" backup)"; then
         rm -f "$copy"
         die "기존 정의/저장소 확인 실패: $bdir"
     fi
@@ -393,20 +448,21 @@ PY
 prepare_install() {
     [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML — 06-xml-generate.sh 를 먼저 실행하세요"
     installing=1
-    trap cleanup_disk EXIT
     install_file="$(mktemp "${TMPDIR:-/tmp}/stealthvm-install.XXXXXX")" || die "임시 파일 생성 실패"
     install_xml "$1" > "$install_file" || die "설치용 XML 생성 실패"
     DOMAIN_XML="$install_file"
 }
 
+# 설치는 디스크에 새로 쓴다. 이어서 하는 설치라도 그 설치의 정의에 없던 디스크 파일은 쓰지 않는다.
 require_first_install() {
-    local stored
+    local stored=""
     if (( was_defined )); then
         stored="$(sudo virsh dumpxml --inactive "$VM_NAME")" || die "저장된 정의 조회 실패"
         [[ "$stored" == *"$INSTALL_MARK"* ]] \
             || die "'$VM_NAME' 은 이미 배포한 도메인입니다 — install 은 최초 설치에만 쓸 수 있습니다"
-    elif [[ -z "${NVME_PCI:-}" ]] && root_path_exists "/var/lib/libvirt/images/${VM_NAME}.qcow2"; then
-        die "디스크가 이미 있습니다: /var/lib/libvirt/images/${VM_NAME}.qcow2 — 다시 설치하려면 먼저 직접 옮기거나 지우세요"
+    fi
+    if [[ -z "${NVME_PCI:-}" && "$stored" != *"<source file='$DISK_IMAGE'"* ]] && root_path_exists "$DISK_IMAGE"; then
+        die "디스크가 이미 있습니다: $DISK_IMAGE — 다시 설치하려면 먼저 직접 옮기거나 지우세요"
     fi
 }
 
@@ -414,11 +470,11 @@ was_defined=0
 preflight_domain() {
     [[ "$VM_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "안전하지 않은 VM_NAME"
     [[ -f "$DOMAIN_XML" ]] || die "도메인 XML 없음: $DOMAIN_XML"
-    require_sgx_ready
+    require_sgx_ready "$DOMAIN_XML"
     require_pv_enforce_file
     check_candidate
     virt-xml-validate "$DOMAIN_XML" domain || die "후보 XML 스키마 확인 실패"
-    [[ "$1" == disk ]] || check_host_devices < "$DOMAIN_XML"
+    [[ "$1" == disk ]] || check_host_devices "$DOMAIN_XML"
     if existing_domain; then was_defined=1; fi
     if (( installing )); then require_first_install; fi
     if (( was_defined )); then
@@ -432,20 +488,19 @@ preflight_domain() {
 # 새 디스크는 같은 디렉터리에 완성하고 기존 경로를 덮어쓰지 않는다.
 # 정의가 존재하거나 조회가 불확실하면 참조 중일 수 있으므로 삭제하지 않는다.
 disk_stage=""
-disk_path=""
 disk_committed=0
-cleanup_disk() {
+cleanup() {
     local rc=$? names ids
     trap - EXIT
-    [[ -z "$install_file" ]] || rm -f -- "$install_file"
+    rm -f -- ${install_file:+"$install_file"} ${definition:+"$definition"}
     if [[ -n "$disk_stage" ]]; then
-        if (( rc != 0 && disk_committed == 0 )) && sudo test "$disk_stage" -ef "$disk_path"; then
+        if (( rc != 0 && disk_committed == 0 )) && sudo test "$disk_stage" -ef "$DISK_IMAGE"; then
             if names="$(sudo virsh list --all --name)" && ids="$(sudo virsh list --all --uuid)" &&
                [[ $'\n'"$names"$'\n' != *$'\n'"$VM_NAME"$'\n'* &&
                   $'\n'"${ids,,}"$'\n' != *$'\n'"${SMBIOS_SYS_UUID,,}"$'\n'* ]]; then
-                sudo rm -f -- "$disk_path" || log_err "신규 디스크 회수 실패: $disk_path"
+                sudo rm -f -- "$DISK_IMAGE" || log_err "신규 디스크 회수 실패: $DISK_IMAGE"
             else
-                log_warn "도메인 정의 확인 필요 — 디스크 보존: $disk_path"
+                log_warn "도메인 정의 확인 필요 — 디스크 보존: $DISK_IMAGE"
             fi
         fi
         sudo rm -f -- "$disk_stage" || { log_err "임시 디스크 회수 실패"; rc=1; }
@@ -479,39 +534,37 @@ qemu_account() {
 
 create_disk() {
     [[ -z "${NVME_PCI:-}" ]] || return 0
-    disk_path="/var/lib/libvirt/images/${VM_NAME}.qcow2"
-    if sudo test -L "$disk_path"; then die "디스크 심볼릭 링크 거부"; fi
-    if root_path_exists "$disk_path"; then
-        sudo test -f "$disk_path" || die "디스크 경로가 일반 파일이 아닙니다: $disk_path"
-        log_info "기존 디스크 유지: $disk_path"
+    if root_path_exists "$DISK_IMAGE"; then
+        [[ "$path_state" != link ]] || die "디스크 심볼릭 링크 거부: $DISK_IMAGE"
+        sudo test -f "$DISK_IMAGE" || die "디스크 경로가 일반 파일이 아닙니다: $DISK_IMAGE"
+        log_info "기존 디스크 유지: $DISK_IMAGE"
         return 0
     fi
     (( was_defined == 0 )) || die "기존 도메인의 디스크 누락 — 자동 재생성 거부"
     local size="${STEALTHVM_DISK_SIZE:-128G}" owner
     [[ "$size" =~ ^[1-9][0-9]*[MGT]$ ]] || die "STEALTHVM_DISK_SIZE='$size' — <정수>M, G 또는 T 로 지정하세요 (예: 128G)"
     owner="$(qemu_account)" || die "QEMU 실행 계정을 찾을 수 없습니다 — /etc/libvirt/qemu.conf 에 user 와 group 을 지정하세요"
-    trap cleanup_disk EXIT
-    disk_stage="$(sudo mktemp "${disk_path}.XXXXXXXX")" || die "임시 디스크 생성 실패"
+    disk_stage="$(sudo mktemp "${DISK_IMAGE}.XXXXXXXX")" || die "임시 디스크 생성 실패"
     sudo qemu-img create -f qcow2 -o preallocation=metadata "$disk_stage" "$size" || die "이미지 생성 실패"
     sudo chown "$owner" "$disk_stage" || die "이미지 소유자 설정 실패"
-    sudo ln -T -- "$disk_stage" "$disk_path" || die "이미지 경로 충돌"
-    log_ok "디스크 생성 완료: $disk_path ($size, 소유자 $owner)"
+    sudo ln -T -- "$disk_stage" "$DISK_IMAGE" || die "이미지 경로 충돌"
+    log_ok "디스크 생성 완료: $DISK_IMAGE ($size, 소유자 $owner)"
 }
 
 # ── R23: SGX 배포 게이트 ────────────────────────────────────
-# XML 이 현재 SGX_MODE 로 생성됐는지, passthrough 면 host 와 libvirt 가 지금도
-# 지원하는지 확인한다. 'all' 은 디스크/TPM 을 만들기 전에 먼저 호출한다.
-SGX_READY=0
+# 인자로 받은 XML 이 현재 SGX_MODE 로 생성됐는지, passthrough 면 host 와 libvirt 가 지금도 지원하는지
+# 확인한다. 디스크를 만들기 전에는 06 의 파일로, 시작하기 전에는 시작할 정의로 부른다.
+SGX_HOST_READY=""   # host 검사를 통과한 에뮬레이터
 require_sgx_ready() {
-    (( SGX_READY == 0 )) || return 0
+    local file="$1" label="${2:-$1}"
     if ! declare -F stealthvm_sgx_mode >/dev/null 2>&1; then
         [[ "${SGX_MODE:-off}" == "off" ]] || die "lib/sgx-policy.sh 가 없어 SGX_MODE='${SGX_MODE}' 를 검증할 수 없음"
         return 0
     fi
 
-    local mode state rc=0
+    local mode state emulator caps rc=0
     mode="$(stealthvm_sgx_mode)" || die "SGX_MODE 값 오류 — 배포 차단"
-    state="$(stealthvm_sgx_xml_state "$DOMAIN_XML")" || state="missing"
+    state="$(stealthvm_sgx_xml_state "$file")" || state="missing"
     case "$mode:$state" in
         off:hidden|off:missing) ;;
         off:none)
@@ -520,6 +573,8 @@ require_sgx_ready() {
             fi
             ;;
         passthrough:passthrough)
+            emulator="$(sed -n 's|^ *<emulator>\(.*\)</emulator>.*|\1|p' "$file")"
+            [[ -z "$emulator" || "$SGX_HOST_READY" != "$emulator" ]] || return 0
             stealthvm_sgx_host_preflight || rc=$?
             case "$rc" in
                 0) ;;
@@ -528,18 +583,16 @@ require_sgx_ready() {
             esac
             # libvirt 는 QEMU 를 자기 실행 계정으로 probe 하므로, 그 계정이 /dev/sgx_vepc 를
             # 열 수 없으면 host 검사를 통과해도 sgx-epc 를 미지원으로 판단한다.
-            local emulator caps
-            emulator="$(sed -n 's|^ *<emulator>\(.*\)</emulator>.*|\1|p' "$DOMAIN_XML")"
             caps="$(sudo virsh domcapabilities --virttype kvm --emulatorbin "$emulator")" \
                 || die "virsh domcapabilities 실패 — libvirt 의 SGX 지원을 확인할 수 없음"
             [[ "$caps" == *"<sgx supported='yes'>"* ]] \
                 || die "libvirt 가 '$emulator' 의 SGX EPC 를 지원하지 않음으로 보고함 — QEMU 실행 계정의 /dev/sgx_vepc 권한과 libvirt capabilities 캐시를 확인하세요 (docs/sgx-passthrough.md)"
             ;;
         *)
-            die "도메인 XML(SGX=$state)과 SGX_MODE=$mode 불일치 — 06-xml-generate.sh 를 다시 실행하세요: $DOMAIN_XML"
+            die "도메인 XML(SGX=$state)과 SGX_MODE=$mode 불일치 — 06-xml-generate.sh 로 다시 생성해 배포하세요: $label"
             ;;
     esac
-    SGX_READY=1
+    SGX_HOST_READY="${emulator:-}"
 }
 
 define_vm() {
@@ -573,9 +626,11 @@ setup_hook() {
     local hook_dir="/etc/libvirt/hooks"
     local hook="$hook_dir/qemu"
     local preserved="$hook_dir/qemu.stealthvm-preserved"
-    local stage text active=0
+    local stage text active=0 path
     sudo mkdir -p "$hook_dir"
-    if sudo test -L "$hook" || sudo test -L "$preserved"; then die "훅 심볼릭 링크 교체 거부"; fi
+    for path in "$hook" "$preserved"; do
+        if root_path_exists "$path" && [[ "$path_state" == link ]]; then die "훅 심볼릭 링크 교체 거부: $path"; fi
+    done
 
     # AR-05: (a) preserve a pre-existing non-StealthVM hook once and chain-invoke
     # it, so admin automation keeps running for all guests exactly as before, and
@@ -667,22 +722,15 @@ check_legacy_hook() {
     fi
 }
 
-# 시작할 때 실제로 쓰일 정의를 확인한다. define 한 뒤에도 host 장치의 상태는 바뀐다.
-check_stored_definition() {
-    local stored
-    stored="$(sudo virsh dumpxml --inactive "$VM_NAME")" || die "저장된 정의 조회 실패"
-    if (( ! installing )) && [[ "$stored" == *"$INSTALL_MARK"* ]]; then
-        die "저장된 정의는 최초 설치용입니다 — '07-deploy.sh all' 로 최종 정의를 적용하세요"
-    fi
-    check_host_devices <<< "$stored"
-}
-
+# 시작할 때 쓰일 정의 하나로 모든 검사를 하고, host 장치는 시작하기 바로 전에 본다. define 한 뒤에도
+# 정의와 host 의 상태는 바뀐다.
 start_vm() {
     check_legacy_hook
-    require_sgx_ready
     log_step "VM 시작: $VM_NAME"
     require_pv_enforce_defined
-    check_stored_definition
+    check_start_definition
+    require_sgx_ready "$definition" "$definition_label"
+    check_host_devices "$definition"
     sudo virsh start "$VM_NAME" || die "VM 시작 실패 — 정의와 디스크 보존"
 
     if LC_ALL=C sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "running"; then
@@ -718,6 +766,10 @@ main() {
         [[ -f "$iso" ]] || die "ISO 파일 없음: $iso"
         iso="$(realpath -- "$iso")" || die "ISO 경로 확인 실패"
     fi
+    trap cleanup EXIT
+    case "$action" in   # UUID 는 06 이 정해 저장한 값을 쓴다 (M11)
+        all|install|disk|define|start|iso) stealthvm_resolve_vm_uuid ;;
+    esac
     case "$action" in
         all)
             require_finalization_report
@@ -745,6 +797,7 @@ main() {
             [[ -n "$iso" ]] || usage
             require_finalization_report
             require_pv_enforce_defined
+            check_start_definition
             attach_windows_iso "$iso"
             ;;
         *) usage ;;

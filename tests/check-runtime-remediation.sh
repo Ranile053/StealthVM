@@ -68,9 +68,11 @@ else
     n=$(( pc ))
     if (( (n >> 15) & 1 )); then no "active PERF_CAPS=$pc sets PERF_METRICS bit15"; else ok "active PERF_CAPS=$pc has bit15 clear"; fi
 fi
-# None of module 15's per-brand values set bit15.
-for v in 0x6C70485 0x6870517 0x6C70405; do
-    if (( ((v) >> 15) & 1 )); then no "per-brand $v sets bit15"; else ok "per-brand $v bit15 clear"; fi
+# None of module 15's per-brand values set bit15. They are read from its function, as bash parsed it.
+values="$(R5_LIB_ONLY=1 STEALTHVM_ROOT="$ROOT" bash -c '. "$1" && declare -f r5_perf_caps_for_brand' _ "$M15" 2>/dev/null | grep -oE '0x[0-9A-Fa-f]+' | sort -u)"
+if (( $(wc -w <<<"$values") < 2 )); then no "cannot read the per-brand values of r5_perf_caps_for_brand"; fi
+for v in $values; do
+    if (( (v >> 15) & 1 )); then no "per-brand $v sets bit15"; else ok "per-brand $v bit15 clear"; fi
 done
 
 # ---------------------------------------------------------------------------
@@ -84,7 +86,7 @@ sec "F-08 module 28 wires the write-shadow reset seed (SHAPE=1) / fails closed"
 presentF "$M28" 'SHADOW_MODPROBE_CONF=' "mod28 defines a dedicated shadow drop-in path"
 presentF "$M28" 'stealthvm_profile_tsx_ctrl=' "mod28 binds stealthvm_profile_tsx_ctrl at modprobe time"
 presentF "$M28" 'sc_handle_shadow_shape_modprobe' "mod28 has the shadow-wiring function"
-presentE "$M28" 'sc_handle_shadow_shape_modprobe\b.*|main\(\)' "mod28 (function present)"
+presentE "$M28" '^sc_handle_shadow_shape_modprobe\(\)' "mod28 defines it (a mention is not enough)"
 # SHAPE=1 requires KVM_PATCH=true (fail closed), else scrub.
 presentE "$M28" 'STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE.*!=.*1' "mod28 gates/scrubs on SHAPE!=1"
 presentE "$M28" 'KVM_PATCH.*!=.*true' "mod28 fail-closed when SHAPE=1 without KVM_PATCH"

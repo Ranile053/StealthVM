@@ -21,6 +21,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="17-hv-msr-hardening"
 MODULE_TAG="[hv-msr]"
@@ -254,14 +258,12 @@ hv_write_modprobe_conf() {
     # Strip legacy pre-R6.1 lines that leaked salt/seed into the conf.
     local existing=""
     if [[ -r "${MODPROBE_CONF}" ]]; then
-        existing=$(grep -vE 'stealthvm_hv_(partition_salt|seed)=' "${MODPROBE_CONF}" \
-                   | grep -v 'stealthvm_hv_' || true)
+        existing=$(sed '/stealthvm_hv_/d' "${MODPROBE_CONF}") || die "cannot read ${MODPROBE_CONF}"
     fi
 
-    local tmp
-    tmp=$(mktemp)
+    local tmp="${TXN_DIR}/new"   # goes away with the transaction
     {
-        [[ -n "${existing}" ]] && printf '%s\n' "${existing}"
+        [[ -z "${existing}" ]] || printf '%s\n' "${existing}"
         cat <<EOF
 # StealthVM R6.1 D2-hv-msr-shape (module 17) parameters - do not hand-edit.
 # NOTE: stealthvm_hv_partition_salt and stealthvm_hv_seed are secrets and are
@@ -272,7 +274,6 @@ options kvm stealthvm_hv_enable=1 stealthvm_hv_tsc_freq_hz=${tsc_hz} stealthvm_h
 EOF
     } > "${tmp}"
     install -m 0600 -o root -g root "${tmp}" "${MODPROBE_CONF}"
-    rm -f "${tmp}"
 }
 
 # ---------------------------------------------------------------------------
@@ -291,17 +292,15 @@ hv_write_salt_secret() {
 
     install -d -m 0700 -o root -g root "${SALT_DIR}"
 
-    local tmp
-    tmp=$(mktemp "${SALT_FILE}.XXXXXX")
+    # The transaction folder is private (0700) and is removed with the transaction,
+    # so a failed write cannot leave a secret behind in a temporary file.
+    local tmp="${TXN_DIR}/new"
     printf '%s\n' "${salt}" >"${tmp}"
     install -m 0400 -o root -g root "${tmp}" "${SALT_FILE}"
-    rm -f "${tmp}"
     log "wrote ${SALT_FILE} (mode 0400 root:root)"
 
-    tmp=$(mktemp "${SEED_FILE}.XXXXXX")
     printf '%s\n' "${STEALTHVM_SEED}" >"${tmp}"
     install -m 0400 -o root -g root "${tmp}" "${SEED_FILE}"
-    rm -f "${tmp}"
     log "wrote ${SEED_FILE} (mode 0400 root:root)"
 
     export STEALTHVM_HV_PARTITION_SALT="${salt}"
@@ -336,30 +335,7 @@ hv_install_systemd_oneshot() {
 hv_apply_patch() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false, skipping kernel patch"; return 0; }
 
-    local tree="${KVM_SRC_DIR}"
-    log "applying hv-msr-shape.patch to ${tree}"
-
-    if ( cd "${tree}" && patch -p1 --dry-run --silent < "${PATCH_FILE}" ) \
-       && ! ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${PATCH_FILE}" ); then
-        ( cd "${tree}" && patch -p1 < "${PATCH_FILE}" )
-    elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${PATCH_FILE}" ); then
-        log "patch already applied, skipping"
-        return 0
-    else
-        die "patch dry-run failed; refresh hv-msr-shape.patch"
-    fi
-
-    log "rebuilding kvm modules"
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-
-    log "installing kvm modules"
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko"       "/lib/modules/$(uname -r)/updates/kvm.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] \
-        && install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-amd.ko" ]] \
-        && install -D -m 0644 "${tree}/arch/x86/kvm/kvm-amd.ko"   "/lib/modules/$(uname -r)/updates/kvm-amd.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required to load patched kvm modules (StealthVM never auto-reboots)"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCH_FILE}"
 }
 
 hv_postflight_summary() {
@@ -387,85 +363,23 @@ if [[ "${STEALTHVM_LIB:-0}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
-# ---------------------------------------------------------------------------
-# AR-20: atomic backup/restore for the reversible host writes. The three files
-# this module replaces (secret salt, secret seed, shared modprobe conf) plus
-# the two install targets are snapshotted before the first write; if any write
-# through hv_install_systemd_oneshot fails the previous contents are restored
-# (or a newly-created file is removed) so no half-applied state survives. The
-# transaction is committed before hv_apply_patch, which is forward-only (a
-# kernel rebuild cannot be auto-reverted and the module never auto-reboots).
-# ---------------------------------------------------------------------------
-HV_BACKUP_DIR=""
-HV_COMMITTED=0
-HV_TXN_FILES=()
-
-hv_txn_begin() {
-    HV_BACKUP_DIR=$(mktemp -d "${STEALTHVM_RUN_DIR}/${MODULE_NAME}.txn.XXXXXX")
-    HV_COMMITTED=0
-    HV_TXN_FILES=()
-}
-
-hv_txn_track() {
-    local path="$1" b
-    HV_TXN_FILES+=("${path}")
-    b="${HV_BACKUP_DIR}/$(printf '%s' "${path}" | tr '/' '_')"
-    if [[ -e "${path}" ]]; then
-        cp -a "${path}" "${b}"
-    else
-        : >"${b}.ABSENT"
-    fi
-}
-
-hv_txn_rollback() {
-    [[ -n "${HV_BACKUP_DIR}" && -d "${HV_BACKUP_DIR}" ]] || return 0
-    local path b
-    warn "install failed before commit; restoring previous host state"
-    for path in ${HV_TXN_FILES[@]+"${HV_TXN_FILES[@]}"}; do
-        b="${HV_BACKUP_DIR}/$(printf '%s' "${path}" | tr '/' '_')"
-        if [[ -e "${b}.ABSENT" ]]; then
-            rm -f "${path}"
-        elif [[ -e "${b}" ]]; then
-            cp -a "${b}" "${path}"
-        fi
-    done
-}
-
-hv_txn_commit() {
-    HV_COMMITTED=1
-}
-
-hv_on_exit() {
-    local rc=$?
-    if (( HV_COMMITTED == 0 )); then
-        hv_txn_rollback || true
-    fi
-    [[ -n "${HV_BACKUP_DIR}" && -d "${HV_BACKUP_DIR}" ]] && rm -rf "${HV_BACKUP_DIR}"
-    return "${rc}"
-}
-
 main() {
     log "begin"
     hv_preflight
 
-    # AR-20: all inputs validated above; now snapshot every file we replace and
-    # arm the rollback before the first write.
-    hv_txn_begin
-    trap hv_on_exit EXIT
-    hv_txn_track "${SALT_FILE}"
-    hv_txn_track "${SEED_FILE}"
-    hv_txn_track "${MODPROBE_CONF}"
-    hv_txn_track "${APPLY_SCRIPT_DST}"
-    hv_txn_track "${SYSTEMD_UNIT_DST}"
+    # AR-20: all inputs are validated above. The five files are replaced together:
+    # until txn_commit, any failure restores the previous ones, and the backup is
+    # kept if that restore cannot be confirmed (lib/file-txn.sh).
+    txn_begin "${MODULE_NAME}"
+    txn_track "${SALT_FILE}" "${SEED_FILE}" "${MODPROBE_CONF}" "${APPLY_SCRIPT_DST}" "${SYSTEMD_UNIT_DST}"
 
     hv_write_salt_secret
     hv_write_modprobe_conf
     hv_install_systemd_oneshot
 
-    # AR-20: reversible writes all succeeded -- commit before the forward-only
-    # kernel patch step so a later patch/build failure does not revert a valid
-    # modprobe/secret install.
-    hv_txn_commit
+    # Commit before the kernel patch step, which has a transaction of its own, so
+    # that a patch or build failure does not revert a valid modprobe/secret install.
+    txn_commit
 
     hv_apply_patch
     hv_postflight_summary

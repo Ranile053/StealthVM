@@ -5,7 +5,7 @@
 # IA32_TSX_CTRL profile-stable shaping). The patch is a strict NO-OP
 # when stealthvm_sidechan_msrs_enable=0, so this module primarily:
 #   - reads STEALTHVM_PROFILE_* from /opt/stealthvm/profile-env (0600),
-#     the single source of truth written by modules/11-cpuid-hardening,
+#     the single source of truth written by modules/00-profile-env.sh,
 #   - writes /opt/stealthvm/sidechan-env (0600),
 #   - installs stealthvm-sidechan-msrs.service (systemd oneshot) that
 #     pushes stealthvm_sidechan_msrs_{enable,profile} to sysfs at boot
@@ -20,6 +20,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="28-sidechan-msrs"
 MODULE_TAG="[sidechan]"
@@ -31,7 +35,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
 : "${STEALTHVM_SIDECHAN_ENABLE:=1}"
-: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${KVM_PATCH:=false}"
 : "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 # R10 D2 write-shadow (tsx-ctrl-write-shadow.patch): 0=R9 D4 static corpus,
@@ -99,6 +102,7 @@ sc_assert_trusted_file() {
 }
 
 sc_load_profile_env() {
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to read"
     if [[ ! -r "${PROFILE_ENV_FILE}" ]]; then
         # SV-002: the producer of profile-env is modules/00-profile-env.sh
         # (module 11 only writes the CPUID/TOPOEXT fragment). install.sh wires
@@ -187,6 +191,7 @@ sc_preflight() {
     [[ "${STEALTHVM_SIDECHAN_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     have install mktemp systemctl || die_m "need install/mktemp/systemctl"
+    stealthvm_unit_path_ok "${ENV_FILE}" || die_m "bad STEALTHVM_PREFIX"
     sc_load_profile_env
     [[ -r "${PROFILE_CORPUS}" ]] || warn "profile corpus ${PROFILE_CORPUS} not found"
     [[ -r "${PROCBASED_CORPUS}" ]] || warn "procbased-ctls2 corpus ${PROCBASED_CORPUS} not found"
@@ -276,11 +281,12 @@ EOF
 sc_install_systemd_oneshot() {
     local tmp
     tmp=$(mktemp "${APPLY_DST}.XXXXXX")
-    cat > "${tmp}" <<'EOT'
+    # @ENV_FILE@ becomes the path the unit below checks.
+    sed "s|@ENV_FILE@|${ENV_FILE}|" > "${tmp}" <<'EOT'
 #!/usr/bin/env bash
 # StealthVM R9.1 D4 sidechan-msrs apply helper.
 set -Eeuo pipefail
-ENV_FILE="${SIDECHAN_ENV_FILE:-/opt/stealthvm/sidechan-env}"
+ENV_FILE="${SIDECHAN_ENV_FILE:-@ENV_FILE@}"
 SYSFS_ENABLE="/sys/module/kvm/parameters/stealthvm_sidechan_msrs_enable"
 SYSFS_PROFILE="/sys/module/kvm/parameters/stealthvm_sidechan_msrs_profile"
 
@@ -366,20 +372,7 @@ EOT
 
 sc_apply_patch() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; patch skipped"; return 0; }
-    local tree="${KVM_SRC_DIR}" pf="${PATCH_DIR}/${PATCH_FILE}"
-    if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-        ( cd "${tree}" && patch -p1 < "${pf}" )
-        log "applied ${PATCH_FILE}"
-    elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-        log "already applied"
-        return 0
-    else
-        die_m "patch dry-run failed"
-    fi
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required to load patched kvm modules"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCH_DIR}/${PATCH_FILE}"
 }
 
 sc_live_push() {

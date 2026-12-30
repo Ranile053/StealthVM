@@ -67,6 +67,22 @@ fixture ovmf-explicit
 mkdir "$R/fw"
 for f in OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.fd OVMF_VARS.fd; do echo "$f" > "$R/fw/$f"; done
 run ovmf-explicit OVMF_BUILD_CUSTOM=false 'OVMF_CODE="$T_ROOT/fw/OVMF_CODE_4M.secboot.fd"'
+# M8: a pair that the operator names is used wherever it is. check-ovmf-build.sh asks
+# module 03 the same question.
+run ovmf-own-build OVMF_BUILD_CUSTOM=false 'OVMF_CODE="$T_ROOT/opt/ovmf/OVMF_CODE.fd"' \
+    'OVMF_VARS_TEMPLATE="$T_ROOT/opt/ovmf/OVMF_VARS.fd"'
+fixture ovmf-lab
+mkdir "$R/opt/ovmf/lab"
+for f in CODE.fd VARS.fd; do echo "$f" > "$R/opt/ovmf/lab/$f"; done
+run ovmf-lab OVMF_BUILD_CUSTOM=false 'OVMF_CODE="$T_ROOT/opt/ovmf/lab/CODE.fd"'
+# M9: the hashes that module 03 publishes with the pair
+hashes() { (cd "$R/opt/ovmf" && sha256sum OVMF_CODE.fd OVMF_VARS.fd > OVMF.sha256); }
+fixture ovmf-hashes; hashes; run ovmf-hashes
+fixture ovmf-keys; hashes; echo keys >> "$R/opt/ovmf/OVMF_VARS.fd"; run ovmf-keys
+fixture bad-ovmf-mixed; hashes; echo other > "$R/opt/ovmf/OVMF_CODE.fd"; run bad-ovmf-mixed
+# M11: without a UUID in the settings, module 06 makes one and stores it
+new_uuid=(SMBIOS_SYS_UUID= 'sed -i "/^SMBIOS_SYS_UUID=/d" "$STEALTHVM_IDENTITY_FILE"')
+run uuid-new "${new_uuid[@]}"
 run tpm-host TPM_TYPE=passthrough
 run tpm-external STEALTHVM_TPM_EXTERNAL=1
 run small HUGEPAGE_SIZE=2M NET_MODEL=rtl8139 OVERCOMMIT_CPU_PM=off 'GUEST_CPUS=""' HV_POLICY=features \
@@ -141,6 +157,17 @@ fixture no-store
 : > "$R/file"
 run no-store VM_NAME=qa-xml 'STEALTHVM_IDENTITY_FILE="$T_ROOT/file/store"' \
     SMBIOS_SYS_UUID=11111111-2222-4333-8444-555555555555
+fixture no-store-uuid
+: > "$R/file"
+run no-store-uuid VM_NAME=qa-xml 'STEALTHVM_IDENTITY_FILE="$T_ROOT/file/store"' SMBIOS_SYS_UUID=
+fixture bad-mac
+mac_key="NIC_MAC_$(printf 'qa-xml E8:9A:8F' | sha256sum | cut -c1-12)"
+echo "$mac_key=E8:9A" >> "$R/identity.env"
+run bad-mac
+run bad-uuid SMBIOS_SYS_UUID=1234
+# M12: libvirt refuses a vCPU count that is not sockets * cores * threads
+run bad-topology VM_VCPUS=16 VM_SOCKETS=2
+run bad-topology-value VM_THREADS=two
 wait
 
 # ── results ────────────────────────────────────────────────────────────────
@@ -199,6 +226,11 @@ accept glass-number "Looking Glass, plain number"
 accept glass-gib "Looking Glass, 1G"
 accept ovmf-system "OVMF_BUILD_CUSTOM=false"
 accept ovmf-explicit "OVMF_CODE set by the operator"
+accept ovmf-own-build "the pair of module 03, named by the operator"
+accept ovmf-lab "a pair below the output directory of module 03"
+accept ovmf-hashes "a pair with the hashes of module 03"
+accept ovmf-keys "a pair with keys added to its VARS file"
+accept uuid-new "no UUID in the settings"
 accept tpm-host "TPM_TYPE=passthrough"
 accept tpm-external "external TPM"
 accept small "2M pages, rtl8139, no cpu-pm, no pinning"
@@ -215,7 +247,16 @@ if [[ -r "$SB/xml/default.xml" ]]; then
     cp -r "$SB/run/default" "$SB/run/renamed"
     run default
     run renamed VM_NAME=qa-other
+    run uuid-new SMBIOS_SYS_UUID=
     wait
+    first="$(get "$SB/xml/uuid-new.xml" uuid)"
+    if [[ "$first" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ && "$first" != "$UUID" ]] &&
+        [[ "$(rc_of uuid-new)" == 0 && "$(get "$SB/run/uuid-new/opt/qa-xml.xml" uuid)" == "$first" ]] &&
+        grep -qx "SMBIOS_SYS_UUID=$first" "$SB/run/uuid-new/identity.env"; then
+        pass "a generated UUID is stored and used again"
+    else
+        fail "a generated UUID is not kept: $first"
+    fi
     if [[ "$(rc_of default)" == 0 ]] && cmp -s "$SB/xml/default.xml" "$SB/run/default/opt/qa-xml.xml"; then
         pass "running module 06 again gives the same XML, including the MAC address"
     else
@@ -266,6 +307,14 @@ if (( failed == 0 )); then
     value ovmf-system os/loader "$SB/run/ovmf-system/usr/share/OVMF/OVMF_CODE_4M.ms.fd"
     value ovmf-system os/nvram@template "$SB/run/ovmf-system/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
     value ovmf-explicit os/nvram@template "$SB/run/ovmf-explicit/fw/OVMF_VARS_4M.fd"
+    value ovmf-own-build os/loader "$SB/run/ovmf-own-build/opt/ovmf/OVMF_CODE.fd"
+    value ovmf-own-build os/nvram@template "$SB/run/ovmf-own-build/opt/ovmf/OVMF_VARS.fd"
+    value ovmf-lab os/loader "$SB/run/ovmf-lab/opt/ovmf/lab/CODE.fd"
+    value ovmf-lab os/nvram@template "$SB/run/ovmf-lab/opt/ovmf/lab/VARS.fd"
+    says default "OVMF.sha256 이 없어"
+    says ovmf-keys "Secure Boot 키를 직접 등록했다면 정상"
+    if grep -qF OVMF.sha256 "$SB/run/ovmf-hashes/log"; then fail "ovmf-hashes: a matching pair is not accepted silently"
+    else pass "ovmf-hashes: no remark about a matching pair"; fi
     value small memoryBacking/hugepages/page@size 2
     value small devices/interface/model@type rtl8139
     if grep -qF cpu-pm "$SB/xml/small.xml"; then fail "OVERCOMMIT_CPU_PM=off still passes cpu-pm"
@@ -305,6 +354,16 @@ for f in profile-env iommu-env acpi-waet-env acpi-iommu-env ich9-profile-env; do
 done
 refused stale-profile "00-profile-env.sh"
 refused no-profile "00-profile-env.sh"
-refused no-store "MAC"
+refused bad-ovmf-mixed "OVMF_CODE.fd 이 03 의 기록(OVMF.sha256)과 다릅니다"
+refused no-store "MAC 주소를 저장할 수 없습니다: $SB/run/no-store/file/store"
+refused no-store-uuid "SMBIOS_SYS_UUID 을 저장할 수 없음: $SB/run/no-store-uuid/file/store"
+refused bad-mac "저장된 MAC 주소가 올바르지 않습니다: $mac_key='E8:9A'"
+refused bad-uuid "SMBIOS_SYS_UUID='1234'"
+refused bad-topology "VM_VCPUS=16 가 VM_SOCKETS*VM_CORES*VM_THREADS=2*8*2=32"
+refused bad-topology-value "VM_THREADS='two'"
+for f in no-store no-store-uuid bad-mac; do   # L3: at the first write, not in a later check of the XML
+    if grep -qE "스키마|virt-xml-validate" "$SB/run/$f/log"; then fail "$f: only the check of the finished XML noticed it"
+    else pass "$f: refused before there is any XML"; fi
+done
 
 finish "domain XML gate"

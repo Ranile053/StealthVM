@@ -48,7 +48,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
-: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${ENV_FILE:=${STEALTHVM_PREFIX}/hv-nested-env}"
 : "${STEALTHVM_HV_NESTED_ENABLE:=1}"
 : "${STEALTHVM_HV_NESTED_UNINSTALL:=0}"
@@ -113,18 +112,23 @@ hvn_validate_knobs() {
 
 hvn_uninstall() {
     log "uninstall: clearing sysfs + removing module-owned files"
-    local p v removed=0 missing=0 failed=0 f
-    # 1) Clear sysfs params back to 0 (report each).
+    local p v removed=0 missing=0 failed=0 f unit units="${UNIT_DST%/*}"
+    # 1) Clear sysfs params back to 0 (report each). A param that exists but
+    #    cannot be written keeps its value, so that is a failure too.
     for p in "${SYSFS_PARAM_NAMES[@]}"; do
         v="${SYSFS_BASE}/${p}"
-        if [[ -w "${v}" ]]; then
-            if echo 0 > "${v}" 2>/dev/null; then log "  cleared ${p}=0"
-            else warn "  could not clear ${p}"; failed=$((failed+1)); fi
-        fi
+        [[ -e "${v}" ]] || continue
+        if echo 0 2>/dev/null > "${v}"; then log "  cleared ${p}=0"
+        else warn "  could not clear ${p}"; failed=$((failed+1)); fi
     done
-    # 2) Disable the systemd units we own (current + legacy names).
-    systemctl disable --now kvm-hv-nested.service >/dev/null 2>&1 || true
-    systemctl disable --now stealthvm-hv-nested.service >/dev/null 2>&1 || true
+    # 2) Disable the systemd units we own (current + legacy names). systemctl
+    #    reports an error for a unit that does not exist, so ask only for one
+    #    that is installed or still enabled.
+    for unit in kvm-hv-nested.service stealthvm-hv-nested.service; do
+        [[ -e "${units}/${unit}" || -L "${units}/${unit}" || -L "${units}/multi-user.target.wants/${unit}" ]] || continue
+        if systemctl disable --now "${unit}" >/dev/null; then log "  disabled ${unit}"
+        else warn "  could not disable ${unit}"; failed=$((failed+1)); fi
+    done
     # 3) AR-48: remove ONLY module-owned files -- the install manifest entries
     # (this install) plus the fixed set of paths this module (current and
     # pre-R12.1) is known to create. The admin default file /etc/default/* is
@@ -147,19 +151,25 @@ hvn_uninstall() {
             missing=$((missing+1))
         fi
     done
-    rm -f "${MANIFEST}" 2>/dev/null || true
-    systemctl daemon-reload 2>/dev/null || true
+    if have systemctl && ! systemctl daemon-reload; then
+        warn "  systemctl daemon-reload failed; systemd may still know the removed units"; failed=$((failed+1))
+    fi
+    # The list of owned files goes last, and only when nothing is left to retry.
+    if (( failed == 0 )) && ! rm -f "${MANIFEST}"; then
+        warn "  FAILED to remove ${MANIFEST}"; failed=$((failed+1))
+    fi
     # AR-48: explicit, verified removal result (reported even on the disabled
     # path -- main() runs hvn_uninstall before the enable gate). A residual
     # file the module owns is a hard failure, not a silent "complete".
     log "uninstall result: removed=${removed} already-absent=${missing} failed=${failed}"
-    (( failed == 0 )) || die_m "uninstall incomplete: ${failed} module-owned path(s) could not be removed"
+    (( failed == 0 )) || die_m "uninstall incomplete: ${failed} step(s) failed (see the warnings above); run it again after fixing them"
 }
 
 hvn_preflight() {
     [[ "${STEALTHVM_HV_NESTED_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     have install mktemp systemctl || die_m "need install/mktemp/systemctl"
+    stealthvm_unit_path_ok "${ENV_FILE}" || die_m "bad ENV_FILE"
     hvn_validate_knobs
 
     if [[ -d "${SYSFS_BASE}" ]]; then
@@ -176,6 +186,7 @@ hvn_preflight() {
     # always saw the scalars unset and silently clamped the AMD nested-TLB knob
     # to 0 even on a valid AMD persona.
     if [[ "${STEALTHVM_HV_AMD_NESTED_TLB}" == "1" ]]; then
+        stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to read"
         if [[ -r "${PROFILE_ENV_FILE}" ]]; then
             # shellcheck disable=SC1090
             source "${PROFILE_ENV_FILE}"
@@ -214,11 +225,12 @@ EOF
 }
 
 hvn_install_systemd() {
-    cat > "${APPLY_DST}" <<'EOT'
+    # @ENV_FILE@ becomes the path the unit below checks.
+    sed "s|@ENV_FILE@|${ENV_FILE}|" > "${APPLY_DST}" <<'EOT'
 #!/usr/bin/env bash
 # /usr/local/sbin/kvm-hv-nested-apply -- R12.1 D1 sysfs writer.
 set -Eeuo pipefail
-ENV_FILE="${ENV_FILE:-/opt/stealthvm/hv-nested-env}"
+ENV_FILE="${ENV_FILE:-@ENV_FILE@}"
 [[ -r "${ENV_FILE}" ]] || { echo "[kvm-hv-nested-apply] FATAL cannot read ${ENV_FILE}" >&2; exit 1; }
 chmod 0600 "${ENV_FILE}" 2>/dev/null || true
 chown root:root "${ENV_FILE}" 2>/dev/null || true

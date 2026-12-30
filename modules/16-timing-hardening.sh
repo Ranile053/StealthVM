@@ -53,6 +53,8 @@ STEALTHVM_CONF="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
 if [[ -r "${STEALTHVM_CONF}" ]]; then
     # shellcheck disable=SC1090
     . "${STEALTHVM_CONF}"
+    # Same order as load_config: the conf.d fragments come after stealthvm.conf.
+    stealthvm_load_conf_d
 fi
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"

@@ -17,7 +17,8 @@
 #      wired end to end: conf -> module 17 -> modprobe -> module_param_named.
 #   C. MODEL -- run tests/hv-vbs-model.py (truth tables), if python is present.
 #
-# Exit: 0 pass, 1 one or more failures, 2 missing prerequisite.
+# Exit: 0 pass, 1 one or more failures, 2 missing prerequisite, 77 no python: the
+# model did not run (NOT a pass, even if the static checks are clean).
 #
 # NOT exercised (needs a real kvm.ko + a VBS guest): that a compiled module
 # emits these CPUID/MSR values, that Windows securekernel accepts the interface,
@@ -162,6 +163,7 @@ grep -q 'STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK' "$CONF" \
 # C. MODEL (truth tables)
 # =====================================================================
 PY=""
+skipped=0
 for cand in python python3; do
     command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }
 done
@@ -173,10 +175,15 @@ if [[ -n "$PY" ]]; then
         err "behavioural model (hv-vbs-model.py) reported a mismatch"
     fi
 else
+    skipped=1
     printf 'note: python not found -- skipped behavioural model (static checks still ran)\n'
 fi
 
 echo ""
+if (( fail == 0 && skipped )); then
+    printf 'SKIP: behavioural model not run (exit 77 = not verified, NOT a pass)\n' >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "R23 Hyper-V VBS profile gate PASS (static + model; kvm.ko build/boot NOT exercised)"
     exit 0

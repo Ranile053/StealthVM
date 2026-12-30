@@ -10,6 +10,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
+source "${ROOT}/tests/sandbox-tools.sh"; deny_host_tools "${WORK}/denied"   # H3
 
 # i7-11800H: brand text says 2.30GHz, CPUID 0x15 gives 38.4 MHz * 120 / 2.
 HOST_HZ=2304000000
@@ -50,7 +51,7 @@ check() {
     printf '%s\n' 'STEALTHVM_SEED="test"' "$@" >"${WORK}/stealthvm.conf"
     env -u CPUID_BRAND -u CPUID_TSC_FREQ -u TSC_TOLERANCE_PPM -u TSC_ENV_FILE \
         -u TIMING_FORCE_HPET \
-        PATH="${WORK}/bin:${PATH}" STEALTHVM_ROOT="${ROOT}" \
+        PATH="${WORK}/bin:${PATH}" STEALTHVM_ROOT="${CHECK_ROOT:-${ROOT}}" \
         STEALTHVM_CONF="${WORK}/stealthvm.conf" STEALTHVM_PREFIX="${WORK}/out" \
         bash "${WORK}/modules/16-timing-hardening.sh" >"${WORK}/log" 2>&1
     rc=$?
@@ -109,6 +110,13 @@ for bad in 0 -2304000000 2.304GHz '2304000000 Hz' 02304000000 999999999999999999
 done
 check "TSC_TOLERANCE_PPM='10.5' does not disable the gate" fail 'TSC_TOLERANCE_PPM=.* must be a whole number' \
     "${BRAND}" "CPUID_TSC_FREQ=2300000000" 'TSC_TOLERANCE_PPM=10.5'
+
+# conf.d fragments are read after stealthvm.conf, as in load_config, so the gate has
+# to judge the value that the other modules see.
+mkdir -p "${WORK}/conf/stealthvm.conf.d"
+echo 'CPUID_TSC_FREQ=2300000000' >"${WORK}/conf/stealthvm.conf.d/90-test.conf"
+CHECK_ROOT="${WORK}" check "a conf.d fragment replaces CPUID_TSC_FREQ" fail '1737 ppm > 10 ppm' \
+    "${BRAND}" "CPUID_TSC_FREQ=${HOST_HZ}"
 
 printf '\n%d passed, %d failed\n' "${passed}" "${failed}"
 (( failed == 0 ))

@@ -5,7 +5,7 @@
 #  R5 → R5.1:
 #   • apply_r5_kvm_patches: 심볼릭 링크 shim → cp -al 하드링크 복사
 #     (patch -p1 가 실제 파일에 적용되게, 실패는 log_warn 로 계속)
-#   • write_modprobe_conf: 호스트 벤더 자동 판정, Intel 에서 kvm_amd 생략
+#   • r5_modprobe_conf: host 벤더 자동 판정, Intel 에서 kvm_amd 생략
 #   • r5_mtrrcap_compose: (VCNT, WC) 튜플, AMD Zen2+ WC=1 (과거 WC=0 오류)
 #   • r5_compose_turbo_ratio: 평탄 fill → SKU 별 per-core turbo bins
 #   • r5_perf_caps_for_brand: ICL/ADL/RPL/MTL 별 분리 (과거 고정 0x6C7FA83)
@@ -406,17 +406,16 @@ r5_detect_host_vendor() {
     esac
 }
 
-# ── write_modprobe_conf (R5.1 Blocker 2: 벤더 매칭) ───────
-write_modprobe_conf() {
-    log_step "KVM 모듈 파라미터 (R5.1) 작성"
-    sudo install -d -m 755 "$(dirname "$R5_MODPROBE_CONF")"
+# 아래 세 함수는 파일 내용을 표준 출력으로 낸다. 파일은 r5_publish 가 한 묶음으로 바꾼다.
+
+# ── KVM 모듈 파라미터 (R5.1 Blocker 2: 벤더 매칭) ─────────
+r5_modprobe_conf() {
     local host_vendor; host_vendor="$(r5_detect_host_vendor)"
     log_info "호스트 벤더 감지: ${host_vendor}"
     local lbrv="0"
     [[ "${R5_LBR_RESOLVED}" == "on" ]] && lbrv="1"
 
-    {
-        cat <<EOF
+    cat <<EOF
 # ═══════════════════════════════════════════════════════════════
 # StealthVM R5.1 (D2+D4) — KVM 모듈 파라미터
 # 15-pmu-lbr-hardening.sh 가 재생성 — 수동 편집 금지
@@ -426,15 +425,15 @@ write_modprobe_conf() {
 # ── 공통 KVM 옵션 (ABI 안정) ──
 options kvm ignore_msrs=0 enable_pmu=1
 EOF
-        # SV-R23: the stealthvm_* params below exist only in the KVM-patched
-        # kvm.ko (KVM_PATCH=true builds it via modules/08-kvm-patch.sh). On a
-        # stock kvm.ko modprobe rejects the whole 'options kvm ...' line at the
-        # first unknown param, which would also drop the stable common options
-        # above. Gate them as module 19 does; the common line above and the
-        # vendor case below stay unconditional. mod15 runs `set -u` and defines
-        # no KVM_PATCH default, so use the ${KVM_PATCH:-false} expansion.
-        if [[ "${KVM_PATCH:-false}" == "true" ]]; then
-            cat <<EOF
+    # SV-R23: the stealthvm_* params below exist only in the KVM-patched
+    # kvm.ko (KVM_PATCH=true builds it via modules/08-kvm-patch.sh). On a
+    # stock kvm.ko modprobe rejects the whole 'options kvm ...' line at the
+    # first unknown param, which would also drop the stable common options
+    # above. Gate them as module 19 does; the common line above and the
+    # vendor case below stay unconditional. mod15 runs `set -u` and defines
+    # no KVM_PATCH default, so use the ${KVM_PATCH:-false} expansion.
+    if [[ "${KVM_PATCH:-false}" == "true" ]]; then
+        cat <<EOF
 
 # ── MTRR/PAT/SMRR (D2) ──
 options kvm   stealthvm_mtrr_vcnt=${R5_MTRR_VCNT_RESOLVED}
@@ -474,50 +473,46 @@ options kvm   stealthvm_hide_ds_without_lbr=$([[ "${STEALTHVM_HIDE_DS_WITHOUT_LB
 #   gate adds #GP only for the module-25-exclusive MSRs. See modules/25.
 options kvm   stealthvm_lock_perf_msrs=$([[ "${STEALTHVM_LOCK_PERF_MSRS:-true}" == "true" ]] && echo 1 || echo 0)
 EOF
-        fi
-        case "$host_vendor" in
-            amd)
-                cat <<EOF
+    fi
+    case "$host_vendor" in
+        amd)
+            cat <<EOF
 
 # ── AMD 호스트: kvm_amd 전용 (enable_lbrv 는 SVM only) ──
 options kvm_amd enable_lbrv=${lbrv}
 EOF
-                ;;
-            intel)
-                cat <<EOF
+            ;;
+        intel)
+            cat <<EOF
 
 # ── Intel 호스트: kvm_intel LBR 는 vCPU CPUID.7.EDX + DEBUGCTL MSR
 #    로 pmu-lbr.patch 가 제어 (module_param stealthvm_hide_ds_without_lbr
 #    참조). 과거 R5 는 'options kvm_intel enable_lbrv=' 를 썼으나
 #    enable_lbrv 는 SVM 전용 → modprobe 거부. R5.1 에서 제거.
 EOF
-                ;;
-            *)
-                cat <<EOF
+            ;;
+        *)
+            cat <<EOF
 
 # ── 벤더 미확인: STEALTHVM_HOST_VENDOR=intel|amd 로 강제 지정 가능 ──
 EOF
-                ;;
-        esac
-    } | sudo tee "$R5_MODPROBE_CONF" >/dev/null
-    log_ok "$R5_MODPROBE_CONF"
+            ;;
+    esac
 }
 
-write_cpu_fragment() {
-    log_step "QEMU -cpu 조각 (R5.1) 작성"
-    sudo install -d -m 755 "$R5_OUT_DIR"
+# QEMU -cpu 조각
+r5_cpu_fragment() {
     local lbr_prop="-lbr"
     [[ "${R5_LBR_RESOLVED}" == "on" ]] && lbr_prop="lbr=on"
     local mtrr_wc_flag="on"
     [[ "${R5_MTRR_WC_RESOLVED}" == "0" ]] && mtrr_wc_flag="off"
-    sudo tee "$R5_CPU_FRAGMENT" >/dev/null <<FRAG
+    cat <<FRAG
 ,mtrr=on,mtrr_wc=${mtrr_wc_flag},pmu-version=${R5_PMU_VERSION_RESOLVED},${lbr_prop},pdcm=on,perf-capabilities=${R5_PERF_CAPS_RESOLVED}
 FRAG
-    log_ok "$R5_CPU_FRAGMENT"
 }
 
-write_env_file() {
-    sudo tee "$R5_ENV_FILE" >/dev/null <<EOF
+r5_env() {
+    cat <<EOF
 # R5.1 resolved values — verify.ps1 참조용
 R5_MTRR_VCNT=${R5_MTRR_VCNT_RESOLVED}
 R5_MTRR_SMRR=${R5_MTRR_SMRR_RESOLVED}
@@ -540,7 +535,34 @@ CPUID_BRAND="${CPUID_BRAND:-}"
 CPUID_VENDOR="${CPUID_VENDOR:-GenuineIntel}"
 GUEST_OS_PROFILE="${GUEST_OS_PROFILE:-windows}"
 EOF
-    log_ok "$R5_ENV_FILE"
+}
+
+# 세 파일을 한 묶음으로 바꾼다. 하나라도 만들거나 쓰지 못하면 셋 다 이전 내용으로 남고 실패로 끝난다.
+# 이 모듈은 일반 사용자로도 실행되므로 교체와 복원은 sudo 로 연 셸 하나가 맡는다.
+r5_publish() {
+    log_step "KVM 모듈 파라미터와 QEMU -cpu 조각 (R5.1) 게시"
+    (
+        staged="$(mktemp -d "${TMPDIR:-/tmp}/stealthvm-r5.XXXXXX")" || die "임시 폴더 생성 실패"
+        trap 'rm -rf -- "$staged"' EXIT
+        r5_modprobe_conf >"$staged/modprobe"
+        r5_cpu_fragment >"$staged/cpu"
+        r5_env >"$staged/env"
+        sudo bash -c '
+            . "$1/lib/common.sh"
+            . "$1/lib/file-txn.sh"
+            STEALTHVM_RUN_DIR="$2"; shift 2
+            txn_begin 15-pmu-lbr-hardening
+            while (( $# )); do
+                txn_track "$2"
+                install -D -m 0644 -- "$1" "$2"
+                cmp -- "$1" "$2"
+                shift 2
+            done
+            txn_commit
+        ' r5_publish "$STEALTHVM_ROOT" "${STEALTHVM_RUN_DIR:-/var/lib/stealthvm/run}" \
+            "$staged/modprobe" "$R5_MODPROBE_CONF" "$staged/cpu" "$R5_CPU_FRAGMENT" "$staged/env" "$R5_ENV_FILE"
+    )
+    log_ok "$R5_MODPROBE_CONF, $R5_CPU_FRAGMENT, $R5_ENV_FILE"
 }
 
 show_summary() {
@@ -571,9 +593,7 @@ main() {
         return 0
     fi
     r5_resolve_values
-    write_modprobe_conf
-    write_cpu_fragment
-    write_env_file
+    r5_publish
     show_summary
     log_step "완료"
     log_info "다음: 08-kvm-patch.sh → 06-xml-generate.sh → reboot or modprobe -r/modprobe kvm"

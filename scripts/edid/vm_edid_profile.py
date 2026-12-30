@@ -20,9 +20,13 @@ and hermetic so it can be unit-tested without hardware.
 EDID 1.4 base block + CTA-861 extension layout: see docs/r23-edid-profile-generator.md.
 Cross-checked against upstream qemu-11.0.3 hw/display/edid-generate.c.
 
+`derive` publishes the EDID and its manifest as a pair: either both are new or both
+stay as they were. It refuses to replace files that belong to another VM.
+
 Exit codes:
   0  success
-  1  fail-closed: corrupt/invalid EDID, missing serial slot, bad input
+  1  fail-closed: corrupt/invalid EDID, missing serial slot, bad input, output
+     files of another VM, output not written
   2  usage error (bad arguments)
 """
 
@@ -34,6 +38,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -450,31 +455,57 @@ def read_secret_text(path):
     return text
 
 
-def write_file(path, data, mode):
-    """Atomically write `data` (bytes) to `path` with exact `mode`."""
-    parent = os.path.dirname(os.path.abspath(path))
+def _discard(paths):
+    for path in paths:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def write_files(files):
+    """Replace every `(path, data, mode)` in `files`, or leave all of them as they were.
+
+    Before the first path changes, all new content is on disk and every old file has a
+    second link. If an old file cannot be put back, the error says where it is.
+    """
+    new, old, changed = [], {}, []
+    path = None
     try:
-        os.makedirs(parent, exist_ok=True)
+        for path, data, mode in files:
+            parent = os.path.dirname(os.path.abspath(path))
+            os.makedirs(parent, exist_ok=True)
+            if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
+                raise OSError(0, "not a regular file")
+            handle, tmp = tempfile.mkstemp(prefix=".vmedid-", dir=parent)
+            new.append(tmp)
+            with os.fdopen(handle, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(tmp, mode)
+            if os.path.lexists(path):
+                os.link(path, tmp + ".old")
+                old[path] = tmp + ".old"
+        for (path, _, _), tmp in zip(files, new):
+            os.replace(tmp, path)
+            changed.append(path)
     except OSError as error:
-        raise EdidError("cannot create %s: %s" % (parent, error.strerror or error)) from None
-    tmp = None
-    try:
-        handle, tmp = tempfile.mkstemp(prefix=".vmedid-", dir=parent)
-        with os.fdopen(handle, "wb") as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-        tmp = None
-    except OSError as error:
-        raise EdidError("cannot write %s: %s" % (path, error.strerror or error)) from None
-    finally:
-        if tmp is not None:
+        reason, lost = "cannot write %s: %s" % (path, error.strerror or error), []
+        for path in changed:
             try:
-                os.unlink(tmp)
+                if path in old:
+                    os.replace(old[path], path)
+                else:
+                    os.unlink(path)
             except OSError:
-                pass
+                lost.append("%s (old file: %s)" % (path, old.pop(path, "none")))
+        _discard(new)
+        _discard(old.values())
+        if lost:
+            raise EdidError("%s; could not put back %s" % (reason, ", ".join(lost))) from None
+        raise EdidError(reason + "; the previous files were kept") from None
+    _discard(old.values())
 
 
 def sha256_hex(data):
@@ -519,7 +550,32 @@ def resolve_gpu_serial(args):
     raise EdidError("no GPU serial: pass --gpu-serial-file or --gpu-serial")
 
 
+def refuse_foreign_output(edid_path, manifest_path, vm_name, vm_uuid):
+    """Never replace another VM's files: different VM names can map to one file name.
+
+    The manifest says whose files they are. The same name or the same UUID means the
+    same VM, possibly renamed or with a new identity.
+    """
+    if not os.path.lexists(manifest_path):
+        if os.path.lexists(edid_path):
+            raise EdidError("%s has no manifest, so its VM is unknown; move it away first" % edid_path)
+        return
+    try:
+        vm = json.loads(read_bytes(manifest_path).decode("utf-8"))["vm"]
+        name, uuid = str(vm["name"]), str(vm["uuid"])
+    except (ValueError, KeyError, TypeError):
+        raise EdidError("cannot tell which VM %s belongs to; move it and its EDID away first"
+                        % manifest_path) from None
+    if uuid.lower() != vm_uuid.lower():
+        if name != vm_name:
+            raise EdidError("%s belongs to another VM, %r (%s); rename this VM or choose another "
+                            "output directory" % (manifest_path, name, uuid))
+        sys.stderr.write("note: replacing the files of %r, whose UUID was %s\n" % (name, uuid))
+
+
 def cmd_derive(args):
+    edid_mode, manifest_mode = _parse_mode(args.edid_mode), _parse_mode(args.manifest_mode)
+    refuse_foreign_output(args.out_edid, args.out_manifest, args.vm_name, args.vm_uuid)
     seed = resolve_seed(args)
     gpu_serial = resolve_gpu_serial(args)
     if not gpu_serial:
@@ -598,14 +654,16 @@ def cmd_derive(args):
         },
     }
 
-    write_file(args.out_edid, new_blob, _parse_mode(args.edid_mode))
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
 
     # privacy guard on the manifest too.
     if serial_leaks_into(gpu_serial, manifest_bytes):
         raise EdidError("privacy: original GPU serial leaked into manifest")
 
-    write_file(args.out_manifest, manifest_bytes, _parse_mode(args.manifest_mode))
+    # The manifest goes first. If the process is killed in between, its edid_sha256 does not
+    # match the old EDID, and the next run still knows whose files these are and repairs them.
+    write_files([(args.out_manifest, manifest_bytes, manifest_mode),
+                 (args.out_edid, new_blob, edid_mode)])
 
     sys.stderr.write("ok: wrote %s (%d bytes, %d block(s)) + %s\n"
                      % (args.out_edid, len(new_blob), reparsed["blocks"], args.out_manifest))
@@ -777,7 +835,7 @@ def cmd_make_fixture(args):
         with_cta=args.with_cta)
     if args.corrupt:
         blob = corrupt(blob, args.corrupt)
-    write_file(args.out, blob, 0o644)
+    write_files([(args.out, blob, 0o644)])
     sys.stderr.write("ok: wrote fixture %s (%d bytes)\n" % (args.out, len(blob)))
     return 0
 

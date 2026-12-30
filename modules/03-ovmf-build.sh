@@ -8,6 +8,7 @@
 #
 #  $BUILD_DIR/edk2-source.manifest 에 리비전, 사용한 값, 바뀐 파일 수, 산출물 해시를
 #  남긴다. build=complete 가 아니면 그 실행은 끝나지 않은 것이다.
+#  $OUTPUT_DIR 의 OVMF_CODE.fd, OVMF_VARS.fd, OVMF.sha256 은 함께 바뀌거나 그대로 남는다.
 #  Secure Boot 키 등록은 하지 않는다 (VM 의 펌웨어 설정이나 virt-fw-vars 로 별도 수행).
 # ═══════════════════════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -67,6 +68,9 @@ clone_edk2() {
     log_step "edk2 소스 준비 (고정 리비전)"
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
+    # M9: 두 빌드가 한 작업트리를 쓰면 서로의 소스와 산출물이 섞인다. 끝날 때까지 잡고 있는다.
+    exec 8<"$BUILD_DIR" || die "빌드 디렉터리 열기 실패: $BUILD_DIR"
+    flock -n 8 || die "다른 OVMF 빌드가 진행 중입니다: $BUILD_DIR"
 
     # AR-26: build only from a PINNED, immutable revision in a clean workspace.
     # We pin to EDK2_REV (a tag/branch) and optionally EDK2_COMMIT (an exact
@@ -228,19 +232,55 @@ build_ovmf() {
         -n "$(nproc)" || die "OVMF 빌드 실패 — 로그: $BUILD_DIR/build.log"
 }
 
-# CODE 와 VARS 를 모두 복사하고 대조한 뒤에 교체한다. 한쪽만 새것인 상태를 만들지 않는다.
+# M9: CODE, VARS, 해시 기록을 같은 디렉터리의 임시 위치에 완성한 뒤 한 root 셸에서 차례로 교체하고,
+# 도중에 실패하면 이전 파일을 모두 되돌린다. 전원이 끊겨 되돌리지 못해도 06 이 CODE 를 OVMF.sha256
+# 과 대조해 섞인 쌍을 거부한다. 그래서 CODE 를 맨 먼저, 기록을 맨 나중에 바꾼다.
+publish_ovmf() {   # 인자: 빌드 산출물 디렉터리
+    sudo bash -s -- "$1" "$OUTPUT_DIR" <<'SH'
+set -euo pipefail
+from="$1" out="$2" names=(OVMF_CODE.fd OVMF_VARS.fd) replaced=()
+mkdir -p -- "$out"
+stage="$(mktemp -d "$out/.publish.XXXXXX")"
+finish() {
+    local rc=$? name
+    trap - EXIT
+    if (( rc != 0 )); then
+        for name in ${replaced[@]+"${replaced[@]}"}; do
+            if [[ -e "$stage/old/$name" ]]; then
+                mv -fT -- "$stage/old/$name" "$out/$name"
+            else
+                rm -f -- "$out/$name"
+            fi || { echo "cannot restore $out/$name; the previous files are in $stage/old" >&2; exit "$rc"; }
+        done
+    fi
+    rm -rf -- "$stage"
+    exit "$rc"
+}
+trap finish EXIT
+mkdir -- "$stage/old"
+for name in "${names[@]}"; do
+    install -m 0644 -- "$from/$name" "$stage/$name"
+    cmp -s -- "$from/$name" "$stage/$name"
+done
+(cd -- "$stage" && sha256sum -- "${names[@]}") >"$stage/OVMF.sha256"
+chmod 0644 -- "$stage/OVMF.sha256"
+names+=(OVMF.sha256)
+for name in "${names[@]}"; do
+    if [[ -e "$out/$name" ]]; then cp -p -- "$out/$name" "$stage/old/$name"; fi
+done
+for name in "${names[@]}"; do
+    replaced+=("$name")
+    mv -fT -- "$stage/$name" "$out/$name"
+done
+SH
+}
+
 install_ovmf() {
     local fw_dir="$EDK2_DIR/Build/OvmfX64/RELEASE_GCC5/FV" name head
     for name in OVMF_CODE.fd OVMF_VARS.fd; do
         [[ -s "$fw_dir/$name" ]] || die "빌드 산출물 없음: $fw_dir/$name"
     done
-    sudo mkdir -p "$OUTPUT_DIR"
-    for name in OVMF_CODE.fd OVMF_VARS.fd; do
-        sudo install -m 0644 -- "$fw_dir/$name" "$OUTPUT_DIR/.$name.new" &&
-            sudo cmp -s -- "$fw_dir/$name" "$OUTPUT_DIR/.$name.new" || die "OVMF 산출물 복사 실패: $name"
-    done
-    sudo mv -f -- "$OUTPUT_DIR/.OVMF_VARS.fd.new" "$OUTPUT_DIR/OVMF_VARS.fd" &&
-        sudo mv -f -- "$OUTPUT_DIR/.OVMF_CODE.fd.new" "$OUTPUT_DIR/OVMF_CODE.fd" || die "OVMF 산출물 교체 실패"
+    publish_ovmf "$fw_dir" || die "OVMF 산출물 교체 실패 — 이전 CODE/VARS 쌍을 유지합니다: $OUTPUT_DIR"
 
     head="$(grep -v '^build=' "$MANIFEST")" || die "매니페스트 읽기 실패: $MANIFEST"
     {
@@ -265,7 +305,7 @@ main() {
     if [[ "${OVMF_BUILD_CUSTOM:-false}" != "true" ]]; then
         # M-06: load_config 가 고른 쌍을 확인한다. 06 도 같은 값을 쓴다.
         log_info "OVMF 커스텀 빌드 비활성 (stealthvm.conf: OVMF_BUILD_CUSTOM=true 로 변경)"
-        stealthvm_select_system_ovmf \
+        stealthvm_select_ovmf \
             || die "배포판의 Secure Boot OVMF 를 찾지 못함 — ovmf(Debian)/edk2-ovmf 패키지를 설치하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 함께 지정하거나 OVMF_BUILD_CUSTOM=true 로 빌드하세요"
         [[ -f "$OVMF_CODE" && -f "$OVMF_VARS_TEMPLATE" ]] \
             || die "지정한 OVMF 파일 없음: OVMF_CODE=$OVMF_CODE OVMF_VARS_TEMPLATE=$OVMF_VARS_TEMPLATE"

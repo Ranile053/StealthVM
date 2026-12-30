@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# M-01/M-02/M-26/D-06/L-07: load_config 가 conf.d 와 하드웨어 매니페스트를 적용하는 방식.
+# M-01/M-02/M-26/D-06, M2/L1/L2: load_config 가 conf.d 와 하드웨어 매니페스트를 적용하는 방식.
+# 조각을 읽지 못하거나 조각이 실패하는 경우와 설치기의 진입점은 check-conf-d-loading.sh 가 본다.
 #
 # 매니페스트의 검증은 scripts/hardware_profile.py 의 일이고 test_hardware_profile.py 가 실제
 # 도구로 확인한다. 여기서는 그 도구의 `env` 규칙(값이 없거나 모르는 필드면 출력 없이 1)만
 # 따르는 대역을 써서, 도구가 없는 사본에서도 셸 쪽 동작을 확인한다.
 source "$(dirname "$0")/sandbox.sh"
 install_copy lib/common.sh lib/identity.sh lib/hardware-profile.sh templates/hardware-profile.map.json \
-    examples/hardware-profile.map.json conf/stealthvm.conf.d/30-r11-amd.conf conf/stealthvm.conf.d/32-hv-nested.conf
+    conf/stealthvm.conf.d/30-r11-amd.conf conf/stealthvm.conf.d/32-hv-nested.conf
 mkdir -p "$R/scripts"
 cat >"$R/scripts/hardware_profile.py" <<'PY'
 import json, re, shlex, sys
@@ -46,11 +47,15 @@ run show.sh STEALTHVM_HV_EVMCS_TRACE STEALTHVM_HV_FASTPATH_XMM STEALTHVM_IVHD_TY
 is "a shipped fragment fills in a default but keeps the value of stealthvm.conf" \
     '[[ $rc == 0 ]] && shows STEALTHVM_HV_EVMCS_TRACE=2 && shows STEALTHVM_HV_FASTPATH_XMM=0'
 is "the AMD fragment does not apply to an Intel profile" 'shows "STEALTHVM_IVHD_TYPE=<unset>"'
-config STEALTHVM_PROFILE=genoa STEALTHVM_PROFILE_NAME=adl STEALTHVM_AMD_IBS_SHADOW_RESET=0
-run show.sh STEALTHVM_IVHD_TYPE STEALTHVM_PROFILE_NAME STEALTHVM_AMD_IBS_SHADOW_RESET
+config STEALTHVM_PROFILE=genoa STEALTHVM_PROFILE_NAME=adl STEALTHVM_AMD_IBS_SHADOW_RESET=keep STEALTHVM_AMD_PSP=keep
+run show.sh STEALTHVM_IVHD_TYPE STEALTHVM_PROFILE_NAME STEALTHVM_AMD_IBS_SHADOW_RESET STEALTHVM_AMD_PSP
 is "the AMD fragment applies to an AMD profile" '[[ $rc == 0 ]] && shows STEALTHVM_IVHD_TYPE=0x11'
-is "... without choosing a profile or repeating a knob of stealthvm.conf" \
-    'shows STEALTHVM_PROFILE_NAME=adl && shows STEALTHVM_AMD_IBS_SHADOW_RESET=0'
+is "... without choosing a profile or changing a value of stealthvm.conf" \
+    'shows STEALTHVM_PROFILE_NAME=adl && shows STEALTHVM_AMD_IBS_SHADOW_RESET=keep && shows STEALTHVM_AMD_PSP=keep'
+config STEALTHVM_PROFILE=genoa
+run show.sh STEALTHVM_AMD_IBS_SHADOW_RESET STEALTHVM_AMD_PSP
+is "... and gives 0 to the two knobs that stealthvm.conf leaves out" \
+    '[[ $rc == 0 ]] && shows STEALTHVM_AMD_IBS_SHADOW_RESET=0 && shows STEALTHVM_AMD_PSP=0'
 config STEALTHVM_PROFILE=adl-p ORDER=main LATER=main
 echo 'ORDER=$ORDER,50; LATER=50' >"$fragments/50-b.conf"
 echo 'ORDER=$ORDER,10' >"$fragments/10-a.conf"
@@ -58,18 +63,17 @@ echo 'ORDER=ignored' >"$fragments/60-c.conf.bak"
 run show.sh ORDER LATER
 is "fragments are read in name order after stealthvm.conf, and only *.conf" \
     '[[ $rc == 0 ]] && shows ORDER=main,10,50 && shows LATER=50'
-mkdir "$fragments/70-d.conf"
-run show.sh ORDER
-is "a fragment that cannot be read stops the load" '[[ $rc != 0 ]] && ! shows ORDER=main,10,50'
-rmdir "$fragments/70-d.conf"
 rm "$fragments/10-a.conf" "$fragments/50-b.conf" "$fragments/60-c.conf.bak"
 
 config PROFILE_ENV_FILE=/x/env; run show.sh STEALTHVM_PROFILE_ENV_FILE PROFILE_ENV_FILE
 is "one path for profile-env, whichever name sets it" 'shows STEALTHVM_PROFILE_ENV_FILE=/x/env && shows PROFILE_ENV_FILE=/x/env'
 config STEALTHVM_PROFILE_ENV_FILE=/y/env; run show.sh STEALTHVM_PROFILE_ENV_FILE PROFILE_ENV_FILE
 is "... in both directions" 'shows STEALTHVM_PROFILE_ENV_FILE=/y/env && shows PROFILE_ENV_FILE=/y/env'
-config OVERCOMMIT_CPU_PM=off; run show.sh
-is "a value of OVERCOMMIT_CPU_PM without effect is reported" '[[ $rc == 0 ]] && said "WARN.*OVERCOMMIT_CPU_PM"'
+config STEALTHVM_PROFILE_ENV_FILE=/y/env PROFILE_ENV_FILE=/x/env; run show.sh PROFILE_ENV_FILE
+is "two different paths are refused" '[[ $rc != 0 ]] && said "/y/env.*/x/env" && ! shows PROFILE_ENV_FILE=/y/env'
+config OVERCOMMIT_CPU_PM=off; run show.sh OVERCOMMIT_CPU_PM
+is "OVERCOMMIT_CPU_PM=off is a working value (06 leaves the argument out), so it causes no warning" \
+    '[[ $rc == 0 ]] && shows OVERCOMMIT_CPU_PM=off && ! said "WARN"'
 
 # ── 매니페스트 (M-01, M-02) ──────────────────────────────────
 # root 없이 뜬 덤프처럼 시리얼, UUID, TPM, 디스크 WWID 가 null 이다.
@@ -170,4 +174,35 @@ is "a broken file is an error, not an ACPI-only file" '[[ $rc != 0 ]]'
 config "${BASE[@]}" STEALTHVM_HW_PROFILE_SCOPE=some
 run show.sh CPUID_BRAND
 is "an unknown scope is refused" '[[ $rc != 0 ]] && said "STEALTHVM_HW_PROFILE_SCOPE"'
+
+# ── 직접 호출하는 API: 두 함수가 같은 변수·파일 검사를 쓴다 ──
+manifest 1 8 2 16 'smbios.board_version="x[$(touch pwned)]"'
+echo '{"cpu.brand": "FIRST", "smbios.board_version": "LAST"}' >"$S/two.map"
+cat >"$R/api.sh" <<'SH'
+source "$(dirname "$0")/lib/hardware-profile.sh"
+json="$1" map="$2"
+call() { if [[ "$1" == export ]]; then hwprofile_export "$2" "$json" "$map"; else hwprofile_apply_env "$json" "$map" "$2"; fi; }
+for name in export apply; do
+    for flag in -r -i -l -u -a; do (declare $flag LAST; call $name -; echo "$name $flag $? ${FIRST-unset}"); done
+    if [[ -e pwned ]]; then echo "$name ran the value"; rm -f pwned; fi
+    mkdir "$TMPDIR/dir"; mkfifo "$TMPDIR/fifo"
+    for out in dir fifo dir/; do (call $name "$TMPDIR/$out"; echo "$name $out $? ${FIRST-unset}"); done
+    [[ -d "$TMPDIR/dir" && -p "$TMPDIR/fifo" ]] && echo "$name kept"
+    rm -r "${TMPDIR:?}/dir" "${TMPDIR:?}/fifo"
+    (call $name "$TMPDIR/out.env"; echo "$name file $? $LAST")
+    rm -f "${TMPDIR:?}/out.env"
+    (call $name "$TMPDIR/new/out.env"; echo "$name new-directory $? ${FIRST+set}")
+done
+SH
+run api.sh "$S/host.json" "$S/two.map"
+refused_flags() { local flag; for flag in -r -i -l -u -a; do shows "$1 $flag 2 unset" || return 1; done; }
+for name in export apply; do
+    is "hwprofile_$name: a variable that would change or run the value is refused" \
+        'refused_flags $name && ! shows "$name ran the value"'
+    is "... and so is a target that is not a regular file" \
+        'shows "$name dir 2 unset" && shows "$name fifo 2 unset" && shows "$name dir/ 2 unset" && shows "$name kept"'
+    is "... but a regular file is written" 'shows "$name file 0 x[\$(touch pwned)]"'
+done
+is "only hwprofile_apply_env creates a missing directory, as documented" \
+    'shows "export new-directory 2 " && shows "apply new-directory 0 set"'
 finish

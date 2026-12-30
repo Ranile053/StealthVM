@@ -10,6 +10,7 @@ source "$SCRIPT_DIR/lib/common.sh"
 
 VERSION="1.0.0"
 ASSUME_YES=0   # --yes: 질문마다 진행 쪽으로 답한다
+REINSTALL=0    # --reinstall: finalize 리포트가 있어도 WINDOWS_ISO 로 설치한다
 
 show_banner() {
     echo -e "${CYAN}"
@@ -114,34 +115,6 @@ ask() {
     [[ "${answer:-$2}" == [Yy]* ]]
 }
 
-# C1: installer-local conf.d loader. load_config() (lib/common.sh) calls this
-# after sourcing stealthvm.conf, so normal install uses the same sorted,
-# exported loading as every module. It is idempotent per directory because
-# check_config also calls it explicitly (keeps the installer self-contained
-# and testable when load_config is stubbed).
-stealthvm_load_conf_d() {
-    local dir="${1:-$SCRIPT_DIR/conf/stealthvm.conf.d}"
-    [[ -d "$dir" ]] || return 0
-    [[ "${_STEALTHVM_CONF_D_LOADED_DIR:-}" == "$dir" ]] && return 0
-    local f loaded=0
-    set -a
-    for f in "$dir"/*.conf; do
-        [[ -e "$f" ]] || continue
-        # shellcheck disable=SC1090
-        if . "$f"; then
-            loaded=$(( loaded + 1 ))
-        else
-            set +a
-            log_warn "conf.d 조각 로드 실패(건너뜀): $f"
-            set -a
-        fi
-    done
-    set +a
-    _STEALTHVM_CONF_D_LOADED_DIR="$dir"
-    (( loaded > 0 )) && log_ok "conf.d 조각 ${loaded}개 로드(사전순): $dir"
-    return 0
-}
-
 check_config() {
     if [[ ! -f "$SCRIPT_DIR/stealthvm.conf" ]]; then
         log_warn "설정 파일 없음"
@@ -159,12 +132,12 @@ check_config() {
 
     # SV-005: `set -a` exports the knobs so the gates below and run_module's child
     # `bash "$script"` see the operator's values. The loader is the one the modules
-    # use, so conf.d fragments and the manifest apply here too (M-26). Do not call
-    # it from `||` or `if`: that would disable errexit inside it (H-07).
+    # use, so conf.d fragments and the manifest apply here too, and an unreadable or
+    # failing fragment stops the installer like it stops a module (M-26, M1). Do not
+    # call it from `||` or `if`: that would disable errexit inside it (H-07).
     set -a
     load_config "$SCRIPT_DIR/stealthvm.conf"
     set +a
-    stealthvm_load_conf_d "$SCRIPT_DIR/conf/stealthvm.conf.d"
 }
 
 run_module() {
@@ -200,7 +173,44 @@ run_module() {
     esac
 
     log_step "모듈 실행: $module"
-    bash "$script" "$@"
+    # H4: vTPM 재초기화 승인은 04 를 한 번 실행할 때만 유효하다. 다른 모듈에는 넘기지 않고, 메뉴에서
+    # 04 를 다시 골라도 기존 키를 보존한다.
+    local -a approval=()
+    if [[ "$module" == 04-tpm-setup.sh ]]; then
+        if [[ -n "${STEALTHVM_TPM_REINIT:-}" ]]; then approval=("STEALTHVM_TPM_REINIT=$STEALTHVM_TPM_REINIT"); fi
+        unset STEALTHVM_TPM_REINIT
+    fi
+    env -u STEALTHVM_TPM_REINIT ${approval[@]+"${approval[@]}"} bash "$script" "$@"
+}
+
+# Platform M8: 29 는 확인하지 못한 항목이 있어도 0 으로 끝난다 (STEALTHVM_COHERENCE_STRICT=0). 그래서
+# 종료 코드 대신 이번 실행이 남긴 판정을 읽는다. 결과는 COHERENCE 에 남는다:
+#   ""  29 를 실행하지 않음    verified  모두 확인함    그 밖  확인하지 못한 이유
+COHERENCE=""
+run_coherence_gate() {
+    local file="${STEALTHVM_PREFIX:-/opt/stealthvm}/coherence-env" before ok items
+    before="$(mktemp)" || die "임시 파일 생성 실패"
+    run_module "29-profile-coherence.sh"
+    COHERENCE="이번 실행의 판정이 없음: $file"
+    if [[ -r "$file" && "$file" -nt "$before" ]]; then
+        ok="$(sed -nE "s/^(export )?STEALTHVM_COHERENCE_OK=['\"]?([^'\"]*)['\"]?\$/\2/p" "$file" | tail -n 1)"
+        items="$(sed -nE "s/^(export )?STEALTHVM_COHERENCE_INCOMPLETE=//p" "$file" | tail -n 1)"
+        if [[ "$ok" == 1 ]]; then COHERENCE=verified; else COHERENCE="OK=${ok:-없음}, 확인하지 못한 항목: ${items:-기록 없음}"; fi
+    fi
+    rm -f -- "$before"
+    if [[ "$COHERENCE" != verified ]]; then
+        log_warn "정합성 INCOMPLETE — 설치는 계속하지만 통과로 보지 않습니다 ($COHERENCE)"
+    fi
+}
+
+# 번들의 마지막 줄. 모듈이 모두 0 으로 끝난 것과 정합성을 확인한 것을 구분한다.
+# 인자: 번들 이름, 적용한 내용
+bundle_done() {
+    case "$COHERENCE" in
+        "") log_ok "$1 번들 실행 완료 — $2. 정합성은 검사하지 않았습니다 (모듈 29 미실행)" ;;
+        verified) log_ok "$1 번들 실행 완료 — $2. 정합성: 모듈 29 통과 (06 이 XML 을 다시 만들기 전 기준)" ;;
+        *) log_warn "$1 번들은 끝까지 실행했지만 정합성은 확인되지 않았습니다 — $2. 06 이 XML 을 만든 뒤 다시 판정하세요: sudo $0 --module 29-profile-coherence.sh" ;;
+    esac
 }
 
 # AR-71: single preflight gate shared by every full-install entry point.
@@ -267,7 +277,7 @@ reboot_and_rerun() {
 # M-12/M-16: 재부팅해야 생기는 자원이 있으면 긴 OVMF 빌드를 시작하기 전에 멈춘다.
 # 인자: 모듈 02 의 종료 코드
 prepare_boot() {
-    local iommu_rc="$1" token pending="" shortage rc=0
+    local iommu_rc="$1" pending added removed shortage rc=0
     # 05 의 커널 매개변수도 지금 넣어야 재부팅이 한 번으로 끝난다.
     run_module "05-performance.sh" boot
     (( iommu_rc == 0 )) || reboot_and_rerun "IOMMU 가 아직 꺼져 있어 passthrough 장치를 확인하지 못함"
@@ -282,12 +292,14 @@ prepare_boot() {
         die "hugepage 여유량 조회 실패: ${HUGEPAGE_SIZE:-1G}"
     fi
 
-    # apply_grub_params 가 남긴 기록과 지금 부팅된 커널의 매개변수를 비교한다.
-    for token in $(sed -n 's/^# stealthvm-managed [a-z]* [A-Z_]*: //p' /etc/default/grub); do
-        [[ " $(</proc/cmdline) " == *" $token "* ]] || pending+=" $token"
-    done
+    # apply_grub_params 가 남긴 기록과 지금 부팅된 커널의 매개변수를 비교한다. 설정에서 지운 값도
+    # 재부팅할 때까지는 남아 있다 (M5).
+    pending="$(grub_pending_params)" || die "커널 매개변수가 적용됐는지 확인할 수 없음 (/etc/default/grub, /proc/cmdline)"
     [[ -n "$pending" ]] || return 0
-    log_warn "아직 적용되지 않은 커널 매개변수:$pending"
+    added="$(sed -n 's/^+//p' <<<"$pending" | paste -sd' ' -)"
+    removed="$(sed -n 's/^-//p' <<<"$pending" | paste -sd' ' -)"
+    if [[ -n "$added" ]]; then log_warn "아직 적용되지 않은 커널 매개변수: $added"; fi
+    if [[ -n "$removed" ]]; then log_warn "설정에서 지웠지만 실행 중인 커널에 남아 있는 매개변수: $removed"; fi
     if (( ASSUME_YES )) || ! ask "재부팅 없이 3-7 (OVMF/성능/XML/배포) 단계를 이어서 진행할까요?" N; then
         reboot_and_rerun "커널 매개변수를 적용하려면 재부팅이 필요함"
     fi
@@ -296,6 +308,9 @@ prepare_boot() {
 full_install() {
     local iommu_rc=0
     require_root         # 00·02 에 필요하다. 패키지를 설치하기 전에 확인한다.
+    if (( REINSTALL )) && [[ ! -f "${WINDOWS_ISO:-}" ]]; then
+        die "--reinstall 에는 WINDOWS_ISO=/path/windows.iso 가 필요합니다 (현재: '${WINDOWS_ISO:-}')"
+    fi
     run_preflight_gate   # AR-71: same gate for interactive and --full
     log_step "전체 자동 설치 시작"
     echo ""
@@ -327,11 +342,23 @@ full_install() {
     # produced inside the installed guest). Use the report-free `install <iso>`
     # path for the first boot; once a clean report exists (or the legacy gate is
     # explicitly disabled), deploy normally.
+    # M16: 리포트가 있으면 설치는 끝난 것이다. 설정에 남은 WINDOWS_ISO 가 다시 설치를 시작하지
+    # 않도록 일반 배포를 고르고, 재설치는 --reinstall 로만 요청받는다. 여기서는 07 에 줄 동작만
+    # 정한다. 리포트의 내용과 기존 디스크·도메인은 07 이 확인한다.
     local install_iso="${WINDOWS_ISO:-}" report_ready=0
-    if [[ "${STEALTHVM_QA_FINALIZE_GATE:-1}" == "0" || "${STEALTHVM_ALLOW_UNFINALIZED_IMAGE:-0}" == "1" ]]; then
-        report_ready=1
+    if (( REINSTALL )); then
+        log_info "--reinstall: 리포트가 있어도 07 의 최초 설치를 요청합니다"
     elif [[ -n "${STEALTHVM_QA_FINALIZE_REPORT:-}" && -f "${STEALTHVM_QA_FINALIZE_REPORT}" ]]; then
         report_ready=1
+        if [[ -n "$install_iso" ]]; then
+            log_info "finalize 리포트가 있어 WINDOWS_ISO 를 쓰지 않고 일반 배포를 진행합니다: $STEALTHVM_QA_FINALIZE_REPORT (다시 설치하려면 --full --reinstall)"
+            install_iso=""
+        fi
+    elif [[ "${STEALTHVM_QA_FINALIZE_GATE:-1}" == "0" || "${STEALTHVM_ALLOW_UNFINALIZED_IMAGE:-0}" == "1" ]]; then
+        report_ready=1
+        if [[ -n "$install_iso" ]]; then
+            log_info "WINDOWS_ISO 가 있어 최초 설치를 진행합니다. 설치가 끝났다면 WINDOWS_ISO 를 비우고 다시 실행하세요"
+        fi
     fi
     if [[ -n "$install_iso" ]]; then
         [[ -f "$install_iso" ]] || die "WINDOWS_ISO 파일 없음: $install_iso"
@@ -361,338 +388,87 @@ full_install() {
     log_ok "기본 VM 단계 완료 (00~03, 05~07) — KVM/QEMU 패치 빌드·적재·guest 검증 미수행"
 }
 
+# The gates of self_check in the order they run. A gate is named only here: running it, reporting a
+# missing file and the tally all follow this list. The header of each file says what it checks. Those
+# with a prerequisite in brackets end with 77 without it, because then they have verified nothing.
+SELF_CHECK_GATES=(
+    tests/check-kvm-symbol-collisions.sh        # R19 F7, R20 F6
+    tests/check-qemu-patch-counts.sh            # R20 F6: hunk counts
+    tests/check-qemu-patch-pristine-symbols.sh  # R23 F6 [QEMU 11.0.3 snapshot: STEALTHVM_PRISTINE_QEMU]
+    tests/check-stealthvm-env-collisions.sh      # R24 F3 [patches/qemu-acpi]
+    tests/check-qemu-apply-order.sh             # R24 F4 [QEMU tree]
+    tests/check-kvm-struct-anchor-apply.sh      # SV-048 [Linux 6.6 tree: STEALTHVM_PRISTINE_LINUX]
+    tests/check-kvm-cpuid16-forward.sh          # R23 CPUID16 [Linux tree, model tools]
+    tests/check-vmcall-fallback-ud.sh           # R23 VMCALL-UD [Linux tree, model tools]
+    tests/check-msr-arch-fidelity.sh            # R23 MSR-arch-fidelity [Linux tree, model tools]
+    tests/check-profile-tsx-ctrl.sh             # SV-008
+    tests/check-amd-persona-coverage.sh         # SV-009, SV-059, SV-073
+    tests/check-anchor-migration-cohesion.sh    # SV-037
+    tests/check-kvm-r23-wiring.sh               # SV-044
+    tests/check-qemu-acpi-r23-fixes.sh          # SV-052, SV-053, SV-054, SV-069, SV-070
+    tests/check-shell-safety.sh                 # AR-64
+    tests/check-build-unverified-artifacts.sh   # AR-34, AR-35, AR-37: fail-closed deploy gate
+    tests/check-msr-ignore-policy.sh
+    tests/check-guest-finalize-pipeline.sh      # R23 [python]
+    tests/check-sgx-passthrough.sh              # R23
+    tests/check-host-mmio-emulation.sh          # R23 ws2b [Linux tree]
+    tests/check-qemu-acpi-chain.sh              # R21: optional, see below
+)
+
 self_check() {
-    # R20 F6: static pre-build invariant gates. Fails the install when
-    # either the KVM symbol-collision checker (R19 F7 + R20 F6 S6) or
-    # the QEMU hunk-count checker (R20 F6) reports an issue.
-    #
-    # R21: optional dynamic tier -- a full-chain qemu-acpi *apply* smoke
-    # (tests/check-qemu-acpi-chain.sh). It is OFF by default because it
-    # needs a QEMU source tree to patch; export QEMU_ACPI_VERIFY_TREE=<qemu
-    # src> to enable it (tune the pass bar with QEMU_ACPI_MIN_PASS, default
-    # 15 after R24 F2 -- was 12 in R22/R23 while 3 of the 15 were still
-    # fragile; R23 brought all 15 scored patches to PASS, so R24 F2 raised
-    # the floor to the actual pass count). When unset, the chain smoke is
-    # skipped and only the two static
-    # gates run -- so --self-check stays tree-free on CI by default.
-    #
-    # R23 F6: pristine-symbol static gate
-    # (tests/check-qemu-patch-pristine-symbols.sh). Catches the apply-
-    # clean / compile-broken regression class R21 verification turned up
-    # (v12 referenced x86ms->numa_nodes and acpi_has_iommu()); patches
-    # whose +lines name identifiers that do not exist in the pristine
-    # QEMU 11.0.3 snapshot are refused. Snapshot path: $STEALTHVM_PRISTINE_QEMU
-    # (or the bundled fallback). If the snapshot is not on disk the gate
-    # self-skips so --self-check stays viable in environments that do
-    # not carry it.
+    # The chain smoke applies the qemu-acpi patches to a QEMU source tree. It is off by default, so
+    # that --self-check needs no tree; QEMU_ACPI_VERIFY_TREE=<qemu src> turns it on (pass bar:
+    # QEMU_ACPI_MIN_PASS, default 15).
     log_step "self-check: patch invariants"
 
-    local kvm_checker="$SCRIPT_DIR/tests/check-kvm-symbol-collisions.sh"
-    local qemu_checker="$SCRIPT_DIR/tests/check-qemu-patch-counts.sh"
-    local chain_checker="$SCRIPT_DIR/tests/check-qemu-acpi-chain.sh"
-    local pristine_checker="$SCRIPT_DIR/tests/check-qemu-patch-pristine-symbols.sh"
-    # R24 F3 + F4 static gates (both self-skip when preconditions absent).
-    local env_coll_checker="$SCRIPT_DIR/tests/check-stealthvm-env-collisions.sh"
-    local apply_order_checker="$SCRIPT_DIR/tests/check-qemu-apply-order.sh"
-    # SV-048: KVM struct kvm_hv anchor git-apply gate (self-skips, needs Linux tree).
-    local struct_anchor_checker="$SCRIPT_DIR/tests/check-kvm-struct-anchor-apply.sh"
-    # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate (resolves
-    # reference/linux by default; self-skips 77 only if no pristine tree).
-    local cpuid16_checker="$SCRIPT_DIR/tests/check-kvm-cpuid16-forward.sh"
-    # R23 VMCALL-UD: VMCALL/VMMCALL fallback-#UD gate (resolves reference/linux
-    # by default; self-skips 77 only if no pristine tree).
-    local vmcall_ud_checker="$SCRIPT_DIR/tests/check-vmcall-fallback-ud.sh"
-    # R23 MSR-arch-fidelity: 0x3A/0x3B/0x1D9/0xC0000082/0xC0010114 + HV hidden +
-    # STIMER count. Pins the SVM VM_CR/DEBUGCTL fidelity patch wiring+apply+logic,
-    # the tsc-adjust-multisocket removal, the perf FEATURE_CONTROL dead-case
-    # removal, the STIMER-count-swallow fix, and the persona no-op honesty; also
-    # runs the behavioural model. Resolves reference/linux by default; self-skips
-    # 77 only if no pristine tree.
-    local msr_arch_checker="$SCRIPT_DIR/tests/check-msr-arch-fidelity.sh"
-    # R23 remaining-11 regression gates (pure static, never self-skip).
-    local r23_profile_tsx_checker="$SCRIPT_DIR/tests/check-profile-tsx-ctrl.sh"
-    local r23_amd_persona_checker="$SCRIPT_DIR/tests/check-amd-persona-coverage.sh"
-    local r23_anchor_checker="$SCRIPT_DIR/tests/check-anchor-migration-cohesion.sh"
-    local r23_kvm_wiring_checker="$SCRIPT_DIR/tests/check-kvm-r23-wiring.sh"
-    local r23_qemu_acpi_checker="$SCRIPT_DIR/tests/check-qemu-acpi-r23-fixes.sh"
-    # AR-64: generic shell-safety gate -- pure-static (never self-skips); now
-    # part of self_check so regressions in post-install-only shell inputs
-    # (scripts/, the extensionless apply helpers/hooks, conf.example) are
-    # tallied instead of being silently outside the self-check corpus.
-    local r23_shell_safety_checker="$SCRIPT_DIR/tests/check-shell-safety.sh"
-    # AR-34/35/37: fail-closed deploy gate for the build-dependent kernel/QEMU
-    # artifacts that cannot be compile/ASL/boot-verified in this environment.
-    # Per-lane policy (R23 default-kernel-on): statically decidable structural
-    # defects (AR-34/AR-37) and unreadable inputs ALWAYS block; the standard
-    # default (KVM_PATCH=true + STEALTHVM_KVM_BUILD=1, no static defect) PASSES
-    # because the patched kvm.ko is built in-install by module 08 (its real make
-    # judges success, fail-closed). Review-only (STEALTHVM_KVM_BUILD=0) needs a
-    # STEALTHVM_BUILD_VERIFIED_RECORD; the AR-35 cross-mm helper is decoupled
-    # (opt-in via STEALTHVM_UUID_HELPER_DEPLOY), never blocking the default alone.
-    local r23_build_unverified_checker="$SCRIPT_DIR/tests/check-build-unverified-artifacts.sh"
-    local msr_policy_checker="$SCRIPT_DIR/tests/check-msr-ignore-policy.sh"
-    # R23: QA guest-image finalization pipeline gate (pure static; never self-skips).
-    local r23_finalize_checker="$SCRIPT_DIR/tests/check-guest-finalize-pipeline.sh"
-    # R23 ws2b: host MMIO read-emulation gate. Model + control-tool round-trip are
-    # pure-static (never self-skip); the pristine-anchor/git-apply portion
-    # self-skips 77 when no pristine Linux 6.6 tree is reachable (set
-    # STEALTHVM_PRISTINE_LINUX=<path>, or drop one at reference/linux).
-    local r23_host_mmio_checker="$SCRIPT_DIR/tests/check-host-mmio-emulation.sh"
-    # R23: SGX passthrough gate (synthetic host fixtures, needs python; no SGX
-    # hardware, libvirt or QEMU required).
-    local r23_sgx_checker="$SCRIPT_DIR/tests/check-sgx-passthrough.sh"
-    local kvm_rc=0
-    local qemu_rc=0
-    local chain_rc=0
-    local pristine_rc=0
-    local env_coll_rc=0
-    local apply_order_rc=0
-    local struct_anchor_rc=0
-    local cpuid16_rc=0
-    local vmcall_ud_rc=0
-    local msr_arch_rc=0
-    local r23_host_mmio_rc=0
-    # D-15: 아래 반복문이 결과를 기록한다. 기록이 빠지면 통과가 아니라 NOT_RUN(200)이다.
-    local r23_profile_tsx_rc=200
-    local r23_amd_persona_rc=200
-    local r23_anchor_rc=200
-    local r23_kvm_wiring_rc=200
-    local r23_qemu_acpi_rc=200
-    local r23_shell_safety_rc=200
-    local r23_build_unverified_rc=200
-    local msr_policy_rc=200
-    local r23_finalize_rc=200
-    local r23_sgx_rc=200
-
-    if [[ -f "$kvm_checker" ]]; then
+    local gate name grc fails=0 skips=0 notrun=0 ran=0 expected=0
+    local -a args
+    local -A result=()
+    for gate in "${SELF_CHECK_GATES[@]}"; do
+        name="${gate##*/}" args=()
         echo ""
-        log_info "running: tests/check-kvm-symbol-collisions.sh"
-        bash "$kvm_checker" || kvm_rc=$?
-    else
-        log_err "missing: $kvm_checker (NOT_RUN)"; kvm_rc=200   # AR-52
-    fi
-
-    if [[ -f "$qemu_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-qemu-patch-counts.sh"
-        bash "$qemu_checker" || qemu_rc=$?
-    else
-        log_err "missing: $qemu_checker (NOT_RUN)"; qemu_rc=200   # AR-52
-    fi
-
-    # R23 F6: pristine-symbol gate. Self-skips if the pristine QEMU
-    # snapshot is not reachable, so this is safe to call unconditionally.
-    if [[ -f "$pristine_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-qemu-patch-pristine-symbols.sh"
-        bash "$pristine_checker" || pristine_rc=$?
-    else
-        log_err "missing: $pristine_checker (NOT_RUN)"; pristine_rc=200   # AR-52
-    fi
-
-    # R24 F3: STEALTHVM_* env-var collision + undoc gate.
-    # Pure-static; self-skips only when patches/qemu-acpi/ is absent.
-    if [[ -f "$env_coll_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-stealthvm-env-collisions.sh"
-        bash "$env_coll_checker" || env_coll_rc=$?
-    else
-        log_err "missing: $env_coll_checker (NOT_RUN)"; env_coll_rc=200   # AR-52
-    fi
-
-    # R24 F4: qemu-acpi apply-order (sort vs sort -V) gate.
-    # Self-skips when no pristine QEMU tree is reachable, so this is safe
-    # to call unconditionally; when it does run, it needs patch(1).
-    if [[ -f "$apply_order_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-qemu-apply-order.sh"
-        bash "$apply_order_checker" || apply_order_rc=$?
-    else
-        log_err "missing: $apply_order_checker (NOT_RUN)"; apply_order_rc=200   # AR-52
-    fi
-
-    # SV-048: KVM struct kvm_hv anchor git-apply gate. Verifies the
-    # hv-persona-full / hv-reference-tsc struct additions apply IN ORDER at
-    # zero fuzz under `git apply` (distinct anchors, no silent collision).
-    # Self-skips (77) when no pristine Linux 6.6 tree is reachable; when it
-    # runs it needs git(1). Point it at a tree via STEALTHVM_PRISTINE_LINUX.
-    if [[ -f "$struct_anchor_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-kvm-struct-anchor-apply.sh"
-        bash "$struct_anchor_checker" || struct_anchor_rc=$?
-    else
-        log_err "missing: $struct_anchor_checker (NOT_RUN)"; struct_anchor_rc=200   # AR-52
-    fi
-
-    # R23 CPUID16: host CPUID 0x15/0x16 timing-info forwarding gate. Verifies
-    # the patch applies (pristine cpuid.c + 00-params TU, documented order),
-    # asserts the forwarding / max-basic-leaf / explicit-entry / disabled-no-op
-    # logic, and runs the algorithmic behavioural model. Returns 77 on missing tree or model prerequisites.
-    if [[ -f "$cpuid16_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-kvm-cpuid16-forward.sh"
-        bash "$cpuid16_checker" || cpuid16_rc=$?
-    else
-        log_err "missing: $cpuid16_checker (NOT_RUN)"; cpuid16_rc=200   # AR-52
-    fi
-
-    # R23 VMCALL-UD: unrecognized VMCALL/VMMCALL -> #UD when no hypercall
-    # backend is advertised. Verifies wiring, the modprobe-fragment order /
-    # merge-contract, the patch apply (pristine x86.c), the applied #UD logic,
-    # vendor-neutral dispatch, and the behavioural model. Returns 77 on missing tree or model prerequisites.
-    # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
-    if [[ -f "$vmcall_ud_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-vmcall-fallback-ud.sh"
-        bash "$vmcall_ud_checker" || vmcall_ud_rc=$?
-    else
-        log_err "missing: $vmcall_ud_checker (NOT_RUN)"; vmcall_ud_rc=200
-    fi
-
-    # R23 MSR-arch-fidelity: architectural MSR state consistency gate. Verifies
-    # the SVM VM_CR (0xC0010114) + IA32_DEBUGCTL (0x1D9) fidelity patch wiring /
-    # modprobe order / apply / applied logic, the IA32_TSC_ADJUST (0x3B) dead-
-    # patch removal, the IA32_FEATURE_CONTROL (0x3A) perf dead-case removal, the
-    # STIMER-count-swallow fix, the IA32_LSTAR + HV-hidden contracts, and the
-    # persona no-op honesty, then runs the behavioural model. Returns 77 on missing tree or model prerequisites.
-    # AR-52: fail closed (NOT_RUN=200) if the gate file is missing.
-    if [[ -f "$msr_arch_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-msr-arch-fidelity.sh"
-        bash "$msr_arch_checker" || msr_arch_rc=$?
-    else
-        log_err "missing: $msr_arch_checker (NOT_RUN)"; msr_arch_rc=200
-    fi
-
-    # R23 remaining-11 regression gates: SV-008, SV-009/059/073,
-    # SV-037, SV-044, SV-052/053/054/069/070.  All pure-static.
-    for g in \
-        "check-profile-tsx-ctrl.sh=$r23_profile_tsx_checker" \
-        "check-amd-persona-coverage.sh=$r23_amd_persona_checker" \
-        "check-anchor-migration-cohesion.sh=$r23_anchor_checker" \
-        "check-kvm-r23-wiring.sh=$r23_kvm_wiring_checker" \
-        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_checker" \
-        "check-shell-safety.sh=$r23_shell_safety_checker" \
-        "check-build-unverified-artifacts.sh=$r23_build_unverified_checker" \
-        "check-msr-ignore-policy.sh=$msr_policy_checker" \
-        "check-guest-finalize-pipeline.sh=$r23_finalize_checker" \
-        "check-sgx-passthrough.sh=$r23_sgx_checker"; do
-        gname="${g%%=*}"; gpath="${g#*=}"
-        if [[ -f "$gpath" ]]; then
-            echo ""
-            log_info "running: tests/$gname"
-            set +e
-            bash "$gpath"
-            grc=$?
-            set -e
-            case "$gname" in
-                check-profile-tsx-ctrl.sh)        r23_profile_tsx_rc=$grc ;;
-                check-amd-persona-coverage.sh)    r23_amd_persona_rc=$grc ;;
-                check-anchor-migration-cohesion.sh) r23_anchor_rc=$grc ;;
-                check-kvm-r23-wiring.sh)          r23_kvm_wiring_rc=$grc ;;
-                check-qemu-acpi-r23-fixes.sh)     r23_qemu_acpi_rc=$grc ;;
-                check-shell-safety.sh)            r23_shell_safety_rc=$grc ;;   # AR-64
-                check-build-unverified-artifacts.sh) r23_build_unverified_rc=$grc ;;   # AR-34/35/37
-                check-msr-ignore-policy.sh)       msr_policy_rc=$grc ;;
-                check-guest-finalize-pipeline.sh) r23_finalize_rc=$grc ;;
-                check-sgx-passthrough.sh)         r23_sgx_rc=$grc ;;
-            esac
-        else
-            log_err "missing: $gpath (NOT_RUN: $gname)"   # AR-52
-            case "$gname" in
-                check-profile-tsx-ctrl.sh)          r23_profile_tsx_rc=200 ;;
-                check-amd-persona-coverage.sh)      r23_amd_persona_rc=200 ;;
-                check-anchor-migration-cohesion.sh) r23_anchor_rc=200 ;;
-                check-kvm-r23-wiring.sh)            r23_kvm_wiring_rc=200 ;;
-                check-qemu-acpi-r23-fixes.sh)       r23_qemu_acpi_rc=200 ;;
-                check-shell-safety.sh)              r23_shell_safety_rc=200 ;;   # AR-64
-                check-build-unverified-artifacts.sh) r23_build_unverified_rc=200 ;;   # AR-34/35/37
-                check-msr-ignore-policy.sh)       msr_policy_rc=200 ;;
-                check-guest-finalize-pipeline.sh) r23_finalize_rc=200 ;;
-                check-sgx-passthrough.sh)         r23_sgx_rc=200 ;;
-            esac
+        if [[ "$name" == check-qemu-acpi-chain.sh ]]; then
+            if [[ -z "${QEMU_ACPI_VERIFY_TREE:-}" ]]; then
+                log_info "skip: QEMU chain-apply smoke — set QEMU_ACPI_VERIFY_TREE=<qemu src> to enable"
+                result[$name]=201
+                continue
+            fi
+            args=("$QEMU_ACPI_VERIFY_TREE")
         fi
+        if [[ ! -f "$SCRIPT_DIR/$gate" ]]; then
+            log_err "missing: $SCRIPT_DIR/$gate (NOT_RUN)"   # AR-52
+            result[$name]=200
+            continue
+        fi
+        log_info "running: $gate${args[*]:+ (tree: ${args[*]})}"
+        grc=0
+        bash "$SCRIPT_DIR/$gate" ${args[@]+"${args[@]}"} || grc=$?
+        result[$name]=$grc
     done
 
-    # R23 ws2b: host MMIO read-emulation gate (model + control tool always run;
-    # pristine-anchor/git-apply self-skips 77 without a Linux tree). AR-52: fail
-    # closed (NOT_RUN=200) if the gate file is missing.
-    if [[ -f "$r23_host_mmio_checker" ]]; then
-        echo ""
-        log_info "running: tests/check-host-mmio-emulation.sh"
-        bash "$r23_host_mmio_checker" || r23_host_mmio_rc=$?
-    else
-        log_err "missing: $r23_host_mmio_checker (NOT_RUN)"; r23_host_mmio_rc=200
-    fi
-
-    # R21: optional dynamic chain-apply smoke. Runs ONLY when the operator
-    # points QEMU_ACPI_VERIFY_TREE at a QEMU source tree; otherwise skipped
-    # (the static gates above need no tree, so default --self-check stays
-    # tree-free). When it does run, its exit status gates self-check just
-    # like the static checkers.
-    if [[ -n "${QEMU_ACPI_VERIFY_TREE:-}" ]]; then
-        if [[ -f "$chain_checker" ]]; then
-            echo ""
-            log_info "running: tests/check-qemu-acpi-chain.sh (tree: $QEMU_ACPI_VERIFY_TREE)"
-            bash "$chain_checker" "$QEMU_ACPI_VERIFY_TREE" || chain_rc=$?
-        else
-            # AR-52: requested (tree set) but the gate file is missing → NOT_RUN.
-            log_err "missing: $chain_checker (NOT_RUN, but chain smoke was requested)"; chain_rc=200
-        fi
-    else
-        echo ""
-        log_info "skip: QEMU chain-apply smoke — set QEMU_ACPI_VERIFY_TREE=<qemu src> to enable"
-        chain_rc=201   # AR-52: NOT_REQUESTED — excluded from the pass tally
-    fi
-
     echo ""
-    # SV-010/SV-042: classify each gate as pass (rc 0), SKIP (rc 77 =
-    # prerequisite such as a pristine QEMU tree unavailable, so the gate
-    # verified NOTHING), or hard-fail (any other non-zero). A skip is never
-    # conflated with a pass ("every invariant holds") and is surfaced loudly,
-    # but on its own does not block a base-VM --full that legitimately has no
-    # QEMU source tree. Return codes: 0 = all gates ran & passed, 1 = a gate
-    # failed, 2 = no failure but one or more gates could not verify (skipped).
-    # AR-52: classify each gate HONESTLY. 0=PASS, 77=SKIP (ran but verified
-    # nothing), 200=NOT_RUN (a required gate file was missing — we CANNOT claim
-    # it passed), 201=NOT_REQUESTED (an optional gate the operator did not
-    # enable). The pre-R23 code left both missing and not-requested gates at
-    # their rc 0 init and counted them as passes, so "all gates ran" could print
-    # when gates had in fact never run. NOT_RUN now fails closed; NOT_REQUESTED
-    # is excluded from the ran/expected tally instead of masquerading as a pass.
-    local fails=0 skips=0 notrun=0 ran=0 expected=0 entry gname grc
-    for entry in \
-        "check-kvm-symbol-collisions.sh=$kvm_rc" \
-        "check-qemu-patch-counts.sh=$qemu_rc" \
-        "check-qemu-patch-pristine-symbols.sh=$pristine_rc" \
-        "check-stealthvm-env-collisions.sh=$env_coll_rc" \
-        "check-qemu-apply-order.sh=$apply_order_rc" \
-        "check-kvm-struct-anchor-apply.sh=$struct_anchor_rc" \
-        "check-kvm-cpuid16-forward.sh=$cpuid16_rc" \
-        "check-vmcall-fallback-ud.sh=$vmcall_ud_rc" \
-        "check-msr-arch-fidelity.sh=$msr_arch_rc" \
-        "check-profile-tsx-ctrl.sh=$r23_profile_tsx_rc" \
-        "check-amd-persona-coverage.sh=$r23_amd_persona_rc" \
-        "check-anchor-migration-cohesion.sh=$r23_anchor_rc" \
-        "check-kvm-r23-wiring.sh=$r23_kvm_wiring_rc" \
-        "check-qemu-acpi-r23-fixes.sh=$r23_qemu_acpi_rc" \
-        "check-shell-safety.sh=$r23_shell_safety_rc" \
-        "check-build-unverified-artifacts.sh=$r23_build_unverified_rc" \
-        "check-msr-ignore-policy.sh=$msr_policy_rc" \
-        "check-guest-finalize-pipeline.sh=$r23_finalize_rc" \
-        "check-sgx-passthrough.sh=$r23_sgx_rc" \
-        "check-host-mmio-emulation.sh=$r23_host_mmio_rc" \
-        "check-qemu-acpi-chain.sh=$chain_rc"; do
-        gname="${entry%=*}"; grc="${entry##*=}"
+    # SV-010/SV-042/AR-52: classify each gate honestly.
+    #   0    PASS
+    #   77   SKIP: a prerequisite such as a pristine QEMU tree is missing, so the gate verified
+    #        nothing. Never counted as a pass, but alone it does not block a base-VM --full that
+    #        legitimately has no source tree.
+    #   200  NOT_RUN: a required gate file is missing, or its result was not recorded (D-15). Fails.
+    #   201  NOT_REQUESTED: an optional gate the operator did not enable. Not in the tally.
+    #   else FAIL
+    # Returns 0 = all gates ran and passed, 1 = a gate failed or did not run, 2 = nothing failed but
+    # one or more gates could not verify.
+    for gate in "${SELF_CHECK_GATES[@]}"; do
+        name="${gate##*/}"
+        grc="${result[$name]:-200}"
         case "$grc" in
             0)   ran=$((ran+1));  expected=$((expected+1)) ;;
             77)  ran=$((ran+1));  expected=$((expected+1))
-                 log_warn "SKIP (NOT verified): $gname — prerequisite unavailable"; skips=$((skips+1)) ;;
+                 log_warn "SKIP (NOT verified): $name — prerequisite unavailable"; skips=$((skips+1)) ;;
             200) expected=$((expected+1))
-                 log_err  "NOT_RUN: $gname — required gate file missing"; notrun=$((notrun+1)) ;;
-            201) log_info "not requested (optional, excluded from tally): $gname" ;;
+                 log_err  "NOT_RUN: $name — required gate file missing"; notrun=$((notrun+1)) ;;
+            201) log_info "not requested (optional, excluded from tally): $name" ;;
             *)   ran=$((ran+1));  expected=$((expected+1))
-                 log_err  "FAIL: $gname exited $grc"; fails=$((fails+1)) ;;
+                 log_err  "FAIL: $name exited $grc"; fails=$((fails+1)) ;;
         esac
     done
 
@@ -751,6 +527,7 @@ main() {
         read -rp "  선택 [1-9/a-n/T/C/D/q]: " choice \
             || die "메뉴 선택을 입력받을 수 없음 (표준 입력이 닫힘) — '$0 --help' 의 옵션을 쓰세요"
         echo ""
+        COHERENCE=""
 
         case "$choice" in
             1) full_install ;;
@@ -783,17 +560,17 @@ main() {
                     log_info "QEMU 패치는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R6.1 번들 완료 — 타이밍/HV/IOMMU 일관성 달성"
+                bundle_done "R6.1" "타이밍/HV/IOMMU 설정 적용"
                 ;;
             h|H)
                 log_info "R7.1 — RDTSC 평탄화 + PCI 토폴로지 + HV persona 하드닝 시작"
                 refresh_profile_env
                 # env prereqs: tsc-env (m16), iommu-env (m18)
-                if [[ ! -r /opt/stealthvm/tsc-env ]]; then
+                if [[ ! -r "${STEALTHVM_PREFIX:-/opt/stealthvm}/tsc-env" ]]; then
                     log_info "tsc-env 없음 — 모듈 16 선행 실행"
                     run_module "16-timing-hardening.sh"
                 fi
-                if [[ ! -r /opt/stealthvm/iommu-env ]]; then
+                if [[ ! -r "${STEALTHVM_PREFIX:-/opt/stealthvm}/iommu-env" ]]; then
                     log_info "iommu-env 없음 — 모듈 18 선행 실행"
                     run_module "18-iommu-acpi.sh"
                 fi
@@ -809,15 +586,15 @@ main() {
                     log_info "QEMU 패치 (v5-dsdt-iommu) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R7.1 번들 완료 — RDTSC/PCI/HV persona 일관성 달성"
+                bundle_done "R7.1" "RDTSC/PCI/HV persona 설정 적용"
                 ;;
             i|I)
                 log_info "R8.1 — preempt-timer + pcihp + VM_UUID + MSR #GP 하드닝 시작"
                 refresh_profile_env
                 # env prereqs: tsc-env (m16), iommu-env (m18), rdtsc-env (m19)
-                [[ -r /opt/stealthvm/tsc-env ]] || run_module "16-timing-hardening.sh"
-                [[ -r /opt/stealthvm/iommu-env ]] || run_module "18-iommu-acpi.sh"
-                [[ -r /opt/stealthvm/rdtsc-env ]] || run_module "19-rdtsc-shaping.sh"
+                [[ -r "${STEALTHVM_PREFIX:-/opt/stealthvm}/tsc-env" ]] || run_module "16-timing-hardening.sh"
+                [[ -r "${STEALTHVM_PREFIX:-/opt/stealthvm}/iommu-env" ]] || run_module "18-iommu-acpi.sh"
+                [[ -r "${STEALTHVM_PREFIX:-/opt/stealthvm}/rdtsc-env" ]] || run_module "19-rdtsc-shaping.sh"
                 run_module "21-preempt-timer-latency.sh"
                 run_module "22-pcihp-hardening.sh"
                 run_module "23-vm-uuid-plumbing.sh"
@@ -828,7 +605,7 @@ main() {
                     log_info "QEMU 패치 (v6-pcihp-cleanup) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R8.1 번들 완료 — preempt-timer/pcihp/VM_UUID/MSR #GP 일관성 달성"
+                bundle_done "R8.1" "preempt-timer/pcihp/VM_UUID/MSR #GP 설정 적용"
                 ;;
             j|J)
                 log_info "R9.1 — fastpath + nested VMX + perf-MSR #GP + AppArmor + anchor migration + sidechan MSR 하드닝 시작"
@@ -848,7 +625,7 @@ main() {
                     log_info "KVM 패치 (fastpath/nested-vmx-msr-mask/perf-msrs-gp/anchor-migration/sidechan-msrs) 는 모듈 08 실행 시 적용 (option 9)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R9.1 번들 완료 — fastpath/nested-VMX/perf-MSR/AppArmor/anchor/sidechan 일관성 달성"
+                bundle_done "R9.1" "fastpath/nested-VMX/perf-MSR/AppArmor/anchor/sidechan 설정 적용"
                 ;;
             k|K)
                 log_info "R10.1 — anchor ABI + SPR + TSX/MCU + HV v9 + ACPI v7-v12 하드닝 시작"
@@ -866,7 +643,7 @@ main() {
                 fi
                 # Phase 3: R9.1 shaping (coherence gate below checks all agree).
                 # Phase 4: R10 D2 cross-module coherence gate
-                run_module "29-profile-coherence.sh"
+                run_coherence_gate
                 # Phase 5: R10 D3 Hyper-V v9 persona
                 run_module "30-hv-v9-persona.sh"
                 # Phase 6: R10 D4 ACPI deep tables
@@ -878,7 +655,7 @@ main() {
                     log_info "QEMU 패치 (v7-madt-x2apic / v8-srat-x2apic-affinity / v12b-mcfg-base / v10-oem-uniformity / v11-dmar-cap-mask / v12-bert-pptt) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R10.1 번들 완료 — anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 일관성 달성"
+                bundle_done "R10.1" "anchor ABI / SPR / TSX/MCU / HV v9 / ACPI v7-v12 설정 적용"
                 ;;
             l|L)
                 log_info "R11 — AMD Zen4/Zen5 persona + fingerprint fixes 시작 (HV nested D1 은 R12 로 유보, IBS shadow-reset 은 R17 에서 추가)"
@@ -911,7 +688,7 @@ main() {
                     log_info "QEMU 패치 (v13-amd-srat-ccd / v14-amd-hmat-ccd / v15-amd-pptt / v16-ivrs-cap-mask / v17-amd-mcfg-ivrs / qemu-smbios/v1-amd-genoa / qemu-amd-pci/v1-amd-root-complex / v2-amd-psp) 는 모듈 09 재실행 필요 (option a)"
                 fi
                 run_module "06-xml-generate.sh"
-                log_ok "R11 번들 완료 — AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC + IBS shadow-reset (R17) + RAPL operator overrides (R20 F4)"
+                bundle_done "R11" "AMD Zen4/Zen5 persona + ACPI deep (SRAT/HMAT/PPTT/IVRS) + MSR/PCI/RAPL/CPPC + IBS shadow-reset (R17) + RAPL operator overrides (R20 F4)"
                 ;;
             m|M)
                 log_info "R12 — Hyper-V TLFS v9 nested enlightenments (observational, D1a..D1e) 시작"
@@ -925,7 +702,7 @@ main() {
                     log_info "KVM 패치 (kconfig-hv-stealth + hv-nested-fastpath-xmm / hv-evmcs-trace-counter / hv-directhypercall-toggle / hv-enlighten-vmentry-mode / hv-amd-nested-enlightened-tlb) 는 모듈 08 실행 시 적용 (option 9)"
                     log_info "R12 전제: .config 에 CONFIG_KVM_HYPERV_STEALTH=y (default n). sysfs: /sys/module/kvm/parameters/hv_*"
                 fi
-                log_ok "R12 번들 완료 — Hyper-V nested enlightenments (D1a..D1e, sysfs=hv_*, UAPI=KVM_GET_HV_*, Kconfig=KVM_HYPERV_STEALTH, default all OFF)"
+                bundle_done "R12" "Hyper-V nested enlightenments (D1a..D1e, sysfs=hv_*, UAPI=KVM_GET_HV_*, Kconfig=KVM_HYPERV_STEALTHVM, default all OFF)"
                 ;;
             n|N) run_module "40-edid-profile.sh" ;;
             T) detect_cpu; list_iommu_groups ;;
@@ -942,7 +719,7 @@ main() {
 }
 
 # Allow a regression test to source install.sh for its helper functions
-# (stealthvm_load_conf_d / check_config) WITHOUT running the CLI or the
+# (check_config, run_module, ...) WITHOUT running the CLI or the
 # interactive menu. Production invocation never sets this.
 if [[ "${STEALTHVM_INSTALL_SH_LIB:-0}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
@@ -959,11 +736,13 @@ if [[ $# -gt 0 ]]; then
             # invariant must stop the install before broken patches land in the
             # kernel/QEMU trees; a could-not-verify (rc 2) warns and continues
             # for a base-VM install that needs no QEMU patch tree.)
-            case "$#:${2:-}" in
-                1:) ;;
-                2:--yes) ASSUME_YES=1 ;;
-                *) log_err "사용법: $0 --full [--yes]"; exit 1 ;;
-            esac
+            for _arg in "${@:2}"; do
+                case "$_arg" in
+                    --yes) ASSUME_YES=1 ;;
+                    --reinstall) REINSTALL=1 ;;
+                    *) log_err "사용법: $0 --full [--yes] [--reinstall]"; exit 1 ;;
+                esac
+            done
             check_config; full_install
             ;;
         --module)   check_config; run_module "${2:?모듈 이름 필요}" "${@:3}" ;;
@@ -997,7 +776,10 @@ if [[ $# -gt 0 ]]; then
         --help|-h)
             echo "사용법: $0 [옵션]"
             echo "  (인자 없음)      대화형 메뉴"
-            echo "  --full [--yes]   전체 자동 설치 (self-check 실패 시 중단). --yes 는 묻지 않고 진행"
+            echo "  --full [--yes] [--reinstall]"
+            echo "                   전체 자동 설치 (self-check 실패 시 중단). --yes 는 묻지 않고 진행"
+            echo "                   finalize 리포트가 있으면 WINDOWS_ISO 가 있어도 일반 배포를 한다. --reinstall 은"
+            echo "                   리포트가 있어도 WINDOWS_ISO 로 OS 설치를 시작한다 (기존 디스크는 지우지 않는다)"
             echo "                   종료 코드 3 = 재부팅한 뒤 같은 명령을 다시 실행"
             echo "  --module NAME    개별 모듈 실행"
             echo "  --dump           SMBIOS 정보 덤프"

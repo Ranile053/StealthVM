@@ -5,7 +5,9 @@
 # Every run has its own root directory ($R, $T_ROOT inside the modules). Copies of
 # the modules read and write /opt/stealthvm, /etc/libvirt, /var/lib/libvirt and the
 # firmware and QEMU paths below it. sudo refuses any other absolute path; virsh,
-# qemu-img, id and systemctl are stubs that keep their state in the root.
+# qemu-img, id and systemctl are stubs that keep their state in the root. Nothing
+# else of the host is on the PATH of a module except the allowlist of
+# sandbox-tools.sh, and finish fails if a module calls anything outside it.
 #
 # Sets ROOT, MODEL, PY, SB (temp directory), T (template root) and the functions
 # below. The caller passes the module files to load_module.
@@ -22,9 +24,11 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; failed=$((failed + 1)); }
 setup_error() { printf 'FAIL: setup: %s\n' "$1" >&2; exit 2; }
 # finish LABEL: print the total and exit
 finish() {
+    local calls
     if compgen -G "$SB/run/*/sudo-refused" >/dev/null; then
         fail "sudo was used outside the sandbox: $(cat "$SB"/run/*/sudo-refused | sort -u | head -3)"
     fi
+    if calls="$(strict_violations)"; then fail "a module called something outside the sandbox: $calls"; fi
     echo
     if (( failed > 0 )); then
         echo "FAIL: $1: $failed failed, $passed passed" >&2
@@ -49,6 +53,10 @@ done
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/domain-sandbox.XXXXXX")" || setup_error "mktemp failed"
 trap 'rm -rf -- "$SB"' EXIT
+REAL_BASH="$(type -P bash)"
+# shellcheck source=sandbox-tools.sh
+. "$ROOT/tests/sandbox-tools.sh"
+strict_tools "$SB" || setup_error "cannot build the command allowlist"
 T="$SB/template"
 mkdir -p "$SB"/{repo/lib,repo/modules,bin,run} \
          "$T"/{opt/ovmf,etc/libvirt,libvirt/images,libvirt/qemu/nvram,usr/share,usr/bin,proc,tmp,domain}
@@ -70,6 +78,9 @@ load_module() {
     redirect "$1" > "$SB/repo/modules/$2"
 }
 for f in "$ROOT"/lib/*.sh; do redirect "$f" > "$SB/repo/lib/${f##*/}"; done
+fake_pci_names "$SB/repo/lib/resource-checks.sh" \
+    || setup_error "lib/resource-checks.sh: the PCI lookup has changed, update fake_pci_names"
+fake_device_errors > "$SB/device-errors.py"
 cp -r "$ROOT/templates" "$SB/repo/"
 # The shipped configuration, then the lines of the run
 { redirect "$ROOT/stealthvm.conf.example"; printf '\n. "$T_ROOT/case.conf"\n'; } > "$SB/repo/stealthvm.conf"
@@ -81,28 +92,34 @@ for arg in "$@"; do
     [[ "$arg" != /* || "$arg" == "$T_ROOT"/* ]] || { printf '%s\n' "$*" >> "$T_ROOT/sudo-refused"; exit 99; }
 done
 case "$1" in
-    # A path listed in "blind" models sudo that cannot answer.
+    # test cannot say why it answers no. A path listed in "blind" models that.
     test) ! grep -qxF -- "${!#}" "$T_ROOT/blind" 2>/dev/null || exit 1 ;;
     chown) printf '%s\n' "$2" >> "$T_ROOT/domain/owner"; exit 0 ;;
 esac
 exec "$@"
 EOF
-# defined.xml is the stored definition. define refuses what libvirt would refuse.
+# defined.xml is the stored definition and saved.xml the one in a managed save image.
+# define refuses what libvirt would refuse, then runs "after-define": what happens on
+# the host before the next command. A subcommand named in "virsh-fails" fails.
 { printf '#!/usr/bin/env bash\nPY="%s" MODEL="%s"\n' "$PY" "$MODEL"; cat <<'EOF'; } > "$SB/bin/virsh"
 D="$T_ROOT/domain"
 field() { sed -n "s:.*<$1>\(.*\)</$1>.*:\1:p" "$D/defined.xml" | head -1; }
 [[ "$1" == --version ]] && { echo 10.0.0; exit 0; }
 printf '%s\n' "$*" >> "$D/calls"
+if grep -qxF -- "$1" "$T_ROOT/virsh-fails" 2>/dev/null; then echo "error: simulated failure" >&2; exit 1; fi
 case "$1" in
     list)
-        [[ -f "$D/defined.xml" && "$*" != *--with-managed-save* ]] || exit 0
+        [[ -f "$D/defined.xml" && ( "$*" != *--with-managed-save* || -f "$D/saved.xml" ) ]] || exit 0
         if [[ "$*" == *--uuid* ]]; then field uuid; else field name; fi ;;
     domuuid) field uuid ;;
     domstate) if [[ -f "$D/running" ]]; then echo running; else echo "shut off"; fi ;;
     dominfo) echo "State: running" ;;
     dumpxml) cat "$D/defined.xml" ;;
+    managedsave-dumpxml) cat "$D/saved.xml" ;;
     capabilities) cat "$D/capabilities" ;;
-    define) "$PY" -I "$MODEL" check "${!#}" >&2 && cp -- "${!#}" "$D/defined.xml" ;;
+    define)
+        "$PY" -I "$MODEL" check "${!#}" >&2 && cp -- "${!#}" "$D/defined.xml" || exit 1
+        if [[ -f "$T_ROOT/after-define" ]]; then . "$T_ROOT/after-define"; fi ;;
     start) : > "$D/running" ;;
     attach-disk) ;;
     *) echo "virsh stub: unexpected: $*" >&2; exit 98 ;;
@@ -122,16 +139,31 @@ EOF
 printf '#!/usr/bin/env bash\n[[ "$2" == domain ]] && exec "%s" -I "%s" schema "$1"\n' \
     "$PY" "$MODEL" > "$SB/bin/virt-xml-validate"
 # On Windows, python needs native paths for the files it opens but must get every
-# other argument unchanged, and it writes CR LF.
-{ printf '#!/usr/bin/env bash\nPY="%s"\n' "$PY"; cat <<'EOF'; } > "$SB/bin/python3"
+# other argument unchanged, and it writes CR LF. Two programs get simulated errors in
+# front of them: the device check, which has the host root as an argument, and the path
+# lookup (python3 -c PROGRAM PATH), for which a path listed in "blind" is not readable.
+{ printf '#!/usr/bin/env bash\nPY="%s" ERRORS="%s"\n' "$PY" "$SB/device-errors.py"; cat <<'EOF'; } > "$SB/bin/python3"
 set -o pipefail
-command -v cygpath >/dev/null || exec "$PY" "$@"
-args=()
+native() { if command -v cygpath >/dev/null; then cygpath -m -- "$1"; else printf '%s\n' "$1"; fi; }
+args=() devices=0 lookup=0
 for arg in "$@"; do
-    if [[ "$arg" == /*.xml || "$arg" == "$TMPDIR"/* || "$arg" == *.json ]]; then arg="$(cygpath -m "$arg")"; fi
+    case "$arg" in
+        "$STEALTHVM_HOST_ROOT") devices=1 arg="$(native "$arg")" ;;
+        /*.xml|"$TMPDIR"/*|*.json) arg="$(native "$arg")" ;;
+        *'os.lstat('*)
+            lookup=1
+            if grep -qxF -- "${!#}" "$T_ROOT/blind" 2>/dev/null; then
+                arg="import os
+def blind(path): raise PermissionError(13, 'Permission denied', path)
+os.lstat = blind
+$arg"
+            fi ;;
+    esac
     args+=("$arg")
 done
-MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$PY" "${args[@]}" | tr -d '\r'
+if (( lookup )); then args[${#args[@]}-1]="$(native "${!#}")"; fi
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+if (( devices )); then cat "$ERRORS" - | "$PY" "${args[@]}"; else "$PY" "${args[@]}"; fi | tr -d '\r'
 EOF
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$T_ROOT/domain/systemctl"\n' > "$SB/bin/systemctl"
 
@@ -154,6 +186,7 @@ printf 'processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: synthetic\nflag
 printf '0-31\n' > "$T/online"
 printf 'code\n' > "$T/opt/ovmf/OVMF_CODE.fd"
 printf 'vars\n' > "$T/opt/ovmf/OVMF_VARS.fd"
+sed -i "1s|^#!/usr/bin/env bash|#!$REAL_BASH|" "$SB"/bin/* "$T/usr/bin/qemu-system-x86_64"
 chmod +x "$SB"/bin/* "$T/usr/bin/qemu-system-x86_64"
 
 unset HV_POLICY SGX_MODE VM_NAME STEALTHVM_PROFILE STEALTHVM_ROOT
@@ -163,7 +196,7 @@ fixture() {
     local file
     R="$SB/run/$1"
     cp -r "${2:+$SB/run/}${2:-$T}" "$R"
-    for file in "$R/opt/qa-xml.xml" "$R/domain/defined.xml"; do
+    for file in "$R/opt/qa-xml.xml" "$R"/domain/{defined,saved}.xml; do
         [[ -z "${2:-}" || ! -f "$file" ]] || sed -i "s#$SB/run/$2/#$R/#g" "$file"
     done
 }
@@ -178,8 +211,9 @@ start_module() {
     while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n; done
     (
         T_ROOT="$dir" TMPDIR="$dir/tmp" STEALTHVM_IDENTITY_FILE="$dir/identity.env" \
-            STEALTHVM_SGX_SYSROOT="$dir" STEALTHVM_HOST_ROOT="$dir/host" PATH="$SB/bin:$PATH" \
-            timeout 120 bash "$SB/repo/modules/$module" "$@" > "$dir/log" 2>&1
+            STEALTHVM_SGX_SYSROOT="$dir" STEALTHVM_HOST_ROOT="$dir/host" \
+            PATH="$SB/bin:$SB/tools" BASH_ENV="$SB/bash_env" \
+            timeout 120 "$REAL_BASH" "$SB/repo/modules/$module" "$@" > "$dir/log" 2>&1
         echo "$?" > "$dir/rc"
     ) &
 }
