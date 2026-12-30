@@ -32,7 +32,8 @@
 # observes the shadow, that real LBR records still flow, or that sysfs exposes
 # /sys/module/kvm_intel/parameters/debugctl_fidelity.
 #
-# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree).
+# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree, C
+#       compiler or python, so a tier did not run).
 #
 # Tree resolution (first match wins):
 #   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
@@ -90,8 +91,10 @@ grep -q '^+static bool stealthvm_vmx_debugctl_fidelity;' "$PATCH" \
 if grep -Eq 'EXPORT_SYMBOL.*stealthvm_vmx_debugctl_fidelity' "$PATCH"; then
     err "patch EXPORT_SYMBOLs the knob (must stay file-static, single-TU)"
 fi
-# single source of truth: the knob must NOT leak into the shared header
-if grep -q 'debugctl' "$HDR"; then
+# single source of truth: the knob must NOT leak into the shared header. Only its
+# code counts: a comment there names the knob as an example of the naming policy.
+[[ -r "$HDR" ]] || err "missing $HDR"
+if awk '{ gsub(/\/\*([^*]|\*+[^*\/])*\*+\//, ""); print }' RS='\001' "$HDR" | grep -q 'debugctl'; then
     err "include/linux/stealthvm-params.h references debugctl (knob must stay kvm_intel-local)"
 fi
 # AMD/core must be untouched by THIS patch
@@ -293,10 +296,12 @@ fi
 # =====================================================================
 echo ""
 PY=""
+skipped=""
 for cand in python python3; do command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }; done
 if [[ -n "$PY" ]]; then
     if "$PY" -I "$PYMODEL"; then ok "python behavioural model passed"; else err "python model reported a mismatch"; fi
 else
+    skipped="python model"
     printf 'note: python not found -- skipped python model\n'
 fi
 CC=""
@@ -308,10 +313,15 @@ if [[ -n "$CC" ]]; then
         err "C model (intel-debugctl-fidelity-model.c) failed to compile or run"
     fi
 else
+    skipped="${skipped:+$skipped, }C model"
     printf 'note: no C compiler -- skipped C model\n'
 fi
 
 echo ""
+if (( fail == 0 )) && [[ -n "$skipped" ]]; then
+    printf 'SKIP: not run: %s (exit 77 = not verified, NOT a pass)\n' "$skipped" >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "R23 Intel DEBUGCTL fidelity gate PASS (static + source + model; kvm build/boot NOT exercised)"
     exit 0

@@ -65,7 +65,7 @@ def validate(gpa, size, blob_len, flags):
         raise ValueError("blob_len %d over cap/size" % blob_len)
     if gpa % ALIGN or size % ALIGN:
         raise ValueError("gpa/size not %d-byte aligned" % ALIGN)
-    if gpa + size > U64_MAX + 1 or gpa + size < gpa:
+    if gpa + size > U64_MAX:    # check_add_overflow() also refuses an end of 2^64
         raise ValueError("gpa+size wraps u64")
 
 

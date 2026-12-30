@@ -1,7 +1,7 @@
 {
     "schema":  "stealthvm.qa-finalize",
     "schema_version":  "1.0",
-    "generated_utc":  "2026-12-29T06:58:37Z",
+    "generated_utc":  "2026-12-30T03:48:42Z",
     "tool":  "StealthVM guest finalize-qa-image",
     "tool_version":  "R23",
     "host":  {
@@ -89,6 +89,9 @@
                        "evidence":  ""
                    }
                ],
+    "incomplete_observations":  [
+
+                                ],
     "residue_items":  [
 
                       ],
@@ -134,6 +137,14 @@
                                 "detail":  "boot-start storage service (Start=0/1)"
                             }
                         ],
+    "cleanup_summary":  {
+                            "removed":  3,
+                            "failed":  0,
+                            "would_remove":  0,
+                            "kept_protected":  1,
+                            "kept_allowlisted":  0,
+                            "kept_undeterminable":  0
+                        },
     "protected_devices":  {
                               "boot_storage_services":  [
                                                             "viostor"

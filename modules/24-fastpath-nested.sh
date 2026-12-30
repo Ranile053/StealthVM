@@ -16,6 +16,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="24-fastpath-nested"
 MODULE_TAG="[fastpath]"
@@ -71,6 +75,7 @@ fp_profile_to_int() {
 fp_preflight() {
     [[ "${STEALTHVM_FASTPATH_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     have install mktemp systemctl || die_m "need install/mktemp/systemctl"
+    stealthvm_unit_path_ok "${FASTPATH_ENV_FILE}" || die_m "bad FASTPATH_ENV_FILE"
     [[ -r "${TSC_ENV_FILE}" ]] || die_m "${TSC_ENV_FILE} missing; run modules/16-timing-hardening.sh first"
     local host_hz
     host_hz=$( set +u; . "${TSC_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${HOST_TSC_HZ:-}" )
@@ -90,7 +95,8 @@ fp_preflight() {
     # unification change, out of scope), only refuse incoherent input. If
     # profile-env is absent (24 run before 00/11) the check is skipped.
     local pe pe_int=""
-    pe="${STEALTHVM_PROFILE_ENV_FILE:-${STEALTHVM_PREFIX}/profile-env}"
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env is active"
+    pe="${PROFILE_ENV_FILE}"
     if [[ -r "${pe}" ]]; then
         pe_int=$( set +u; . "${pe}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_PROFILE_INT:-}" )
     fi
@@ -119,63 +125,11 @@ fp_preflight() {
     fi
 }
 
-# AR-30: patches THIS run applied, so a later failure can roll them back and
-# leave the kernel source tree as we found it (transaction semantics). Reversed
-# in LIFO order.
-FP_APPLIED_PATCHES=()
-fp_rollback_applied() {
-    local tree="${KVM_SRC_DIR}" idx rp
-    for (( idx=${#FP_APPLIED_PATCHES[@]}-1; idx>=0; idx-- )); do
-        rp="${FP_APPLIED_PATCHES[idx]}"
-        if ( cd "${tree}" && patch -p1 -R --forward < "${PATCH_DIR}/${rp}" ); then
-            log "rolled back: ${rp}"
-        else
-            warn "ROLLBACK INCOMPLETE for ${rp} — tree may be dirty; inspect ${tree}"
-        fi
-    done
-    FP_APPLIED_PATCHES=()
-}
-
+# AR-30: all patches apply, build and install, or the sources and the installed
+# modules go back to what they were (lib/kvm-patch.sh).
 fp_apply_patches() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; skip"; return 0; }
-    local tree="${KVM_SRC_DIR}" p pf applied=0
-    FP_APPLIED_PATCHES=()
-    for p in "${PATCHES[@]}"; do
-        pf="${PATCH_DIR}/${p}"
-        if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-            # AR-30: a REAL-apply failure after a passing dry-run must STOP the
-            # transaction. Previously it was swallowed by `&& applied=...` (the
-            # left side of an && list is exempt from set -e), so the loop went on
-            # to build+install a partially-patched tree. Now: on real failure,
-            # roll back everything this run applied and die with the tree intact.
-            if ( cd "${tree}" && patch -p1 < "${pf}" ); then
-                FP_APPLIED_PATCHES+=("${p}")
-                applied=$(( applied + 1 ))
-                log "applied: ${p}"
-            else
-                warn "real apply failed though dry-run passed: ${p} — rolling back"
-                fp_rollback_applied
-                die_m "patch apply failed: ${p} (rolled back; original tree preserved)"
-            fi
-        elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-            log "already applied: ${p}"
-        else
-            fp_rollback_applied
-            die_m "patch dry-run failed: ${p} (rolled back; original tree preserved)"
-        fi
-    done
-    (( applied > 0 )) || return 0
-    # AR-30: a build failure must also abort BEFORE install so a half-built or
-    # stale module set is never copied into /lib/modules; roll back first.
-    if ! ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" ); then
-        fp_rollback_applied
-        die_m "kvm module build failed — rolled back; not installing"
-    fi
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && \
-        install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required to load patched kvm modules"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCHES[@]/#/${PATCH_DIR}/}"
 }
 
 fp_write_env() {
@@ -200,10 +154,11 @@ EOF
 }
 
 fp_install_systemd() {
-    cat > "${APPLY_DST}" <<'EOT'
+    # @ENV_FILE@ becomes the path the unit below checks.
+    sed "s|@ENV_FILE@|${FASTPATH_ENV_FILE}|" > "${APPLY_DST}" <<'EOT'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-FASTPATH_ENV_FILE="${FASTPATH_ENV_FILE:-/opt/stealthvm/fastpath-env}"
+FASTPATH_ENV_FILE="${FASTPATH_ENV_FILE:-@ENV_FILE@}"
 [[ -r "${FASTPATH_ENV_FILE}" ]] || { echo "[fastpath-apply] FATAL cannot read ${FASTPATH_ENV_FILE}" >&2; exit 1; }
 chmod 0600 "${FASTPATH_ENV_FILE}" 2>/dev/null || true
 chown root:root "${FASTPATH_ENV_FILE}" 2>/dev/null || true

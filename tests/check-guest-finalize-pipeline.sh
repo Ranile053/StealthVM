@@ -3,8 +3,8 @@
 #  StealthVM gate: guest QA image-finalization pipeline
 #
 #  Pure-static assertions (always run) PLUS functional tests of the
-#  host-side finalization gate and the report schema (run when a
-#  working python is available; otherwise noted, never a false pass).
+#  host-side finalization gate and the report schema, which are in
+#  check-finalize-gate.sh and need a working python.
 #
 #  Verifies:
 #   - orchestrator defaults to APPLY (cleanup always applied, not opt-in)
@@ -16,9 +16,10 @@
 #   - report schema has the required fields and NO secret fields
 #   - host module gate wiring (default-on, opt-out, staleness, VM binding)
 #   - functional: deploy gate accepts clean+bound, refuses missing/stale/
-#     not-clean/foreign reports; python schema gate passes on the fixture
+#     not-clean/foreign/incomplete reports; python schema gate agrees
 #
-#  Exit 0 = pass, 1 = fail. (Real Windows guest execution is NOT available
+#  Exit 0 = pass, 1 = fail, 77 = static checks passed but the functional
+#  tests could not run. (Real Windows guest execution is NOT available
 #  in this environment; PowerShell behavior is covered by parser/syntax
 #  checks + the pure report-builder + this static/functional gate.)
 # ===============================================================
@@ -38,6 +39,7 @@ CONF="$ROOT/stealthvm.conf.example"
 INSTALL="$ROOT/install.sh"
 FIXTURE="$HERE/fixtures/sample-finalize-report.json"
 SCHEMA_PY="$HERE/check-finalize-report-schema.py"
+GATE_TEST="$HERE/check-finalize-gate.sh"
 
 FAIL=0
 ok()   { echo "  [OK]   $*"; }
@@ -51,7 +53,7 @@ deny() { if grep -Eq -- "$2" "$1" 2>/dev/null; then bad "$3 (found forbidden /$2
 exists() { if [[ -f "$1" ]]; then ok "exists: $(basename "$1")"; else bad "missing file: $1"; fi; }
 
 echo "== files =="
-for f in "$MODEL" "$FINAL" "$CLEAN" "$VERIFY" "$SYSPREP" "$UNATTEND" "$DEPLOY" "$CONF" "$INSTALL" "$FIXTURE" "$SCHEMA_PY"; do exists "$f"; done
+for f in "$MODEL" "$FINAL" "$CLEAN" "$VERIFY" "$SYSPREP" "$UNATTEND" "$DEPLOY" "$CONF" "$INSTALL" "$FIXTURE" "$SCHEMA_PY" "$GATE_TEST"; do exists "$f"; done
 
 echo "== orchestrator defaults to APPLY + fail-closed exit codes =="
 want "$FINAL" 'Invoke-VmcRemoval -Inventory \$preInv -Apply:\$true' "default path applies cleanup (-Apply:\$true)"
@@ -101,11 +103,11 @@ want "$MODEL" 'Get-VmcHostControlledDevices' "host-controlled device-name report
 
 echo "== boot / active-NIC driver protection (never remove) =="
 want "$MODEL" 'Get-VmcProtectedServiceSet' "protection function exists"
-want "$MODEL" 'Test-VmcBootStartService' "boot-start (Start=0/1) detection"
-want "$MODEL" 'system/boot disk' "detects service backing system/boot volume"
+want "$MODEL" 'boot-start storage service \(Start=0/1\)' "boot-start (Start=0/1) observation"
+want "$MODEL" 'active NIC' "detects service backing active NIC/boot volume"
 want "$MODEL" 'Get-NetAdapter' "detects active NIC driver"
 want "$MODEL" 'active NIC' "active NIC protection reason"
-want "$MODEL" 'fail-safe' "fail-safe: preserve storage/net when detection uncertain"
+want "$MODEL" 'fail-safe' "fail-safe: preserve storage/net when observation uncertain"
 want "$MODEL" 'detection_uncertain' "uncertainty surfaced in report"
 
 echo "== report schema required fields (in the pure builder) =="
@@ -153,92 +155,21 @@ want "$UNATTEND" 'pass="generalize"' "unattend has generalize pass"
 want "$UNATTEND" 'pass="specialize"' "unattend has specialize pass"
 
 # ---------------------------------------------------------------
-# Functional tests (need a working python). Never a false pass:
-# if python is unavailable they are NOTE-skipped, static still gates.
+# Functional tests: the deploy gate and the report check on complete and on
+# damaged reports. They are a test of their own that needs no guest files.
+# Where they cannot run (77), this gate has not verified the pipeline and
+# must not say PASS: install.sh counts 77 as "not verified" (L5).
 # ---------------------------------------------------------------
 echo "== functional: report schema gate + host deploy-gate scenarios =="
-PY=""
-if python3 -I -c 'pass' >/dev/null 2>&1; then PY=python3
-elif python -I -c 'pass' >/dev/null 2>&1; then PY=python; fi
-
-if [[ -z "$PY" ]]; then
-  note "no working python -> functional tests skipped (static assertions still gate)"
-else
-  # python schema + no-secret + sha-recompute gate on the committed fixture
-  if "$PY" -I "$SCHEMA_PY" "$FIXTURE" >/dev/null 2>&1; then ok "python schema gate passes on fixture"
-  else bad "python schema gate FAILED on fixture"; "$PY" -I "$SCHEMA_PY" "$FIXTURE" 2>&1 | sed 's/^/      /'; fi
-
-  TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-  # Normalize python3 for the extracted gate (this Windows env may ship a
-  # non-functional python3 shim; Linux build hosts keep their real python3).
-  if ! python3 -I -c 'pass' >/dev/null 2>&1; then
-    mkdir -p "$TMP/bin"; printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$PY" > "$TMP/bin/python3"; chmod +x "$TMP/bin/python3"
-    export PATH="$TMP/bin:$PATH"
-  fi
-
-  # extract the gate block between markers; strip CR for clean sourcing
-  GATEFILE="$TMP/gate.sh"
-  awk '/>>>STEALTHVM_FINALIZE_GATE_BEGIN/{f=1;next} /<<<STEALTHVM_FINALIZE_GATE_END/{f=0} f' "$DEPLOY" | tr -d '\r' > "$GATEFILE"
-  if ! grep -q 'require_finalization_report()' "$GATEFILE"; then bad "could not extract gate block from 07-deploy.sh"; fi
-
-  # report generator
-  GEN="$TMP/gen.py"
-  cat > "$GEN" <<'PYEOF'
-import json,sys,datetime
-vm_name,vm_uuid,image_id,overall,age_h,schema,out=sys.argv[1:8]
-gen=datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(hours=float(age_h))
-json.dump({"schema":schema,"generated_utc":gen.strftime("%Y-%m-%dT%H:%M:%SZ"),
-          "image_identity":{"vm_name":vm_name,"vm_uuid":vm_uuid,"image_id":image_id},
-          "overall_pass":(overall=="true")}, open(out,"w",encoding="utf-8"))
-PYEOF
-  mkreport() { # vm_name vm_uuid image_id overall age_h schema -> prints path
-    local p="$TMP/r_$RANDOM$RANDOM.json"; "$PY" -I "$GEN" "$1" "$2" "$3" "$4" "$5" "$6" "$p"; echo "$p"; }
-
-  UUID="12345678-90ab-cdef-1234-567890abcdef"
-  # run_gate <label> <expect pass|fail> <env assignments...>
-  run_gate() {
-    local label="$1" expect="$2"; shift 2
-    local rc
-    env "$@" GATEFILE="$GATEFILE" bash -c '
-      set -uo pipefail
-      log_info(){ :; }; log_ok(){ :; }; log_warn(){ echo "WARN:$*" >&2; }
-      die(){ echo "DIE:$*" >&2; exit 1; }
-      # shellcheck disable=SC1090
-      source "$GATEFILE"
-      require_finalization_report
-    ' >/dev/null 2>&1
-    rc=$?
-    if [[ "$expect" == "pass" && $rc -eq 0 ]]; then ok "deploy-gate: $label -> accept"
-    elif [[ "$expect" == "fail" && $rc -ne 0 ]]; then ok "deploy-gate: $label -> refuse"
-    else bad "deploy-gate: $label expected $expect but rc=$rc"; fi
-  }
-
-  R_ok="$(mkreport win11-qa "$UUID" "" true 1 stealthvm.qa-finalize)"
-  R_notclean="$(mkreport win11-qa "$UUID" "" false 1 stealthvm.qa-finalize)"
-  R_stale="$(mkreport win11-qa "$UUID" "" true 1000 stealthvm.qa-finalize)"
-  R_wrongname="$(mkreport other-vm "$UUID" "" true 1 stealthvm.qa-finalize)"
-  R_wronguuid="$(mkreport win11-qa deadbeef-0000-0000-0000-000000000000 "" true 1 stealthvm.qa-finalize)"
-  R_nameonly="$(mkreport win11-qa "" "" true 1 stealthvm.qa-finalize)"
-  R_badschema="$(mkreport win11-qa "$UUID" "" true 1 some-other-schema)"
-  R_imgid="$(mkreport win11-qa "" gold-1 true 1 stealthvm.qa-finalize)"
-  R_imgid_bad="$(mkreport win11-qa "" gold-2 true 1 stealthvm.qa-finalize)"
-
-  run_gate "clean + UUID-bound + fresh"      pass VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$R_ok"
-  run_gate "missing report"                  fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$TMP/nope.json"
-  run_gate "empty report path"               fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT=""
-  run_gate "not clean (overall_pass=false)"  fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$R_notclean"
-  run_gate "stale report"                    fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_MAX_AGE_HOURS=168 STEALTHVM_QA_FINALIZE_REPORT="$R_stale"
-  run_gate "wrong VM name"                   fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$R_wrongname"
-  run_gate "wrong VM UUID"                   fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$R_wronguuid"
-  run_gate "bad schema"                      fail VM_NAME=win11-qa SMBIOS_SYS_UUID="$UUID" STEALTHVM_QA_FINALIZE_REPORT="$R_badschema"
-  run_gate "name-only binding refused"       fail VM_NAME=win11-qa STEALTHVM_QA_FINALIZE_REPORT="$R_nameonly"
-  run_gate "name-only binding allowed"       pass VM_NAME=win11-qa STEALTHVM_QA_ALLOW_NAME_ONLY_BINDING=1 STEALTHVM_QA_FINALIZE_REPORT="$R_nameonly"
-  run_gate "image-identity bound ok"         pass VM_NAME=win11-qa STEALTHVM_QA_IMAGE_IDENTITY=gold-1 STEALTHVM_QA_FINALIZE_REPORT="$R_imgid"
-  run_gate "image-identity mismatch"         fail VM_NAME=win11-qa STEALTHVM_QA_IMAGE_IDENTITY=gold-1 STEALTHVM_QA_FINALIZE_REPORT="$R_imgid_bad"
-  run_gate "opt-out: ALLOW_UNFINALIZED"      pass VM_NAME=win11-qa STEALTHVM_ALLOW_UNFINALIZED_IMAGE=1 STEALTHVM_QA_FINALIZE_REPORT="$TMP/nope.json"
-  run_gate "opt-out: GATE=0"                 pass VM_NAME=win11-qa STEALTHVM_QA_FINALIZE_GATE=0 STEALTHVM_QA_FINALIZE_REPORT="$TMP/nope.json"
-fi
+functional=0
+bash "$HERE/check-finalize-gate.sh" || functional=$?
+case "$functional" in
+  0)  ok "deploy gate and report check agree on every sample" ;;
+  77) note "functional tests could not run: python 3.8 or later is required" ;;
+  *)  bad "functional tests failed (exit $functional)" ;;
+esac
 
 echo ""
-if [[ $FAIL -eq 0 ]]; then echo "RESULT: PASS (all guest-finalize-pipeline checks)"; exit 0
-else echo "RESULT: FAIL ($FAIL problem(s))"; exit 1; fi
+if [[ $FAIL -ne 0 ]]; then echo "RESULT: FAIL ($FAIL problem(s))"; exit 1
+elif [[ $functional -ne 0 ]]; then echo "RESULT: INCOMPLETE (static checks passed, functional tests did not run)"; exit 77
+else echo "RESULT: PASS (all guest-finalize-pipeline checks)"; exit 0; fi

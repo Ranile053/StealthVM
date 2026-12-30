@@ -18,6 +18,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="21-preempt-timer-latency"
 MODULE_TAG="[preempt-pt]"
@@ -50,6 +54,7 @@ pt_preflight() {
     [[ "${STEALTHVM_PREEMPT_TIMER_ENABLE}" == "1" ]] \
         || { log "disabled"; exit 0; }
     have install mktemp systemctl rdmsr || die_m "need install/mktemp/systemctl/rdmsr (msr-tools)"
+    stealthvm_unit_path_ok "${RDTSC_ENV_FILE}" || die_m "bad RDTSC_ENV_FILE"
     [[ -r "${RDTSC_ENV_FILE}" ]] || die_m "${RDTSC_ENV_FILE} missing; run m19 first"
     local fire_ns
     fire_ns=$( set +u; . "${RDTSC_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${TSC_DEADLINE_FIRE_NS:-}" )
@@ -98,25 +103,7 @@ pt_verify_support() {
 
 pt_apply_patches() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; skip"; return 0; }
-    local tree="${KVM_SRC_DIR}" p pf applied=0
-    for p in "${PATCHES[@]}"; do
-        pf="${PATCH_DIR}/${p}"
-        if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-            ( cd "${tree}" && patch -p1 < "${pf}" ) && applied=$(( applied + 1 ))
-            log "applied: ${p}"
-        elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-            log "already applied: ${p}"
-        else
-            die_m "patch dry-run failed: ${p}"
-        fi
-    done
-    (( applied > 0 )) || return 0
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && \
-        install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCHES[@]/#/${PATCH_DIR}/}"
 }
 
 pt_install_systemd() {
@@ -127,14 +114,15 @@ pt_install_systemd() {
     # SAME rdtsc-env, so the two services dual-owned it and could drift. It now
     # only VERIFIES (read-only) that module 19 applied the value, ordering AFTER
     # stealthvm-rdtsc-shape.service -- "single owner, other only depends".
-    cat > "${APPLY_DST}" <<'EOT'
+    # @ENV_FILE@ becomes the path the unit below checks.
+    sed "s|@ENV_FILE@|${RDTSC_ENV_FILE}|" > "${APPLY_DST}" <<'EOT'
 #!/usr/bin/env bash
 # StealthVM R8.1 D1 preempt-timer verifier (F-10).
 # Module 19 (stealthvm-rdtsc-shape.service) OWNS stealthvm_tsc_deadline_fire_ns.
 # This helper NEVER writes it; it only reports drift so the two services cannot
 # diverge. Runs after module 19's service via the unit ordering below.
 set -Eeuo pipefail
-RDTSC_ENV_FILE="${RDTSC_ENV_FILE:-/opt/stealthvm/rdtsc-env}"
+RDTSC_ENV_FILE="${RDTSC_ENV_FILE:-@ENV_FILE@}"
 PARAM=/sys/module/kvm/parameters/stealthvm_tsc_deadline_fire_ns
 [[ -r "${RDTSC_ENV_FILE}" ]] || exit 0
 # shellcheck disable=SC1090

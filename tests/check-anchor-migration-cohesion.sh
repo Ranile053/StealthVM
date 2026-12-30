@@ -49,7 +49,7 @@ fi
 grep -q 'HOOK_SRC="${STEALTHVM_ROOT}/templates/libvirt-hooks/qemu.d/85-stealthvm-anchor.sh"' "${M27}" \
     || err "module 27 does not point HOOK_SRC at the shipped 85-hook"
 grep -q '^am_install_hook()' "${M27}" || err "module 27 missing am_install_hook()"
-grep -q 'install -m 0755 -o root -g root "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}"' "${M27}" \
+grep -q '^ *stealthvm_install_rendered 0755 "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}" ' "${M27}" \
     || err "module 27 does not install the 85-hook with 0755 root:root"
 grep -q '^[[:space:]]*am_install_hook$' "${M27}" || err "module 27 main() never calls am_install_hook"
 grep -q 'rm -f "${HOOK_DIR}/${HOOK_FILE_NAME}"' "${M27}" \

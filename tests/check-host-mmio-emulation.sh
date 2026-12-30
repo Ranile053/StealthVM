@@ -15,11 +15,13 @@
 #      unknown flag, sha256 mismatch, blob-len mismatch, unknown handle).
 #   C) blob-transform fidelity: the bytes the tool records match the fixture
 #      file and the model's fill() for assorted offsets.
-#   D) the shipped patch names the real symbols it adds/anchors on.
+#   D) the code that the shipped patch adds (comments do not count) names the
+#      real symbols it adds/anchors on.
 #   E) (if a pristine Linux 6.6 tree + git are reachable) the anchor symbols
 #      the patch relies on exist in pristine AND the patch applies cleanly
 #      with `git apply --check -p1`. Point at a tree with STEALTHVM_PRISTINE_LINUX
-#      (or drop one at reference/linux); otherwise this portion self-skips.
+#      (or drop one at reference/linux); otherwise this portion self-skips. A tree
+#      whose Makefile is not 6.6, or that is patched or modified, does not count.
 #
 # Exit codes:  0 all verifiable checks passed
 #              1 a hard failure
@@ -59,9 +61,21 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/host-mmio-emu.XXXXXX")" || setup_err "mktemp failed"
 trap 'rm -rf -- "$WORK"' EXIT
 
-# A positive run must succeed; a negative run must fail (fail-closed).
+# A positive run must succeed. A negative run must exit 1 with the given message:
+# a usage error (2) or an exception is a broken test or tool, not a rejection. It
+# must also leave the recorded rules alone.
 run_pos() { local d="$1"; shift; if "$PY" -I "$TOOL" "$@" >"$WORK/out" 2>"$WORK/eout"; then ok "$d"; else err "$d (unexpected failure: $(cat "$WORK/eout"))"; fi; }
-run_neg() { local d="$1"; shift; if "$PY" -I "$TOOL" "$@" >/dev/null 2>"$WORK/eout"; then err "$d (unexpectedly accepted)"; else ok "$d rejected"; fi; }
+recorded() { find "$ID" -name 'rule-*.json' -exec sha256sum {} + 2>/dev/null | sort; }
+run_neg() {   # DESCRIPTION MESSAGE ARG...
+    local d="$1" want="$2" rc=0 before; shift 2
+    before="$(recorded)"
+    "$PY" -I "$TOOL" "$@" >"$WORK/out" 2>"$WORK/eout" || rc=$?
+    if (( rc == 1 )) && grep -qF -- "error: " "$WORK/eout" && grep -qF -- "$want" "$WORK/eout" && [[ "$(recorded)" == "$before" ]]; then
+        ok "$d rejected"
+    else
+        err "$d: want exit 1 and '$want', got exit $rc: $(tail -n 1 "$WORK/eout")"
+    fi
+}
 
 echo "== A. behavioural model =="
 if "$PY" -I "$MODEL" >"$WORK/model.out" 2>&1; then
@@ -94,16 +108,19 @@ mcount="${mcount//[^0-9]/}"
 if [[ "${mcount:-0}" == "2" ]]; then ok "manifest records 2 rules"; else err "manifest rule_count != 2 (got '${mcount:-}')"; fi
 
 # fail-closed rejections
-run_neg "overlap"            --interface-dir "$ID" register --gpa 0x10000040 --size 128 --blob "$WORK/b128.bin"
-run_neg "misaligned gpa"     --interface-dir "$ID" register --gpa 0x20000004 --size 8   --blob "$WORK/b8.bin"
-run_neg "misaligned size"    --interface-dir "$ID" register --gpa 0x20000000 --size 12  --blob "$WORK/b8.bin"
-run_neg "blob>size"          --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b128.bin"
-run_neg "size over 16MiB cap" --interface-dir "$ID" register --gpa 0x20000000 --size 0x1000008 --blob "$WORK/b8.bin"
-run_neg "unknown flag"       --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --flags bogus
-run_neg "sha256 mismatch"    --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --sha256 deadbeef
-run_neg "blob-len mismatch"  --interface-dir "$ID" register --gpa 0x20000000 --size 8   --blob "$WORK/b8.bin" --blob-len 999
-run_neg "get missing handle" --interface-dir "$ID" get --handle 4242
-run_neg "unregister missing" --interface-dir "$ID" unregister --handle 4242
+NEW=(--interface-dir "$ID" register --gpa 0x20000000)
+run_neg "overlap"             "overlaps handle 1"         --interface-dir "$ID" register --gpa 0x10000040 --size 128 --blob "$WORK/b128.bin"
+run_neg "misaligned gpa"      "gpa 0x20000004 not 8-byte" --interface-dir "$ID" register --gpa 0x20000004 --size 8 --blob "$WORK/b8.bin"
+run_neg "misaligned size"     "size 12 not a multiple"    "${NEW[@]}" --size 12 --blob "$WORK/b8.bin"
+run_neg "blob>size"           "exceeds range size 8"      "${NEW[@]}" --size 8 --blob "$WORK/b128.bin"
+run_neg "size over 16MiB cap" "exceeds cap"               "${NEW[@]}" --size 0x1000008 --blob "$WORK/b8.bin"
+run_neg "end at 2^64"         "wraps u64"                 --interface-dir "$ID" register --gpa 0xfffffffffffffff8 --size 8 --blob "$WORK/b8.bin"
+run_neg "unknown flag"        "unknown flag 'bogus'"      "${NEW[@]}" --size 8 --blob "$WORK/b8.bin" --flags bogus
+run_neg "sha256 mismatch"     "blob sha256 mismatch"      "${NEW[@]}" --size 8 --blob "$WORK/b8.bin" --sha256 deadbeef
+run_neg "blob-len mismatch"   "blob length mismatch"      "${NEW[@]}" --size 8 --blob "$WORK/b8.bin" --blob-len 999
+run_neg "missing blob file"   "cannot read blob file"     "${NEW[@]}" --size 8 --blob "$WORK/none.bin"
+run_neg "get missing handle"  "no rule with handle 4242"  --interface-dir "$ID" get --handle 4242
+run_neg "unregister missing"  "no rule with handle 4242"  --interface-dir "$ID" unregister --handle 4242
 
 # unregister round-trip: rule 1 gone, rule 2 remains
 run_pos "unregister handle 1" --interface-dir "$ID" unregister --handle 1
@@ -135,7 +152,19 @@ PYEOF
 then ok "recorded blob matches fixture and model fill()"; else err "blob-transform fidelity mismatch"; fi
 
 echo ""
-echo "== D. shipped patch names the real symbols =="
+echo "== D. the code the patch adds names the real symbols =="
+# Added lines only, without C comments and without Kconfig/Makefile comment lines.
+"$PY" -I - "$PATCH" >"$WORK/added.txt" <<'PYEOF' || setup_err "cannot read $PATCH"
+import re, sys
+added, is_c = {True: [], False: []}, False
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("+++ "):
+        is_c = line.rstrip().endswith((".c", ".h"))
+    elif line.startswith("+"):
+        added[is_c].append(line[1:])
+print(re.sub(r"/\*.*?\*/|//[^\n]*", " ", "".join(added[True]), flags=re.S))
+print("".join(line for line in added[False] if not line.lstrip().startswith("#")))
+PYEOF
 for sym in \
     'CONFIG_KVM_VFIO_MMIO_EMU' \
     'struct kvm_mmio_read_emu' \
@@ -147,14 +176,29 @@ for sym in \
     'KVM_MMIO_BUS' \
     'kvm_vm_ioctl_register_mmio_read_emu' \
     'mmio_emu_read' ; do
-    if grep -qF -- "$sym" "$PATCH"; then ok "patch references: $sym"; else err "patch missing symbol: $sym"; fi
+    if grep -qF -- "$sym" "$WORK/added.txt"; then ok "patch code uses: $sym"; else err "patch code does not use: $sym"; fi
 done
 
 echo ""
 echo "== E. pristine v6.6 anchor + git-apply =="
+# Prints why TREE is not a pristine v6.6 tree; prints nothing if it is.
+not_pristine() {
+    local tree="$1" version changes
+    version="$(sed -nE 's/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *= *(.*)$/\2/p' "$tree/Makefile" 2>/dev/null | tr -d '\r' | head -n 4 | tr '\n' '.')"
+    [[ "$version" == "6.6.0.." ]] || { echo "its Makefile says '${version%.}', not 6.6.0"; return; }
+    if grep -qs KVM_VFIO_MMIO_EMU "$tree/virt/kvm/Kconfig"; then echo "the patch is already applied"; return; fi
+    if [[ -e "$tree/.git" ]]; then
+        changes="$(git -C "$tree" status --porcelain --untracked-files=no -- virt/kvm include/linux/kvm_host.h include/uapi/linux/kvm.h 2>&1)" \
+            || { echo "git status failed"; return; }
+        [[ -z "$changes" ]] || echo "it has local changes: $(head -n 1 <<<"$changes")"
+    fi
+}
 LINUX=""
 for cand in "${STEALTHVM_PRISTINE_LINUX:-}" "${REPO_ROOT}/reference/linux"; do
-    [[ -n "$cand" && -f "$cand/virt/kvm/kvm_main.c" && -f "$cand/include/linux/kvm_host.h" ]] && { LINUX="$cand"; break; }
+    [[ -n "$cand" && -f "$cand/virt/kvm/kvm_main.c" && -f "$cand/include/linux/kvm_host.h" ]] || continue
+    why="$(not_pristine "$cand")"
+    if [[ -z "$why" ]]; then LINUX="$cand"; break; fi
+    info "not used, $cand is no pristine v6.6 tree: $why"
 done
 if [[ -z "$LINUX" ]]; then
     info "no pristine Linux 6.6 tree (set STEALTHVM_PRISTINE_LINUX=<path> or drop one at reference/linux)"

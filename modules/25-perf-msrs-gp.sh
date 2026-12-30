@@ -70,6 +70,7 @@ pg_preflight() {
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     have install mktemp systemctl modprobe \
         || die_m "need install/mktemp/systemctl/modprobe"
+    stealthvm_unit_path_ok "${ENV_FILE}" || die_m "bad STEALTHVM_PREFIX"
     case "${STEALTHVM_PERF_MSR_GP_VALUE}" in
         0|1) ;;
         *)   die_m "STEALTHVM_PERF_MSR_GP_VALUE must be 0 or 1" ;;
@@ -151,11 +152,12 @@ EOF
 pg_install_systemd_oneshot() {
     local tmp
     tmp=$(mktemp "${APPLY_DST}.XXXXXX")
-    cat > "${tmp}" <<'EOT'
+    # @ENV_FILE@ becomes the path the unit below checks.
+    sed "s|@ENV_FILE@|${ENV_FILE}|" > "${tmp}" <<'EOT'
 #!/usr/bin/env bash
 # StealthVM R9.1 D2 perf-MSRs #GP shaping apply helper.
 set -Eeuo pipefail
-ENV_FILE="${PERF_MSRS_ENV_FILE:-/opt/stealthvm/perf-msrs-env}"
+ENV_FILE="${PERF_MSRS_ENV_FILE:-@ENV_FILE@}"
 SYSFS_PARAM="/sys/module/kvm/parameters/stealthvm_perf_msr_gp_shaping"
 
 [[ -r "${ENV_FILE}" ]] || {

@@ -13,6 +13,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="19-rdtsc-shaping"
 MODULE_TAG="[rdtsc-shape]"
@@ -76,6 +80,9 @@ rdtsc_preflight() {
     log "preflight"
     [[ "${STEALTHVM_RDTSC_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     have sha256sum install mktemp systemctl || die "missing core tool"
+    stealthvm_unit_path_ok "${RDTSC_ENV_FILE}" || die "bad RDTSC_ENV_FILE"
+    [[ -r "${APPLY_SCRIPT_SRC}" ]] || die "missing ${APPLY_SCRIPT_SRC}"
+    [[ -r "${SYSTEMD_UNIT_SRC}" ]] || die "missing ${SYSTEMD_UNIT_SRC}"
     rdtsc_require_tsc_env
     if [[ "${KVM_PATCH}" == "true" ]]; then
         [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die "bad KVM_SRC_DIR"
@@ -102,13 +109,13 @@ rdtsc_resolve() {
 }
 
 rdtsc_chmod_seed_file() {
-    if [[ -e "${STEALTHVM_SEED_FILE}" ]]; then
-        chown root:root "${STEALTHVM_SEED_FILE}" || warn "chown seed failed"
-        chmod 0600      "${STEALTHVM_SEED_FILE}" || warn "chmod seed failed"
-        log "secured ${STEALTHVM_SEED_FILE} (0600 root:root)"
-    else
+    if [[ ! -e "${STEALTHVM_SEED_FILE}" ]]; then
         warn "${STEALTHVM_SEED_FILE} not found"
+        return 0
     fi
+    { chown root:root "${STEALTHVM_SEED_FILE}" && chmod 0600 "${STEALTHVM_SEED_FILE}"; } \
+        || die "could not restrict ${STEALTHVM_SEED_FILE} to root (0600); other users may be able to read the seed"
+    log "secured ${STEALTHVM_SEED_FILE} (0600 root:root)"
 }
 
 rdtsc_write_env() {
@@ -153,7 +160,7 @@ rdtsc_write_modprobe_conf() {
         [[ -n "${existing}" ]] && printf '%s\n' "${existing}"
         cat <<EOF
 # StealthVM R7.1 D1 + R23 CPUID-TSC -- master gates only. Per-seed values pushed
-# from the 0600 /opt/stealthvm/rdtsc-env by stealthvm-rdtsc-shape.service.
+# from the 0600 ${RDTSC_ENV_FILE} by stealthvm-rdtsc-shape.service.
 options kvm   ${opts}
 EOF
     } > "${tmp}"
@@ -163,61 +170,13 @@ EOF
 }
 
 rdtsc_install_systemd_oneshot() {
-    if [[ -r "${APPLY_SCRIPT_SRC}" ]]; then
-        install -m 0750 -o root -g root "${APPLY_SCRIPT_SRC}" "${APPLY_SCRIPT_DST}"
-    else
-        warn "${APPLY_SCRIPT_SRC} missing; generating inline"
-        cat > "${APPLY_SCRIPT_DST}" <<'EOT'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-RDTSC_ENV_FILE="${RDTSC_ENV_FILE:-/opt/stealthvm/rdtsc-env}"
-[[ -r "${RDTSC_ENV_FILE}" ]] || { echo "[rdtsc-apply] FATAL cannot read ${RDTSC_ENV_FILE}" >&2; exit 1; }
-chmod 0600 "${RDTSC_ENV_FILE}"; chown root:root "${RDTSC_ENV_FILE}"
-# shellcheck disable=SC1090
-source "${RDTSC_ENV_FILE}"
-[[ -d /sys/module/kvm ]] || modprobe kvm
-for pv in \
-    "stealthvm_rdtsc_hide_vmexit=1" \
-    "stealthvm_rdtsc_vmexit_budget_cycles=${RDTSC_VMEXIT_BUDGET_CYCLES}" \
-    "stealthvm_rdtsc_sigma=${RDTSC_JITTER_SIGMA}" \
-    "stealthvm_rdtsc_max_subtract_cycles=${RDTSC_MAX_SUBTRACT_CYCLES}" \
-    "stealthvm_tsc_deadline_arm_cycles=${TSC_DEADLINE_ARM_CYCLES}" \
-    "stealthvm_tsc_deadline_fire_ns=${TSC_DEADLINE_FIRE_NS}" ; do
-  p="${pv%%=*}"; v="${pv#*=}"
-  [[ -w "/sys/module/kvm/parameters/${p}" ]] && printf '%s' "${v}" > "/sys/module/kvm/parameters/${p}" || true
-done
-unset RDTSC_JITTER_SIGMA RDTSC_VMEXIT_BUDGET_CYCLES RDTSC_MAX_SUBTRACT_CYCLES TSC_DEADLINE_ARM_CYCLES TSC_DEADLINE_FIRE_NS
-exit 0
-EOT
-        chmod 0750 "${APPLY_SCRIPT_DST}"; chown root:root "${APPLY_SCRIPT_DST}"
-    fi
+    # The bundled files name the default env file. Both get the path of this
+    # installation, so the service never reads an old file at the default path.
+    stealthvm_install_rendered 0750 "${APPLY_SCRIPT_SRC}" "${APPLY_SCRIPT_DST}" /opt/stealthvm/rdtsc-env "${RDTSC_ENV_FILE}" \
+        || die "could not install ${APPLY_SCRIPT_DST}"
     log "installed ${APPLY_SCRIPT_DST} (0750 root:root)"
-
-    if [[ -r "${SYSTEMD_UNIT_SRC}" ]]; then
-        install -m 0644 -o root -g root "${SYSTEMD_UNIT_SRC}" "${SYSTEMD_UNIT_DST}"
-    else
-        cat > "${SYSTEMD_UNIT_DST}" <<EOT
-[Unit]
-Description=StealthVM R7.1 D1 - RDTSC/TSC_DEADLINE knobs
-After=systemd-modules-load.service local-fs.target
-Before=libvirtd.service
-ConditionPathExists=${RDTSC_ENV_FILE}
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${APPLY_SCRIPT_DST}
-ProtectSystem=strict
-ReadWritePaths=/sys/module/kvm/parameters
-ReadOnlyPaths=${RDTSC_ENV_FILE}
-NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_SYS_MODULE
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
-EOT
-    fi
+    stealthvm_install_rendered 0644 "${SYSTEMD_UNIT_SRC}" "${SYSTEMD_UNIT_DST}" /opt/stealthvm/rdtsc-env "${RDTSC_ENV_FILE}" \
+        || die "could not install ${SYSTEMD_UNIT_DST}"
     log "installed ${SYSTEMD_UNIT_DST}"
     systemctl daemon-reload
     systemctl enable stealthvm-rdtsc-shape.service >/dev/null 2>&1 || warn "enable failed"
@@ -246,24 +205,7 @@ rdtsc_push_sysfs_live() {
 
 rdtsc_apply_patch() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false, skipping"; return 0; }
-    local tree="${KVM_SRC_DIR}" p pf applied=0
-    for p in rdtsc-flatten.patch tsc-deadline-latency.patch; do
-        pf="${PATCH_DIR}/${p}"
-        if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-            ( cd "${tree}" && patch -p1 < "${pf}" ) && applied=$(( applied + 1 ))
-        elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-            log "  already applied: ${p}"
-        else
-            die "patch dry-run failed: ${p}"
-        fi
-    done
-    (( applied > 0 )) || return 0
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-amd.ko"   ]] && install -D -m 0644 "${tree}/arch/x86/kvm/kvm-amd.ko"   "/lib/modules/$(uname -r)/updates/kvm-amd.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required to load patched kvm modules"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCH_DIR}"/{rdtsc-flatten,tsc-deadline-latency}.patch
 }
 
 rdtsc_summary() {

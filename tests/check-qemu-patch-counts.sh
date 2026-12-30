@@ -34,10 +34,14 @@
 #   0 - every inspected hunk's declared counts match the body AND every patch
 #       cleared a minimum parse scope (parser reached END and found >=1 hunk)
 #   1 - at least one count mismatch / malformed @@ header (diagnostics on stderr)
-#   2 - could-not-verify: setup error (no patches dirs, no *.patch files) OR
-#       AR-55 parse failure -- a tool/parser error, or an empty/unparseable
-#       patch that produced zero hunks, so its counts were never validated.
+#   2 - could-not-verify, no mismatch found: a listed patches dir is missing, no
+#       *.patch files, OR AR-55 parse failure -- a tool/parser error, or an
+#       empty/unparseable patch that produced zero hunks, so its counts were
+#       never validated.
 #       A patch we could not parse is NEVER reported as a 0-violation pass.
+#
+# The last line counts mismatches, missing dirs and unparsed patches separately:
+# a missing dir says nothing about how many patches are damaged.
 #
 # Intended wiring: CI pre-build gate, same tier as
 # tests/check-kvm-symbol-collisions.sh and tests/conf-example-lint.sh.
@@ -59,6 +63,7 @@ PATCH_ROOT="${PATCH_ROOT_OVERRIDE:-${REPO_ROOT}/patches}"
 SUBDIRS="${QEMU_SUBDIRS:-qemu-acpi qemu-memory qemu-smbios qemu-amd-pci}"
 
 fail_count=0
+missing_dir_count=0
 total_patches=0
 total_hunks=0
 # AR-55: track parser/tool failures and empty-or-unparseable patches as their
@@ -231,7 +236,8 @@ any_dir=0
 for subdir in $SUBDIRS; do
     dir="${PATCH_ROOT}/${subdir}"
     if [[ ! -d "$dir" ]]; then
-        err "missing patches dir: $dir"
+        printf 'MISSING: patches dir: %s\n' "$dir" >&2
+        missing_dir_count=$((missing_dir_count + 1))
         continue
     fi
     any_dir=1
@@ -295,34 +301,38 @@ for subdir in $SUBDIRS; do
 done
 
 if [[ $any_dir -eq 0 ]]; then
-    err "no patches/qemu-*/ dirs found under $PATCH_ROOT"
+    printf 'INCOMPLETE: no patches/qemu-*/ dirs found under %s\n' "$PATCH_ROOT" >&2
     exit 2
 fi
 if [[ $total_patches -eq 0 ]]; then
-    err "no *.patch files found under $PATCH_ROOT/{$(echo "$SUBDIRS" | tr ' ' ',')}"
+    printf 'INCOMPLETE: %s\n' "no *.patch files found under $PATCH_ROOT/{$(echo "$SUBDIRS" | tr ' ' ',')}" >&2
     exit 2
 fi
 
 printf '\ninfo: scanned %d patch(es), %d hunk(s) under %s/{%s}\n' \
     "$total_patches" "$total_hunks" "$PATCH_ROOT" "$(echo "$SUBDIRS" | tr ' ' ',')"
 
-# AR-55: report the three outcomes separately so "did the parser succeed" is
-# never collapsed into "how many violations were found". A count MISMATCH is a
-# hard fail (exit 1). A parser/parse-scope problem with no mismatch is
-# could-not-verify (exit 2) -- never a silent pass. Only a clean, fully-parsed
-# run exits 0.
+# AR-55: report the outcomes separately so "did the parser succeed" and "was
+# everything there" are never collapsed into "how many violations were found". A
+# count MISMATCH is a hard fail (exit 1). A missing dir or a parser/parse-scope
+# problem with no mismatch is could-not-verify (exit 2) -- never a silent pass.
+# Only a clean, complete, fully-parsed run exits 0.
 parse_problems=$(( parser_err_count + parse_scope_fail_count ))
+printf 'info: %d hunk count mismatch(es), %d missing dir(s), %d patch(es) not parsed\n' \
+    "$fail_count" "$missing_dir_count" "$parse_problems"
 if (( fail_count > 0 )); then
     printf 'FAIL: %d hunk count mismatch(es) across %d patch(es)' \
         "$fail_count" "$total_patches" >&2
     (( parse_problems > 0 )) && \
         printf ' (+%d patch(es) could not be parsed/validated -- see PARSEFAIL above)' "$parse_problems" >&2
+    (( missing_dir_count > 0 )) && \
+        printf ' (+%d dir(s) missing, not scanned -- see MISSING above)' "$missing_dir_count" >&2
     printf '\n' >&2
     exit 1
-elif (( parse_problems > 0 )); then
-    printf 'INCOMPLETE: %d patch(es) could not be parsed/validated across %d scanned ' \
-        "$parse_problems" "$total_patches" >&2
-    printf '(%d tool/parser error(s), %d empty/unparseable) -- their counts were NOT verified; not a pass\n' \
+elif (( missing_dir_count > 0 || parse_problems > 0 )); then
+    printf 'INCOMPLETE: no mismatch found, but %d listed dir(s) are missing and %d of %d patch(es) could not be parsed/validated ' \
+        "$missing_dir_count" "$parse_problems" "$total_patches" >&2
+    printf '(%d tool/parser error(s), %d empty/unparseable) -- those counts were NOT verified; not a pass\n' \
         "$parser_err_count" "$parse_scope_fail_count" >&2
     exit 2
 else

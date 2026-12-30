@@ -33,12 +33,13 @@ Module `09-qemu-acpi-hardening.sh` wires this in via the
 `ACPI_AUTOVIRT_BASE_PATCH` env variable (R18 F3), or picks up
 `patches/qemu-acpi/autovirt-base.patch` when present.
 
-With the repo-local `autovirt-base.patch` now shipped (R21 F1), the default
-install applies the base automatically. Only if an operator deletes that file
+With the repo-local `autovirt-base.patch` now shipped (R21 F1), module 09
+applies the base automatically. (The default install does not run module 09;
+see `README.md`, "What runs by default".) Only if an operator deletes that file
 *and* leaves `ACPI_AUTOVIRT_BASE_PATCH` unset does module 09 log a warning and
 proceed base-less; the AutoVirt-dependent patches below then fail with
-"malformed patch" or hunk-mismatch rejects -- the intended fail-open behaviour
-for a base-less tree.
+"malformed patch" or hunk-mismatch rejects, and module 09 stops before it builds
+anything.
 
 This document lists which patches depend on which AutoVirt base symbols. It was
 originally the spec the base-patch author built to; it is now the design record
@@ -277,8 +278,9 @@ scans every `+line` of `patches/qemu-acpi/{v*.patch, autovirt-base.patch}`
 for field accesses `x->Y` and function calls `Y(`, drops the
 `stealthvm_*` namespace plus a built-in C / libc / glib / QEMU
 cross-TU whitelist, and reports any identifier that does not exist
-in the pinned R19 tree-wide snapshot of QEMU 11.0.3.  CI-safe
-self-skip when the snapshot is not reachable; hard fail otherwise.
+in the pinned R19 tree-wide snapshot of QEMU 11.0.3.  Without that
+snapshot it exits 77, which means not verified: the self-check reports a
+SKIP and ends as INCOMPLETE.
 `install.sh --self-check` runs it unconditionally alongside the KVM
 symbol-collision checker (R19 F7 / R20 F6 S6) and the QEMU hunk-count
 checker (R20 F6).  See `docs/kvm-build-validation.md` section
@@ -286,6 +288,11 @@ checker (R20 F6).  See `docs/kvm-build-validation.md` section
 per-identifier algorithm and the whitelist contents.
 
 ### R24 status overlay
+
+The numbers in this section are those of R24. Since then v18, v19 and v20
+joined the set: the apply-order gate covers 19 `v*.patch`, the chain gate
+scores 18 patches and requires all 18. `README.md` ("What runs by default")
+has the current list of gates.
 
 R24 added two further static gates that `install.sh --self-check`
 runs alongside the R23 F6 pristine-symbol gate:
@@ -323,15 +330,17 @@ so the env-collisions gate reports RC=0 on the shipped tree.
 
 ## Operator Checklist
 
-Before running `install.sh` with `QEMU_PATCH=true`:
+Before running module 09 (`install.sh` menu item a) with `QEMU_ACPI_BUILD="true"`:
 
 1. Default: nothing to do -- the shipped `patches/qemu-acpi/autovirt-base.patch`
    (R21 F1) is applied automatically. To substitute your own AutoVirt diff,
    export `ACPI_AUTOVIRT_BASE_PATCH=<path>` (it takes precedence) before invoking.
 2. The base now ships by default; you only opt out deliberately. To build with
    no AutoVirt base, remove the repo-local `autovirt-base.patch` and leave
-   `ACPI_AUTOVIRT_BASE_PATCH` unset -- module 09 then applies only the base-less
-   RC=0 patches (the `no` rows in the table above) and the AutoVirt-dependent
-   ones fail-open. To skip C-side QEMU patching entirely, set `QEMU_PATCH=false`.
+   `ACPI_AUTOVIRT_BASE_PATCH` unset -- only the base-less RC=0 patches (the `no`
+   rows in the table above) then apply, and module 09 stops because the
+   AutoVirt-dependent ones fail. To skip C-side QEMU patching entirely, set
+   `QEMU_ACPI_BUILD="false"`. (`QEMU_PATCH` only controls hints in the
+   `install.sh` menu.)
 3. Report any new upstream QEMU version that breaks the RC=0 set so
    the pristine-applicable rewrite set can be extended.

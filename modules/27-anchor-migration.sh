@@ -18,6 +18,10 @@ set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="27-anchor-migration"
 MODULE_TAG="[anchor-mig]"
@@ -60,6 +64,7 @@ am_preflight() {
     [[ "${STEALTHVM_ANCHOR_MIGRATION_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     have gcc install mktemp || die_m "need gcc/install/mktemp"
+    stealthvm_unit_path_ok "${ENV_FILE}" || die_m "bad STEALTHVM_PREFIX"
     [[ -r "${HELPER_SRC}" ]] || die_m "missing ${HELPER_SRC}"
     [[ -r "${HOOK_SRC}" ]] || die_m "missing ${HOOK_SRC}"
     [[ -r "${TMPFILES_SRC}" ]] || die_m "missing ${TMPFILES_SRC}"
@@ -130,8 +135,12 @@ am_install_hook() {
     # SV-037: previously the 85-hook was only mentioned in a comment and
     # never copied, so the live-migration anchor handoff never ran.  Install
     # it exactly like modules/23 installs the 80-hook.
+    # libvirtd starts the hook, and systemd the GC units, without our
+    # variables, so each installed file has to name this installation's env file.
+    local default=/opt/stealthvm/anchor-migration-env
     install -d -m 0755 -o root -g root "${HOOK_DIR}"
-    install -m 0755 -o root -g root "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}"
+    stealthvm_install_rendered 0755 "${HOOK_SRC}" "${HOOK_DIR}/${HOOK_FILE_NAME}" "${default}" "${ENV_FILE}" \
+        || die_m "could not install ${HOOK_DIR}/${HOOK_FILE_NAME}"
     log "installed ${HOOK_DIR}/${HOOK_FILE_NAME}"
 
     # Cookie lifecycle: /run is tmpfs, so recreate the dirs via tmpfiles and
@@ -139,8 +148,10 @@ am_install_hook() {
     install -d -m 0755 -o root -g root "$(dirname "${TMPFILES_DST}")"
     install -m 0644 -o root -g root "${TMPFILES_SRC}" "${TMPFILES_DST}"
     install -d -m 0755 -o root -g root "$(dirname "${GC_SERVICE_DST}")"
-    install -m 0644 -o root -g root "${GC_SERVICE_SRC}" "${GC_SERVICE_DST}"
-    install -m 0644 -o root -g root "${GC_TIMER_SRC}" "${GC_TIMER_DST}"
+    stealthvm_install_rendered 0644 "${GC_SERVICE_SRC}" "${GC_SERVICE_DST}" "${default}" "${ENV_FILE}" \
+        || die_m "could not install ${GC_SERVICE_DST}"
+    stealthvm_install_rendered 0644 "${GC_TIMER_SRC}" "${GC_TIMER_DST}" "${default}" "${ENV_FILE}" \
+        || die_m "could not install ${GC_TIMER_DST}"
     if have systemd-tmpfiles; then
         systemd-tmpfiles --create "${TMPFILES_DST}" >/dev/null 2>&1 || true
     fi
@@ -155,22 +166,7 @@ am_install_hook() {
 
 am_apply_patch() {
     [[ "${KVM_PATCH}" == "true" ]] || { log "KVM_PATCH=false; patch skipped"; return 0; }
-    local tree="${KVM_SRC_DIR}" pf="${PATCH_DIR}/${PATCH_FILE}"
-    if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-        ( cd "${tree}" && patch -p1 < "${pf}" )
-        log "applied ${PATCH_FILE}"
-    elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-        log "already applied"
-        return 0
-    else
-        die_m "patch dry-run failed"
-    fi
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    [[ -r "${tree}/arch/x86/kvm/kvm-intel.ko" ]] && \
-        install -D -m 0644 "${tree}/arch/x86/kvm/kvm-intel.ko" "/lib/modules/$(uname -r)/updates/kvm-intel.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required to load patched kvm modules"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCH_DIR}/${PATCH_FILE}"
 }
 
 am_write_env() {

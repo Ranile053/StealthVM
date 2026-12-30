@@ -1,7 +1,7 @@
 ﻿# Regenerates tests/fixtures/sample-finalize-report.json from the shared
 # residue model's PURE report builder (New-VmcFinalizeReport), using synthetic
 # data that represents a CLEAN finalized image. No host access. Run:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\gen-sample-finalize-report.ps1
+#   powershell -NoProfile -ExecutionPolicy RemoteSigned -File tests\gen-sample-finalize-report.ps1
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $here "..\guest\lib\GuestResidue.ps1")
@@ -17,8 +17,8 @@ function NewItem($category,$vendor,$role,$name,$target,$evidence,$protected,$rea
 # Post-clean inventory: only a protected boot driver remains present. No
 # removable residue -> overall_pass = true.
 $items = @(
-    NewItem "service" "virtio" "storage" "viostor" "viostor" "Services\viostor (Start=0)" $true "boot-start storage service (Start=0/1)"
-    NewItem "service" "virtio" "net"     "netkvm"  "netkvm"  "Services\netkvm (Start=3)"  $true "driver backing active NIC"
+    NewItem "service" "virtio" "storage" "viostor" "viostor" "Services\viostor (start: boot)" $true "boot-start storage service (Start=0/1)"
+    NewItem "service" "virtio" "net"     "netkvm"  "netkvm"  "Services\netkvm (start: later)"  $true "driver backing active NIC"
 )
 
 $actions = @(

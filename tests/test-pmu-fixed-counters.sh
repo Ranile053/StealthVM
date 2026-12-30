@@ -9,6 +9,9 @@
 # Needs patch, git, awk and a C compiler ($CC, default gcc).  The kernel sources come
 # from reference/linux.  vmx/vmx.h is not in that subset, so its hunk only meets a
 # stand-in unless KVM_SRC_DIR points at an unpatched arch/x86/kvm directory (v6.6).
+#
+# Exit: 0 every case passed, 1 a case failed, 77 no failure but not everything ran
+# (no source tree, or cases marked "skip" for a file that is missing here).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,10 +23,12 @@ elif [[ -f "$KVM_SRC_DIR/cpuid.c" ]]; then
 else
     echo "skip - PMU fixed-counter model gate requires a Linux v6.6 source tree"
     echo "       set KVM_SRC_DIR to an unpatched .../arch/x86/kvm directory"
-    exit 0
+    echo "       (exit 77 = prerequisite unavailable, this is NOT a pass)"
+    exit 77
 fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+source "$ROOT/tests/sandbox-tools.sh"; deny_host_tools "$TMP/denied"   # H3
 SRC="$TMP/src"
 PATCH_FILE="$SRC/patches/kvm/pmu-lbr.patch"
 
@@ -31,6 +36,8 @@ PATCH_FILE="$SRC/patches/kvm/pmu-lbr.patch"
 # section waits for them and prints the results in order.  Each case must print
 # exactly one ok/FAIL line, which the totals at the end verify.
 N=0
+SKIPPED=0
+skip() { SKIPPED=$(( SKIPPED + 1 )); echo "skip - $1"; }
 t() {
     local dir
     printf -v dir '%s/case.%03d' "$TMP" $((++N))
@@ -53,12 +60,13 @@ check() {   # <name> <command...>
 section "# syntax"
 # Windows checkouts are CRLF (core.autocrlf); test what a Linux host would run.
 mkdir -p "$SRC"/{lib,modules,templates,patches/kvm,tests}
-for f in lib/common.sh modules/06-xml-generate.sh modules/08-kvm-patch.sh \
+MISSING=()
+for f in lib/common.sh lib/file-txn.sh modules/06-xml-generate.sh modules/08-kvm-patch.sh \
          modules/11-cpuid-hardening.sh modules/15-pmu-lbr-hardening.sh \
          templates/profile-corpus.sh stealthvm.conf.example patches/kvm/pmu-lbr.patch \
          tests/test-pmu-fixed-counters.sh; do
     if [[ "$f" == modules/@(06|11)-* && ! -e "$ROOT/$f" ]]; then
-        echo "skip - $f is not in this subset"
+        skip "$f is not in this subset"
         continue
     fi
     tr -d '\r' <"$ROOT/$f" >"$SRC/$f"
@@ -107,7 +115,7 @@ for f in "${TARGETS[@]}"; do
     if [[ -f "$REF/$f" ]]; then
         t check "$f: applies with neither fuzz nor offset (patch -p1 -F3 -N)" apply_exact "$f"
     else
-        echo "skip - $f is not in the reference subset${KVM_SRC_DIR:+, see KVM_SRC_DIR below}"
+        skip "$f is not in the reference subset${KVM_SRC_DIR:+, see KVM_SRC_DIR below}"
     fi
 done
 if [[ -n "$KVM_SRC_DIR" ]]; then
@@ -326,7 +334,7 @@ m15() {   # <config overrides>: run the real resolver and writers into $OUT
         R5_OUT_DIR="$OUT" R5_MODPROBE_CONF="$OUT/modprobe.conf"
         R5_CPU_FRAGMENT="$OUT/cpu.xml" R5_ENV_FILE="$OUT/env"
         r5_resolve_values
-        write_modprobe_conf; write_cpu_fragment; write_env_file; show_summary
+        STEALTHVM_RUN_DIR="$OUT.run" r5_publish; show_summary
     ' "$SRC" >"$OUT.m15" 2>&1
 }
 wired() {   # <name> <overrides> <expected count> [pattern the output must contain [must not]]
@@ -479,5 +487,6 @@ t check "refuses a tree with an older pmu-lbr.patch instead of patching twice" o
 
 section ""
 pass="$(grep -c '^ok ' "$TMP/results")" fail="$(grep -c '^FAIL ' "$TMP/results")"
-echo "passed $pass, failed $fail, cases $N"
-(( fail == 0 && pass == N ))
+echo "passed $pass, failed $fail, skipped $SKIPPED, cases $N"
+(( fail == 0 && pass == N )) || exit 1
+(( SKIPPED == 0 )) || exit 77

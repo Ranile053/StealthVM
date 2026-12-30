@@ -13,8 +13,10 @@
 #                  build_kvm_module && install_and_reload succeeded under
 #                  STEALTHVM_KVM_BUILD=1, invalidates it before the build, and
 #                  removes it up front when CPUID_TIMING_PASSTHROUGH!=true.  A
-#                  stock kvm.ko does not have the parameter.  Checked on the
-#                  parsed function definitions; none of them is called.
+#                  stock kvm.ko does not have the parameter.  All of that is one
+#                  host swap, so a failed run restores the old fragment together
+#                  with the old modules.  Checked on the parsed function
+#                  definitions; none of them is called.
 #   A. APPLY    -- against a PRISTINE Linux tree, apply
 #                  00-stealthvm-params-def.patch then
 #                  cpuid-timing-passthrough.patch with the project's exact
@@ -141,10 +143,16 @@ if [[ -z "$write_ln" || -z "$install_ln" || -z "$build_ln" ]] \
     err "main() must call write_cpuid16_modprobe only after STEALTHVM_KVM_BUILD=1 build and install succeed"
 fi
 
-# O2. The build arm starts by invalidating the fragment, so a failed or
-#     interrupted build/install cannot leave one behind.
-[[ "$(grep -m1 -F "$build_arm > " <<<"$main_cmds" || true)" == "$build_arm > remove_cpuid16_modprobe "* ]] \
-    || err "main() must call remove_cpuid16_modprobe before build_kvm_module"
+# O2. The build arm is one host swap. It opens with begin_host_swap, which saves the
+#     fragment and arms its restore, and then invalidates the fragment: a failed or
+#     interrupted build/install never leaves a new one behind, nor loses the old.
+#     commit_host_swap comes last, after every writer.
+#     (tests/check-kvm-source-tree.sh runs these failures in a sandbox.)
+arm_cmds="$(awk -v arm="$build_arm > " 'index($0, arm) == 1 { print substr($0, length(arm) + 1) }' <<<"$main_cmds")"
+[[ "$arm_cmds" == "begin_host_swap${NL}remove_cpuid16_modprobe "* ]] \
+    || err "main() must open the build arm with begin_host_swap, then remove_cpuid16_modprobe, before build_kvm_module"
+[[ "$arm_cmds" == *"${NL}commit_host_swap" && "$(grep -cF 'commit_host_swap' <<<"$arm_cmds" || true)" == 1 ]] \
+    || err "main() must call commit_host_swap once, as the last step of the build arm"
 
 # O3. Failures stop the build arm before the writer. AR-29/AR-31 make build
 #     and install fail closed (die or explicit return), so the writer is not

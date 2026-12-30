@@ -13,7 +13,8 @@
 #      REF_TSC_SEQ_INVALID=0 and the CPL-independence predicate.
 #   C. MODEL -- tests/hv-tsc-consistency-model.py (truth tables), if python runs.
 #
-# Exit: 0 pass, 1 failure(s), 2 missing prerequisite.
+# Exit: 0 pass, 1 failure(s), 2 missing prerequisite, 77 no python: the model did
+# not run (NOT a pass, even if the static checks are clean).
 #
 # NOT exercised (needs real HW / a KVM VBS guest): actual RDTSC values, CR4.TSD
 # behaviour, or that securekernel accepts the timeline. The corpus carries the
@@ -83,6 +84,7 @@ printf '%s\n' "$corpus_out" | grep -qx 'SINGLE_TIMELINE_VTL=1' \
 # C. model
 # =====================================================================
 PY=""
+skipped=0
 for cand in python python3; do
     command -v "$cand" >/dev/null 2>&1 && { PY="$cand"; break; }
 done
@@ -94,10 +96,15 @@ if [[ -n "$PY" ]]; then
         err "behavioural model (hv-tsc-consistency-model.py) reported a mismatch"
     fi
 else
+    skipped=1
     printf 'note: python not found -- skipped behavioural model (static checks still ran)\n'
 fi
 
 echo ""
+if (( fail == 0 && skipped )); then
+    printf 'SKIP: behavioural model not run (exit 77 = not verified, NOT a pass)\n' >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "R23 Ring3/Ring0 TSC consistency gate PASS (static + model; real HW NOT exercised)"
     exit 0

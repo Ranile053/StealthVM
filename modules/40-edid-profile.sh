@@ -147,11 +147,14 @@ edid_gpu_serial_from_nvidia_smi() {
     # GPU_PCI is set the query is scoped; if it then yields nothing (the GPU is
     # vfio-bound / not an nvidia device) this returns 1 so the caller falls
     # through to sysfs/override rather than silently using the wrong GPU.
+    # A failed query is no serial either: nvidia-smi prints its error ("No devices were
+    # found") to stdout.
     if [[ -n "${GPU_PCI:-}" ]]; then
-        out="$(nvidia-smi --id="${GPU_PCI}" --query-gpu=serial --format=csv,noheader 2>/dev/null | head -n1 || true)"
+        out="$(nvidia-smi --id="${GPU_PCI}" --query-gpu=serial --format=csv,noheader 2>/dev/null)" || return 1
     else
-        out="$(nvidia-smi --query-gpu=serial --format=csv,noheader 2>/dev/null | head -n1 || true)"
+        out="$(nvidia-smi --query-gpu=serial --format=csv,noheader 2>/dev/null)" || return 1
     fi
+    out="${out%%$'\n'*}"
     out="${out#"${out%%[![:space:]]*}"}"   # ltrim
     out="${out%"${out##*[![:space:]]}"}"    # rtrim
     case "${out}" in
@@ -251,8 +254,8 @@ edid_safe_vmname() {
 }
 
 # ---------------------------------------------------------------------------
-# full derive: resolve inputs, write secrets to 0600 temp files (avoid argv
-# exposure in the process list), run the engine, verify outputs.
+# full derive: resolve inputs, run the engine, verify outputs. The engine replaces
+# the EDID and its manifest as a pair, and refuses if they belong to another VM.
 # Echoes nothing; returns 0 on success, die on failure.
 # ---------------------------------------------------------------------------
 edid_run_derive() {
@@ -281,32 +284,27 @@ edid_run_derive() {
     log "VM            : ${VM_NAME:-<unset>} / ${vm_uuid}"
     log "output        : ${out_edid}"
 
-    # 0600 temp files for the secrets (avoid argv exposure in the process list).
-    # Removed explicitly on EVERY exit path below — including die — so a secret
-    # seed/serial never lingers in TMPDIR, which a RETURN trap would miss on the
-    # die (exit) paths.
-    local tmp_seed tmp_serial rc=0
-    tmp_seed="$(mktemp "${TMPDIR:-/tmp}/stealthvm-edid-seed.XXXXXX")" || die "임시 시드 파일 생성 실패"
-    tmp_serial="$(mktemp "${TMPDIR:-/tmp}/stealthvm-edid-serial.XXXXXX")" \
-        || { rm -f -- "${tmp_seed}"; die "임시 시리얼 파일 생성 실패"; }
-    chmod 0600 "${tmp_seed}" "${tmp_serial}" 2>/dev/null || true
-    printf '%s' "${seed}"   > "${tmp_seed}"
-    printf '%s' "${serial}" > "${tmp_serial}"
-
-    "${py}" -I "${EDID_TOOL}" derive \
-        --base-edid "${base_edid}" \
-        --gpu-serial-file "${tmp_serial}" \
-        --gpu-serial-source "${src_label}" \
-        --vm-name "${VM_NAME:-vm}" \
-        --vm-uuid "${vm_uuid}" \
-        --seed-file "${tmp_seed}" \
-        --out-edid "${out_edid}" \
-        --out-manifest "${out_manifest}" \
-        --edid-mode "${EDID_FILE_MODE:-0644}" \
-        --manifest-mode "${EDID_MANIFEST_MODE:-0640}" \
-        || rc=$?
-    rm -f -- "${tmp_seed}" "${tmp_serial}"
-    (( rc == 0 )) || die "EDID 파생 실패 (엔진 비정상 종료, rc=${rc}) — 위 오류 확인"
+    # The seed and the serial go to the engine in private files, not in its arguments, which any
+    # user can see in the process list. The subshell's EXIT trap removes them however it ends (failed
+    # write, die, signal) and leaves the traps of whoever sourced this file alone.
+    (
+        secrets="$(mktemp -d "${TMPDIR:-/tmp}/stealthvm-edid.XXXXXX")" || die "임시 폴더 생성 실패"
+        trap 'rm -rf -- "${secrets}"' EXIT
+        { printf '%s' "${seed}" > "${secrets}/seed" && printf '%s' "${serial}" > "${secrets}/serial"; } \
+            || die "시드와 시리얼을 임시 파일에 쓰지 못함"
+        "${py}" -I "${EDID_TOOL}" derive \
+            --base-edid "${base_edid}" \
+            --gpu-serial-file "${secrets}/serial" \
+            --gpu-serial-source "${src_label}" \
+            --vm-name "${VM_NAME:-vm}" \
+            --vm-uuid "${vm_uuid}" \
+            --seed-file "${secrets}/seed" \
+            --out-edid "${out_edid}" \
+            --out-manifest "${out_manifest}" \
+            --edid-mode "${EDID_FILE_MODE:-0644}" \
+            --manifest-mode "${EDID_MANIFEST_MODE:-0640}" \
+            || die "EDID 파생 실패 (엔진 rc=$?) — 위 오류 확인"
+    ) || exit 1
 
     [[ -s "${out_edid}" ]]     || die "출력 EDID 미생성: ${out_edid}"
     [[ -s "${out_manifest}" ]] || die "출력 매니페스트 미생성: ${out_manifest}"
@@ -318,8 +316,7 @@ edid_run_derive() {
 
 edid_write_summary() {
     local summary="${STEALTHVM_RUN_DIR:-/var/lib/stealthvm/run}/${MODULE_NAME}.summary"
-    install -d -m 0755 "$(dirname "${summary}")" 2>/dev/null || return 0
-    {
+    if ! { install -d -m 0755 "$(dirname "${summary}")" && {
         printf 'module: %s\n' "${MODULE_NAME}"
         printf 'timestamp: %s\n' "$(date -Iseconds)"
         printf 'enabled: %s\n' "${EDID_PROFILE_ENABLE:-false}"
@@ -327,7 +324,10 @@ edid_write_summary() {
         printf 'out_edid: %s\n' "${EDID_OUT_EDID:-<none>}"
         printf 'out_manifest: %s\n' "${EDID_OUT_MANIFEST:-<none>}"
         printf 'gpu_serial_source: %s\n' "$(edid_gpu_serial_source_label)"
-    } > "${summary}" 2>/dev/null || true
+    } > "${summary}"; } 2>/dev/null; then
+        warn "요약을 쓰지 못함: ${summary}"
+        return 0
+    fi
     log "summary at ${summary}"
 }
 

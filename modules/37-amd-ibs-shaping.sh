@@ -76,7 +76,7 @@
 #     host still doing perf work.
 #   * CPU-family detection. The vendor_rewrite gate already filters to
 #     AMD base families, and all four base families ship IBS; a non-Zen
-#     AMD CPU would already have failed the m11 profile corpus.
+#     AMD CPU would already have failed the module 00 profile lookup.
 
 set -Eeuo pipefail
 
@@ -102,7 +102,7 @@ MODULE_NAME="37-amd-ibs-shaping"
 log_info "${MODULE_NAME}: starting"
 
 # ── Profile gate ───────────────────────────────────────────────
-: "${STEALTHVM_PROFILE_NAME:?${MODULE_NAME}: STEALTHVM_PROFILE_NAME unset (run modules/11-cpuid-hardening.sh first)}"
+: "${STEALTHVM_PROFILE_NAME:?${MODULE_NAME}: STEALTHVM_PROFILE_NAME unset (run modules/00-profile-env.sh first)}"
 
 case "${STEALTHVM_PROFILE_NAME}" in
     genoa*|bergamo*|siena*|turin*)
@@ -130,7 +130,7 @@ if [[ "${STEALTHVM_AMD_IBS_SHADOW_RESET}" != "1" ]]; then
     exit 0
 fi
 
-# ── Preflight: root + wrmsr(1) + msr kernel module ─────────────
+# ── Preflight: root + wrmsr(1) ─────────────────────────────────
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
     log_err "${MODULE_NAME}: must run as root to write MSR 0xC00110xx range (try: sudo ./install.sh --module 37-amd-ibs-shaping.sh)"
     exit 65
@@ -139,13 +139,6 @@ fi
 if ! command -v wrmsr >/dev/null 2>&1; then
     log_err "${MODULE_NAME}: wrmsr(1) missing; install msr-tools (apt/dnf/pacman: msr-tools) then retry"
     exit 65
-fi
-
-# wrmsr auto-loads msr on most distros, but not in stripped bundles or
-# when /dev/cpu/*/msr nodes are absent. Force-load so the first write does
-# not race with modprobe-on-demand.
-if ! modprobe msr 2>/dev/null; then
-    log_warn "${MODULE_NAME}: modprobe msr returned non-zero; proceeding on the assumption msr is already present or built-in"
 fi
 
 # ── AR-40: host-suitability gate (0 writes when unverified) ────
@@ -185,8 +178,7 @@ AMD_IBS_MSRS=(
 
 # Zero-write every IBS MSR on every CPU. `wrmsr -a` dispatches to each
 # CPU's /dev/cpu/N/msr node. Any failure is fatal: a partial write would
-# leave an asymmetric IBS state across CPUs, which is itself a fingerprint
-# stronger than the one this module exists to clear.
+# leave an asymmetric IBS state across CPUs, so the error says how far it got.
 # AR-40: honor STEALTHVM_DRY_RUN=1 to enumerate the intended writes and make
 # ZERO host changes (lets an operator / CI verify the write count without
 # touching MSRs).
@@ -198,12 +190,20 @@ if [[ "${STEALTHVM_DRY_RUN:-0}" == "1" ]]; then
     exit 0
 fi
 
+# Loading a kernel module changes the host too, so it comes after the dry-run exit.
+# wrmsr auto-loads msr on most distros, but not in stripped bundles or
+# when /dev/cpu/*/msr nodes are absent. Force-load so the first write does
+# not race with modprobe-on-demand.
+if ! modprobe msr 2>/dev/null; then
+    log_warn "${MODULE_NAME}: modprobe msr returned non-zero; proceeding on the assumption msr is already present or built-in"
+fi
+
 msr_written=0
 for msr in "${AMD_IBS_MSRS[@]}"; do
     if wrmsr -a "${msr}" 0x0 2>/dev/null; then
         msr_written=$((msr_written + 1))
     else
-        log_err "${MODULE_NAME}: wrmsr -a ${msr} 0x0 failed (CPU may lack IBS; is this a Zen core?)"
+        log_err "${MODULE_NAME}: wrmsr -a ${msr} 0x0 failed (CPU may lack IBS; is this a Zen core?). INCOMPLETE: ${msr_written}/${#AMD_IBS_MSRS[@]} IBS MSRs were zeroed before it, and ${msr} may be zeroed on some CPUs only"
         exit 66
     fi
 done

@@ -355,18 +355,42 @@ sees three and dmesg has a warning. AMD guests and VMs without a vPMU never get 
 To check it in a Linux guest: `perf stat -e cpu/event=0x00,umask=0x4/ true`.
 
 ## Build
-The standard shipped profile (`KVM_PATCH="true"` + `STEALTHVM_KVM_BUILD="1"` in
-`stealthvm.conf.example`) runs the steps below automatically from
-`modules/08-kvm-patch.sh` during `install.sh`, fail-closed on any build/install
-failure (AR-29/AR-31). Run manually only for a review/patch-only
-(`STEALTHVM_KVM_BUILD=0`) tree:
+The default install does not patch, build or load KVM: `install.sh --full` (menu
+item 1) runs modules 01, 02, 03, 05, 06 and 07. Module 08 is a separate step, menu
+item 9 or `install.sh --module 08-kvm-patch.sh`. With the shipped settings
+(`KVM_PATCH="true"` and `STEALTHVM_KVM_BUILD="1"` in `stealthvm.conf.example`) it
+patches the kernel tree, builds the modules and installs them. With
+`STEALTHVM_KVM_BUILD=0` it only patches.
+
+- **Only a complete set is installed:** `kvm.ko` and the vendor module of the host
+  CPU (`kvm-intel.ko` or `kvm-amd.ko`), all from one build. Module 08 first deletes
+  the modules that earlier builds left in the tree, then records what the build made,
+  with hashes, in `arch/x86/kvm/stealthvm-kvm.sha256`. It refuses to install if a
+  required module is missing, if one differs from the record, or if one is for
+  another kernel.
+- **Modules and settings change together:** the modules in
+  `/lib/modules/$(uname -r)/updates`, the depmod index and the five modprobe.d
+  fragments that module 08 writes. After an error or a signal all of them are put
+  back. The previous files stay in `host-*` under `STEALTHVM_KVM_BACKUP_DIR` (default
+  `/opt/stealthvm/build/kvm-patched/kvm-src-backup`). After a power cut or `kill -9`,
+  restore them from there by hand.
+- **A patch that fails leaves the kernel tree as it was,** the shared header
+  included.
+
+To build and install by hand, for example after a patch-only run:
 ```
-make -C ${KVM_SRC_DIR} M=arch/x86/kvm modules -j$(nproc)
-install -D -m 0644 -t /lib/modules/$(uname -r)/updates \
-        ${KVM_SRC_DIR}/arch/x86/kvm/kvm*.ko
+cd ${KVM_SRC_DIR}
+rm -f arch/x86/kvm/kvm*.ko      # nothing from an earlier build
+make M=arch/x86/kvm modules -j$(nproc)
+ls arch/x86/kvm/kvm*.ko         # kvm.ko and kvm-intel.ko or kvm-amd.ko?
+install -D -m 0644 -t /lib/modules/$(uname -r)/updates arch/x86/kvm/kvm*.ko
 depmod -a $(uname -r)
 ```
-Install `kvm.ko` and the vendor modules together: the patches change structs that
-they share.
+Install the modules together: the patches change structs that they share. Move a
+vendor module that this build did not make out of `updates/`. Then write the
+modprobe.d fragments that the patch-only run listed.
+
+`tests/check-kvm-source-tree.sh` and `tests/check-host-rollback.sh` cover the points
+above with stand-ins for make and the module tools. They build and load nothing.
 
 Reboot required; StealthVM never auto-reboots.

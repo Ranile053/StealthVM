@@ -68,7 +68,8 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   Services 및 Uninstall/Services/Enum/DriverStore 레지스트리 잔재를 공통 모델로
   수집·제거한다. 기본 진입점 `guest/finalize-qa-image.ps1`은 cleanup을
   `-Apply`(always-apply)로 수행하고 strict verify 후 JSON 리포트를 생성하며,
-  잔재가 남으면 비영 종료코드로 실패한다. module 07은 최신·동일 VM 바인딩의
+  잔재가 남으면 비영 종료코드로 실패한다. 서비스나 장치 상태를 모두 읽지 못하면
+  아무것도 지우지 않고 코드 2로 끝난다. module 07은 최신·동일 VM 바인딩의
   clean 리포트(`STEALTHVM_QA_FINALIZE_REPORT`) 없이는 배포를 거부한다
   (`docs/qa-image-finalization.md`, `guest/README.md`).
 - **미해결**: 이 축은 호스트가 아니라 **게스트에서 파이프라인을 실제로 실행**해야
@@ -100,7 +101,7 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   passthrough·없으면 `e1000e`, **virtio-net 블랙리스트**; `NET_MODEL` 화이트리스트
   `e1000e|rtl8139`(`stealthvm.conf.example:~440` 부근, virtio 자동 거부).
   `modules/06-xml-generate.sh` `validate_xml()` 가 virtio-net 전수 재검사.
-  게스트 점검: `guest/verify.ps1:214-229`(MAC 프리픽스 `52:54:00`,`00:16:3E`,
+  guest 점검: `guest/verify.ps1` 5절(MAC 프리픽스 `52:54:00`,`00:16:3E`,
   `08:00:27`,`00:0C:29`,`00:50:56`,`00:1C:14` + NIC 이름).
 - **미해결**: 에뮬레이트 e1000e 에 랜덤 "실제 OUI" 를 붙여도 그 OUI 의 실제
   컨트롤러 펌웨어/레지스터 거동까지 재현하지는 않는다. 완전 패리티는 **물리 NIC
@@ -167,7 +168,7 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 - **근거**: CPU 핀닝/hugepages/IRQ 어피니티(`modules/05-performance.sh`),
   invtsc require·x2apic(`modules/06-xml-generate.sh:634-635`),
   rdtsc-flatten host-gap 보정(아래 9). 게스트 측 지터 측정:
-  `guest/verify.ps1:310-408`(QPC 기반 10000 샘플 tight/fence P50/P99 — **RDTSC 원시
+  `guest/verify.ps1` 10절(QPC 기반 10000 샘플 tight/fence P50/P99 — **RDTSC 원시
   사이클이 아니라 QueryPerformanceCounter 기반**).
 - **미해결**: 타이밍 채널은 문서상 **UNVERIFIABLE (DV-16)**
   (`docs/DETECTION-VECTORS.md:44-62`) — 과거 사이클 수치는 예시일 뿐 임계값으로 쓸
@@ -316,10 +317,10 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 - **근거**: swtpm 제조사 위조(libtpms 재빌드로 `TPM_PT_MANUFACTURER`,
   설치 후 `tpm2_getcap` readback)(`README.md:117-118,155-156`,
   `modules/04-tpm-setup.sh`, `modules/13-tpm-timing-deep.sh`). EK 인증서 주입
-  (`templates/tpm/ek-cert-inject.sh`), PCR0 reference
+  (`templates/tpm/ek-cert-inject.sh`, 기존 인증서는 백업을 검증한 뒤에만 교체), PCR0 reference
   (`templates/tpm/pcr0-reference.sh`), 응답 지연 주입기(`latency-inject.rs`).
   OVMF Secure Boot + TPM 2.0 + SMM(`modules/03-ovmf-build.sh`,
-  `README.md:114-115`). 게스트 점검 `guest/verify.ps1:269-308`
+  `README.md:114-115`). guest 점검 `guest/verify.ps1` 8·9절
   (TPM Present/Ready/Manufacturer/SpecVersion, Secure Boot).
 - **미해결(도구가 명시적으로 인정)**: swtpm 의 EK 는 **벤더 서명이 아니다**.
   `modules/04-tpm-setup.sh:138` — *"원격 attestation 대응이 필요하면 <제조사>
@@ -369,7 +370,7 @@ compile·link·boot·제품별 통과를 의미하지 않는다
   (AMD)는 게스트가 **중첩 Hyper-V / VBS** 를 켤 때만 존재하는 Hyper-V 하이퍼바이저
   이미지이고, `securekernel.exe`/HVCI 는 게스트 VBS 구성 산물이다. 호스트 KVM/QEMU
   는 어떤 커널 이미지가 깔리는지·VBS/HVCI on/off 를 **설정할 수 없다**. 간접 관측만:
-  `guest/verify.ps1:413-420`(HV enlightenment counters 존재 여부).
+  `guest/verify.ps1` 10b절(HV enlightenment counters 존재 여부).
   중첩 가상화 표면은 R12 `modules/32-hv-nested.sh`(sysfs `hv_*`, 기본 OFF)로
   관측/정합만(`conf/stealthvm.conf.d/32-hv-nested.conf`).
 - **미해결**: 베어메탈 머신이 보일 법한 커널/VBS 상태를 호스트가 강제 불가. 게스트
@@ -422,9 +423,11 @@ compile·link·boot·제품별 통과를 의미하지 않는다
 ### B. 게스트 PowerShell
 - `guest/verify.ps1`(관리자) — SMBIOS/WMI·ACPI·PCI·디스크·네트워크(MAC)·레지스트리·
   드라이버·TPM·Secure Boot·타이밍(QPC)·HV counters 10축. exit 0/1/2, 수집 실패는
-  **UNKNOWN**(= 무음 통과 금지, `guest/verify.ps1:21-30,449-461`).
+  **UNKNOWN**(= 무음 통과 금지, `guest/verify.ps1`의 `Register-Unknown`).
 - `guest/cleanup.ps1` — **기본 인벤토리(읽기 전용)**, 실제 제거는 `-Apply`;
-  부팅-임계 virtio 저장소 드라이버는 항상 보존.
+  부팅-임계 virtio 저장소 드라이버는 항상 보존. 이벤트 로그 비우기
+  (`-ClearEventLog`)와 WMI MOF 재컴파일(`-RecompileWmiMof`)은 `-Apply`에 들어 있지
+  않은 별도 옵션이며 백업 폴더와 승인 번호가 필요하다.
 
 ### C. 네이티브 대비 직접 측정(예시 명령)
 - `cpuid -1 -l 0x1f` / `-l 0xb` — 0x1F 가 0xB 와 동일 SMT/CORE 계층·INVALID 종료인지

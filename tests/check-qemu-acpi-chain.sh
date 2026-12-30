@@ -13,9 +13,8 @@
 # helper (v12a).
 # The smoke does not model module 09's per-file selection rules.
 #
-# It is deliberately CI-safe: with no QEMU tree available it prints a skip
-# line and exits 0, so it can sit in the same pre-build tier as the static
-# checkers without forcing a multi-hundred-MB QEMU checkout into CI.
+# With no QEMU tree available it prints a skip line and exits 77, like the other
+# gates that need a pristine tree: nothing was applied, so it is not a pass.
 #
 # ---------------------------------------------------------------------
 # Usage
@@ -25,17 +24,18 @@
 # Tree selection (first non-empty wins):
 #   1. $1                  positional arg
 #   2. $QEMU_ACPI_TREE     environment
-#   (neither set -> skip, exit 0)
+#   (neither set -> skip, exit 77)
 #
 # A readable AutoVirt base is tried first and is unscored. An explicit
 # ACPI_AUTOVIRT_BASE_PATCH takes precedence over the local base. If the
 # override is unreadable, the script warns and does not try the local file.
 #
 # Exit
-#   0 - no tree configured (skip), or score meets the threshold and
-#       the base did not fail. Helper results are reported separately.
+#   0 - score meets the threshold and the base did not fail. Helper results
+#       are reported separately.
 #   1 - a present base failed, or the score fell below a reachable threshold
 #   2 - setup error or threshold above the number of scored patches present
+#  77 - no tree configured: could not verify, NOT a pass
 #
 # Overrides
 #   QEMU_ACPI_MIN_PASS=N              scored passes required (default 18 --
@@ -68,19 +68,19 @@ warn() { printf 'warn: %s\n' "$*" >&2; }
 err()  { printf 'FAIL: %s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------------
-# Tree selection -- skip (exit 0) when nothing is configured.
+# Tree selection -- skip (exit 77) when nothing is configured.
 # ---------------------------------------------------------------------
 TREE="${1:-${QEMU_ACPI_TREE:-}}"
 if [[ -z "$TREE" ]]; then
-    cat <<'EOF'
+    cat >&2 <<'EOF'
 SKIP: no QEMU source tree configured.
       tests/check-qemu-acpi-chain.sh is a full-chain apply smoke test; it
       needs a QEMU 11.0.3 source tree to patch. Provide one via:
         tests/check-qemu-acpi-chain.sh /path/to/qemu-11.0.3
         QEMU_ACPI_TREE=/path/to/qemu-11.0.3 tests/check-qemu-acpi-chain.sh
-      Exiting 0 (CI-safe skip -- no tree is not a failure).
+      (exit 77 = prerequisite unavailable, this is NOT a pass.)
 EOF
-    exit 0
+    exit 77
 fi
 
 if [[ ! -d "$TREE" ]]; then

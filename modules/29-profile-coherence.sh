@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # modules/29-profile-coherence.sh -- StealthVM R10 D2
 # Cross-module profile coherence gate. Runs after 24/28, before 30/31/06.
+#
+# Exit 0 means that no mismatch was found, not that everything was verified. The
+# last line and STEALTHVM_COHERENCE_OK in coherence-env say which it was:
+#   result: OK           every check verified its input (OK=1)
+#   result: INCOMPLETE   some checks had nothing to compare (OK=0, reasons listed);
+#                        STEALTHVM_COHERENCE_STRICT=1 turns this into a failure
+#   no result line       the gate did not run for this profile, or it failed;
+#                        coherence-env stays PENDING (OK=0)
 set -Eeuo pipefail
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
@@ -19,11 +27,19 @@ die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2
 # pass. Default 0 preserves install compatibility (no module currently writes
 # smbios-env), but the result is recorded honestly as INCOMPLETE rather than OK.
 : "${STEALTHVM_COHERENCE_STRICT:=0}"
-PROFILE_ENV_FILE="${STEALTHVM_PREFIX}/profile-env"
-FASTPATH_ENV_FILE="${STEALTHVM_PREFIX}/fastpath-env"
-SIDECHAN_ENV_FILE="${STEALTHVM_PREFIX}/sidechan-env"
-SMBIOS_ENV_FILE="${STEALTHVM_PREFIX}/smbios-env"
-COHERENCE_ENV_FILE="${STEALTHVM_PREFIX}/coherence-env"
+# Files below the prefix. Set here, so that main() can invalidate the old verdict
+# before anything else, and again in co_load_conf, because stealthvm.conf may move
+# the prefix. A path that the operator set wins over the derived one.
+CO_GIVEN_PATHS=("${STEALTHVM_PROFILE_ENV_FILE:-}" "${PROFILE_ENV_FILE:-}" "${FASTPATH_ENV_FILE:-}")
+co_set_paths() {
+    stealthvm_profile_env_resolve 2>/dev/null || true   # co_preflight reports a conflict
+    : "${FASTPATH_ENV_FILE:=${STEALTHVM_PREFIX}/fastpath-env}"
+    SIDECHAN_ENV_FILE="${STEALTHVM_PREFIX}/sidechan-env"
+    SMBIOS_ENV_FILE="${STEALTHVM_PREFIX}/smbios-env"
+    COHERENCE_ENV_FILE="${STEALTHVM_PREFIX}/coherence-env"
+    SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
+}
+co_set_paths
 # F-16: renamed from the ambiguous profile-corpus.sh (basename-collided with
 # templates/profile-corpus.sh, the real persona corpus) to sidechan-model-corpus.sh.
 PROFILE_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/sidechan-model-corpus.sh"
@@ -31,7 +47,6 @@ PROCBASED_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/procbased-ctls2-corpus.sh
 SIDECHAN_PATCH="${STEALTHVM_ROOT}/patches/kvm/sidechan-msrs.patch"
 NESTED_PATCH="${STEALTHVM_ROOT}/patches/kvm/nested-vmx-msr-mask.patch"
 NESTED_SPR_PATCH="${STEALTHVM_ROOT}/patches/kvm/nested-vmx-msr-mask-spr.patch"
-SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 declare -A CHIPSET_OK=(
     [z690]='adl' [z790]='adl' [b760]='adl' [q670]='adl' [w680]='adl' [h670]='adl'
     # c741 = Emmitsburg PCH (Eagle Stream) -> Sapphire/Emerald Rapids = spr
@@ -64,18 +79,24 @@ co_incomplete() {
 # settings without overwriting STEALTHVM_PROFILE_NAME/INT/TSX values that
 # profile-env must own (the latter is sourced afterwards).
 co_load_conf() {
-    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
-    if [[ -r "${conf}" ]]; then
-        # shellcheck disable=SC1090
-        . "${conf}"
-    else
+    local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}" before="${COHERENCE_ENV_FILE} ${SUMMARY_FILE}"
+    if [[ ! -r "${conf}" ]]; then
         log "config not readable: ${conf} (using environment values)"
+        return 0
     fi
+    STEALTHVM_PROFILE_ENV_FILE="${CO_GIVEN_PATHS[0]}" PROFILE_ENV_FILE="${CO_GIVEN_PATHS[1]}" FASTPATH_ENV_FILE="${CO_GIVEN_PATHS[2]}"
+    # shellcheck disable=SC1090
+    . "${conf}"
+    # Same order as load_config: the conf.d fragments come after stealthvm.conf.
+    stealthvm_load_conf_d
+    co_set_paths
+    [[ "${COHERENCE_ENV_FILE} ${SUMMARY_FILE}" == "${before}" ]] || co_invalidate_prior_verdict
 }
 co_preflight() {
     [[ "${STEALTHVM_COHERENCE_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
-    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/11-cpuid-hardening.sh first"
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to check"
+    [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"
@@ -113,7 +134,7 @@ co_check_fastpath_env() {
     # 08 is an invalid octal literal: the test errors out as "false" and the
     # mismatch would be logged as ok.
     [[ "${nested}" =~ ^(0|[1-9][0-9]*)$ ]] || die_m "nested_vmx_mask_profile='${nested}' not numeric (canonical decimal, no leading zeros)"
-    if [[ "${nested}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m24 int=${nested} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
+    if [[ "${nested}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m24 int=${nested} != profile-env int=${STEALTHVM_PROFILE_INT}"; fi
     log "m24 nested_vmx_mask_profile=${nested} ok"
 }
 co_check_sidechan_env() {
@@ -122,7 +143,7 @@ co_check_sidechan_env() {
     sc=$(set +u; . "${SIDECHAN_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_SIDECHAN_PROFILE_INT:-}")
     # Canonical decimal, string compare: same reason as co_check_fastpath_env.
     [[ "${sc}" =~ ^(0|[1-9][0-9]*)$ ]] || die_m "sidechan_profile_int='${sc}' not numeric (canonical decimal, no leading zeros)"
-    if [[ "${sc}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m28 int=${sc} != m11 int=${STEALTHVM_PROFILE_INT}"; fi
+    if [[ "${sc}" != "${STEALTHVM_PROFILE_INT}" ]]; then die_m "m28 int=${sc} != profile-env int=${STEALTHVM_PROFILE_INT}"; fi
     log "m28 sidechan_profile_int=${sc} ok"
 }
 co_check_smbios_chipset() {
@@ -257,8 +278,10 @@ co_check_sysfs_live() {
 # never as OK, until this module runs again after 06.
 co_check_pv_enforce_xml() {
     local conf="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}" vm xml rc=0
-    # Read VM_NAME in a subshell: the conf also sets variables of this module.
-    vm=$(set +u; . "${conf}" >/dev/null 2>&1 || true; printf '%s' "${VM_NAME:-}") || vm=""
+    # co_load_conf has set VM_NAME, conf.d included. Without it, read the conf in a
+    # subshell: it also sets variables of this module.
+    vm="${VM_NAME:-}"
+    [[ -n "${vm}" ]] || vm=$(set +u; . "${conf}" >/dev/null 2>&1 || true; printf '%s' "${VM_NAME:-}") || vm=""
     if [[ -z "${vm}" ]]; then
         co_incomplete "pv-enforce check: VM_NAME not set, domain XML path unknown (hidden KVM PV enforcement UNVERIFIED)"
         return 0
@@ -454,6 +477,10 @@ main() {
     co_check_sgx
     co_write_env
     co_summary
-    log "done"
+    if (( ${#CO_INCOMPLETE[@]} > 0 )); then
+        warn "result: INCOMPLETE — no mismatch found, but ${#CO_INCOMPLETE[@]} check(s) had nothing to verify against (reasons above and in ${COHERENCE_ENV_FILE})"
+    else
+        log "result: OK — every check verified"
+    fi
 }
 main "$@"

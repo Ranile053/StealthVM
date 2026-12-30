@@ -485,6 +485,38 @@ as the helper) and the apply-order / pristine-symbol gates to **19
 `tests/check-qemu-ich9-profile.sh` cover the policy wiring; see
 "DMAR/IVRS policy" and "ICH9/PCH profile" above.
 
+### What runs by default
+
+**Build.** The default install does not build this QEMU: `install.sh --full` runs
+modules 01, 02, 03, 05, 06 and 07. Module 09 is a separate step, menu item a or
+`install.sh --module 09-qemu-acpi-hardening.sh`, and needs `QEMU_ACPI_BUILD="true"`
+(shipped as `"false"`).
+
+**Gates.** `install.sh --self-check` runs 20 gates. The chain gate
+(`tests/check-qemu-acpi-chain.sh`, 18 scored patches) is number 21 and only runs
+when `QEMU_ACPI_VERIFY_TREE` names a QEMU source tree. A gate that cannot check
+what it is for, such as one that needs a pristine tree, exits 77. The self-check
+lists it as SKIP and, if no gate fails, ends as INCOMPLETE (exit 2), not as PASS.
+
+These are not part of the self-check, so run them by hand:
+
+- `tests/check-qemu-waet-mode.sh`, `tests/check-qemu-dmar-mode.sh` and
+  `tests/check-qemu-ich9-profile.sh`. Without a C compiler they check the wiring
+  only and exit 77.
+- `tests/check-qemu-memory-rebuild.sh`, for the record below.
+
+### Record of the installed binary
+
+`/opt/stealthvm/qemu-acpi/.qemu-acpi-manifest` holds the path, SHA-256 and version of
+the installed QEMU, so that a deploy step can refuse any other binary. Module 14
+installs to the same place when it rebuilds QEMU with the `qemu-memory` patches, so
+both modules write the record. While an install runs it says
+`qemu_acpi_sha256=invalid`, which matches no binary. If module 14 fails, it puts the
+previous install back together with its record. If module 09 fails during the
+install, the record stays invalid until a later run succeeds. Module 14 rebuilds only
+a source tree with the marker `.stealthvm-ready`, which module 09 sets once all of its
+source changes are in.
+
 ### How to verify locally
 
 ```sh

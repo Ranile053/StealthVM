@@ -5,7 +5,7 @@
 # amd-cppc.patch, plus patches/qemu-amd-pci/v1-amd-root-complex.patch
 # and v2-amd-psp.patch.
 #
-# Reads /opt/stealthvm/profile-env (from m11) and the AMD PCI topology
+# Reads /opt/stealthvm/profile-env (from m00) and the AMD PCI topology
 # corpus (templates/amd-pci-topology.sh) to resolve the platform surface:
 #   (a) MSR 0x8B shaped to persona-stable microcode revision
 #   (b) AMD SP5 root complex (or Q35 fallback with amd-persona=on)
@@ -39,7 +39,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
-: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${AMD_PLATFORM_ENV_FILE:=${STEALTHVM_PREFIX}/amd-platform-env}"
 : "${AMD_MODPROBE_FILE:=/etc/modprobe.d/stealthvm-amd.conf}"
 : "${AMD_LIBVIRT_SNIPPET:=/etc/libvirt/qemu/stealthvm-amd-platform.xml.inc}"
@@ -97,6 +96,7 @@ ap_uninstall() {
 
 ap_load_profile() {
     # L1: profile-env is written by modules/00-profile-env.sh, not module 11.
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to read"
     [[ -r "${PROFILE_ENV_FILE}" ]] \
         || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     # shellcheck disable=SC1090

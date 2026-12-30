@@ -6,24 +6,34 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/host-safety.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; if [[ -f "$work/log" ]]; then tail -12 "$work/log" >&2; fi; exit 1; }
 refused() { if ( "$@" ) >"$work/log" 2>&1; then fail "$* unexpectedly succeeded"; fi; }
+because() { grep -qF -- "$1" "$work/log" || fail "refused for another reason than: $1"; }
 py="$(type -P python3 || true)"
 if [[ -z "$py" || "$py" == */WindowsApps/* ]]; then py="$(type -P python)"; fi
 python3() { "$py" "$@" | tr -d '\r'; }
+# 아래에서 대역으로 정의하지 않은 host 명령은 보이지 않는다.
+source tests/sandbox-tools.sh
+strict_tools "$work"
+source "$work/bash_env"
+PATH="$work/bin:$work/tools"
 
-# 02의 마지막 부팅 설정 호출까지만 실행 가능하게 만든다.
-SCRIPT_DIR="$work"
-mkdir "$work/lib"
-tr -d '\r' <lib/resource-checks.sh | sed 's|/sys/devices/system/cpu/online|"$work/online"|g' >"$work/lib/resource-checks.sh"
+# 02의 마지막 부팅 설정 호출까지만 실행 가능하게 만든다. 장치 검사는 07 과 함께 쓰는 라이브러리에 있다.
+tr -d '\r' <lib/resource-checks.sh | sed 's|/sys/devices/system/cpu/online|"$work/online"|g
+    s|/proc/cpuinfo|"$work/cpuinfo"|g; s|/proc/sys/kernel/random/boot_id|"$work/boot-id"|g' >"$work/resource-checks.sh"
+fake_pci_names "$work/resource-checks.sh" || fail "fixture did not redirect PCI names"
 echo 0-19 >"$work/online"
-tr -d '\r' <lib/common.sh | sed 's|local grub=/etc/default/grub |local grub="$work/grub" |' >"$work/common.sh"
-# Windows 파일명에서는 콜론을 사용할 수 없어 대역 디렉터리 이름만 변환한다.
-tr -d '\r' <modules/02-iommu-vfio.sh | sed -n '/^check_vfio_devices()/,/^    apply_grub_params /p' \
-    | sed 's|/sys/bus/pci/devices|"$work/pci"|g; s|/proc/cpuinfo|"$work/cpuinfo"|g
-           s|pci = root / addr$|pci = root / addr.replace(":", "_")|; s|{p.name for p in|{p.name.replace("_", ":") for p in|' >"$work/preflight.sh"
+tr -d '\r' <lib/common.sh | sed 's|local grub=/etc/default/grub |local grub="$work/grub" |
+    s|/proc/sys/kernel/random/boot_id|"$work/boot-id"|g; s|/proc/cmdline|"$work/cmdline"|g' >"$work/common.sh"
+echo boot-A >"$work/boot-id"; echo quiet >"$work/cmdline"
+tr -d '\r' <modules/02-iommu-vfio.sh | sed -n '/^main()/,/^    apply_grub_params /p' >"$work/preflight.sh"
 echo '}' >>"$work/preflight.sh"
 grep -qF 'local grub="$work/grub"' "$work/common.sh" || fail "fixture did not redirect GRUB"
-grep -qF 'python3 -I - "$work/pci"' "$work/preflight.sh" || fail "fixture did not redirect PCI"
+grep -qF 'check_vfio_devices' "$work/preflight.sh" || fail "module 02 does not check the devices before GRUB"
+if grep -hv '^[[:space:]]*#' "$work"/{resource-checks,preflight}.sh | grep -E '[ "=]/(etc|proc|sys/(devices|kernel))/'; then
+    fail "fixture left a host path"
+fi
+STEALTHVM_HOST_ROOT="$work/host"
 source "$work/common.sh"
+source "$work/resource-checks.sh"
 source "$work/preflight.sh"
 require_root() { :; }
 detect_distro() { DISTRO=debian; }
@@ -40,39 +50,45 @@ cp() {
     fi
     command cp "$@"
 }
-sudo() { fail "unexpected sudo"; }
-refused bind_vfio '0000:01:00.0'
-grep -q 'bind_vfio' "$work/log" || fail "legacy binding did not explicitly refuse"
+# 여기서 root 로 하는 일은 장치를 읽는 검사뿐이다.
+sudo() {
+    [[ "$1 $2 $3 $4" == "python3 -I - $work/host" ]] || fail "unexpected sudo: $*"
+    "$@"
+}
+refused bind_vfio '0000:01:00.0'; because bind_vfio
 printf '%s\n' '# iommu=pt' "GRUB_CMDLINE_LINUX='quiet'" >"$work/original"
 cp "$work/original" "$work/grub"
 GPU_PCI=01:00.0 GPU_VENDOR_ID=1234 GPU_DEVICE_ID= GPU_AUDIO_PCI= GPU_AUDIO_DEVICE_ID=
 NVME_PCI= NIC_PCI= USB_PCI= ISOLATE_CPUS=false HUGEPAGE_SIZE=2M
 unset STEALTHVM_GRUB_KEY
-refused main
-GPU_DEVICE_ID=5678
+pci="$work/host/sys/bus/pci/devices"
+refused main; because "cannot check the PCI devices"
 for addr in 0000_01_00.0 0000_02_00.0; do
-    dev="$work/pci/$addr"
+    dev="$pci/$addr"
     mkdir -p "$dev/iommu_group/devices/$addr"
-    echo 0x1234 >"$dev/vendor"; echo 0x5678 >"$dev/device"; echo 1 >"$dev/boot_vga"
+    echo 0x1234 >"$dev/vendor"; echo 0x5678 >"$dev/device"; echo 1 >"$dev/boot_vga"; echo 0x030000 >"$dev/class"
 done
-refused main
-gpu="$work/pci/0000_01_00.0"
+refused main; because "missing or invalid GPU vendor/device ID"
+GPU_DEVICE_ID=5678
+refused main; because "refusing host boot GPU"
+gpu="$pci/0000_01_00.0"
 echo 0 >"$gpu/boot_vga"
 mkdir "$gpu/iommu_group/devices/0000_02_00.0"
-refused main
+refused main; because "shares its IOMMU group with 0000:02:00.0"
 rmdir "$gpu/iommu_group/devices/0000_02_00.0"
-GPU_AUDIO_DEVICE_ID=6666 refused main
-GPU_DEVICE_ID=abcd refused main
-NVME_PCI=0000:01:00.0 refused main
-ISOLATE_CPUS=true GUEST_CPUS=0-15 HOST_CPUS=0-3 VM_VCPUS=16 refused main
-HUGEPAGE_SIZE=4M refused main
+GPU_AUDIO_DEVICE_ID=6666 refused main; because "must be set together"
+GPU_DEVICE_ID=abcd refused main; because "GPU ID mismatch"
+NVME_PCI=0000:01:00.0 refused main; because "duplicate PCI assignment"
+NVME_PCI=0000:02:00.0 refused main; because "not an NVMe controller"
+ISOLATE_CPUS=true GUEST_CPUS=0-15 HOST_CPUS=0-3 VM_VCPUS=16 refused main; because "CPU 배치 오류"
+HUGEPAGE_SIZE=4M refused main; because HUGEPAGE_SIZE
 echo no-support >"$work/cpuinfo"
-HUGEPAGE_SIZE=1G refused main
+HUGEPAGE_SIZE=1G refused main; because "1G hugepages"
 echo pdpe1gb >"$work/cpuinfo"
-HUGEPAGE_SIZE=1G HUGEPAGE_COUNT=8 VM_RAM=16 refused main
-DISTRO=debian refused apply_grub_params intel_iommu=on 'iommu=pt bad'
+HUGEPAGE_SIZE=1G HUGEPAGE_COUNT=8 VM_RAM=16 refused main; because "HUGEPAGE_COUNT=8"
+DISTRO=debian refused apply_grub_params intel_iommu=on 'iommu=pt bad'; because "invalid GRUB parameter"
 touch "$work/backup-fail"
-refused main
+refused main; because "백업 실패"
 rm "$work/backup-fail"
 cmp "$work/original" "$work/grub"
 [[ ! -e "$work/updates" ]] && ! compgen -G "$work/grub.stealthvm.bak.*" >/dev/null || fail "preflight wrote GRUB"
@@ -170,3 +186,4 @@ FAULT=refuse setup_irq_affinity 2>"$work/log" || fail "an IRQ refused by the ker
 [[ "$(affinity 7)" == 00000003 && "$(affinity 8)" == 0000000f ]] || fail "refused IRQ handling"
 grep -q 'applied=1 refused=1 skipped=0' "$work/log" || fail "refused IRQ was not recorded"
 echo "ok: IRQ rerun and refused IRQ"
+if calls="$(strict_violations)"; then fail "called outside the sandbox: $calls"; fi

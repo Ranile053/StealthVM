@@ -38,7 +38,8 @@
 # injects the #GP a guest IDT takes on a post-lock WRMSR, that an in-guest early
 # RDMSR(0x3A) observes the seeded value, or that sysfs exposes the new param.
 #
-# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree).
+# Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree, C
+#       compiler or python, so a tier did not run).
 # Tree resolution (first match wins):
 #   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
 set -Eeuo pipefail
@@ -222,6 +223,7 @@ fi
 # X. C-MODEL  -- compile the VERBATIM patched helpers and assert behaviour
 # =====================================================================
 CC=""
+skipped=""
 for cand in gcc cc clang; do command -v "$cand" >/dev/null 2>&1 && { CC="$cand"; break; }; done
 if [[ -n "$CC" && -r "$vmxc" ]]; then
     x0=$fail
@@ -293,6 +295,7 @@ EPI
     fi
     (( fail == x0 )) || true
 else
+    skipped="c-model"
     printf 'note: no C compiler -- skipped the compiled c-model\n'
 fi
 
@@ -306,10 +309,15 @@ if [[ -n "$PY" && -r "$MODEL" ]]; then
     if "$PY" -I "$MODEL" >/dev/null 2>&1; then ok "behavioural model (msr-arch-fidelity-model.py) passes (incl. 0x3A init table)"
     else err "behavioural model reported a mismatch"; fi
 else
+    skipped="${skipped:+$skipped, }behavioural model"
     printf 'note: python not found or model missing -- skipped behavioural model\n'
 fi
 
 echo ""
+if (( fail == 0 )) && [[ -n "$skipped" ]]; then
+    printf 'SKIP: not run: %s (exit 77 = not verified, NOT a pass)\n' "$skipped" >&2
+    exit 77
+fi
 if (( fail == 0 )); then
     ok "R23 feature-control-init gate PASS (static + source + compiled model; kvm build/boot NOT exercised)"
     exit 0

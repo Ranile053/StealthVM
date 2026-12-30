@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# H-12/H-13/M-06/M-23/L-09: 모듈 03 을 작은 가짜 edk2 저장소로 끝까지 실행한다.
+# H-12/H-13/M-06/M-23/L-09, M8/M9: 모듈 03 을 작은 가짜 edk2 저장소로 끝까지 실행한다.
 # 네트워크는 쓰지 않는다. git 의 url.insteadOf 로 GitHub 주소를 로컬 저장소로 돌린다.
 source "$(dirname "$0")/sandbox.sh"
 install_copy lib/common.sh lib/identity.sh modules/03-ovmf-build.sh
@@ -30,6 +30,7 @@ cat "$WORKSPACE"/OvmfPkg/*.asl "$WORKSPACE"/OvmfPkg/*.c >"$fv/OVMF_CODE.fd"
 { echo vars; cat "$fv/OVMF_CODE.fd"; } >"$fv/OVMF_VARS.fd"'
 stub make
 stub apt-get
+stub chown
 for tool in wget curl; do stub "$tool" 'echo "no network" >&2; exit 4'; done
 
 out="$H/opt/stealthvm/ovmf" manifest="$H/opt/stealthvm/build/edk2-source.manifest"
@@ -42,6 +43,8 @@ is "a first build works although edksetup.sh reads unset variables" '[[ $rc == 0
 is "the firmware has the configured OEM values" 'grep -q "\"AAAAAA\" TABLE \"TABLE1  \"" "$out/OVMF_CODE.fd"'
 is "the manifest records the values and the result" \
     'recorded "acpi_oem_id='"'AAAAAA'"'" && recorded "patched_acpi_files=1" && recorded build=complete'
+is "the pair is published with the hashes that module 06 compares" \
+    '[[ "$(sed "s/.*[ *]//" "$out/OVMF.sha256" | tr "\n" " ")" == "OVMF_CODE.fd OVMF_VARS.fd " ]] && (cd "$out" && sha256sum --quiet -c OVMF.sha256)'
 is "no certificate download can fail the build" '! logged "^(wget|curl)"'
 is "Secure Boot keys are not claimed to be enrolled" 'said "Secure Boot"'
 
@@ -61,6 +64,38 @@ is "a failed build keeps the installed pair" \
     '[[ $rc != 0 ]] && cmp -s "$out/OVMF_CODE.fd" "$S/code" && cmp -s "$out/OVMF_VARS.fd" "$S/vars"'
 is "a failed build is not recorded as complete" 'recorded build=incomplete && ! recorded build=complete'
 rm "$S/build-fails"
+
+# ── M9: 두 파일의 교체가 도중에 실패한다 ─────────────────────
+# mv 대역은 fail-publish 에 적힌 대상으로 옮기지 못한다. restore 로 시작하는 줄은 되돌리는 이동이다.
+cp "$out/OVMF.sha256" "$S/hashes"
+stub mv 'case "$*" in *"/old/"*) step=restore ;; *) step=replace ;; esac
+if grep -qx "$step ${*: -1:1}" "$S/fail-publish" 2>/dev/null; then echo "mv: I/O error" >&2; exit 1; fi
+exec "$S/tools/mv" "$@"'
+same_as_before() { cmp -s "$out/OVMF_CODE.fd" "$S/code" && cmp -s "$out/OVMF_VARS.fd" "$S/vars" && cmp -s "$out/OVMF.sha256" "$S/hashes"; }
+no_stage() { ! compgen -G "$out/.publish.*" >/dev/null; }
+config 'ACPI_OEM_ID="CCCCCC"'
+for name in OVMF_CODE.fd OVMF_VARS.fd OVMF.sha256; do
+    echo "replace $out/$name" >"$S/fail-publish"
+    run modules/03-ovmf-build.sh
+    is "if $name cannot be replaced, the previous pair and its hashes are back" \
+        '[[ $rc != 0 ]] && said "I/O error" && same_as_before && no_stage && recorded build=incomplete'
+done
+printf '%s\n' "replace $out/OVMF_VARS.fd" "restore $out/OVMF_CODE.fd" >"$S/fail-publish"
+run modules/03-ovmf-build.sh
+is "if that fails too, the message names the place of the previous files" \
+    '[[ $rc != 0 ]] && said "cannot restore $out/OVMF_CODE.fd; the previous files are in $out/.publish" && cmp -s "$out"/.publish.*/old/OVMF_CODE.fd "$S/code"'
+is "... and the hashes no longer match the CODE file, so module 06 refuses the pair" \
+    '! (cd "$out" && sha256sum --status -c OVMF.sha256)'
+rm -rf -- "${out:?}"; echo "replace $out/OVMF_VARS.fd" >"$S/fail-publish"
+run modules/03-ovmf-build.sh
+is "a first build that cannot be published leaves no half pair" '[[ $rc != 0 && -z "$(ls -A "$out")" ]]'
+unstub mv; rm "$S/fail-publish"
+stub flock 'exit 1'
+run modules/03-ovmf-build.sh
+is "a second build at the same time is refused" '[[ $rc != 0 ]] && said "진행 중" && ! logged "^build"'
+stub flock
+run modules/03-ovmf-build.sh
+is "the next build publishes the new pair" '[[ $rc == 0 ]] && grep -q CCCCCC "$out/OVMF_CODE.fd" && recorded build=complete && no_stage'
 
 config $'EDK2_REV=v2-no-oem-strings\nACPI_OEM_ID="DDDDDD"'
 run modules/03-ovmf-build.sh
@@ -98,4 +133,14 @@ is "the system pair is not built" '! logged "^(build|make|git)"'
 printf 'OVMF_BUILD_CUSTOM=false\nOVMF_CODE=%s\nOVMF_VARS_TEMPLATE=%s\n' "$S/my-code" "$S/my-vars" >"$R/stealthvm.conf"
 run modules/03-ovmf-build.sh
 is "an explicit pair is kept" '[[ $rc == 0 ]] && said "CODE=$S/my-code, .*=$S/my-vars"'
+# M8: 산출물 디렉터리에 있어도 직접 지정한 쌍은 그대로 쓴다. 06 의 테스트가 같은 경우를 본다.
+mkdir -p "$out/lab"; : >"$out/lab/CODE.fd"; : >"$out/lab/VARS.fd"
+for pair in "$out/OVMF_CODE.fd $out/OVMF_VARS.fd" "$out/lab/CODE.fd $out/lab/VARS.fd"; do
+    printf 'OVMF_BUILD_CUSTOM=false\nOVMF_CODE=%s\nOVMF_VARS_TEMPLATE=%s\n' ${pair} >"$R/stealthvm.conf"
+    run modules/03-ovmf-build.sh
+    is "... also below the output directory (${pair%% *})" '[[ $rc == 0 ]] && said "CODE=${pair% *}, .*=${pair#* }\$"'
+done
+printf 'OVMF_BUILD_CUSTOM=false\nOVMF_CODE=%s\n' "$out/lab/CODE.fd" >"$R/stealthvm.conf"
+run modules/03-ovmf-build.sh
+is "a CODE file alone gets the VARS file next to it" '[[ $rc == 0 ]] && said "CODE=$out/lab/CODE.fd, .*=$out/lab/VARS.fd\$"'
 finish

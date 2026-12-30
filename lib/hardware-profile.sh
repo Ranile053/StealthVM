@@ -168,10 +168,15 @@ _hwprofile_same() {
     [ "$1" = "$2" ]
 }
 
-# _hwprofile_write FILE TEXT: atomically replace FILE, readable by the owner only.
+# _hwprofile_write FILE TEXT: atomically replace FILE, readable by the owner only. Refuse to
+# replace a link or anything else that is not a regular file, such as /dev/null.
 _hwprofile_write() {
     local temporary
-    if [[ ! -d $1 ]] && temporary=$(umask 077 && command mktemp -- "$1.XXXXXX"); then
+    if [[ $1 == */ || -L $1 || (-e $1 && ! -f $1) ]]; then
+        _hwprofile_say "refusing to replace $1: not a regular file"
+        return 2
+    fi
+    if temporary=$(umask 077 && command mktemp -- "$1.XXXXXX"); then
         if command chmod -- 600 "$temporary" && printf '%s\n' "$2" >|"$temporary" &&
             command mv -f -- "$temporary" "$1"; then
             return 0
@@ -182,14 +187,11 @@ _hwprofile_write() {
     return 2
 }
 
-# _hwprofile_store FILE TEXT: like _hwprofile_write, but refuse to replace a link or anything
-# else that is not a regular file, and create a missing directory (not writable by others).
+# _hwprofile_store FILE TEXT: like _hwprofile_write, but create a missing directory (not
+# writable by others) for a new or regular FILE.
 _hwprofile_store() {
-    if [[ $1 == */ || -L $1 || (-e $1 && ! -f $1) ]]; then
-        _hwprofile_say "refusing to replace $1: not a regular file"
-        return 2
-    fi
-    if [[ $1 == */* ]] && ! (umask go-w && command mkdir -p -- "${1%/*}/"); then
+    if [[ $1 == */* && $1 != */ && ! -e $1 && ! -L $1 ]] &&
+        ! (umask go-w && command mkdir -p -- "${1%/*}/"); then
         _hwprofile_say "cannot create the directory of $1"
         return 2
     fi
@@ -276,10 +278,12 @@ _hwprofile_difference() {
 # hwprofile_export ENV_FILE MANIFEST [MAPPING]
 # Validate MANIFEST, save its mapped NAME='value' lines to ENV_FILE and export them in
 # the current shell. ENV_FILE may be "-" to save nothing. Failure exports nothing.
+# The checks of the variables and of ENV_FILE are those of hwprofile_apply_env. Unlike it,
+# this function has a default mapping and does not create the directory of ENV_FILE.
 hwprofile_export() {
     # Names that a mapping could also use would hide the caller's variable, so every
     # local has the prefix that hardware_profile.py refuses to map.
-    local - _hwprofile_map _hwprofile_lines _hwprofile_line
+    local - _hwprofile_map _hwprofile_lines
     set +xv
     if [[ $# -lt 2 || $# -gt 3 ]]; then
         _hwprofile_say 'usage: hwprofile_export ENV_FILE MANIFEST [MAPPING]'
@@ -287,13 +291,7 @@ hwprofile_export() {
     fi
     _hwprofile_map=${3:-${HWPROFILE_MAP:-$_HWPROFILE_ROOT/examples/hardware-profile.map.json}}
     _hwprofile_lines=$(_hwprofile_env "$2" "$_hwprofile_map") || return
-
-    while IFS= read -r _hwprofile_line; do
-        if [[ $(declare -p "${_hwprofile_line%%=*}" 2>/dev/null) =~ ^declare\ -[^\ ]*r ]]; then
-            _hwprofile_say "${_hwprofile_line%%=*} is readonly in this shell; nothing exported"
-            return 2
-        fi
-    done <<<"$_hwprofile_lines"
+    _hwprofile_assignable "$_hwprofile_lines" || return
     if [[ $1 != - ]]; then
         _hwprofile_write "$1" "$_hwprofile_lines" || return
     fi

@@ -818,6 +818,22 @@ run_spoof_acpi() {
     log_ok "spoof_acpi 완료"
 }
 
+# AR-39: the record that the deploy step compares path and hash with. "invalid" as
+# $1 matches no binary: it stands there while an install replaces files, so one that
+# is interrupted leaves no record that still looks valid.
+# Modules 09 and 14 install to the same place and carry the same copy of this
+# function (compared by tests/check-qemu-memory-rebuild.sh).
+write_qemu_manifest() {
+    {
+        printf 'qemu_acpi_binary=%s\n'  "$OUTPUT_DIR/bin/qemu-system-x86_64"
+        printf 'qemu_acpi_sha256=%s\n'  "$1"
+        printf 'qemu_acpi_version=%s\n' "$QEMU_VERSION"
+        printf 'recorded_at=%s\n'       "$(date -Iseconds)"
+    } | sudo tee "$OUTPUT_DIR/.qemu-acpi-manifest" >/dev/null \
+        || die "QEMU 설치 기록 작성 실패: $OUTPUT_DIR/.qemu-acpi-manifest"
+    sudo chmod 0644 "$OUTPUT_DIR/.qemu-acpi-manifest" 2>/dev/null || true
+}
+
 build_qemu() {
     log_step "QEMU 빌드"
     cd "$QEMU_DIR"
@@ -855,25 +871,21 @@ build_qemu() {
 
     make -j"$(nproc)" 2>&1 | tee "$BUILD_DIR/build.log"
 
+    # AR-39: generate/check/deploy must agree on ONE binary. The record of the
+    # previous install stops being true with the first file that is replaced.
+    # Confirm `make install` actually produced the expected executable (fail
+    # closed if not), then record its absolute path + sha256 as the authoritative
+    # verification record. A deploy step (module 06) can compare the emulator it
+    # wires into the domain XML against this manifest and refuse a path/hash
+    # mismatch.
     sudo mkdir -p "$OUTPUT_DIR"
+    write_qemu_manifest invalid
     sudo make install
-
-    # AR-39: generate/check/deploy must agree on ONE binary. Confirm `make
-    # install` actually produced the expected executable (fail closed if not),
-    # then record its absolute path + sha256 as the authoritative verification
-    # record. A deploy step (module 06) can compare the emulator it wires into
-    # the domain XML against this manifest and refuse a path/hash mismatch.
     local qemu_bin="$OUTPUT_DIR/bin/qemu-system-x86_64"
     [[ -x "$qemu_bin" ]] || die "QEMU 빌드 산출물 없음/비실행: $qemu_bin — 설치 실패로 간주(배포 금지)"
     local qemu_hash
     qemu_hash=$(sha256sum "$qemu_bin" | awk '{print $1}')
-    {
-        printf 'qemu_acpi_binary=%s\n'  "$qemu_bin"
-        printf 'qemu_acpi_sha256=%s\n'  "$qemu_hash"
-        printf 'qemu_acpi_version=%s\n' "$QEMU_VERSION"
-        printf 'recorded_at=%s\n'       "$(date -Iseconds)"
-    } | sudo tee "$OUTPUT_DIR/.qemu-acpi-manifest" >/dev/null
-    sudo chmod 0644 "$OUTPUT_DIR/.qemu-acpi-manifest" 2>/dev/null || true
+    write_qemu_manifest "$qemu_hash"
 
     log_ok "QEMU 빌드 완료: $qemu_bin (sha256=${qemu_hash:0:16}…)"
     log_info "verify:  $qemu_bin --version"
@@ -909,9 +921,14 @@ main() {
 
     install_build_deps
     fetch_qemu_source
+    # Module 14 rebuilds this tree and records the result as valid, so it takes only
+    # one that got through every step below. The marker of an earlier run must not
+    # stand for a run that fails.
+    rm -f "$QEMU_DIR/.stealthvm-ready"
     apply_autovirt_base
     apply_stealthvm_acpi
     run_spoof_acpi
+    touch "$QEMU_DIR/.stealthvm-ready"
     build_qemu
 
     log_step "완료"

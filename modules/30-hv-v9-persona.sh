@@ -27,7 +27,6 @@ die_m() { printf '%s %s FATAL %s\n' "$(date +%H:%M:%S)" "${MODULE_TAG}" "$*" >&2
 : "${STEALTHVM_HV_V9_SIMP_GPA:=0x0}"
 : "${STEALTHVM_HV_V9_SIEFP_GPA:=0x0}"
 : "${KVM_PATCH:=false}"
-PROFILE_ENV_FILE="${STEALTHVM_PREFIX}/profile-env"
 ENV_FILE="${STEALTHVM_PREFIX}/hv-v9-env"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
 REFTSC_CORPUS="${STEALTHVM_ROOT}/templates/hv-v9/reference-tsc-corpus.sh"
@@ -38,6 +37,7 @@ hv_preflight() {
     [[ "${STEALTHVM_HV_V9_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
     [[ ${EUID:-$(id -u)} -eq 0 ]] || die_m "must run as root"
     # L1: profile-env is produced by modules/00-profile-env.sh (not module 11).
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to read"
     [[ -r "${PROFILE_ENV_FILE}" ]] || die_m "${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     # shellcheck disable=SC1090
     source "${PROFILE_ENV_FILE}"

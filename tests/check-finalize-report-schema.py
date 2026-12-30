@@ -6,11 +6,14 @@
 #  against the fixed schema, asserts no secret-bearing fields are
 #  present, and INDEPENDENTLY recomputes evidence_sha256 from the
 #  documented canonicalization to cross-check the PowerShell builder.
+#  The deploy gate of modules/07-deploy.sh applies the same rules to
+#  structure, types, evidence and verdict; check-finalize-gate.sh gives
+#  both the same reports. Neither can tell who wrote a report.
 #
 #  Run isolated (untrusted-input hygiene): python -I check-...py [report.json]
 #  Exit 0 = all checks pass; non-zero = at least one failure.
 # ===============================================================
-import sys, os, json, re, hashlib
+import sys, os, json, re, hashlib, datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT = os.path.join(HERE, "fixtures", "sample-finalize-report.json")
@@ -32,6 +35,8 @@ REQUIRED_SUMMARY = ["categories_total", "categories_clean", "categories_residue"
                     "residue_items", "protected_items", "unknown"]
 REQUIRED_CHECK = ["id", "category", "result", "present_count", "residue_count", "protected_count"]
 REQUIRED_PROTDEV = ["boot_storage_services", "active_nic_services", "detection_uncertain"]
+SCHEMA_VERSION = "1.0"
+CHECK_COUNTS = ["present_count", "residue_count", "protected_count"]
 
 # Secret-bearing KEY names must never appear anywhere in the report.
 FORBIDDEN_KEY_SUBSTR = [
@@ -63,8 +68,17 @@ def walk_keys(obj, path=""):
         if PRODUCT_KEY_RE.match(obj.strip()):
             errors.append("value looks like a product key at %s" % path)
 
+def is_count(value):
+    return type(value) is int and value >= 0   # a JSON true is an int in Python
+
+def finish(path):
+    print("FAIL: %d problem(s) in %s" % (len(errors), path))
+    for e in errors:
+        print("  - " + e)
+    return 1
+
 def canonical_sha(d):
-    ii = d["image_identity"]
+    ii = {k: "" if v is None else v for k, v in d["image_identity"].items()}   # PowerShell prints null as ""
     parts = ["identity" + US + str(ii["vm_name"]) + US + str(ii["vm_uuid"]) + US + str(ii["image_id"])]
     for c in d["checks"]:
         parts.append("check" + US + str(c["id"]) + US + str(c["category"]) + US +
@@ -86,6 +100,11 @@ def main():
             d = json.load(fh)
         except Exception as e:
             print("FAIL: not valid JSON: %s" % e); return 2
+    if not isinstance(d, dict):
+        print("FAIL: not a JSON object"); return 1
+
+    # no secrets anywhere
+    walk_keys(d)
 
     # top-level keys + types
     for k, t in REQUIRED_TOP.items():
@@ -95,43 +114,60 @@ def main():
             errors.append("field %s has wrong type (%s, want %s)" % (k, type(d[k]).__name__, t.__name__))
 
     check(d.get("schema") == "stealthvm.qa-finalize", "schema must be 'stealthvm.qa-finalize'")
+    check(d.get("schema_version") == SCHEMA_VERSION, "schema_version must be '%s'" % SCHEMA_VERSION)
+    if errors:
+        return finish(path)   # everything below relies on these types
 
     for k in REQUIRED_HOST:
-        check(k in d.get("host", {}), "host.%s missing" % k)
+        check(k in d["host"], "host.%s missing" % k)
     for k in REQUIRED_IDENTITY:
-        check(k in d.get("image_identity", {}), "image_identity.%s missing" % k)
+        check(k in d["image_identity"], "image_identity.%s missing" % k)
     for k in REQUIRED_MODE:
-        check(k in d.get("mode", {}), "mode.%s missing" % k)
+        check(k in d["mode"], "mode.%s missing" % k)
     for k in REQUIRED_SUMMARY:
-        check(k in d.get("summary", {}), "summary.%s missing" % k)
+        check(is_count(d["summary"].get(k)), "summary.%s missing or not a count" % k)
     for k in REQUIRED_PROTDEV:
-        check(k in d.get("protected_devices", {}), "protected_devices.%s missing" % k)
+        check(k in d["protected_devices"], "protected_devices.%s missing" % k)
+    for k in ("vm_name", "vm_uuid", "image_id"):
+        v = d["image_identity"].get(k)
+        check(v is None or (isinstance(v, str) and not any(ord(c) < 32 for c in v)),
+              "image_identity.%s is not plain text" % k)
 
     # checks array shape
-    for i, c in enumerate(d.get("checks", [])):
+    for i, c in enumerate(d["checks"]):
+        if not isinstance(c, dict):
+            errors.append("checks[%d] is not an object" % i)
+            continue
         for k in REQUIRED_CHECK:
             check(k in c, "checks[%d].%s missing" % (i, k))
+        for k in CHECK_COUNTS:
+            check(k not in c or is_count(c[k]), "checks[%d].%s is not a count" % (i, k))
 
     # generated_utc format
-    check(re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", d.get("generated_utc", "")) is not None,
-          "generated_utc not ISO-8601 Z: %r" % d.get("generated_utc"))
+    try:
+        datetime.datetime.strptime(d["generated_utc"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        errors.append("generated_utc not ISO-8601 Z: %r" % d["generated_utc"])
+    if errors:
+        return finish(path)
 
     # sha256 shape + independent recompute
-    sha = d.get("evidence_sha256", "")
+    sha = d["evidence_sha256"]
     check(re.match(r"^[0-9a-f]{64}$", sha) is not None, "evidence_sha256 not 64-hex")
-    try:
-        rec = canonical_sha(d)
-        check(rec == sha, "evidence_sha256 mismatch: stored=%s recomputed=%s" % (sha, rec))
-    except Exception as e:
-        errors.append("could not recompute sha: %s" % e)
+    rec = canonical_sha(d)
+    check(rec == sha, "evidence_sha256 mismatch: stored=%s recomputed=%s" % (sha, rec))
 
-    # overall_pass must agree with residue count (fail-closed invariant)
-    ri = d.get("summary", {}).get("residue_items", -1)
-    check(d.get("overall_pass") == (ri == 0),
-          "overall_pass (%s) inconsistent with summary.residue_items (%s)" % (d.get("overall_pass"), ri))
-
-    # no secrets anywhere
-    walk_keys(d)
+    # overall_pass must agree with residue count (fail-closed invariant), and a
+    # pass with every other place that lists residue
+    ri = d["summary"]["residue_items"]
+    check(d["overall_pass"] == (ri == 0),
+          "overall_pass (%s) inconsistent with summary.residue_items (%s)" % (d["overall_pass"], ri))
+    if d["overall_pass"]:
+        check(d["checks"], "overall_pass without any check")
+        check(not d["residue_items"], "overall_pass with entries in residue_items")
+        check(d["summary"]["categories_residue"] == 0, "overall_pass with summary.categories_residue")
+        for i, c in enumerate(d["checks"]):
+            check(c["residue_count"] == 0, "overall_pass with checks[%d].residue_count" % i)
 
     # positive: report documents what is intentionally excluded
     notes = " ".join(d.get("host_controlled_notes", []))
@@ -139,10 +175,7 @@ def main():
           "host_controlled_notes must document excluded secrets (product key / MachineGuid / passwords)")
 
     if errors:
-        print("FAIL: %d problem(s) in %s" % (len(errors), path))
-        for e in errors:
-            print("  - " + e)
-        return 1
+        return finish(path)
     print("PASS: schema + no-secret + sha recompute OK (%s)" % os.path.basename(path))
     print("  overall_pass=%s residue_items=%s protected_items=%s sha=%s" %
           (d["overall_pass"], d["summary"]["residue_items"], d["summary"]["protected_items"], sha[:12]))

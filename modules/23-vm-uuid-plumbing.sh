@@ -3,14 +3,21 @@
 #
 # Installs the stealthvm-set-vm-uuid helper + libvirt hook that pushes
 # per-VM UUID into KVM at prepare/begin (BEFORE guest MSR reads).
-# Uses /etc/libvirt/hooks/qemu.d/ subdir; on libvirt < 7.0 installs a
-# chain-dispatcher that preserves any pre-existing top-level hook.
+# Uses /etc/libvirt/hooks/qemu.d/ subdir, which libvirt runs itself since 6.5.0
+# (https://libvirt.org/hooks.html). For an older libvirt it installs a
+# chain-dispatcher that preserves any pre-existing top-level hook, and removes
+# that dispatcher again once libvirt has been upgraded. A top-level hook whose
+# owner is unclear is never replaced.
 
 set -Eeuo pipefail
 
 STEALTHVM_ROOT="${STEALTHVM_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=../lib/common.sh
 . "${STEALTHVM_ROOT}/lib/common.sh"
+# shellcheck source=../lib/file-txn.sh
+. "${STEALTHVM_ROOT}/lib/file-txn.sh"
+# shellcheck source=../lib/kvm-patch.sh
+. "${STEALTHVM_ROOT}/lib/kvm-patch.sh"
 
 MODULE_NAME="23-vm-uuid-plumbing"
 MODULE_TAG="[vm-uuid]"
@@ -49,29 +56,75 @@ vu_preflight() {
         [[ -r "${PATCH_DIR}/stealthvm-uuid-ioctl.patch" ]] || die_m "missing patch"
         have patch make depmod || die_m "need patch/make/depmod"
     fi
+    vu_plan_top_hook
 }
 
 vu_build_helper() {
     local tmp_bin
     tmp_bin=$(mktemp "${HELPER_DST}.build.XXXXXX")
     gcc -O2 -Wall -Wextra -std=gnu11 -o "${tmp_bin}" "${HELPER_SRC}" \
-        || die_m "gcc build failed"
+        || { rm -f "${tmp_bin}"; die_m "gcc build failed"; }
+    txn_track "${HELPER_DST}"
     install -m 0750 -o root -g root "${tmp_bin}" "${HELPER_DST}"
     rm -f "${tmp_bin}"
     log "built ${HELPER_DST}"
 }
 
+# Prints 0.0.0 if no command gives a version that can be compared.
 vu_detect_libvirt_version() {
-    local ver=""
-    have libvirtd && ver=$(libvirtd --version 2>/dev/null | awk 'NR==1{print $NF}')
-    [[ -z "${ver}" ]] && have virsh && ver=$(virsh --version 2>/dev/null | awk 'NR==1{print $1}')
-    printf '%s' "${ver:-0.0.0}"
+    local cmd ver
+    for cmd in libvirtd virtqemud virsh; do
+        have "${cmd}" || continue
+        ver=$("${cmd}" --version 2>/dev/null </dev/null | awk 'NR==1{print $NF}') || continue
+        [[ "${ver}" =~ ^[0-9]+\.[0-9]+ ]] || continue
+        printf '%s' "${ver}"
+        return 0
+    done
+    printf '0.0.0'
 }
 
 vu_has_qemu_d() {
-    local major
-    major=$(printf '%s' "$1" | awk -F. '{print $1+0}')
-    (( major >= 7 ))
+    [[ "$1" =~ ^([0-9]+)\.([0-9]+) ]] || return 1
+    (( 10#${BASH_REMATCH[1]} > 6 || (10#${BASH_REMATCH[1]} == 6 && 10#${BASH_REMATCH[2]} >= 5) ))
+}
+
+# Who owns the top-level hook: none, ours (our dispatcher), foreign (a regular file
+# of someone else) or unclear (a symlink, not a regular file, or not readable).
+vu_top_hook_owner() {
+    local rc=0
+    if [[ ! -e "${HOOK_TOP}" && ! -L "${HOOK_TOP}" ]]; then echo none; return 0; fi
+    if [[ -L "${HOOK_TOP}" || ! -f "${HOOK_TOP}" ]]; then echo unclear; return 0; fi
+    grep -Fqx -- "${HOOK_MARKER}" "${HOOK_TOP}" 2>/dev/null || rc=$?
+    case "${rc}" in 0) echo ours ;; 1) echo foreign ;; *) echo unclear ;; esac
+}
+
+# Decide what to do with the top-level hook while nothing has been changed yet:
+#   keep     leave it alone
+#   remove   libvirt runs qemu.d itself, so our old dispatcher would run it twice
+#   install  libvirt does not run qemu.d, so our dispatcher has to
+# AR-66: one owner per platform. With an unknown version neither direction is safe
+# to guess, so the hook stays as it is.
+TOP_ACTION=keep
+vu_plan_top_hook() {
+    local ver owner
+    ver=$(vu_detect_libvirt_version)
+    owner=$(vu_top_hook_owner)
+    if [[ "${ver}" == "0.0.0" ]]; then
+        warn "libvirt version undetectable; leaving ${HOOK_TOP} (owner: ${owner}) as it is. Before libvirt 6.5.0 something at that path has to run qemu.d; from 6.5.0 on nothing should. Install libvirt first, then rerun this module."
+        return 0
+    fi
+    if vu_has_qemu_d "${ver}"; then
+        log "libvirt=${ver} runs qemu.d itself (top-level hook owner: ${owner})"
+        [[ "${owner}" != ours ]] || TOP_ACTION=remove
+        return 0
+    fi
+    log "libvirt=${ver} does not run qemu.d; a chain-dispatcher is needed (top-level hook owner: ${owner})"
+    [[ "${owner}" != unclear ]] \
+        || die_m "${HOOK_TOP} is a symlink, not a regular file, or unreadable, so its owner is unclear; nothing was changed. Replace it with a regular file or remove it, then rerun."
+    if [[ "${owner}" != ours && ( -e "${HOOK_TOP_BACKUP}" || -L "${HOOK_TOP_BACKUP}" ) ]]; then
+        die_m "${HOOK_TOP_BACKUP} already exists and the dispatcher would run it; nothing was changed. Move it away, then rerun."
+    fi
+    TOP_ACTION=install
 }
 
 vu_install_qemu_d_script() {
@@ -83,98 +136,90 @@ vu_install_qemu_d_script() {
 vu_write_chain_dispatcher() {
     local tmp
     tmp=$(mktemp "${HOOK_TOP}.XXXXXX")
-    cat > "${tmp}" <<EOT
-#!/usr/bin/env bash
-${HOOK_MARKER}
-# StealthVM R8.1 D3 chain-dispatcher (libvirt < 7.0).
+    {
+        printf '#!/usr/bin/env bash\n%s\n' "${HOOK_MARKER}"
+        cat <<'EOT'
+# StealthVM R8.1 D3 chain-dispatcher for libvirt before 6.5.0.
 set -u
 rc=0
 if [[ -x /etc/libvirt/hooks/qemu.backup ]]; then
-    /etc/libvirt/hooks/qemu.backup "\$@" || rc=\$?
+    /etc/libvirt/hooks/qemu.backup "$@" || rc=$?
+fi
+# Since 6.5.0 libvirt runs qemu.d itself. If it was upgraded after this file was
+# installed, running qemu.d here as well would deliver every event twice.
+ver=$( { libvirtd --version || virtqemud --version; } 2>/dev/null </dev/null )
+if [[ "${ver}" =~ ([0-9]+)\.([0-9]+)\.[0-9]+ ]] \
+    && (( BASH_REMATCH[1] > 6 || (BASH_REMATCH[1] == 6 && BASH_REMATCH[2] >= 5) )); then
+    exit "${rc}"
 fi
 if [[ -d /etc/libvirt/hooks/qemu.d ]]; then
     for s in /etc/libvirt/hooks/qemu.d/*; do
-        [[ -x "\$s" ]] || continue
-        "\$s" "\$@" || rc=\$?
+        [[ -x "$s" ]] || continue
+        "$s" "$@" || rc=$?
     done
 fi
-exit "\${rc}"
+exit "${rc}"
 EOT
-    install -m 0755 -o root -g root "${tmp}" "${HOOK_TOP}"
-    rm -f "${tmp}"
+    } > "${tmp}"
+    if ! { chmod 0755 "${tmp}" && chown root:root "${tmp}" && mv -fT "${tmp}" "${HOOK_TOP}"; }; then
+        rm -f "${tmp}"
+        die_m "could not install the chain-dispatcher ${HOOK_TOP}"
+    fi
     log "installed chain-dispatcher ${HOOK_TOP}"
 }
 
-vu_preserve_existing_top_hook() {
-    [[ -e "${HOOK_TOP}" ]] || return 0
-    [[ -L "${HOOK_TOP}" ]] && { warn "${HOOK_TOP} is symlink; skipping"; return 0; }
-    grep -Fq "${HOOK_MARKER}" "${HOOK_TOP}" 2>/dev/null && { log "already our dispatcher"; return 0; }
-    [[ -e "${HOOK_TOP_BACKUP}" ]] && die_m "${HOOK_TOP_BACKUP} already exists; resolve manually"
-    mv -f "${HOOK_TOP}" "${HOOK_TOP_BACKUP}"
-    # AR-43: do NOT chmod the preserved third-party file. The old `chmod 0755`
-    # forced it executable, so an admin hook that was intentionally INACTIVE
-    # (non-executable) got reactivated -- the chain dispatcher runs qemu.backup
-    # only when it is `-x`, so a disabled hook would start firing again. `mv -f`
-    # already preserves the original mode/owner: an inactive hook stays inactive
-    # (dispatcher skips it), an active one keeps running. Operator intent intact.
-    log "preserved ${HOOK_TOP} -> ${HOOK_TOP_BACKUP} (original mode/owner kept)"
+# Put back what was there before our dispatcher: the preserved hook, or nothing.
+vu_remove_dispatcher() {
+    if [[ -e "${HOOK_TOP_BACKUP}" ]]; then
+        mv -fT "${HOOK_TOP_BACKUP}" "${HOOK_TOP}" || die_m "cannot restore ${HOOK_TOP} from ${HOOK_TOP_BACKUP}"
+        log "removed our dispatcher; restored ${HOOK_TOP} from ${HOOK_TOP_BACKUP}"
+    else
+        rm -f "${HOOK_TOP}" || die_m "cannot remove ${HOOK_TOP}"
+        log "removed our dispatcher ${HOOK_TOP}"
+    fi
 }
 
 vu_install_hook() {
-    local ver
-    ver=$(vu_detect_libvirt_version)
+    txn_track "${HOOK_DIR}/${HOOK_FILE_NAME}"
     vu_install_qemu_d_script
-    # AR-66: keep a SINGLE hook owner per platform. Only install the top-level
-    # chain-dispatcher when we KNOW libvirt is < 7.0. On an UNKNOWN version
-    # (detection returned 0.0.0) do NOT guess "< 7.0": if the host is actually
-    # >= 7.0 it also iterates qemu.d/ natively, so our script would fire TWICE
-    # (duplicate event delivery), and we would have displaced a third-party top
-    # hook on a guess. Unknown => rely on native qemu.d only and leave any
-    # existing /etc/libvirt/hooks/qemu untouched.
-    if [[ "${ver}" == "0.0.0" ]]; then
-        log "libvirt=unknown — native qemu.d only (single owner); top hook untouched"
-        warn "libvirt version undetectable — not installing a top-level dispatcher (would risk double delivery on >= 7.0). If this host is libvirt < 7.0, wire /etc/libvirt/hooks/qemu manually."
-    elif vu_has_qemu_d "${ver}"; then
-        log "libvirt=${ver} native-qemu.d=yes (single owner)"
-    else
-        log "libvirt=${ver} native-qemu.d=no — installing chain-dispatcher"
-        vu_preserve_existing_top_hook
-        vu_write_chain_dispatcher
+    [[ "${TOP_ACTION}" != keep ]] || return 0
+    txn_track "${HOOK_TOP}" "${HOOK_TOP_BACKUP}"
+    if [[ "${TOP_ACTION}" == remove ]]; then
+        vu_remove_dispatcher
+        return 0
     fi
-    systemctl reload libvirtd 2>/dev/null \
-        || systemctl restart libvirtd 2>/dev/null \
-        || warn "libvirtd reload failed"
+    if [[ "$(vu_top_hook_owner)" == foreign ]]; then
+        # AR-43: keep mode and owner. The dispatcher runs qemu.backup only if it is
+        # executable, so a hook that the administrator disabled stays disabled.
+        cp -a "${HOOK_TOP}" "${HOOK_TOP_BACKUP}"
+        log "preserved ${HOOK_TOP} -> ${HOOK_TOP_BACKUP} (original mode/owner kept)"
+    fi
+    vu_write_chain_dispatcher
 }
 
+# Removes the hook completely or, on any error, leaves everything as it was.
 vu_uninstall() {
-    rm -f "${HOOK_DIR}/${HOOK_FILE_NAME}" 2>/dev/null || true
-    if [[ -r "${HOOK_TOP}" ]] && grep -Fq "${HOOK_MARKER}" "${HOOK_TOP}" 2>/dev/null; then
-        if [[ -r "${HOOK_TOP_BACKUP}" ]]; then
-            mv -f "${HOOK_TOP_BACKUP}" "${HOOK_TOP}"
-            log "restored ${HOOK_TOP}"
-        else
-            rm -f "${HOOK_TOP}"
-            log "removed ${HOOK_TOP}"
-        fi
+    local owner
+    owner=$(vu_top_hook_owner)
+    txn_begin "${MODULE_NAME}"
+    txn_track "${HOOK_DIR}/${HOOK_FILE_NAME}"
+    rm -f "${HOOK_DIR}/${HOOK_FILE_NAME}" || die_m "cannot remove ${HOOK_DIR}/${HOOK_FILE_NAME}"
+    if [[ "${owner}" == ours ]]; then
+        txn_track "${HOOK_TOP}" "${HOOK_TOP_BACKUP}"
+        vu_remove_dispatcher
+    elif [[ -e "${HOOK_TOP_BACKUP}" || -L "${HOOK_TOP_BACKUP}" ]]; then
+        warn "${HOOK_TOP} is not our dispatcher (owner: ${owner}); leaving it and ${HOOK_TOP_BACKUP} alone"
     fi
-    systemctl reload libvirtd 2>/dev/null || true
+    txn_commit
+    systemctl reload libvirtd 2>/dev/null \
+        || warn "libvirtd reload failed; it keeps using the hooks it found at its last start"
+    log "uninstalled"
     exit 0
 }
 
 vu_apply_patch() {
     [[ "${KVM_PATCH}" == "true" ]] || return 0
-    local tree="${KVM_SRC_DIR}" pf="${PATCH_DIR}/stealthvm-uuid-ioctl.patch"
-    if ( cd "${tree}" && patch -p1 --dry-run --silent < "${pf}" ); then
-        ( cd "${tree}" && patch -p1 < "${pf}" )
-    elif ( cd "${tree}" && patch -p1 -R --dry-run --silent < "${pf}" ); then
-        log "already applied"; return 0
-    else
-        die_m "patch dry-run failed"
-    fi
-    ( cd "${tree}" && make -C "${tree}" M=arch/x86/kvm modules -j"$(nproc)" )
-    install -D -m 0644 "${tree}/arch/x86/kvm/kvm.ko" "/lib/modules/$(uname -r)/updates/kvm.ko"
-    depmod -a "$(uname -r)"
-    warn "reboot required"
+    stealthvm_kvm_patch_install "${MODULE_NAME}" "${KVM_SRC_DIR}" "${PATCH_DIR}/stealthvm-uuid-ioctl.patch"
 }
 
 vu_summary() {
@@ -190,10 +235,16 @@ vu_summary() {
 
 main() {
     log "begin"
-    [[ "${STEALTHVM_VM_UUID_UNINSTALL}" == "1" ]] && vu_uninstall
+    if [[ "${STEALTHVM_VM_UUID_UNINSTALL}" == "1" ]]; then vu_uninstall; fi
     vu_preflight
+    # The helper and the hook files are replaced together or not at all.
+    txn_begin "${MODULE_NAME}"
     vu_build_helper
     vu_install_hook
+    txn_commit
+    systemctl reload libvirtd 2>/dev/null \
+        || systemctl restart libvirtd 2>/dev/null \
+        || warn "libvirtd reload failed; it keeps using the hooks it found at its last start"
     vu_apply_patch
     vu_summary
     log "done"

@@ -15,11 +15,14 @@ if [[ -f "$SCRIPT_DIR/stealthvm.conf" ]]; then load_config "$SCRIPT_DIR/stealthv
 #    패치된 kvm.ko 에만 존재하므로, 실제 설치/적재된 kvm.ko 가 지원할 때만 기록해
 #    insmod 거부로 적재가 깨지지 않게 한다 (기존 probe 패턴 유지).
 #  - 중첩 가상화는 host 의 모든 VM 에 적용된다 (M-22). STEALTHVM_KVM_NESTED 로 고른다.
-#      0 = 끔 (기본, 이전 동작), 1 = 켬, keep = 쓰지 않음 (host 의 기존 설정 유지)
+#      0 = 끔 (기본, 이전 동작), 1 = 켬,
+#      keep = 값을 정하지 않음. 이 도구가 전에 쓴 nested= 줄은 지우므로(L4), KVM 을 다음에 적재할
+#             때부터 관리자가 둔 다른 modprobe.d 파일이나 커널 기본값이 적용된다.
 configure_kvm_module_options() {
     log_step "KVM 모듈 옵션 설정"
 
-    local nested="${STEALTHVM_KVM_NESTED:-0}" nested_conf
+    local nested="${STEALTHVM_KVM_NESTED:-0}" nested_conf had_nested=0
+    if sudo grep -qsE '^options kvm_(intel|amd) nested=' /etc/modprobe.d/kvm-stealthvm.conf; then had_nested=1; fi
     nested_conf="
 # STEALTHVM_KVM_NESTED=$nested — host 의 모든 VM 에 적용된다.
 options kvm_intel nested=0
@@ -38,7 +41,12 @@ MODCONF
     case "$nested" in
         0) log_warn "중첩 가상화를 끔: 이 host 의 모든 VM 에 적용됩니다. 필요하면 stealthvm.conf 에 STEALTHVM_KVM_NESTED=1 또는 keep 을 지정하세요" ;;
         1) log_warn "중첩 가상화를 켬: 이 host 의 모든 VM 에 적용됩니다" ;;
-        keep) log_info "중첩 가상화 설정은 바꾸지 않음 (STEALTHVM_KVM_NESTED=keep)" ;;
+        keep)
+            if (( had_nested )); then
+                log_warn "STEALTHVM_KVM_NESTED=keep: 이 도구가 전에 쓴 nested= 를 지움 — KVM 을 다시 적재하면 관리자 설정이나 커널 기본값이 적용됩니다"
+            else
+                log_info "STEALTHVM_KVM_NESTED=keep: 중첩 가상화 값을 정하지 않음 (관리자 설정이나 커널 기본값을 따름)"
+            fi ;;
     esac
     log_info "KVM 모듈을 다시 적재하거나 재부팅해야 적용됩니다"
 

@@ -14,8 +14,14 @@
 #   * the KVM patches still apply to the reference source (patch -p1 -F3 -N),
 #     stacked in order, against reference x86.c/cpuid.c + a stub kvm_host.h
 #
-# No root, no /proc, no VM. Pure bash + patch + (optional) xmllint. Safe to
+# No root, no /proc, no VM. Pure bash + patch + xmllint or Python. Safe to
 # run repeatedly; uses only temp dirs it creates and removes.
+#
+# Exit: 0 every check ran and passed
+#       1 a check failed
+#       2 a source file that a check reads is missing (nothing else failed)
+#       77 a tool or the reference tree is missing, so a check did not run
+#          (nothing else failed). This is not a pass.
 
 # NOTE: intentionally NOT `set -e` -- assertions must keep running after a
 # failure so the summary reflects every case.
@@ -34,6 +40,18 @@ pass=0; fail=0
 ok()  { printf '  ok   %s\n' "$1"; pass=$((pass + 1)); }
 no()  { printf '  FAIL %s\n' "$1"; fail=$((fail + 1)); }
 section() { printf '\n== %s ==\n' "$1"; }
+missing=(); skipped=()
+# needs FILE...: records what is missing; false if anything is.
+needs() {
+    local f all=0
+    for f in "$@"; do
+        [[ -r "${ROOT}/$f" ]] || { printf '  MISSING %s\n' "$f"; missing+=("$f"); all=1; }
+    done
+    return "$all"
+}
+skip() { printf '  SKIP %s\n' "$1"; skipped+=("$1"); }
+# The code of a shell file: without comment lines, so that a comment cannot satisfy a check.
+code_of() { grep -vE '^[[:space:]]*#' "${ROOT}/$1"; }
 
 eq() { # desc expected actual
     if [[ "$2" == "$3" ]]; then ok "$1"; else no "$1 (expected=[$2] actual=[$3])"; fi
@@ -42,16 +60,17 @@ is_true()  { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else no
 is_false() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then no "$d (expected non-zero: $*)"; else ok "$d"; fi; }
 
 # well_formed <xml-string> -> 0 if well-formed. Prefers xmllint; falls back to
-# Python (-I isolated). Prints nothing on success.
+# Python (-I isolated). Prints nothing on success. A python that is installed but does
+# not run (the Windows Store stub) does not count.
 WF_TOOL=""
 if command -v xmllint >/dev/null 2>&1; then WF_TOOL="xmllint"
-elif command -v python  >/dev/null 2>&1; then WF_TOOL="python"
-elif command -v python3 >/dev/null 2>&1; then WF_TOOL="python3"; fi
+elif python  -I -c '' >/dev/null 2>&1; then WF_TOOL="python"
+elif python3 -I -c '' >/dev/null 2>&1; then WF_TOOL="python3"; fi
 well_formed() {
     case "$WF_TOOL" in
         xmllint) printf '%s' "$1" | xmllint --noout - ;;
         python|python3) printf '%s' "$1" | "$WF_TOOL" -I -c 'import sys,xml.dom.minidom as m; m.parseString(sys.stdin.read())' ;;
-        *) return 0 ;;  # no tool: treated as skip by the caller
+        *) return 1 ;;  # no tool: the caller skips
     esac
 }
 contains()     { local d="$1" h="$2" n="$3"; case "$h" in *"$n"*) ok "$d" ;; *) no "$d (missing: $n)" ;; esac; }
@@ -154,11 +173,11 @@ if [[ -n "$WF_TOOL" ]]; then
     is_true  "0x3 cpu block well-formed ($WF_TOOL)" well_formed "$cpu3"
     is_true  "0x0 cpu block well-formed ($WF_TOOL)" well_formed "$cpu0"
 else
-    printf '  skip no xmllint/python for well-formedness check\n'
+    skip "well-formedness: neither xmllint nor python"
 fi
 
 # ---------------------------------------------------------------------------
-section "host TSX-disable detection (synthetic fixtures)"
+section "host TSX-disable observation (synthetic fixtures)"
 hsdir="$(mktemp -d)"
 printf 'Mitigation: TSX disabled\n'                > "${hsdir}/taa_disabled"
 printf 'Mitigation: Clear CPU buffers; SMT vulnerable\n' > "${hsdir}/taa_active"
@@ -193,23 +212,25 @@ declare -A EXPECT_INT=( [0]=0 [1]=0 [2]=3 [3]=3 [4]=0 )
 # Parse stealthvm_sidechan_tsx_ctrl() in the patch: pair each "case N:" with the
 # following "return 0xV".
 declare -A PATCH_INT=()
-patch_fn="$(awk '
-    /static u64 stealthvm_sidechan_tsx_ctrl/ {f=1}
-    f && /case[ \t]+[0-9]+:/     {match($0,/case[ \t]+([0-9]+)/,m); c=m[1]}
-    f && /default:/              {c="d"}
-    f && /return[ \t]+0x[0-9a-fA-F]+/ {
-        match($0,/0x[0-9a-fA-F]+/,v); print c" "v[0]
-    }
-    f && /^\+}/ {f=0}
-' "${PATCH_DIR}/sidechan-msrs.patch")"
-while read -r k v; do
-    [[ -n "$k" ]] || continue
-    PATCH_INT[$k]="$(stealthvm_tsx_ctrl_to_int "$v")"
-done <<< "$patch_fn"
-for i in 1 2 3 4; do
-    eq "patch case $i returns expected int" "${EXPECT_INT[$i]}" "${PATCH_INT[$i]:-MISSING}"
-done
-eq "patch default returns 0" 0 "${PATCH_INT[d]:-MISSING}"
+if needs patches/kvm/sidechan-msrs.patch; then
+    patch_fn="$(awk '
+        /static u64 stealthvm_sidechan_tsx_ctrl/ {f=1}
+        f && /case[ \t]+[0-9]+:/     {match($0,/case[ \t]+([0-9]+)/,m); c=m[1]}
+        f && /default:/              {c="d"}
+        f && /return[ \t]+0x[0-9a-fA-F]+/ {
+            match($0,/0x[0-9a-fA-F]+/,v); print c" "v[0]
+        }
+        f && /^\+}/ {f=0}
+    ' "${PATCH_DIR}/sidechan-msrs.patch")"
+    while read -r k v; do
+        [[ -n "$k" ]] || continue
+        PATCH_INT[$k]="$(stealthvm_tsx_ctrl_to_int "$v")"
+    done <<< "$patch_fn"
+    for i in 1 2 3 4; do
+        eq "patch case $i returns expected int" "${EXPECT_INT[$i]}" "${PATCH_INT[$i]:-MISSING}"
+    done
+    eq "patch default returns 0" 0 "${PATCH_INT[d]:-MISSING}"
+fi
 
 # For each canonical profile: corpus value == patch value for its int, and the
 # guest-CPUID decision matches whether the value is non-zero.
@@ -227,20 +248,26 @@ done
 
 # ---------------------------------------------------------------------------
 section "module/config static wiring"
-contains "common.sh sources tsx-policy.sh" "$(cat "${ROOT}/lib/common.sh")" "tsx-policy.sh"
-contains "module 06 uses the resolver" "$(cat "${ROOT}/modules/06-xml-generate.sh")" "stealthvm_tsx_cpu_feature_xml"
-contains "module 06 injects the fragment" "$(cat "${ROOT}/modules/06-xml-generate.sh")" '${tsx_feature_frag}'
-contains "module 28 resolves tsx" "$(cat "${ROOT}/modules/28-sidechan-msrs.sh")" "sc_resolve_tsx"
-contains "module 29 checks tsx coherence" "$(cat "${ROOT}/modules/29-profile-coherence.sh")" "co_check_tsx_coherence"
+# Load it like a module does and see whether the resolver of this file is there.
+eq "common.sh loads tsx-policy.sh" "$(declare -f stealthvm_tsx_cpu_feature_xml)" \
+   "$(env -u _STEALTHVM_TSX_POLICY_LOADED bash -c '. "$1/lib/common.sh" && declare -f stealthvm_tsx_cpu_feature_xml' _ "${ROOT}" 2>/dev/null)"
+if needs modules/06-xml-generate.sh; then
+    contains "module 06 uses the resolver" "$(code_of modules/06-xml-generate.sh)" "stealthvm_tsx_cpu_feature_xml"
+    contains "module 06 injects the fragment" "$(code_of modules/06-xml-generate.sh)" '${tsx_feature_frag}'
+fi
+contains "module 28 resolves tsx" "$(code_of modules/28-sidechan-msrs.sh)" "sc_resolve_tsx"
+contains "module 29 checks tsx coherence" "$(code_of modules/29-profile-coherence.sh)" "co_check_tsx_coherence"
 contains "conf.example derives reset value (empty default)" "$(cat "${ROOT}/stealthvm.conf.example")" 'STEALTHVM_TSX_CTRL_RESET_VALUE=""'
 contains "conf.example documents GUEST_TSX_CPUID knob" "$(cat "${ROOT}/stealthvm.conf.example")" 'STEALTHVM_GUEST_TSX_CPUID="auto"'
 
 # ---------------------------------------------------------------------------
 section "KVM patches apply to reference (patch -p1 -F3 -N, stacked)"
 if ! command -v patch >/dev/null 2>&1; then
-    printf '  skip patch(1) not installed\n'
+    skip "patches apply: patch(1) is not installed"
+elif ! needs patches/kvm/{sidechan-msrs,tsx-ctrl-write-shadow,mcu-opt-ctrl-shadow}.patch; then
+    :
 elif [[ ! -f "${REF}/arch/x86/kvm/x86.c" ]]; then
-    printf '  skip reference tree missing\n'
+    skip "patches apply: no Linux reference tree at reference/linux"
 else
     tdir="$(mktemp -d)"
     mkdir -p "${tdir}/arch/x86/kvm" "${tdir}/arch/x86/include/asm"
@@ -281,5 +308,7 @@ STUB
 fi
 
 # ---------------------------------------------------------------------------
-printf '\n== summary: %d passed, %d failed ==\n' "$pass" "$fail"
-(( fail == 0 ))
+printf '\n== summary: %d passed, %d failed, %d missing input(s), %d skipped ==\n' "$pass" "$fail" "${#missing[@]}" "${#skipped[@]}"
+(( fail == 0 )) || exit 1
+(( ${#missing[@]} == 0 )) || { echo "NOT COMPLETE: missing source files, see MISSING above"; exit 2; }
+(( ${#skipped[@]} == 0 )) || { echo "NOT COMPLETE: skipped checks are not verified, see SKIP above"; exit 77; }

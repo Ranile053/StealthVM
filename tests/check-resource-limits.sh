@@ -3,8 +3,19 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 S="$(mktemp -d)"; trap 'rm -rf -- "$S"' EXIT
-sed -e "s#/sys/devices/system/cpu/online#$S/online#g" -e "s#/proc/sys/kernel/random/boot_id#$S/boot#g" \
-    "$root/lib/resource-checks.sh" >"$S/guards"
+PY=""
+for c in python3 python; do   # Windows 의 python3 은 실행되지 않는 Store 대역일 수 있다
+    if "$c" -I -c '' >/dev/null 2>&1; then PY="$(command -v "$c")"; break; fi
+done
+[[ -n "$PY" ]] || { echo "SKIP: python3 이 필요합니다" >&2; exit 77; }
+python3() { "$PY" "$@"; }
+# 대역이 없는 host 명령은 보이지 않는다 (H3).
+source "$root/tests/sandbox-tools.sh"
+strict_tools "$S"
+source "$S/bash_env"
+host_path="$PATH" PATH="$S/bin:$S/tools"
+tr -d '\r' <"$root/lib/resource-checks.sh" | sed -e "s#/sys/devices/system/cpu/online#$S/online#g" \
+    -e "s#/proc/sys/kernel/random/boot_id#$S/boot#g" -e "s#/proc/cpuinfo#$S/flags#g" >"$S/guards"
 source "$S/guards"
 die() { echo "$*" >&2; exit 1; }
 log_step() { :; }
@@ -70,6 +81,8 @@ grep -Fq 'STEALTHVM_PREEMPT_TIMER_ENABLE:=0' "$root/modules/21-preempt-timer-lat
 grep -Fq 'STEALTHVM_ACPI_DEEP_BERT_PPTT:=0' "$root/modules/31-acpi-deep-tables.sh"
 # 라이브러리 모드에서 기본값이 호스트 타이머 지연을 쓰지 않는지 확인한다.
 (
+    PATH="$host_path"   # 모듈 19 가 라이브러리 모드에서 찾는 명령은 여기서 정하지 않는다
+    deny_host_tools "$S/denied"
     unset STEALTHVM_PREEMPT_TIMER_ENABLE
     STEALTHVM_ROOT="$root" STEALTHVM_RUN_DIR="$S/run" STEALTHVM_PREFIX="$S" STEALTHVM_SEED=test STEALTHVM_LIB=1 source "$root/modules/19-rdtsc-shaping.sh"
     [[ "$R7_ARM_CYCLES" == 0 && "$R7_FIRE_NS" == 0 ]]

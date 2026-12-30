@@ -235,12 +235,14 @@ hwprofile_reject_override CPUID_BRAND "$CPUID_BRAND" "${USER_BRAND:-}" || exit
 ```
 
 - `hwprofile_export ENV_FILE MANIFEST [MAPPING]` validates, writes the assignments to `ENV_FILE`
-  (mode 0600; `-` writes no file) and exports them. If anything fails, nothing is exported.
+  (mode 0600; `-` writes no file) and exports them. If anything fails, nothing is exported. It
+  accepts the same variables and files as `hwprofile_apply_env`, but needs an existing directory.
 - `hwprofile_validate_env MANIFEST [--map MAPPING] --expect NAME=VALUE ...` compares `VALUE` and,
   if `NAME` is set, its current value with the manifest field mapped to `NAME`.
 - `hwprofile_reject_override NAME EXPECTED ACTUAL` fails if `ACTUAL` is non-empty and different.
-- `hwprofile_apply_env MANIFEST MAPPING ENV_OUT` is the stricter export for unattended scripts; see
-  [below](#applying-a-manifest-from-a-config-hook). Its arguments are in a different order.
+- `hwprofile_apply_env MANIFEST MAPPING ENV_OUT` is the export for unattended scripts; see
+  [below](#applying-a-manifest-from-a-config-hook). It has no default mapping, creates the directory
+  of `ENV_OUT` and takes its arguments in a different order.
 - `hwprofile_resolve_from_env` calls it with the files that the environment names.
 - `hwprofile_strict_check MANIFEST MAPPING NAME...` is the final gate before the values are used.
 
@@ -272,7 +274,7 @@ fi
 | Variable | Meaning | Default |
 |---|---|---|
 | `STEALTHVM_HW_PROFILE_JSON` | Manifest to apply | None: if unset or empty, nothing happens and the status is 0. |
-| `STEALTHVM_HW_PROFILE_MAP` | Mapping file | `examples/hardware-profile.map.json` in `STEALTHVM_ROOT`, or in the current directory if that is unset |
+| `STEALTHVM_HW_PROFILE_MAP` | Mapping file | `templates/hardware-profile.map.json` in `STEALTHVM_ROOT`, or in the tree of `lib/hardware-profile.sh` if that is unset |
 | `STEALTHVM_HW_PROFILE_ENV` | Env file to write, or `-` | `hardware-profile.env` in `STEALTHVM_PREFIX`, or in `/opt/stealthvm` if that is unset |
 
 Once a manifest is named, every problem is an error: a missing mapping, for example, is reported and
@@ -319,9 +321,6 @@ hwprofile: mismatch: CPUID_MODEL is not set in this shell
 - IPv6-only hosts have no IPv4 default route, so their adapter is found only if it is the only one.
 - The root disk is found through the mount table of the process, so run the tool outside
   containers.
-- `hwprofile_export` refuses readonly variables but not other types. If the caller declared a mapped
-  variable with `declare -i`, Bash evaluates the value as arithmetic, which can run a command inside
-  it. Use `hwprofile_apply_env` for manifests from other machines.
 - If the shell is killed while `ENV_OUT` or `ENV_FILE` is being written, a file with that name plus a
   random suffix can remain. It has mode 0600.
 
@@ -343,9 +342,11 @@ python3 -m unittest discover -s tests
   `${STEALTHVM_ROOT}/templates/hardware-profile.map.json`; `STEALTHVM_HW_PROFILE_ENV`
   defaults to `/opt/stealthvm/hardware-profile.env` (0600).
 - `lib/common.sh` sources `lib/hardware-profile.sh`; `load_config()` applies the
-  manifest **after** sourcing the config file, so config defaults cannot silently
-  override the authoritative identity. Module 00 performs the same call after its
-  direct config load.
+  manifest **after** sourcing the config file and its `conf.d` fragments, so config
+  defaults cannot silently override the authoritative identity. It sets the values
+  in memory only. Module 00, which runs as root, is the only one that writes
+  `STEALTHVM_HW_PROFILE_ENV`; it replaces that file together with `profile-env`, or
+  leaves both as they were.
 - Module 29 calls `hwprofile_strict_check` for CPUID/SMBIOS/NIC/TPM/disk/ACPI
   WAET·DMAR·IVRS provenance and fails closed on a missing/tampered value.
   With `STEALTHVM_HW_PROFILE_JSON` empty, behavior is identical to the legacy

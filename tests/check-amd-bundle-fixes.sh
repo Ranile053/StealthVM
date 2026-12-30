@@ -5,6 +5,12 @@
 # dies on deployed defaults. Where a fix lives behind a root/sysfs gate that
 # cannot be exercised unprivileged, the functional heart (shared helper) is run
 # and the module wiring is asserted statically.
+#
+# Module 34 writes to /sys/kernel/stealthvm, so it runs only as a sandbox copy
+# whose host paths all point into a temporary directory (module-sandbox.sh
+# refuses to start if one is left). Running this as root changes nothing.
+#
+# Exit: 0 all pass, 1 at least one failure, 2 setup error.
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -20,7 +26,12 @@ fail=0
 err() { printf 'FAIL: %s\n' "$*" >&2; fail=$(( fail + 1 )); }
 ok()  { printf 'ok  : %s\n' "$*"; }
 
-for f in "${LIB}" "${TOPO}" "${M33}" "${M34}" "${M35}" "${M36}"; do
+M29="${REPO_ROOT}/modules/29-profile-coherence.sh"
+M37="${REPO_ROOT}/modules/37-amd-ibs-shaping.sh"
+M38="${REPO_ROOT}/modules/38-amd-rapl.sh"
+SIDECHAN_ENV="${REPO_ROOT}/templates/sidechan/profile-env"
+
+for f in "${LIB}" "${TOPO}" "${M29}" "${M33}" "${M34}" "${M35}" "${M36}" "${M37}" "${M38}" "${SIDECHAN_ENV}"; do
     [[ -r "${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 2; }
 done
 
@@ -101,34 +112,53 @@ derived_slot="$(bash -c '. "$1"; b="$(amd_psp_bdf_normalize 00:60.5)"; s="${b#*:
 (( derived_slot <= 0x1f )) || err "H3: derived PSP slot ${derived_slot} exceeds 0x1f"
 ok "H3: module 36 PSP default 0 + derives in-range BDF from persona"
 
-# ── H2: module 34 defers (two-pass) instead of hard-dying on first install ───
-tmp="$(mktemp -d)"
-trap 'rm -rf -- "${tmp}"' EXIT
-# /sys/kernel/stealthvm is absent on this host, so m34 takes the pass-1 path.
+# ── H2/H3: module 34, in a sandbox copy ──────────────────────────────────────
+# The first pass defers when the patched kvm.ko is not loaded; the second pass
+# writes the knobs. Both must stay inside the sandbox.
 set +e
-m34_out="$(STEALTHVM_PREFIX="${tmp}" STEALTHVM_ROOT="${REPO_ROOT}" \
-           STEALTHVM_PROFILE_NAME="genoa-9654" \
-           bash "${M34}" 2>&1)"
+m34_result="$(
+. "${SCRIPT_DIR}/module-sandbox.sh"
+deny_host_tools "$S/denied"
+    install_module lib/common.sh lib/profile-env.sh modules/34-amd-msr-shaping.sh \
+        templates/profile-corpus.d/amd-msr/genoa-9654.env
+    KNOBS="$H/sys/kernel/stealthvm" REQUEST="$H/opt/stealthvm/.amd-msr-apply"
+    RUN_ENV=(STEALTHVM_PROFILE_NAME=genoa-9654)
+
+    is "the copy names the sandbox instead of /sys/kernel/stealthvm" \
+        'grep -q "^SYSFS=$H/sys/kernel/stealthvm$" "$R/modules/34-amd-msr-shaping.sh"'
+    run modules/34-amd-msr-shaping.sh
+    is "first pass: defers with a request file and does not die" \
+        '(( rc == 0 )) && said "pass-1" && [[ -e "$REQUEST" && ! -e "$KNOBS" ]]'
+
+    mkdir -p "$KNOBS"; echo 1 >"$KNOBS/vendor_rewrite"
+    run modules/34-amd-msr-shaping.sh
+    is "a missing knob is refused before anything is written" '(( rc == 65 )) && [[ "$(ls "$KNOBS")" == vendor_rewrite ]]'
+    for k in amd_persona amd_patch_level amd_rapl_tdp_w intel_msr_ignore; do echo 0 >"$KNOBS/$k"; done
+    echo 0 >"$KNOBS/vendor_rewrite"; snap "$KNOBS" >"$S/before"
+    run modules/34-amd-msr-shaping.sh
+    is "a closed vendor gate is refused before anything is written" '(( rc == 65 )) && diff "$S/before" <(snap "$KNOBS")'
+    echo 1 >"$KNOBS/vendor_rewrite"
+    run modules/34-amd-msr-shaping.sh
+    is "second pass: writes the sandbox knobs from the corpus" \
+        '(( rc == 0 )) && [[ "$(cat "$KNOBS/amd_persona") $(cat "$KNOBS/amd_patch_level") $(cat "$KNOBS/amd_rapl_tdp_w")" == "1 0x0A10115E 360" ]]'
+    finish
+)"
 m34_rc=$?
 set -e
-(( m34_rc == 0 )) || err "H2: module 34 pass-1 (sysfs absent) exited ${m34_rc}, expected 0 (no hard die)"
-[[ "${m34_out}" == *"pass-1"* || "${m34_out}" == *"deferring"* ]] \
-    || err "H2: module 34 did not report the deferred two-pass behavior (out: ${m34_out})"
-[[ -e "${tmp}/.amd-msr-apply" ]] \
-    || err "H2: module 34 did not stage the build/apply sentinel"
-grep -q 'exit 65' "${M34}" && grep -q 'SYSFS.*missing.*amd-msr-corpus' "${M34}" \
-    && err "H2: module 34 still hard-exits 65 when /sys/kernel/stealthvm is absent"
-ok "H2: module 34 pass-1 defers with a sentinel (no bundle-aborting die)"
+printf '%s\n' "${m34_result}"
+(( m34_rc == 0 )) || err "H2/H3: module 34 sandbox run failed (rc=${m34_rc})"
 
 # ── L1: profile-env producer messages name module 00, not module 11 ──────────
 l1=0
-for m in "${M33}" "${M34}" "${M35}" "${M36}" "${REPO_ROOT}/modules/30-hv-v9-persona.sh"; do
-    if grep -q 'run modules/11' "${m}"; then
-        err "L1: $(basename "${m}") still points at 'run modules/11' for profile-env"
+# A line may still say what module 11 does not do, or name its CPU brand string.
+for m in "${REPO_ROOT}/modules/28-sidechan-msrs.sh" "${M29}" "${REPO_ROOT}/modules/30-hv-v9-persona.sh" \
+         "${M33}" "${M34}" "${M35}" "${M36}" "${M37}" "${M38}" "${SIDECHAN_ENV}"; do
+    if grep -nE 'module[s/ -]*11|11-cpuid-hardening|\bm11\b' "${m}" | grep -vE 'not module 11|module 11 only|modules/11 brand string' >&2; then
+        err "L1: $(basename "${m}") still names module 11 as the profile-env producer"
         l1=1
     fi
 done
-(( l1 == 0 )) && ok "L1: profile-env producer messages name modules/00-profile-env.sh"
+(( l1 == 1 )) || ok "L1: profile-env producer messages name modules/00-profile-env.sh"
 
 if (( fail == 0 )); then
     ok "AMD bundle fixes (C2/H1/H2/H3/H4/M1/L1): all checks clean"

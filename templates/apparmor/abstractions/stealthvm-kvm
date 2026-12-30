@@ -22,7 +22,8 @@
   /sys/module/kvm_amd/parameters/* r,
 
   # ---------------------------------------------------------------
-  # StealthVM state trees
+  # StealthVM state trees. If STEALTHVM_PREFIX is another directory, module 26
+  # repeats the two /opt/stealthvm rules for it.
   # ---------------------------------------------------------------
   /opt/stealthvm/ r,
   /opt/stealthvm/** r,

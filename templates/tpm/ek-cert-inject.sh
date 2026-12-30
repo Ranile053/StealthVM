@@ -15,10 +15,14 @@
 #    0x01C07F01 — RSA 2048 EK 템플릿
 #    0x01C0800C — ECC NIST P256 EK 템플릿
 #
-#  AR-60: 인증서 교체는 트랜잭션으로 수행한다. 기존 인덱스를 파괴하기 전에
-#  스냅샷을 뜨고, 새 인증서를 먼저 검증하며(파괴 전), 정의/쓰기/읽기검증 중
-#  어느 단계든 실패하면 스냅샷을 복원한다. 따라서 손상된 입력이나 거부된
-#  NV 쓰기가 있어도 가상 TPM 이 인증서 없는/부분 변경 상태로 남지 않는다.
+#  AR-60: 인증서 교체는 인덱스마다 트랜잭션으로 수행한다.
+#    1. 새 인증서를 먼저 검증한다.
+#    2. 인덱스가 있는지 확인한다. 조회 실패는 "없음" 이 아니므로 변경하지 않는다.
+#    3. 기존 데이터와 속성을 TPM_DIR 에 저장하고 NV 내용과 대조한 뒤에만 제거한다.
+#    4. 정의·쓰기·읽기검증이 실패하면 원래 속성으로 복원하고 다시 대조한다.
+#  교체나 복원을 확인하기 전에는 백업을 지우지 않는다. 실패나 중단 뒤에 남은
+#  ek-nv-backup-* 는 데이터(.der)와 속성(.public)이며 수동 복구에 쓴다. 인덱스에
+#  걸린 암호는 TPM 이 알려 주지 않아 복원할 수 없다.
 #  (주입 자체는 TPM_EK_CERT_PATH 제공 시에만 실행되는 opt-in 이므로 "기본
 #  프로비저닝은 교체하지 않는다" 는 요구는 모듈 04 수준에서 이미 충족된다.)
 # ═══════════════════════════════════════════════════════════════
@@ -27,78 +31,114 @@ set -euo pipefail
 die() { echo "[ek-inject] ERROR: $*" >&2; exit 1; }
 log() { echo "[ek-inject] $*"; }
 
-# AR-60: TCG EK-cert NV 속성(원본과 동일). 트랜잭션 쓰기와 롤백 복원이 모두
-# 이 문자열을 쓰므로 복원된 인덱스는 원래와 동일한 속성으로 재생성된다.
+# 새로 정의하는 인덱스의 속성. 복원할 때는 이 값이 아니라 원래 속성을 쓴다.
 NV_ATTRS='ppwrite|ownerread|authread|no_da|written|platformcreate'
+NV_BACKUP=""   # 아직 필요한 백업 파일
 
-# AR-60: NV 인덱스의 정의된 크기(정의 안 됨이면 빈 문자열).
-nv_defined_size() {
-    tpm2_nvreadpublic "$1" 2>/dev/null \
-        | sed -n 's/.*[Ss]ize:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' | head -n1
+# 0 = 정의됨 (공개 영역은 $2 에 저장), 1 = 없음을 확인함, 2 = 알 수 없음
+nv_probe() {
+    local idx="$1" pub="$2" list handles handle
+    if tpm2_nvreadpublic "$idx" >"$pub" 2>/dev/null && [[ -s "$pub" ]]; then return 0; fi
+    list="$(tpm2_getcap handles-nv-index)" || return 2
+    [[ -n "${list//[[:space:]]/}" ]] || return 1
+    handles="$(grep -oiE '0x[0-9a-f]+' <<<"$list")" || return 2
+    for handle in $handles; do
+        if (( handle == idx )); then return 2; fi   # 있는데 읽지 못했다
+    done
+    return 1
 }
 
-# AR-60: (undefine ->) define -> write -> readback 검증. 검증된 쓰기면 0.
-nv_define_write_verify() {
-    local idx="$1" der="$2" size="$3" rb
-    rb="$(mktemp "${TMPDIR}/rb.XXXXXX")"
-    tpm2_nvundefine "$idx"                              >/dev/null 2>&1 || true
-    tpm2_nvdefine "$idx" -C o -s "$size" -a "$NV_ATTRS" >/dev/null 2>&1 || return 1
-    tpm2_nvwrite  "$idx" -C o -i "$der"                 >/dev/null 2>&1 || return 1
-    tpm2_nvread   "$idx" -C o -s "$size" -o "$rb"       >/dev/null 2>&1 || return 1
-    cmp -s "$der" "$rb"
+nv_size()  { sed -n 's/^[[:space:]]*[Ss]ize:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' "$1" | head -n1; }
+nv_attrs() { awk '/^[[:space:]]*attributes:/ { found = 1 } found && $1 == "value:" { print $2; exit }' "$1"; }
+nv_policy() { sed -n 's/^[[:space:]]*authorization policy:[[:space:]]*\([0-9A-Fa-f]\{1,\}\).*/\1/p' "$1" | head -n1; }
+nv_hash()  { awk '/^[[:space:]]*hash algorithm:/ { found = 1 } found && $1 == "friendly:" { print $2; exit }' "$1"; }
+
+# 잠금 상태 비트(readlocked, writelocked)만 다른 것은 같은 속성으로 본다.
+nv_same_attrs() { [[ "$1" =~ ^0x[0-9A-Fa-f]+$ ]] && (( ($1 & ~0x10000800) == ($2 & ~0x10000800) )); }
+
+nv_read() {   # IDX SIZE OUT
+    tpm2_nvread "$1" -C o -s "$2" -o "$3" >/dev/null && [[ "$(stat -c%s "$3")" == "$2" ]]
 }
 
-# AR-60: 스냅샷을 원래 속성으로 복원하고 복원 결과를 읽기검증한다.
-nv_restore() {
-    local idx="$1" bkp="$2" bsize rb
-    bsize="$(stat -c%s "$bkp" 2>/dev/null || echo 0)"
-    [[ "$bsize" -gt 0 ]] || return 1
-    tpm2_nvundefine "$idx"                               >/dev/null 2>&1 || true
-    tpm2_nvdefine "$idx" -C o -s "$bsize" -a "$NV_ATTRS"  >/dev/null 2>&1 || return 1
-    tpm2_nvwrite  "$idx" -C o -i "$bkp"                   >/dev/null 2>&1 || return 1
-    rb="$(mktemp "${TMPDIR}/restore-rb.XXXXXX")"
-    tpm2_nvread   "$idx" -C o -s "$bsize" -o "$rb"        >/dev/null 2>&1 || return 1
-    cmp -s "$bkp" "$rb"
+# 정의 -> 쓰기 -> 읽어서 대조. 인자: IDX DATA ATTRS 정의권한 쓰기권한 [nvdefine 옵션...]
+nv_put() {
+    local idx="$1" data="$2" attrs="$3" owner="$4" writer="$5" size back="$TMPDIR/readback"
+    shift 5
+    size="$(stat -c%s "$data")" || return 1
+    tpm2_nvdefine "$idx" -C "$owner" -s "$size" -a "$attrs" "$@" >/dev/null || return 1
+    tpm2_nvwrite "$idx" -C "$writer" -i "$data" >/dev/null || return 1
+    nv_read "$idx" "$size" "$back" && cmp -s "$data" "$back"
 }
 
-# AR-60: <der>(크기 <size>)를 NV <idx> 에 트랜잭션으로 게시한다.
-#   - 건드리기 전에 기존 인덱스를 스냅샷(스냅샷 불가 시 파괴적 변경 거부),
-#   - 동일 내용이면 멱등 처리(파괴/재쓰기 없음),
-#   - 정의/쓰기/검증 실패 시 스냅샷을 복원(이전에 정의 안 된 인덱스면 부분
-#     정의를 제거)하여 TPM 이 인증서 없는/반쯤 쓰인 상태로 남지 않게 한다.
+nv_drop_backup() { rm -f -- "$NV_BACKUP" "$NV_BACKUP.public"; NV_BACKUP=""; }
+
+# <der>(크기 <size>)를 NV <idx> 에 트랜잭션으로 게시한다. 실패하면 die 로 끝난다.
 inject_nv_cert() {
     local idx="$1" der="$2" size="$3" label="$4"
-    local was_defined=0 old_size bkp
-    bkp="$(mktemp "${TMPDIR}/${label}.bkp.XXXXXX")"
+    local pub="$TMPDIR/$label.pub" old="$TMPDIR/$label.old" state=0 old_size attrs hash owner=o writer
 
-    if tpm2_nvreadpublic "$idx" >/dev/null 2>&1; then
-        was_defined=1
-        old_size="$(nv_defined_size "$idx" || true)"
-        [[ -n "$old_size" && "$old_size" -gt 0 ]] \
-            || die "$label: NV $idx 가 정의됐으나 크기를 읽지 못함 — 파괴적 변경 거부(원본 보존)"
-        tpm2_nvread "$idx" -C o -s "$old_size" -o "$bkp" >/dev/null 2>&1 \
-            || die "$label: 기존 NV $idx 스냅샷 읽기 실패 — 파괴적 변경 거부(원본 보존)"
-        if cmp -s "$der" "$bkp"; then
-            log "$label: NV $idx 이미 동일 인증서 — 변경 없음(idempotent)"
+    nv_probe "$idx" "$pub" || state=$?
+    if (( state == 2 )); then
+        die "$label: NV $idx 가 있는지 확인하지 못함 — 변경하지 않음"
+    elif (( state == 1 )); then
+        if nv_put "$idx" "$der" "$NV_ATTRS" o o; then
+            log "$label: NV $idx 쓰기+검증 완료 (${size} bytes)"
             return 0
         fi
-        log "$label: NV $idx 기존값(${old_size} bytes) 스냅샷 확보 후 교체"
+        tpm2_nvundefine "$idx" >/dev/null 2>&1 || true   # 정의 전에 실패했으면 지울 것이 없다
+        state=0; nv_probe "$idx" "$pub" || state=$?
+        (( state == 1 )) || die "$label: NV $idx 쓰기 실패, 새로 만든 인덱스를 지웠는지 확인하지 못함 — 수동 확인 필요"
+        die "$label: NV $idx 쓰기 실패 — 새 인덱스를 지워 이전 상태(없음)로 되돌림"
     fi
 
-    if nv_define_write_verify "$idx" "$der" "$size"; then
-        log "$label: NV $idx 쓰기+검증 완료 (${size} bytes)"
+    old_size="$(nv_size "$pub")" attrs="$(nv_attrs "$pub")" hash="$(nv_hash "$pub")"
+    [[ "$old_size" =~ ^[1-9][0-9]*$ && "$attrs" =~ ^0x[0-9A-Fa-f]+$ && -n "$hash" ]] \
+        || die "$label: NV $idx 의 크기나 속성을 읽지 못함 — 변경하지 않음"
+    nv_read "$idx" "$old_size" "$old" || die "$label: NV $idx 의 기존 값을 읽지 못함 — 변경하지 않음"
+    if cmp -s "$der" "$old"; then
+        log "$label: NV $idx 이미 동일 인증서 — 변경 없음(idempotent)"
         return 0
     fi
 
-    # 실패 — 롤백.
-    if [[ "$was_defined" -eq 1 ]]; then
-        if nv_restore "$idx" "$bkp"; then
-            die "$label: NV $idx 정의/쓰기/검증 실패 — 원본 인증서 복원 완료(상태 보존)"
-        fi
-        die "$label: NV $idx 정의/쓰기/검증 실패 + 원본 복원 실패 — 인덱스가 비정상 상태(수동 복구 필요)"
+    # 되돌리는 방법이 확실하지 않으면 시작하지 않는다.
+    [[ -z "$(nv_policy "$pub")" ]] || die "$label: NV $idx 에 접근 정책이 있어 원래대로 복원할 수 없음 — 변경하지 않음"
+    if   (( attrs & 0x2 )); then writer=o          # ownerwrite
+    elif (( attrs & 0x1 )); then writer=p          # ppwrite
+    elif (( attrs & 0x4 )); then writer="$idx"     # authwrite
+    else die "$label: NV $idx 는 다시 쓸 권한이 없어 복원할 수 없음 — 변경하지 않음"; fi
+    if (( attrs & 0x40000000 )); then owner=p; fi  # platformcreate
+
+    NV_BACKUP="$(mktemp "${TPM_DIR:?}/ek-nv-backup-$idx-XXXXXX.der")" \
+        || die "$label: 백업 파일을 만들 수 없음 ($TPM_DIR) — 변경하지 않음"
+    if ! { cat -- "$old" >"$NV_BACKUP" && (umask 077 && cat -- "$pub" >"$NV_BACKUP.public") \
+           && sync -- "$NV_BACKUP" "$NV_BACKUP.public" \
+           && nv_read "$idx" "$old_size" "$old.again" && cmp -s "$NV_BACKUP" "$old.again"; }; then
+        nv_drop_backup
+        die "$label: NV $idx 백업을 만들거나 대조하지 못함 — 변경하지 않음"
     fi
-    tpm2_nvundefine "$idx" >/dev/null 2>&1 || true
-    die "$label: NV $idx 정의/쓰기/검증 실패 — 신규 인덱스였으므로 정의 해제(원상 복구)"
+    log "$label: NV $idx 기존값(${old_size} bytes) 백업: $NV_BACKUP"
+
+    if ! tpm2_nvundefine "$idx" >/dev/null; then
+        if nv_read "$idx" "$old_size" "$old.again" && cmp -s "$NV_BACKUP" "$old.again"; then
+            nv_drop_backup
+            die "$label: NV $idx 를 지울 수 없음 — 기존 인증서는 그대로임"
+        fi
+        die "$label: NV $idx 를 지우지 못했고 현재 값도 확인하지 못함 — 백업 보존: $NV_BACKUP"
+    fi
+    if nv_put "$idx" "$der" "$NV_ATTRS" o o; then
+        nv_drop_backup
+        log "$label: NV $idx 교체+검증 완료 (${size} bytes)"
+        return 0
+    fi
+
+    tpm2_nvundefine "$idx" >/dev/null 2>&1 || true   # 정의 전에 실패했으면 지울 것이 없다
+    # written, readlocked, writelocked 는 정의할 때 줄 수 없는 상태 비트다.
+    if nv_put "$idx" "$NV_BACKUP" "$(printf '0x%X' $(( attrs & ~0x30000800 )))" "$owner" "$writer" -g "$hash" \
+        && nv_probe "$idx" "$pub" && nv_same_attrs "$(nv_attrs "$pub")" "$attrs"; then
+        nv_drop_backup
+        die "$label: NV $idx 교체 실패 — 원래 인증서와 속성으로 복원함"
+    fi
+    die "$label: NV $idx 교체 실패, 복원도 확인하지 못함 — 백업 보존: $NV_BACKUP"
 }
 
 # AR-60 test hook: `STEALTHVM_EK_INJECT_LIB_ONLY=1 . ek-cert-inject.sh` 로
@@ -119,13 +159,28 @@ command -v tpm2_nvwrite     >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_n
 command -v tpm2_nvread      >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_nvread)"      # AR-60
 command -v tpm2_nvundefine  >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_nvundefine)"  # AR-60
 command -v tpm2_nvreadpublic >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_nvreadpublic)" # AR-60
+command -v tpm2_getcap      >/dev/null 2>&1 || die "tpm2-tools 미설치 (tpm2_getcap)"
 command -v openssl          >/dev/null 2>&1 || die "openssl 미설치"
 
 [[ -d "$TPM_DIR" ]] || die "TPM_DIR 없음: $TPM_DIR"
 [[ -f "$TPM_EK_CERT_PATH" ]] || die "EK 인증서 파일 없음: $TPM_EK_CERT_PATH"
 
+for leftover in "$TPM_DIR"/ek-nv-backup-*.der; do
+    [[ ! -e "$leftover" ]] || log "이전 실행이 남긴 백업: $leftover"
+done
+
 TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+child="" SOCK=""
+cleanup() {
+    if [[ -n "$child" ]]; then
+        kill -- "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+        rm -f -- "$SOCK"
+    fi
+    rm -rf -- "$TMPDIR"
+    [[ -z "$NV_BACKUP" ]] || log "NV 백업이 남아 있음: $NV_BACKUP"
+}
+trap cleanup EXIT
 
 EK_DER="$TMPDIR/ek.der"
 if head -c 40 "$TPM_EK_CERT_PATH" | grep -q 'BEGIN CERTIFICATE'; then
@@ -153,11 +208,6 @@ SOCK="$TPM_DIR/ek-inject-sock"
 swtpm socket --tpmstate dir="$TPM_DIR" --tpm2 \
     --ctrl type=unixio,path="$SOCK" --flags startup-clear &
 child=$!
-cleanup_swtpm() {
-    kill -- "$child" 2>/dev/null || true
-    wait "$child" 2>/dev/null || true
-}
-trap 'cleanup_swtpm; rm -rf "$TMPDIR"' EXIT
 sleep 0.5
 kill -0 "$child" && [[ -S "$SOCK" ]] || die "임시 TPM 시작 실패"
 export TPM2TOOLS_TCTI="swtpm:path=$SOCK"

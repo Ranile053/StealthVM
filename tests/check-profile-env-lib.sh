@@ -102,5 +102,31 @@ eq "fp int 7 -> 0 (AMD no-op)"       0 "$(fp 7 2>/dev/null)"
 fp bogus >/dev/null 2>&1; rc_is "fp bogus dies" 97 "$?"
 fp 9 >/dev/null 2>&1;     rc_is "fp int 9 (out of range) dies" 97 "$?"
 
+# ---------------------------------------------------------------------------
+section "M3 one path for profile-env"
+resolve() {   # <STEALTHVM_PROFILE_ENV_FILE or -> <PROFILE_ENV_FILE or -> -> both names after resolving, or "refused"
+    (
+        unset STEALTHVM_PROFILE_ENV_FILE PROFILE_ENV_FILE
+        STEALTHVM_PREFIX=/p
+        [[ "$1" == - ]] || STEALTHVM_PROFILE_ENV_FILE="$1"
+        [[ "$2" == - ]] || PROFILE_ENV_FILE="$2"
+        if stealthvm_profile_env_resolve 2>/dev/null; then echo "$STEALTHVM_PROFILE_ENV_FILE $PROFILE_ENV_FILE"; else echo refused; fi
+    )
+}
+eq "no name set: the default under STEALTHVM_PREFIX" "/p/profile-env /p/profile-env" "$(resolve - -)"
+eq "only STEALTHVM_PROFILE_ENV_FILE set"             "/x/env /x/env"                 "$(resolve /x/env -)"
+eq "only PROFILE_ENV_FILE set"                      "/y/env /y/env"                 "$(resolve - /y/env)"
+eq "both set to the same path"                      "/x/env /x/env"                 "$(resolve /x/env /x/env)"
+eq "both set and different: refused"                refused                         "$(resolve /x/env /y/env)"
+# Every module that loads profile-env must use this resolver, not a default of its own.
+for m in 24 28 29 30 32 33 35 36; do
+    f="$(echo "${ROOT}"/modules/${m}-*.sh)"
+    if grep -q 'stealthvm_profile_env_resolve ||' "$f" && ! grep -nE '^[[:space:]]*(: "\$\{)?PROFILE_ENV_FILE:?=' "$f"; then
+        ok "module ${m} uses the shared path"
+    else
+        no "module ${m} chooses its own profile-env path"
+    fi
+done
+
 printf '\n== summary: %d passed, %d failed ==\n' "$pass" "$fail"
 (( fail == 0 ))

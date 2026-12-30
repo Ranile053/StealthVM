@@ -18,6 +18,8 @@ source "$SCRIPT_DIR/lib/resource-checks.sh"
 check_cpu_placement
 check_page_size
 [[ "${VM_NAME:-}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "안전하지 않은 VM_NAME"
+stealthvm_check_topology
+stealthvm_resolve_vm_uuid create
 
 # ── 공유 산출물 읽기 ────────────────────────────────────────
 # 0 = 읽을 수 있는 파일, 1 = 없음. 있는데 읽을 수 없거나 유무를 알 수 없으면 중단한다.
@@ -67,8 +69,7 @@ fi
 # TSX_CPUID_CLEAR(bit1) 를 요청하면 아래 <cpu> 에서 RTM/HLE 를 비광고한다.
 # profile-env 가 없으면 conf/환경의 STEALTHVM_PROFILE_TSX_CTRL(또는 0x0)로 폴백.
 # 이 파일은 모듈 00 이 0600 root:root 로 생성하는 신뢰 산출물이다(다른
-# /opt/stealthvm/*-env 로드와 동일한 취급).
-PROFILE_ENV_FILE="${PROFILE_ENV_FILE:-${STEALTHVM_PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}}"
+# /opt/stealthvm/*-env 로드와 동일한 취급). 경로는 load_config 가 00 과 같은 값으로 정한다 (M2).
 profile_env_loaded=0
 if shared_env_usable "$PROFILE_ENV_FILE" 00-profile-env.sh; then
     profile_env_loaded=1
@@ -310,55 +311,39 @@ resolve_machine_type() {
     printf '%s\n' "$type"
 }
 
-# 같은 빌드의 OVMF CODE 와 VARS 템플릿을 고른다 → 호출자의 ovmf_code, ovmf_vars_template.
-#   OVMF_BUILD_CUSTOM=true  모듈 03 의 산출물 또는 OVMF_CODE
-#   그 밖                    산출물 경로로 남은 OVMF_CODE 는 무시하고 배포판 파일을 찾는다
-# OVMF_VARS_TEMPLATE 은 항상 우선한다. 경로를 직접 지정하므로 libvirt 의 펌웨어 자동
-# 선택(firmware='efi', <firmware>)과 섞지 않는다. 그 방식은 디스크립터가 있는 펌웨어만
-# 찾고, libvirt 9.0 은 섞인 정의를 거부한다.
-select_ovmf() {
-    local build="/opt/stealthvm/ovmf" pair code vars file
-    ovmf_code="${OVMF_CODE:-}"
-    ovmf_vars_template="${OVMF_VARS_TEMPLATE:-}"
-    if [[ "${OVMF_BUILD_CUSTOM:-false}" == "true" ]]; then
-        : "${ovmf_code:=$build/OVMF_CODE.fd}"
-    elif [[ "$ovmf_code" == "$build"/* ]]; then
-        log_info "OVMF_BUILD_CUSTOM 이 true 가 아니므로 OVMF_CODE=$ovmf_code 대신 배포판 OVMF 를 찾습니다"
-        ovmf_code=""
-    fi
-    if [[ -z "$ovmf_code" ]]; then
-        # <loader secure='yes'> 에는 SMM 을 지원하는 빌드가 필요하다. 키가 등록된 VARS 를 먼저 찾는다.
-        for pair in \
-            "/usr/share/OVMF/OVMF_CODE_4M.ms.fd /usr/share/OVMF/OVMF_VARS_4M.ms.fd" \
-            "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd /usr/share/OVMF/OVMF_VARS_4M.fd" \
-            "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd" \
-            "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd" \
-            "/usr/share/OVMF/OVMF_CODE.secboot.fd /usr/share/OVMF/OVMF_VARS.fd"; do
-            read -r code vars <<< "$pair"
-            if [[ -f "$code" && -f "$vars" ]]; then
-                ovmf_code="$code"
-                : "${ovmf_vars_template:=$vars}"
-                break
-            fi
-        done
-        [[ -n "$ovmf_code" ]] \
-            || die "SMM 을 지원하는 배포판 OVMF_CODE·OVMF_VARS 쌍이 없습니다 — OVMF 패키지를 설치하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 지정하세요"
-    elif [[ -z "$ovmf_vars_template" ]]; then
-        # OVMF_CODE_4M.secboot.fd → OVMF_VARS_4M.secboot.fd, 없으면 OVMF_VARS_4M.fd
-        file="${ovmf_code##*/}"
-        ovmf_vars_template="${ovmf_code%/*}/${file/CODE/VARS}"
-        [[ -f "$ovmf_vars_template" ]] || ovmf_vars_template="${ovmf_code%/*}/$(sed 's/CODE/VARS/; s/\.secboot//' <<< "$file")"
-    fi
-    [[ "$ovmf_code" != "$ovmf_vars_template" ]] \
-        || die "OVMF_CODE='$ovmf_code' 와 짝이 되는 VARS 를 알 수 없습니다 — OVMF_VARS_TEMPLATE 을 지정하세요"
-    for file in "$ovmf_code" "$ovmf_vars_template"; do
+# M8: OVMF_CODE 와 OVMF_VARS_TEMPLATE 은 load_config 가 03 과 같은 규칙으로 고른 한 쌍이다
+# (stealthvm_select_ovmf). 여기서는 바꾸지 않고, 읽을 수 있는지와 03 의 산출물이면 함께 공개된
+# 쌍인지만 확인한다. 경로를 직접 지정하므로 libvirt 의 펌웨어 자동 선택(firmware='efi',
+# <firmware>)과 섞지 않는다. 그 방식은 디스크립터가 있는 펌웨어만 찾고, libvirt 9.0 은 섞인
+# 정의를 거부한다.
+check_ovmf() {
+    local file name want build=/opt/stealthvm/ovmf
+    [[ -n "${OVMF_CODE:-}" ]] \
+        || die "SMM 을 지원하는 배포판 OVMF_CODE·OVMF_VARS 쌍이 없습니다 — OVMF 패키지를 설치하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 지정하세요"
+    [[ -n "${OVMF_VARS_TEMPLATE:-}" && "$OVMF_CODE" != "$OVMF_VARS_TEMPLATE" ]] \
+        || die "OVMF_CODE='$OVMF_CODE' 와 짝이 되는 VARS 를 알 수 없습니다 — OVMF_VARS_TEMPLATE 을 지정하세요"
+    for file in "$OVMF_CODE" "$OVMF_VARS_TEMPLATE"; do
         shared_file_readable "$file" \
             || die "OVMF 파일이 없습니다: $file — modules/03-ovmf-build.sh 를 실행하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 확인하세요"
     done
+
+    # M9: 03 이 교체하던 중에 멈췄으면 CODE 와 VARS 가 서로 다른 빌드의 것일 수 있다.
+    [[ "$OVMF_CODE:$OVMF_VARS_TEMPLATE" == "$build/OVMF_CODE.fd:$build/OVMF_VARS.fd" ]] || return 0
+    if ! shared_file_readable "$build/OVMF.sha256"; then
+        log_warn "$build/OVMF.sha256 이 없어 CODE 와 VARS 가 같은 빌드인지 확인하지 못했습니다 — 이전 버전의 03 이 만든 펌웨어면 03 을 다시 실행하세요"
+        return 0
+    fi
+    for name in OVMF_CODE.fd OVMF_VARS.fd; do
+        want="$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' "$build/OVMF.sha256")"
+        if [[ "$(sha256sum <"$build/$name" | cut -d' ' -f1)" == "$want" ]]; then continue; fi
+        [[ "$name" == OVMF_VARS.fd ]] \
+            || die "$build/$name 이 03 의 기록(OVMF.sha256)과 다릅니다 — CODE 와 VARS 가 섞였을 수 있으니 modules/03-ovmf-build.sh 를 다시 실행하세요"
+        log_warn "$build/$name 이 03 이 만든 것과 다릅니다 — Secure Boot 키를 직접 등록했다면 정상이고, 아니면 03 을 다시 실행하세요"
+    done
 }
 
-# VM 이름과 OUI 마다 MAC 을 한 번만 만들어 identity 저장소에 둔다. sv_persist_id 는
-# 저장하지 못해도 새 난수를 성공으로 돌려주므로 두 번 읽어 확인한다.
+# VM 이름과 OUI 마다 MAC 을 한 번만 만들어 identity 저장소에 둔다. 저장하지 못하면 sv_persist_id 는
+# 값 없이 실패한다. 빈 값을 MAC 으로 쓰지 않도록 종료 코드와 형식을 모두 확인한다.
 persistent_mac() {
     local oui="${NIC_MAC_OUI:-E8:9A:8F}" key mac
     if [[ ! "$oui" =~ ^[0-9A-Fa-f][02468ACEace](:[0-9A-Fa-f]{2}){2}$ ]]; then
@@ -366,9 +351,12 @@ persistent_mac() {
         return 1
     fi
     key="NIC_MAC_$(printf '%s %s' "$VM_NAME" "${oui^^}" | sha256sum | cut -c1-12)"
-    mac="$(sv_persist_id "$key" gen_mac "$oui")"
-    if [[ "$mac" != "$(sv_persist_id "$key" gen_mac "$oui")" ]]; then
+    if ! mac="$(sv_persist_id "$key" gen_mac "$oui")"; then
         log_err "MAC 주소를 저장할 수 없습니다: ${STEALTHVM_IDENTITY_FILE:-?} — 소유자와 쓰기 권한을 확인하세요"
+        return 1
+    fi
+    if [[ ! "$mac" =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]]; then
+        log_err "저장된 MAC 주소가 올바르지 않습니다: $key='$mac' (${STEALTHVM_IDENTITY_FILE:-?})"
         return 1
     fi
     printf '%s\n' "$mac"
@@ -635,14 +623,12 @@ generate_xml() {
     log_info "QEMU 에뮬레이터: $emulator_bin ($machine_type)"
 
     # VM 별 변수 저장소(ovmf_vars)는 libvirt 가 첫 시작 때 VARS 템플릿으로 만든다.
-    local ovmf_code ovmf_vars_template
     local ovmf_vars="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
-    select_ovmf
-    log_info "OVMF: $ovmf_code + $ovmf_vars_template"
+    check_ovmf
+    log_info "OVMF: $OVMF_CODE + $OVMF_VARS_TEMPLATE"
     log_warn "Secure Boot 는 VARS 템플릿에 키가 등록돼 있어야 켜집니다 — 등록 여부와 부팅은 확인하지 않았습니다"
     local tpm_dir="${TPM_DIR:-/var/lib/swtpm/$VM_NAME}"
-    local vm_uuid
-    vm_uuid="${SMBIOS_SYS_UUID:-$(gen_uuid)}"
+    local vm_uuid="$SMBIOS_SYS_UUID"
 
     # ── CPU 핀닝 XML ───────────────────────────────────────
     local cpupin_xml=""
@@ -843,7 +829,7 @@ generate_xml() {
     if [[ "${HUGEPAGE_SIZE:-1G}" == "2M" ]]; then hp_num="2"; hp_unit="MiB"; fi
 
     local nvram_xml iommu_xml
-    nvram_xml="<nvram template='$(xml_escape "$ovmf_vars_template")'>$(xml_escape "$ovmf_vars")</nvram>"
+    nvram_xml="<nvram template='$(xml_escape "$OVMF_VARS_TEMPLATE")'>$(xml_escape "$ovmf_vars")</nvram>"
     iommu_xml="$(iommu_device_xml)" || die "IOMMU 설정 오류 — $IOMMU_ENV_FILE 과 stealthvm.conf 의 STEALTHVM_IOMMU_* 를 확인하세요"
 
     # 기본 백엔드의 유일한 소유자는 libvirt다. external은 07 배포 대상이 아니다.
@@ -933,7 +919,7 @@ ${cpupin_xml}  </cputune>
 
   <os>
     <type arch='x86_64' machine='${machine_type}'>hvm</type>
-    <loader readonly='yes' secure='yes' type='pflash'>$(xml_escape "$ovmf_code")</loader>
+    <loader readonly='yes' secure='yes' type='pflash'>$(xml_escape "$OVMF_CODE")</loader>
     ${nvram_xml}
     <boot dev='hd'/>
     <smbios mode='sysinfo'/>

@@ -21,14 +21,14 @@
 # ═══════════════════════════════════════════════════════════════
 
 # ── VM 기본 설정 ────────────────────────────────────────────
-# AR-03: VM_NAME/UUID/serials below are each generated ONCE and persisted
-# (lib/identity.sh, 0600 store). Every module re-sources this file in its own
-# process; without persistence each one re-randomized these values, so the TPM
-# state, domain XML and deploy step disagreed on the VM's identity. The values
-# are still realistic-random — only pinned after first generation. To rotate,
-# delete the store ($STEALTHVM_IDENTITY_FILE, default <repo>/.stealthvm-identity.env)
-# or set a field to a fixed value here. If the store cannot be read or written, loading
-# this file stops with an error instead of inventing a new identity.
+# AR-03: 아래 VM_NAME/UUID/serial 은 각각 한 번만 생성되어 영속 저장된다
+# (lib/identity.sh, 0600 저장소). 모든 모듈이 자기 프로세스에서 이 파일을 다시
+# source 하는데, 영속화가 없으면 매 모듈이 이 값들을 재랜덤화해 TPM 상태·도메인
+# XML·배포 단계가 VM 신원에 대해 서로 어긋났다. 값은 여전히 현실적인 난수이며
+# — 최초 생성 이후에만 고정된다. 교체(rotate)하려면 저장소를 지우거나
+# ($STEALTHVM_IDENTITY_FILE, 기본 <repo>/.stealthvm-identity.env) 여기서 특정 필드를
+# 고정 값으로 지정한다. 저장소를 읽거나 쓸 수 없으면 새 신원을 지어내지 않고
+# 이 파일 로딩이 오류로 중단된다.
 VM_NAME="$(sv_persist_id VM_NAME sv_gen_vmname)"
 VM_RAM="16"          # GiB
 # R23: 아래 4개는 양의 정수여야 하며(빈 값/공백/0/음수/비숫자 거부), 11-cpuid-
@@ -233,6 +233,16 @@ HUGEPAGE_COUNT="16"
 # 운용할 때만 쓰는 별도 수동 작업이며, 04 가 만든 상태는 기본 guest 에 연결되지 않는다.
 # 07은 외부 TPM의 시작·종료를 하지 않으며 소유권이 확인되지 않는 external을 거부한다.
 TPM_TYPE="swtpm"             # "swtpm" 또는 "passthrough"
+# TPM_TYPE=passthrough opt-in. 물리 host TPM 을 guest 에 직접 연결하는 것은
+# host/guest 신뢰가 결합되고 장치 독점 사용이 필요해 공유 환경에서 기본 차단된다.
+# 모듈 04 는 이 값이 1 이 아니면 passthrough 요청을 거부(die)하고, 07 배포도 소유권을
+# 재검증한다. 전용·미사용 TPM 임을 직접 확인한 뒤에만 1 로 둔다(modules/04,07 소비).
+STEALTHVM_ALLOW_TPM_PASSTHROUGH=0
+# swtpm 백엔드의 소유 모델 선택(기본 0=emulator). 1 이면 모듈 06 이 libvirt
+# emulator 대신 external 백엔드로 XML 을 만들어 운영자가 직접 운용하는 swtpm 소켓
+# ($TPM_DIR/swtpm-sock)에 connect 하게 하고, 07 은 그 external 백엔드의 자동 배포를
+# 차단한다(소켓 수명은 운영자 책임). 0 이면 libvirt 가 vTPM 상태를 전담한다.
+STEALTHVM_TPM_EXTERNAL=0
 # VM 전용 절대 경로. 여기에 상태가 있으면 04 는 보존하고, 있는지 확인할 수 없으면 중단한다.
 # 다시 초기화하려면 그 실행에만 지정한다 (EK/SRK 와 guest 가 봉인한 비밀을 되돌릴 수 없다):
 #   sudo STEALTHVM_TPM_REINIT=1 bash modules/04-tpm-setup.sh
@@ -275,13 +285,12 @@ OVMF_VARS_TEMPLATE=""
 STEALTHVM_MACHINE_TYPE=""
 # L-02: 새로 만드는 VM 디스크 크기(정수 + M/G/T). 기존 디스크는 바꾸지 않는다.
 STEALTHVM_DISK_SIZE="128G"
-# AR-26: module 03 builds edk2 from a PINNED, immutable revision (never a
-# moving branch). EDK2_REV is a tag or branch name checked out at --depth 1;
-# a prior worktree at a different revision is discarded and re-cloned, and every
-# run starts by undoing the previous run's patches and build output. Set
-# EDK2_COMMIT to an exact 40-char SHA to additionally assert the resolved
-# HEAD (strongest reproducibility; the build aborts on mismatch). Adjust
-# EDK2_REV to a tag your patches/toolchain are known to build.
+# AR-26: 모듈 03 은 edk2 를 고정된(PINNED) 불변 리비전에서 빌드한다(움직이는
+# 브랜치는 절대 쓰지 않는다). EDK2_REV 는 태그 또는 브랜치 이름이며 --depth 1 로
+# 체크아웃된다. 다른 리비전의 기존 worktree 는 폐기 후 재클론하고, 매 실행은 이전
+# 실행의 패치와 빌드 산출물을 되돌리는 것으로 시작한다. EDK2_COMMIT 에 정확한
+# 40자 SHA 를 지정하면 해석된 HEAD 까지 추가로 단언한다(재현성 최강; 불일치 시
+# 빌드 중단). EDK2_REV 는 본인 패치/툴체인으로 빌드된다고 알려진 태그로 맞춘다.
 EDK2_REV="edk2-stable202405"
 EDK2_COMMIT=""
 # 6/8/4바이트까지의 ASCII. 03 은 바꾼 파일 수를 알리며, 바꿀 문자열이 없는 리비전이면
@@ -295,12 +304,12 @@ QEMU_ACPI_BUILD="false"
 QEMU_ACPI_VERSION="11.0.3"
 QEMU_BUILD_TYPE="release"
 # ACPI_AUTOVIRT_BASE_PATCH=/path/to/autovirt-base.patch
-# AutoVirt base patch applied before v2-cumulative.patch. As of R21 F1 a
-# verified repo-local default ships at patches/qemu-acpi/autovirt-base.patch and
-# module 09 applies it automatically when this is left empty -- so "" is fine.
-# Set a path only to override with your own AutoVirt diff (it takes precedence,
-# and is applied soft-warn vs. the repo-local default's strict die-on-fail).
-# See patches/qemu-acpi/README.md ("AutoVirt base") for the full precedence.
+# v2-cumulative.patch 이전에 적용하는 AutoVirt base 패치. R21 F1 부터 검증된
+# 저장소 로컬 기본값이 patches/qemu-acpi/autovirt-base.patch 로 함께 배포되며,
+# 이 값을 비워 두면 모듈 09 가 그것을 자동 적용한다 — 따라서 "" 로 두어도 된다.
+# 본인 AutoVirt diff 로 재정의할 때만 경로를 지정한다(지정하면 그것이 우선하며,
+# 저장소 기본값의 strict die-on-fail 과 달리 soft-warn 으로 적용된다).
+# 전체 우선순위는 patches/qemu-acpi/README.md("AutoVirt base") 참고.
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 
@@ -383,32 +392,29 @@ ACPI_IVRS_MODE="keep"
 ICH9_PROFILE="off"
 
 # ── Hyper-V Enlightenment 정책 (R4 D2-cpuid-deep / R23 CPUID-TSC) ──────────
-# HV_POLICY selects whether the optional <hyperv> feature group is rendered:
-#   hidden    omit the entire <hyperv> block and set hypervclock present='no'
-#             (QA fidelity default, R23). This avoids emitting hv-* CPU options
-#             and the hypervisor vendor leaf (0x40000000+ "GenuineIntel" HV
-#             signature), AND it keeps the guest off the Hyper-V reference-TSC
-#             page. That page matters for timing fidelity: the RDTSC/VMEXIT
-#             compensation in patches/kvm/rdtsc-flatten.patch moves a per-vCPU
-#             l1_tsc_offset, but the reference-TSC page is a VM-wide shared
-#             scale/offset the guest reads WITHOUT a VMEXIT. A per-vCPU offset
-#             change cannot be reconciled with that shared page while KVM's
-#             masterclock requires matched per-vCPU TSCs, so the compensation
-#             safety gate (stealthvm_rdtsc_compensation_safe) deliberately
-#             no-ops whenever the page is live. Hidden removes the page, so the
-#             compensation is actually effective in the default profile.
-#   features  include <hyperv mode='custom'> using the HV_* values below and
-#             keep the hypervclock timer active (legacy behavior). CONSTRAINT:
-#             for a Windows guest this makes the Hyper-V reference-TSC page live,
-#             so RDTSC/VMEXIT compensation safely no-ops (see docs/
-#             DETECTION-VECTORS.md "RDTSC vs HV reference-TSC page"). Use this
-#             only when you need the enlightenments and accept that timing
-#             compensation is disabled while the page is active. The existing
-#             kvm=off and hypervisor-present suppressions remain in effect.
-# Any other value is a fatal configuration error. Unset or empty means features
-# (legacy fallback in modules/06 resolve_hv_policy); the shipped QA profile
-# below selects hidden explicitly.
-# HV_POLICY may be overridden from the environment because of the expansion form.
+# HV_POLICY 는 선택적 <hyperv> 기능 그룹을 렌더링할지 결정한다:
+#   hidden    <hyperv> 블록 전체를 생략하고 hypervclock present='no' 로 둔다
+#             (QA 충실도 기본값, R23). hv-* CPU 옵션과 hypervisor 벤더 leaf
+#             (0x40000000+ "GenuineIntel" HV 시그니처) 방출을 피하고, 동시에
+#             guest 를 Hyper-V reference-TSC 페이지에서 떼어 놓는다. 이 페이지는
+#             타이밍 충실도에 중요하다: patches/kvm/rdtsc-flatten.patch 의
+#             RDTSC/VMEXIT 보정은 per-vCPU l1_tsc_offset 을 움직이지만,
+#             reference-TSC 페이지는 guest 가 VMEXIT 없이 읽는 VM 전역 공유
+#             scale/offset 이다. KVM 의 masterclock 이 per-vCPU TSC 일치를
+#             요구하는 동안 per-vCPU offset 변경을 그 공유 페이지와 조화시킬 수
+#             없으므로, 보정 안전 게이트(stealthvm_rdtsc_compensation_safe)가
+#             페이지가 살아 있는 동안 의도적으로 no-op 이 된다. hidden 은 그
+#             페이지를 제거하므로 기본 프로파일에서 보정이 실제로 효과를 낸다.
+#   features  아래 HV_* 값으로 <hyperv mode='custom'> 을 포함하고 hypervclock
+#             타이머를 활성 상태로 유지한다(레거시 동작). 제약: Windows guest 에서
+#             이는 Hyper-V reference-TSC 페이지를 살려 RDTSC/VMEXIT 보정이 안전하게
+#             no-op 된다(docs/observation-VECTORS.md "RDTSC vs HV reference-TSC
+#             page" 참고). enlightenment 가 필요하고 페이지가 활성인 동안 타이밍
+#             보정이 꺼지는 것을 감수할 때만 쓴다. 기존 kvm=off 및
+#             hypervisor-present 억제는 그대로 유지된다.
+# 그 밖의 값은 치명적 설정 오류다. 미설정/빈 값은 features 를 뜻한다(modules/06
+# resolve_hv_policy 의 레거시 폴백). 아래 배포 QA 프로파일은 hidden 을 명시 선택한다.
+# HV_POLICY 는 확장 형식(expansion form) 때문에 환경변수로 override 될 수 있다.
 HV_POLICY="${HV_POLICY:-hidden}"
 HV_RELAXED="on"
 HV_VAPIC="on"
@@ -434,7 +440,7 @@ HV_EVMCS="on"
 # CPUID_VENDOR / SMBIOS_CPU_MANUFACTURER / 호스트 CPU — 셋 다 일치해야 함.
 CPUID_VENDOR="GenuineIntel"              # GenuineIntel | AuthenticAMD
 
-# CPUID 0x80000002..4 brand string.
+# CPUID 0x80000002..4 brand string(프로세서 브랜드 문자열).
 # 06-xml-generate.sh는 이 값을 두 번째 -cpu가 아니라 QEMU -global
 # host-x86_64-cpu.model-id=<값>으로 libvirt가 만든 단일 CPU 객체에 적용한다.
 # 같은 경로로 kvm-pv-enforce-cpuid=on과 enforce=on도 함께 적용한다.
@@ -534,44 +540,41 @@ LOOKING_GLASS="false"
 LG_SHMEM_SIZE="128M"
 
 # ── KVM 소스 패치 (kernel-side R23 fidelity) — 표준 프로필 기본 활성 ───
-# R23 CPUID-TSC ships three kernel-side fidelity patches, FULLY WIRED into the
-# install path (08-kvm-patch.sh `priority` 배열 + modprobe.d writer; module 19
-# param plumbing) and regression-tested. The full 39-patch KVM series applies
-# cleanly (patch -p1 -F3 -N) to a pristine linux-6.6 tree in module 08 order:
+# R23 CPUID-TSC 는 kernel-side 충실도 패치 3개를 설치 경로에 완전히 배선된 채
+# (08-kvm-patch.sh `priority` 배열 + modprobe.d writer; module 19 param plumbing)
+# 배포하며 회귀 테스트를 거쳤다. 전체 39-patch KVM 시리즈는 module 08 순서대로
+# pristine linux-6.6 트리에 깔끔하게 적용된다(patch -p1 -F3 -N):
 #   • cpuid-timing-passthrough.patch  — host CPUID 0x15/0x16 forwarding.
-#   • rdtsc-flatten.patch             — RDTSC/VMEXIT host-gap compensation + exit-class.
-#   • invd-wbinvd-fidelity.patch      — host-wide flush approximation, disabled by default.
+#   • rdtsc-flatten.patch             — RDTSC/VMEXIT host-gap 보정 + exit-class.
+#   • invd-wbinvd-fidelity.patch      — host 전역 flush 근사, 기본 비활성.
 #
-# --full and menu 1 do not run modules 08, 09, 16 or 19. The switches
-# below select the behavior of module 08 when separately invoked. Passing
-# preflight alone supplies no build, load, boot or guest evidence.
-# See docs/kvm-build-validation.md for the per-target JSON evidence contract.
+# --full 과 메뉴 1 은 모듈 08, 09, 16, 19 를 실행하지 않는다. 아래 스위치들은
+# 모듈 08 을 따로 실행했을 때의 동작을 선택한다. preflight 통과만으로는
+# 빌드·적재·부팅·guest 증거가 전혀 생기지 않는다.
+# per-target JSON 증빙 규약은 docs/kvm-build-validation.md 참고.
 #
-# PREREQUISITES on the install host: a matching kernel source/headers tree
-# (STEALTHVM_KERNEL_SRC or KVM_SRC_DIR) and gcc/make/bc/cpio/flex/bison/
-# elfutils-libelf/openssl + patch(1). This toolkit environment has NO kernel-
-# module build capability, so compile/link/boot/hardware-timing are NOT verified
-# here — run the install on an approved Linux build host (see
-# docs/DETECTION-VECTORS.md "패치된 kvm.ko 빌드 (표준 프로필 기본)" and
-# docs/kvm-build-validation.md). The QEMU/libvirt-side R23 fidelity (CPUID 0x1F
-# via sku-topology registry, single <cpu>, model-id/enforce via -global,
-# HV_POLICY=hidden) is active regardless and needs NO kernel rebuild.
+# 설치 host 전제조건: 일치하는 커널 소스/헤더 트리(STEALTHVM_KERNEL_SRC 또는
+# KVM_SRC_DIR)와 gcc/make/bc/cpio/flex/bison/elfutils-libelf/openssl + patch(1).
+# 이 툴킷 환경은 커널 모듈 빌드 능력이 전혀 없으므로 compile/link/boot/hardware-
+# timing 은 여기서 검증되지 않는다 — 승인된 Linux 빌드 host 에서 설치를 실행하라
+# (docs/observation-VECTORS.md "패치된 kvm.ko 빌드 (표준 프로필 기본)" 및
+# docs/kvm-build-validation.md 참고). QEMU/libvirt 측 R23 충실도(sku-topology
+# 레지스트리로 CPUID 0x1F, 단일 <cpu>, -global 로 model-id/enforce,
+# HV_POLICY=hidden)는 커널 재빌드 없이 그대로 활성이다.
 #
-# AR-35 (templates/stealthvm-anchor-helper.c, stealthvm-set-vm-uuid.c): the
-# separate-process cross-mm helper (-EIO) is an UNRESOLVED, separate design issue,
-# DECOUPLED from this kernel-build lane — it never blocks the default install. It
-# is surfaced as an unresolved note and only hard-gated when you opt the helper
-# deploy in via STEALTHVM_UUID_HELPER_DEPLOY=true (then an isolated build+boot
-# attestation record is required). Default off:
+# AR-35 (templates/stealthvm-anchor-helper.c, stealthvm-set-vm-uuid.c): 별도
+# 프로세스 cross-mm helper(-EIO)는 미해결된 별개 설계 이슈로, 이 커널-빌드 레인과
+# 분리되어 있다 — 기본 설치를 결코 막지 않는다. 미해결 노트로만 표면화되며,
+# STEALTHVM_UUID_HELPER_DEPLOY=true 로 helper 배포를 opt-in 할 때만 하드 게이트된다
+# (그때는 격리된 build+boot attestation 레코드가 필요). 기본 off:
 #STEALTHVM_UUID_HELPER_DEPLOY="false"
 KVM_PATCH="true"
 
-# STEALTHVM_KVM_BUILD — 1 = module 08 runs make + install + depmod after applying
-# the patch bundle (the shipped default, fail-closed on failure); 0 = apply
-# patches only (review first), which then requires a STEALTHVM_BUILD_VERIFIED_RECORD
-# to pass preflight. Module 08 reads ${STEALTHVM_KVM_BUILD:-0}. Keep 1 together
-# with KVM_PATCH=true on a kernel-build host; a build failure is fail-closed
-# (die), never a silent stock-kernel fallback.
+# STEALTHVM_KVM_BUILD — 1 = 모듈 08 이 패치 번들 적용 후 make + install + depmod 를
+# 수행(배포 기본값, 실패 시 fail-closed); 0 = 패치만 적용(먼저 검토). 0 일 때는
+# preflight 통과에 STEALTHVM_BUILD_VERIFIED_RECORD 가 필요하다. 모듈 08 은
+# ${STEALTHVM_KVM_BUILD:-0} 을 읽는다. 커널-빌드 host 에서는 KVM_PATCH=true 와 함께
+# 1 로 유지한다. 빌드 실패는 fail-closed(die)이며, 조용한 stock 커널 폴백은 없다.
 STEALTHVM_KVM_BUILD="1"
 
 # R23 CPUID16 — host-passthrough 게스트가 호스트 CPUID 타이밍 정보 leaf
@@ -885,6 +888,18 @@ STEALTHVM_LOCK_PERF_MSRS="true"
 #   windows | linux | auto
 GUEST_OS_PROFILE="windows"
 
+# ── 최초 OS 설치 ISO (install.sh --full / modules/07-deploy.sh install) ──────
+# 아직 QA finalization 리포트가 없는 새 VM 은 guest 내부에서만 리포트를 만들 수
+# 있으므로, 최초 부팅은 리포트 없이 진행하는 `install <iso>` 경로를 쓴다. 이 값에
+# Windows 설치 ISO 의 절대 경로를 지정하면 install.sh --full 이
+# `07-deploy.sh install <WINDOWS_ISO>` 로 최초 설치를 수행한다(파일이 없으면 die).
+# 비워 두고 clean 리포트도 없으면: --yes 는 안내 메시지와 함께 중단하고, 대화형은
+# ISO 경로를 묻는다(빈 입력 시 배포 생략). clean 리포트가 이미 있거나 게이트를
+# 명시적으로 끈 경우에는 이 값과 무관하게 일반 배포(`07-deploy.sh all`)로 진행한다.
+# 수동 절차: `sudo bash modules/07-deploy.sh install /path/windows.iso` →
+#            guest finalize-qa-image.ps1 → 리포트 복사 → `07-deploy.sh all`.
+WINDOWS_ISO=""
+
 # ── R23: QA 이미지 finalization 게이트 (modules/07-deploy.sh) ──────────────
 # 정상 QA 배포는 guest/finalize-qa-image.ps1 가 만든 "clean" 리포트를 요구한다
 # (게스트 내부에서 cleanup 적용 + strict residue 검증 통과). 이 파이프라인은
@@ -953,23 +968,25 @@ STEALTHVM_SMM_JITTER_MAX_US=2000
 
 
 # ============================================================================
-# R6.1 D1 - TIMING_HARDENING (modules/16-timing-hardening.sh)
+# R6.1 D1 - 타이밍 하드닝 (modules/16-timing-hardening.sh)
 # ============================================================================
-TIMING_HARDENING=true
-# Largest accepted |CPUID_TSC_FREQ - host TSC| in whole ppm; module 16 aborts above it.
+# (스테일 제거 — 감사: 레거시 마스터 스위치 TIMING_HARDENING / TIMING_MODPROBE_APPLY
+#  는 어떤 모듈·install.sh 경로에서도 소비되지 않아 true/false 가 무의미했으므로
+#  삭제했다. 모듈 16 은 번들 g/h 에서 무조건 실행되며 아래 TSC_TOLERANCE_PPM 과
+#  TIMING_FORCE_HPET 만 읽는다.)
+# 허용되는 최대 |CPUID_TSC_FREQ - host TSC| (정수 ppm). 모듈 16 은 이 값을 넘으면 중단.
 TSC_TOLERANCE_PPM=10
 TIMING_FORCE_HPET=auto
-TIMING_MODPROBE_APPLY=true
 
 # ============================================================================
 # R6.1 D2 - HV_MSR_HARDENING (modules/17-hv-msr-hardening.sh)
 # ============================================================================
 HV_MSR_HARDENING=true
 STEALTHVM_HV_ENABLE=1
-# auto = sha256(STEALTHVM_SEED|hv_msr) truncated to 64-bit hex; or explicit 0x<hex>.
-# SECRET: written to /etc/stealthvm/hv-salt (0400 root), NEVER to /etc/modprobe.d.
+# auto = sha256(STEALTHVM_SEED|hv_msr) 를 64비트 hex 로 절단; 또는 명시적 0x<hex>.
+# 비밀값: /etc/stealthvm/hv-salt (0400 root) 에만 기록, /etc/modprobe.d 에는 절대 안 씀.
 STEALTHVM_HV_PARTITION_SALT=auto
-# auto = inherit HOST_TSC_HZ from /opt/stealthvm/tsc-env (module 16); explicit Hz accepted.
+# auto = /opt/stealthvm/tsc-env(모듈 16)의 HOST_TSC_HZ 를 상속; 명시적 Hz 도 허용.
 STEALTHVM_HV_TSC_FREQ_HZ=auto
 STEALTHVM_HV_APIC_FREQ_HZ=auto
 STEALTHVM_HV_GUEST_OS_ID_STRICT=1
@@ -979,9 +996,10 @@ STEALTHVM_HV_REF_TSC_RECOMPUTE=1
 STEALTHVM_HV_NESTED_TLFS5=1
 
 # ============================================================================
-# R6.1 D3 - IOMMU_HARDENING (modules/18-iommu-acpi.sh)
+# R6.1 D3 - IOMMU ACPI 하드닝 (modules/18-iommu-acpi.sh)
 # ============================================================================
-IOMMU_HARDENING=true
+# (스테일 제거 — 감사: 레거시 마스터 스위치 IOMMU_HARDENING 은 소비되지 않는다.
+#  모듈 18 은 번들 g 에서 무조건 실행되며 아래 STEALTHVM_IOMMU_* 값으로 동작한다.)
 STEALTHVM_IOMMU_VENDOR=auto
 STEALTHVM_IOMMU_INTREMAP=on
 STEALTHVM_IOMMU_X2APIC_OPTOUT=off
@@ -989,14 +1007,14 @@ STEALTHVM_IOMMU_CACHING_MODE=on
 STEALTHVM_IOMMU_EIM=on
 STEALTHVM_IOMMU_DEV_IOTLB=on
 STEALTHVM_IOMMU_IOAPIC_DRIVER=qemu
-# R6.1: BDFs default to "auto" -> iommu_select_bdf picks per vendor.
+# R6.1: BDF 는 기본 "auto" -> iommu_select_bdf 가 벤더별로 선택한다.
 STEALTHVM_RMRR_USB=1
 STEALTHVM_RMRR_USB_BDF=auto
 STEALTHVM_RMRR_IGPU=1
 STEALTHVM_RMRR_IGPU_BDF=auto
-# Composed by module 18 from per-seed base/size pools; do not set by hand.
+# 모듈 18 이 per-seed base/size 풀에서 구성한다. 직접 설정하지 말 것.
 STEALTHVM_RMRR_RANGES=
-# Composed by module 18 from brand-conditioned distribution; do not set by hand.
+# 모듈 18 이 brand 조건부 분포에서 구성한다. 직접 설정하지 말 것.
 STEALTHVM_DMAR_FLAGS=
 STEALTHVM_OEM_ID=
 STEALTHVM_OEM_TABLE_ID=
@@ -1014,84 +1032,82 @@ QEMU_PATCH=false
 # ============================================================================
 
 # ── R7.1 global master switches ───────────────────────────────
-RDTSC_SHAPING=true           # modules/19-rdtsc-shaping.sh runs if true
-PCI_TOPOLOGY_ENFORCE=true    # modules/20-pci-topology-hardening.sh runs if true
-HV_PERSONA_FULL=true         # patches/kvm/hv-persona-full.patch via m17
+# (스테일 제거 — 감사: RDTSC_SHAPING / PCI_TOPOLOGY_ENFORCE / HV_PERSONA_FULL 은
+#  소비자가 없는 레거시 마스터 스위치였다(true/false 무의미). 실제 게이트는
+#  모듈별 enable 노브다: 모듈 19 → STEALTHVM_RDTSC_ENABLE(아래), 모듈 20 →
+#  STEALTHVM_PCI_TOPO_ENABLE(아래), HV persona → STEALTHVM_HV_ENABLE(위 R6.1 D2) +
+#  KVM_PATCH + patches/kvm/hv-persona-full.patch. 번들 h 는 19/20 을 무조건 실행한다.)
 
 # ── R7.1 D1: RDTSC + TSC_DEADLINE (module 19) ────────────────
 STEALTHVM_RDTSC_ENABLE=1
-# All per-seed values are derived from STEALTHVM_SEED and written to
-# /opt/stealthvm/rdtsc-env (0600 root:root). Never world-readable.
-# Overrides only (comment-in to force):
+# per-seed 값은 모두 STEALTHVM_SEED 에서 유도되어 /opt/stealthvm/rdtsc-env
+# (0600 root:root) 에 기록된다. 절대 world-readable 이 아니다.
+# override 전용(강제하려면 주석 해제):
 # RDTSC_JITTER_SIGMA=                # 1..3
 # RDTSC_VMEXIT_BUDGET_CYCLES=32
 # RDTSC_MAX_SUBTRACT_CYCLES=65536
 # TSC_DEADLINE_ARM_CYCLES=           # 500..1500 (hard-clamped <=3000)
 # TSC_DEADLINE_FIRE_NS=              # 200..800  (hard-clamped <=800)
 
-# ── R7.1 D2: PCI topology enforcement (module 20) ────────────
+# ── R7.1 D2: PCI 토폴로지 강제 (module 20) ───────────────────
 STEALTHVM_PCI_TOPO_ENABLE=1
-# STEALTHVM_DSDT_IOMMU_HID is OWNED by module 18 (not module 20).
-# Override only for testing:
+# STEALTHVM_DSDT_IOMMU_HID 는 모듈 18 소유다(모듈 20 아님).
+# 테스트 목적으로만 override:
 # STEALTHVM_DSDT_IOMMU_HID=
 STEALTHVM_DSDT_IOMMU_SEGMENT=0
 # GPU_PASSTHROUGH_MODE=emulated-iommu-group
 
-# ── R7.1 D3: Hyper-V persona (module 17 extension) ───────────
+# ── R7.1 D3: Hyper-V persona (모듈 17 확장) ──────────────────
 STEALTHVM_HV_GET_VP_IDX=1
 STEALTHVM_HV_IPI_LATENCY=1
-# R20 F3: renamed from STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX} to match the
-# kernel param stealthvm_hv_ipi_lat_ns_{min,max} in
-# patches/kvm/hv-persona-full.patch.  R22 F5 dropped the legacy-name
-# fallback in modules/17; operators who still carry the R7.1 spelling in
-# a hand-edited stealthvm.conf must rename them to the current keys below
-# (release note: docs/r22-release-notes.md).
+# R20 F3: patches/kvm/hv-persona-full.patch 의 커널 param
+# stealthvm_hv_ipi_lat_ns_{min,max} 에 맞춰 STEALTHVM_HV_IPI_LATENCY_NS_{MIN,MAX}
+# 에서 이름이 바뀌었다. R22 F5 는 modules/17 의 레거시 이름 폴백을 제거했으므로,
+# 손으로 편집한 stealthvm.conf 에 아직 R7.1 철자를 쓰는 운영자는 아래 현재 키로
+# 이름을 바꿔야 한다 (릴리스 노트: docs/r22-release-notes.md).
 STEALTHVM_HV_IPI_LAT_NS_MIN=500
 STEALTHVM_HV_IPI_LAT_NS_MAX=2000
-# R23 follow-up C (WP1): STEALTHVM_HV_VP_ASSIST_FULL maps to the kvm param
-# stealthvm_hv_vp_assist_full, now WIRED into the HV_X64_MSR_VP_ASSIST_PAGE enable
-# path (stealthvm_hv_fill_vp_assist_page in hv-persona-full.patch). 1 = on enable,
-# reset only the KVM-owned TLFS v9 struct hv_vp_assist_page fields (apic_assist,
-# vtl_entry_reason, synthetic timer) via kvm_vcpu_map while PRESERVING the
-# guest-owned nested_control/enlighten_vmentry/current_nested_vmcs that the
-# DirectHypercall and enlighten-vmentry features read back; 0 = exact upstream
-# apic_assist-only clear.
+# R23 follow-up C (WP1): STEALTHVM_HV_VP_ASSIST_FULL 은 커널 param
+# stealthvm_hv_vp_assist_full 에 대응하며, 이제 HV_X64_MSR_VP_ASSIST_PAGE enable
+# 경로(hv-persona-full.patch 의 stealthvm_hv_fill_vp_assist_page)에 배선됐다.
+# 1 = enable 시 kvm_vcpu_map 으로 KVM 소유 TLFS v9 struct hv_vp_assist_page 필드
+# (apic_assist, vtl_entry_reason, synthetic timer)만 리셋하고, DirectHypercall 과
+# enlighten-vmentry 기능이 되읽는 guest 소유 nested_control/enlighten_vmentry/
+# current_nested_vmcs 는 보존한다; 0 = upstream 과 동일하게 apic_assist 만 clear.
 STEALTHVM_HV_VP_ASSIST_FULL=1
 STEALTHVM_HV_TIME_REF_PARTITION=1
-# R23 follow-up C (WP2): STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK maps to the kvm
-# param stealthvm_hv_guest_os_id_vendor_check, now WIRED into the
-# HV_X64_MSR_GUEST_OS_ID write path (stealthvm_hv_guest_os_id_vendor_match in
-# hv-persona-full.patch). 1 = a guest-initiated non-zero identity write is
-# rejected with #GP unless the partition advertises "Microsoft Hv" in CPUID
-# 0x40000000 (EBX/ECX/EDX = "Micr"/"osof"/"t Hv"); a zero write (identity clear)
-# is never vendor-checked. This composes with, and is independent of,
-# STEALTHVM_HV_GUEST_OS_ID_STRICT; 0 = preserve the strict-only behaviour.
+# R23 follow-up C (WP2): STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK 는 커널 param
+# stealthvm_hv_guest_os_id_vendor_check 에 대응하며, 이제 HV_X64_MSR_GUEST_OS_ID
+# write 경로(hv-persona-full.patch 의 stealthvm_hv_guest_os_id_vendor_match)에
+# 배선됐다. 1 = partition 이 CPUID 0x40000000 에서 "Microsoft Hv"
+# (EBX/ECX/EDX = "Micr"/"osof"/"t Hv")를 광고하지 않는 한 guest 가 개시한 비영
+# identity write 를 #GP 로 거부한다; 영 write(identity clear)는 벤더 검사하지 않는다.
+# 이는 STEALTHVM_HV_GUEST_OS_ID_STRICT 와 조합되고 서로 독립적이다; 0 = strict 전용 동작 유지.
 STEALTHVM_HV_GUEST_OS_ID_VENDOR_CHECK=1
-# CROSS-GROUP: default 1 enables v8 replace-in-place at CPUID
-# 0x40000080..0x40000085. Set 0 to preserve R6.1 TLFS v5 bits verbatim.
+# CROSS-GROUP: 기본 1 은 CPUID 0x40000080..0x40000085 에서 v8 replace-in-place 를
+# 활성화한다. 0 으로 두면 R6.1 TLFS v5 비트를 그대로 보존한다.
 STEALTHVM_HV_TLFS_V8=1
 STEALTHVM_HV_CRASH_RESET=1
 
-# ── R19 F2: fine-grained module-17 knobs backing kvm module_param_named
-#    entries from patches/kvm/hv-{crash-ctl,reference-tsc,stimer-defaults,
-#    synic-simp-siefp}.patch.  These sit in the R6/R6.1 HV persona section
-#    because they are resolved and emitted by hv_write_modprobe_conf()
-#    alongside the other STEALTHVM_HV_* knobs above.  Defaults match the
-#    module_param defaults in the corresponding patch so unsetting the var
-#    leaves kvm.ko-default behaviour spelled out in modprobe.
-# TLFS v9 CRASH_CTL NOTIFY: 1 = log P0..P4 (ratelimited) and KEEP the
-# partition anchor; 0 = restore R7.1 reset-anchor behaviour.
+# ── R19 F2: patches/kvm/hv-{crash-ctl,reference-tsc,stimer-defaults,
+#    synic-simp-siefp}.patch 의 kvm module_param_named 항목을 뒷받침하는 세분화된
+#    module-17 노브. hv_write_modprobe_conf() 가 위의 다른 STEALTHVM_HV_* 노브와
+#    함께 해석·방출하므로 R6/R6.1 HV persona 절에 위치한다. 기본값은 해당 패치의
+#    module_param 기본값과 일치하므로, 변수를 설정하지 않으면 kvm.ko 기본 동작이
+#    modprobe 에 그대로 명시된다.
+# TLFS v9 CRASH_CTL NOTIFY: 1 = P0..P4 를 (ratelimited) 로그하고 partition anchor 를
+# 유지; 0 = R7.1 의 reset-anchor 동작 복원.
 STEALTHVM_HV_CRASH_V9_PASSTHROUGH=1
-# Seconds between CRASH_CTL NOTIFY kmsg entries, per-VM. Must be > 0.
+# CRASH_CTL NOTIFY kmsg 항목 사이의 간격(초), VM 별. 0 보다 커야 한다.
 STEALTHVM_HV_CRASH_LOG_RATELIMIT_SEC=60
-# Write TLFS v9 reference-TSC page with INVALID/even sequence semantics;
-# VM pause/resume callbacks are unverified. An exported helper alone is insufficient.
+# TLFS v9 reference-TSC 페이지를 INVALID/짝수 시퀀스 의미로 기록; VM pause/resume
+# 콜백은 미검증. export 한 helper 하나만으로는 불충분하다.
 STEALTHVM_HV_REF_TSC_V9=1
-# STIMERx reset defaults: 0 = real HV (enable=0, sintx=0; default),
-# 1 = strict (full zero including periodic/lazy bits).
+# STIMERx 리셋 기본값: 0 = 실제 HV (enable=0, sintx=0; 기본),
+# 1 = strict (periodic/lazy 비트 포함 전체 0).
 STEALTHVM_HV_STIMER_PERSONA=0
-# Zero-fill SIMP/SIEFP backing page on ENABLE and lay out 16x256B slots
-# per TLFS v9 section 11.4.
+# ENABLE 시 SIMP/SIEFP backing 페이지를 0 으로 채우고 TLFS v9 11.4 절에 따라
+# 16x256B 슬롯을 배치한다.
 STEALTHVM_HV_SYNIC_SIMP_V9=1
 
 # ═══════════════════════════════════════════════════════════════
@@ -1101,46 +1117,46 @@ STEALTHVM_HV_SYNIC_SIMP_V9=1
 # =============================================================================
 # R8.1 D1 — VMX preempt-timer fire-latency
 # =============================================================================
-# Reuses TSC_DEADLINE_FIRE_NS from rdtsc-env (m19).
-# Strict NO-OP until TSC_DEADLINE_FIRE_NS > 0 and KVM_PATCH=true.
+# rdtsc-env(m19)의 TSC_DEADLINE_FIRE_NS 를 재사용한다.
+# TSC_DEADLINE_FIRE_NS > 0 이고 KVM_PATCH=true 가 되기 전까지 strict NO-OP.
 #
-# R23: the TSC_ADJUST multisocket knobs (STEALTHVM_TSC_ADJUST_APPLY /
-# STEALTHVM_TSC_ADJUST_MAX_SOCKETS) and patches/kvm/tsc-adjust-multisocket.patch
-# were removed. That patch's per-socket seed path was dead (no consumer passed
-# the seeds to the kvm.ko param stealthvm_tsc_adjust_socket) and semantically
-# unsound (it assigned the IA32_TSC_ADJUST shadow without the matching TSC
-# offset). Upstream IA32_TSC_ADJUST (0x3B) is already architecturally faithful
-# -- a guest WRMSR shifts the TSC offset and RDMSR returns the written value;
-# a single-socket KVM guest reads 0 -- and is preserved unchanged.
+# R23: TSC_ADJUST 멀티소켓 노브(STEALTHVM_TSC_ADJUST_APPLY /
+# STEALTHVM_TSC_ADJUST_MAX_SOCKETS)와 patches/kvm/tsc-adjust-multisocket.patch 는
+# 제거됐다. 그 패치의 per-socket seed 경로는 죽어 있었고(seed 를 kvm.ko param
+# stealthvm_tsc_adjust_socket 로 넘기는 소비자가 없었다) 의미상으로도 부적절했다
+# (일치하는 TSC offset 없이 IA32_TSC_ADJUST shadow 를 배정). upstream
+# IA32_TSC_ADJUST (0x3B)는 이미 아키텍처적으로 충실하므로 — guest WRMSR 가 TSC
+# offset 을 옮기고 RDMSR 는 쓴 값을 반환하며, 단일 소켓 KVM guest 는 0 을 읽는다 —
+# 변경 없이 그대로 보존된다.
 # 기한 우선순위 및 즉시 종료 보존 미검증. 0이면 19의 arm/fire 지연도 0이다.
 STEALTHVM_PREEMPT_TIMER_ENABLE="0"
 STEALTHVM_PREEMPT_TIMER_REQUIRE="strict"  # strict | warn
 
 # =============================================================================
-# R8.1 D2b — PCI hotplug eradication + Intel PCH topology emission
+# R8.1 D2b — PCI hotplug 제거 + Intel PCH 토폴로지 방출
 # =============================================================================
 STEALTHVM_PCIHP_ENABLE="1"
 STEALTHVM_PCIHP_MODE="off"            # off | static | passthrough
-# When mode=static, RP count is auto-resolved from STEALTHVM_SMBIOS_CHIPSET
-# unless STEALTHVM_PCIHP_RP_COUNT is set explicitly.
+# mode=static 일 때 RP 수는 STEALTHVM_PCIHP_RP_COUNT 를 명시하지 않는 한
+# STEALTHVM_SMBIOS_CHIPSET 에서 자동 해석된다.
 # STEALTHVM_PCIHP_RP_COUNT="28"
-# STEALTHVM_PCIHP_RP_COUNT_EXPLICIT is set automatically when the operator
-# pins a value; unset = chipset-driven lookup.
+# STEALTHVM_PCIHP_RP_COUNT_EXPLICIT 은 운영자가 값을 고정하면 자동으로 설정된다;
+# 미설정 = 칩셋 기반 조회.
 
 # =============================================================================
-# R8.1 D3 — Per-VM UUID -> KVM partition anchor plumbing
+# R8.1 D3 — VM별 UUID -> KVM partition anchor 배선
 # =============================================================================
 STEALTHVM_VM_UUID_ENABLE="1"
-STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
+STEALTHVM_VM_UUID_UNINSTALL="0"       # 재실행 시 훅을 제거하려면 1
 
 # =============================================================================
-# R8.1 D4 — KVM MSR #GP shaping (ignore_msrs=0 #GP baseline + allowlisted plausible values)
+# R8.1 D4 — KVM MSR #GP shaping (ignore_msrs=0 #GP 베이스라인 + allowlist 된 그럴듯한 값)
 # =============================================================================
-# Strict NO-OP until KVM_PATCH=true and patched kvm.ko loaded.
-# 01-base-setup.sh writes ignore_msrs=0 (architecture #GP baseline) into
-# kvm-stealthvm.conf; on a patched kvm.ko it also emits stealthvm_msr_gp_shaping/
-# stealthvm_msr_model/stealthvm_msr_energy_rate_mj_s from the knobs below.
-# Model: 0=auto (resolved via CPUID family/model), 1=SKX/CLX, 2=ICX,
+# KVM_PATCH=true 이고 패치된 kvm.ko 가 적재되기 전까지 strict NO-OP.
+# 01-base-setup.sh 는 ignore_msrs=0 (아키텍처 #GP 베이스라인)을 kvm-stealthvm.conf
+# 에 기록하고, 패치된 kvm.ko 에서는 아래 노브로부터 stealthvm_msr_gp_shaping/
+# stealthvm_msr_model/stealthvm_msr_energy_rate_mj_s 도 방출한다.
+# Model: 0=auto (CPUID family/model 로 해석), 1=SKX/CLX, 2=ICX,
 #        3=ADL/RPL, 4=SPR, 5=generic-CFL.
 # 01 은 같은 파일에 중첩 가상화 설정도 쓴다. host 의 모든 VM 에 적용된다.
 #   0 = 끔 (기본), 1 = 켬, keep = 쓰지 않음 (host 의 기존 설정 유지)
@@ -1148,43 +1164,40 @@ STEALTHVM_VM_UUID_UNINSTALL="0"       # set 1 to uninstall hook on re-run
 STEALTHVM_KVM_NESTED="0"
 STEALTHVM_MSR_GP_SHAPING_ENABLE="1"
 STEALTHVM_MSR_MODEL="0"
-STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # ~15 J/s idle; clamped 0..300000
+STEALTHVM_MSR_ENERGY_RATE_MJ_S="15000"   # idle 시 ~15 J/s; 0..300000 으로 clamp
 
 # ═══════════════════════════════════════════════════════════════
 # R9.1 - VMX fastpath + nested VMX mask + perf-MSR #GP + AppArmor +
 #        anchor migration (elapsed_ns) + side-channel MSR shaping
 # ═══════════════════════════════════════════════════════════════
 
-# ─── R9.1 Unified Profile (persona cross-check source of truth) ────
-# Governs CPUID persona (modules/11), nested-VMX mask (modules/24),
-# IA32_ARCH_CAPABILITIES + IA32_TSX_CTRL shaping (modules/28). All
-# shaping stacks source this via /opt/stealthvm/profile-env (0600).
-# Mismatch is itself a fingerprint - keep in lockstep.
+# ─── R9.1 통합 프로파일 (persona 교차검증 단일 진실원천) ────
+# CPUID persona(modules/11), nested-VMX mask(modules/24),
+# IA32_ARCH_CAPABILITIES + IA32_TSX_CTRL shaping(modules/28)을 관장한다. 모든
+# shaping 스택은 /opt/stealthvm/profile-env (0600) 로 이 값을 source 한다.
+# 불일치 자체가 지문이므로 — lockstep 으로 유지한다.
 #
 #   STEALTHVM_PROFILE_NAME        adl | skx | icx | spr  (Intel)
 #                                genoa-9654 | genoa-9354 | bergamo-9754 |
 #                                siena-8534pn | turin-9755  (AMD Zen4/Zen5)
-#   NOTE (C2): this name is the SINGLE profile authority. For the AMD stack
-#   (modules 33..38), STEALTHVM_PERSONA (amd-genoa/…) and STEALTHVM_AMD_PROFILE
-#   are DERIVED from it automatically (lib/profile-env.sh + modules 35/36) --
-#   do not hand-set a second/third selector. To drive an AMD persona either set
-#   an AMD name here, or uncomment STEALTHVM_PROFILE_NAME in
-#   conf/stealthvm.conf.d/30-r11-amd.conf (sourced after this file; see the
-#   "CONF.D 자동 로드" note below). Default stays Intel 'adl'.
+#   참고 (C2): 이 이름이 유일한 프로파일 권위다. AMD 스택(modules 33..38)에서는
+#   STEALTHVM_PERSONA (amd-genoa/…) 와 STEALTHVM_AMD_PROFILE 가 여기서 자동
+#   유도된다(lib/profile-env.sh + modules 35/36) — 두 번째·세 번째 선택자를 손으로
+#   설정하지 말 것. AMD persona 를 구동하려면 여기 AMD 이름을 지정하거나
+#   conf/stealthvm.conf.d/30-r11-amd.conf 의 STEALTHVM_PROFILE_NAME 주석을 해제한다
+#   (이 파일 뒤에 source 됨; 아래 "CONF.D 자동 로드" 참고). 기본은 Intel 'adl' 유지.
 #   STEALTHVM_PROFILE_INT         1=adl 2=skx 3=icx 4=spr; 5=genoa 6=bergamo 7=siena 8=turin
-#   STEALTHVM_PROFILE_ARCH_CAP    u64 for IA32_ARCH_CAPABILITIES
-#   STEALTHVM_PROFILE_TSX_CTRL    u64 for IA32_TSX_CTRL (MSR 0x122). This is the
-#                                SINGLE effective value: it drives both the
-#                                KVM-visible RDMSR(0x122) (modules/28 + the KVM
-#                                shaping patches) AND the guest CPUID RTM/HLE
-#                                policy (modules/06 via lib/tsx-policy.sh). When
-#                                it has RTM_DISABLE(bit0) or TSX_CPUID_CLEAR
-#                                (bit1) set (e.g. SKX/CLX/ICX => 0x3), the
-#                                generated <cpu> hides CPUID.7.0:EBX RTM(bit11)/
-#                                HLE(bit4). Corpus-derived & overwritten at
-#                                install time (see STEALTHVM_PROFILE below); the
-#                                literal here is only a documentation example.
-#   STEALTHVM_PROFILE_VMX_MISC_RATE L1-visible preempt-timer rate (5)
+#   STEALTHVM_PROFILE_ARCH_CAP    IA32_ARCH_CAPABILITIES 용 u64
+#   STEALTHVM_PROFILE_TSX_CTRL    IA32_TSX_CTRL (MSR 0x122) 용 u64. 이것이 유일한
+#                                effective 값으로, KVM 가시 RDMSR(0x122)(modules/28
+#                                + KVM shaping 패치)와 guest CPUID RTM/HLE 정책
+#                                (modules/06, lib/tsx-policy.sh 경유)을 모두
+#                                구동한다. RTM_DISABLE(bit0) 또는 TSX_CPUID_CLEAR
+#                                (bit1)이 설정되면(예: SKX/CLX/ICX => 0x3) 생성된
+#                                <cpu> 가 CPUID.7.0:EBX RTM(bit11)/HLE(bit4)를
+#                                숨긴다. 코퍼스 유도되어 설치 시 덮여 쓰인다(아래
+#                                STEALTHVM_PROFILE 참고); 여기 리터럴은 문서 예시일 뿐.
+#   STEALTHVM_PROFILE_VMX_MISC_RATE L1 가시 preempt-timer rate (5)
 STEALTHVM_PROFILE_NAME="adl"
 STEALTHVM_PROFILE_INT="1"
 STEALTHVM_PROFILE_ARCH_CAP="0x00000000100027EB"
@@ -1192,29 +1205,29 @@ STEALTHVM_PROFILE_TSX_CTRL="0x0"
 STEALTHVM_PROFILE_VMX_MISC_RATE="5"
 
 # ─── R9.1 D1 - VMX fastpath + nested VMX MSR mask (module 24) ──
-# Strict NO-OP until KVM_PATCH=true and patched kvm_intel.ko loaded.
+# KVM_PATCH=true 이고 패치된 kvm_intel.ko 가 적재되기 전까지 strict NO-OP.
 STEALTHVM_FASTPATH_ENABLE="1"
 # 느린 경로에서 타이머 만료 처리가 끝나는지 미검증. 기본 비활성.
 STEALTHVM_FASTPATH_SHAPE_ENABLED="0"
-# Nested-VMX mask profile int. MUST match STEALTHVM_PROFILE_INT.
-# 0=off is strict NO-OP; otherwise 1..3 per the profile table.
+# Nested-VMX mask 프로파일 int. 반드시 STEALTHVM_PROFILE_INT 와 일치해야 한다.
+# 0=off 는 strict NO-OP; 그 외 1..3 은 프로파일 표에 따른다.
 STEALTHVM_NESTED_VMX_MASK_PROFILE="1"
-# L1-visible preempt-timer rate (IA32_VMX_MISC[4:0]). 0 = pass-through
-# (default; L1 sees the host L0 rate). 1..7 = override, cross-checked
-# against L0 and scaled to L0 when L0 differs - see patch header.
+# L1 가시 preempt-timer rate (IA32_VMX_MISC[4:0]). 0 = pass-through
+# (기본; L1 이 host L0 rate 를 본다). 1..7 = override, L0 와 교차검증되고
+# L0 와 다르면 L0 로 스케일된다 — patch header 참고.
 STEALTHVM_NESTED_VMX_MISC_RATE="0"
 
 # ─── R9.1 D2 - perf-MSR #GP shaping (module 25) ────────────────
-# Enables the pre-dispatch #GP gate for 0x345, 0xCE, 0x1AD, 0x38D,
-# 0x38E, 0x38F, 0x1A0, 0x3A, 0x8B, 0x199. Back-compat: when 0,
-# R5.1 pmu-lbr.patch's silent-drop path remains authoritative.
+# 0x345, 0xCE, 0x1AD, 0x38D, 0x38E, 0x38F, 0x1A0, 0x3A, 0x8B, 0x199 에 대한
+# pre-dispatch #GP 게이트를 활성화한다. 하위 호환: 0 이면 R5.1 pmu-lbr.patch 의
+# silent-drop 경로가 그대로 권위를 가진다.
 STEALTHVM_PERF_MSR_GP_ENABLE="1"
 STEALTHVM_PERF_MSR_GP_VALUE="1"
-# Audit hardening: default 0 -> NO /etc/modprobe.d/ footprint.
-# Set to 1 only if persistence through initramfs-time modprobe is
-# needed (e.g. VFIO stacks that load kvm_intel before systemd).
+# Audit 하드닝: 기본 0 -> /etc/modprobe.d/ 흔적 없음. initramfs 시점 modprobe 를
+# 통한 지속성이 필요할 때만(예: systemd 이전에 kvm_intel 을 적재하는 VFIO 스택)
+# 1 로 둔다.
 STEALTHVM_PERF_MSR_GP_SHAPING="0"
-# Live kvm reload. Only exercised when STEALTHVM_PERF_MSR_GP_SHAPING=1.
+# 라이브 kvm reload. STEALTHVM_PERF_MSR_GP_SHAPING=1 일 때만 수행된다.
 STEALTHVM_PERF_MSR_GP_RELOAD="0"
 
 # ─── R9.1 D3a - AppArmor libvirt-qemu abstraction (module 26) ──
@@ -1222,52 +1235,51 @@ STEALTHVM_APPARMOR_ENABLE="1"
 STEALTHVM_APPARMOR_UNINSTALL="0"
 STEALTHVM_APPARMOR_USE_LOCAL="1"
 
-# ─── R9.1 D3b - Anchor migration (elapsed_ns v1, module 27) ────
-# Snapshot/restore kvm_hv::stealthvm_hv_partition_start_ns across
-# live migration as a host-neutral elapsed delta. Strict NO-OP when
-# the patch is not applied (ioctl returns ENOTTY - helper skips).
+# ─── R9.1 D3b - Anchor 마이그레이션 (elapsed_ns v1, module 27) ────
+# 라이브 마이그레이션 전반에서 kvm_hv::stealthvm_hv_partition_start_ns 를 host 중립
+# 경과 델타로 스냅샷/복원한다. 패치가 적용되지 않으면(ioctl 이 ENOTTY 반환 → helper
+# skip) strict NO-OP.
 STEALTHVM_ANCHOR_MIGRATION_ENABLE="1"
 STEALTHVM_ANCHOR_MIGRATION_UNINSTALL="0"
-# strict (default): FORCE flag clear; -EBUSY on race, migration proceeds
-#                   but TRC may rearm at destination boot.
-# force           : FORCE flag set; dest unconditionally overwrites.
-# lazy            : alias of strict.
+# strict (기본): FORCE 플래그 clear; 경쟁 시 -EBUSY, 마이그레이션은 진행되나
+#                목적지 부팅에서 TRC 가 재무장될 수 있다.
+# force        : FORCE 플래그 set; 목적지가 무조건 덮어쓴다.
+# lazy         : strict 의 별칭.
 # SET 응답 실패 시 이미 반영됐을 수 있다. 확인 전 강제 재시도 금지.
 STEALTHVM_ANCHOR_SET_POLICY="strict"
 STEALTHVM_ANCHOR_COOKIE_TTL_SEC="300"
 STEALTHVM_ANCHOR_SET_WAIT_MS="3000"
 
-# ─── R9.1 D4 - Side-channel MSR shaping (module 28) ────────────
-# Sources STEALTHVM_PROFILE_NAME from /opt/stealthvm/profile-env;
-# the explicit STEALTHVM_SIDECHAN_PROFILE below is a no-op fallback
-# kept for operators who have not run modules/00 yet.
+# ─── R9.1 D4 - 사이드채널 MSR shaping (module 28) ────────────
+# /opt/stealthvm/profile-env 에서 STEALTHVM_PROFILE_NAME 를 source 한다;
+# 아래 명시적 STEALTHVM_SIDECHAN_PROFILE 는 아직 modules/00 을 실행하지 않은
+# 운영자를 위해 남겨 둔 no-op 폴백이다.
 STEALTHVM_SIDECHAN_ENABLE="1"
 STEALTHVM_SIDECHAN_PROFILE="adl"
 
-# R10 vars (from workflow delta, applied verbatim):
+# R10 변수 (워크플로 델타에서 그대로 적용):
 
 # ===============================================================
-# R10 D1 - Unified profile (single source of truth) + anchor hardening
+# R10 D1 - 통합 프로파일 (단일 진실원천) + anchor 하드닝
 # ===============================================================
-# modules/00-profile-env.sh writes /opt/stealthvm/profile-env (0600
-# root:root) from STEALTHVM_PROFILE below via templates/profile-corpus.sh
-# -> all downstream shaping modules (24 fastpath, 25 perf-MSR, 27 anchor,
-# 28 sidechan, 29 coherence, 30 HV v9, 31 ACPI deep) source it at runtime.
+# modules/00-profile-env.sh 는 templates/profile-corpus.sh 를 통해 아래
+# STEALTHVM_PROFILE 로부터 /opt/stealthvm/profile-env (0600 root:root) 를 쓴다
+# -> 모든 하위 shaping 모듈(24 fastpath, 25 perf-MSR, 27 anchor, 28 sidechan,
+# 29 coherence, 30 HV v9, 31 ACPI deep)이 런타임에 이를 source 한다.
 #
-# If STEALTHVM_PROFILE is set here, the individual R9.1 knobs
+# 여기서 STEALTHVM_PROFILE 를 설정하면 개별 R9.1 노브
 # (STEALTHVM_PROFILE_NAME, _INT, _ARCH_CAP, _TSX_CTRL, _VMX_MISC_RATE,
-# STEALTHVM_NESTED_VMX_MASK_PROFILE, STEALTHVM_SIDECHAN_PROFILE) are
-# IGNORED and OVERWRITTEN at install time to match. install.sh regenerates
-# the file and checks its profile before --full, menu 7 and bundles g-m, so a
-# profile change here takes effect on the next run. When running a module by
-# itself (--module), run 00-profile-env.sh first.
+# STEALTHVM_NESTED_VMX_MASK_PROFILE, STEALTHVM_SIDECHAN_PROFILE)는 설치 시 무시되고
+# 일치하도록 덮여 쓰인다. install.sh 는 --full, 메뉴 7, 번들 g-m 이전에 파일을
+# 재생성하고 그 프로필을 점검하므로, 여기서의 프로필 변경은 다음 실행에 반영된다.
+# 모듈을 단독 실행(--module)할 때는 00-profile-env.sh 를 먼저 실행한다.
 #
-# Accepted values (resolved via templates/profile-corpus.sh profile_resolve):
-#   off     -> strict upstream (NO-OP for every shaping stack)
+# 허용 값(templates/profile-corpus.sh profile_resolve 로 해석):
+#   off     -> strict upstream (모든 shaping 스택 NO-OP)
 #   adl | adl-p | rpl | rpl-s        -> client (CPUID 0x906A3 / 0xB06F2)
 #   skx | skx-sp | clx | clx-sp      -> SKX/CLX SP server
 #   icx | icx-sp                     -> ICX SP server
-#   spr | spr-sp                     -> SPR-SP (requires R10 D2 patches)
+#   spr | spr-sp                     -> SPR-SP (R10 D2 패치 필요)
 #   (AMD rows: genoa | bergamo | siena | turin — lib/profile-env.sh 참고)
 #
 # AR-11: 'auto' 는 이 단계에서 지원하지 않는다. profile-env writer(modules/00)
@@ -1277,107 +1289,111 @@ STEALTHVM_SIDECHAN_PROFILE="adl"
 # 'auto' 를 넣으면 00 이 호스트를 변경하기 전에 명확한 오류로 중단한다.
 STEALTHVM_PROFILE="adl-p"
 
-# --- R10 D1 - Anchor-helper + cookie hardening (module 27) ---
-# Cookie dir is now a tmpfs under /run (cleared on reboot).
+# --- R10 D1 - Anchor-helper + cookie 하드닝 (module 27) ---
+# cookie 디렉터리는 이제 /run 아래 tmpfs 다(재부팅 시 비워짐).
+# (감사 메모: STEALTHVM_ANCHOR_HELPER_ABI_TAG / _HELPER_REBUILD /
+#  _COOKIE_GC_ENABLE 는 이 트리의 modules/27 에서 소비자를 찾지 못했다. anchor
+#  helper ABI 검사와 cookie-gc 타이머는 무조건 수행되므로, 이들은 상위 트리의
+#  배선을 위한 예약 노브로 남겨 둔다 — report.md 참고.)
 STEALTHVM_ANCHOR_COOKIE_DIR="/run/stealthvm/anchor-cookies"
 STEALTHVM_ANCHOR_UUID_ENFORCE="1"
 STEALTHVM_ANCHOR_HELPER_ABI_TAG="auto"
 STEALTHVM_ANCHOR_HELPER_REBUILD="if-changed"
 STEALTHVM_ANCHOR_COOKIE_GC_ENABLE="1"
 
-# --- R10 D1 - Cross-stack coherence (install-time preflight) ---
+# --- R10 D1 - 크로스-스택 coherence (설치 시점 preflight) ---
 STEALTHVM_ABI_PREFLIGHT="1"
 
-# SV-058: modules/29-profile-coherence.sh verdict strictness.
-#   0 (default) — a check that cannot verify its input (e.g. the SMBIOS
-#     chipset check when /opt/stealthvm/smbios-env is absent/empty, which is
-#     the normal case since no module writes it) is recorded as INCOMPLETE
-#     (coherence-env: STEALTHVM_COHERENCE_OK=0 + _INCOMPLETE=...) and logged
-#     loudly, but the install continues. The verdict is never a silent "ok".
-#     The hidden KVM PV enforcement check reads the domain XML from modules/06,
-#     which normally runs after 29: until 29 runs again it stays INCOMPLETE.
-#   1 — fail closed: any unverifiable check hard-dies the coherence gate. The
-#     domain XML must already exist, so run modules/06 before 29 in this mode.
+# SV-058: modules/29-profile-coherence.sh 판정 엄격도.
+#   0 (기본) — 입력을 검증할 수 없는 검사(예: /opt/stealthvm/smbios-env 가 없거나
+#     비어 있을 때의 SMBIOS 칩셋 검사 — 이를 쓰는 모듈이 없어 통상적인 경우다)는
+#     INCOMPLETE 로 기록되고(coherence-env: STEALTHVM_COHERENCE_OK=0 +
+#     _INCOMPLETE=...) 요란하게 로그되지만 설치는 계속된다. 판정이 조용히 "ok" 가
+#     되는 일은 없다. 숨김 KVM PV 강제 검사는 modules/06 의 도메인 XML 을 읽는데,
+#     06 은 보통 29 뒤에 실행되므로 29 를 다시 실행하기 전까지 INCOMPLETE 로 남는다.
+#   1 — fail closed: 검증 불가 검사는 coherence 게이트를 하드-다이시킨다. 도메인
+#     XML 이 이미 있어야 하므로 이 모드에서는 modules/06 을 29 이전에 실행한다.
 STEALTHVM_COHERENCE_STRICT="0"
 
 # ===============================================================
 # R10 D2 - SPR nested-VMX + TSX/MCU write-shadow + preempt-disable
 # ===============================================================
-# Gated writes to IA32_TSX_CTRL (MSR 0x122). 0 = R9 D4 static corpus,
-# 1 = per-vCPU write-shadow (closes fingerprint where WRMSR+RDMSR of
-# the same guest returns the corpus value instead of what was written).
+# IA32_TSX_CTRL (MSR 0x122) 에 대한 게이트된 write. 0 = R9 D4 정적 코퍼스,
+# 1 = per-vCPU write-shadow(같은 guest 의 WRMSR+RDMSR 가 쓴 값 대신 코퍼스 값을
+# 돌려주던 지문을 봉합).
 STEALTHVM_SIDECHAN_TSX_CTRL_SHAPE="0"
-# Write-shadow reset seed (kvm.ko param stealthvm_profile_tsx_ctrl, 0444 =
-# load-time only). LEAVE EMPTY to derive it from the effective
-# STEALTHVM_PROFILE_TSX_CTRL (modules/28 sc_resolve_tsx) so the shadow reset,
-# the R9 D4 sidechan constant, and the guest CPUID (modules/06) all come from
-# ONE value. A non-empty value that disagrees with the profile re-opens the
-# WRMSR/RDMSR fingerprint and is flagged; only set it to force a value.
-# (The old default "0x0" contradicted an ICX/SKX profile whose effective is
-# 0x3 -- that drift is what the empty-derive default fixes.)
+# Write-shadow 리셋 시드(kvm.ko param stealthvm_profile_tsx_ctrl, 0444 = load-time
+# 전용). 비워 두면 effective STEALTHVM_PROFILE_TSX_CTRL(modules/28 sc_resolve_tsx)
+# 에서 유도해 shadow 리셋·R9 D4 sidechan 상수·guest CPUID(modules/06)가 모두 하나의
+# 값에서 온다. 프로파일과 불일치하는 비어있지 않은 값은 WRMSR/RDMSR 지문을 다시
+# 열어 플래그되므로, 값을 강제할 때만 지정한다.
+# (과거 기본값 "0x0" 은 effective 가 0x3 인 ICX/SKX 프로파일과 모순됐는데 —
+# 그 드리프트를 empty-derive 기본값이 고친다.)
 STEALTHVM_TSX_CTRL_RESET_VALUE=""
 
-# modules/06 guest CPUID RTM/HLE disposition vs the effective TSX_CTRL:
-#   auto        (default) value-driven: hide RTM/HLE iff TSX_CTRL requests
-#               RTM_DISABLE(bit0) or TSX_CPUID_CLEAR(bit1).
-#   disable     always hide RTM/HLE in the generated <cpu> (e.g. to present a
-#               fuse-removed persona whose MSR still reads 0x0).
-#   passthrough always leave RTM/HLE to host-passthrough/the CPU model.
-# HONEST LIMIT: hiding the CPUID bits does NOT make XBEGIN #UD. KVM cannot
-# trap TSX per guest; a guest executing XBEGIN still succeeds unless the HOST
-# has TSX disabled (microcode tsx=off / RTM fused off). modules/06, 28 and 29
-# detect the host state and warn when parity cannot be confirmed; they never
-# claim XBEGIN #UD is guaranteed.
+# modules/06 의 effective TSX_CTRL 대비 guest CPUID RTM/HLE 처리:
+#   auto        (기본) 값 기반: TSX_CTRL 이 RTM_DISABLE(bit0) 또는
+#               TSX_CPUID_CLEAR(bit1)를 요청할 때만 RTM/HLE 를 숨긴다.
+#   disable     생성된 <cpu> 에서 항상 RTM/HLE 를 숨긴다(예: MSR 은 여전히 0x0 을
+#               읽는 fuse-removed persona 표현).
+#   passthrough RTM/HLE 를 host-passthrough/CPU 모델에 그대로 맡긴다.
+# 정직한 한계: CPUID 비트를 숨겨도 XBEGIN 이 #UD 가 되지는 않는다. KVM 은 per-guest
+# 로 TSX 를 트랩할 수 없어, HOST 에서 TSX 가 꺼져 있지 않으면(microcode tsx=off /
+# RTM fused off) XBEGIN 을 실행하는 guest 는 여전히 성공한다. modules/06, 28, 29 는
+# host 상태를 감지해 패리티를 확정할 수 없으면 경고하며, XBEGIN #UD 를 보장한다고
+# 주장하지 않는다.
 STEALTHVM_GUEST_TSX_CPUID="auto"
 
-# Gated writes to IA32_MCU_OPT_CTRL (MSR 0x123). 0 = upstream (returns
-# #GP when ARCH_CAP bit 9 clear), 1 = feature-gated shadow.
+# IA32_MCU_OPT_CTRL (MSR 0x123) 에 대한 게이트된 write. 0 = upstream(ARCH_CAP bit 9
+# 가 clear 이면 #GP 반환), 1 = feature-gated shadow.
+# (감사 메모: 아래 두 노브는 이 트리의 modules/28 에서 소비자를 찾지 못했다 —
+#  patches/kvm/mcu-opt-ctrl-shadow.patch 는 존재하나 shell 배선이 없다. report.md
+#  참고; 상위 트리 배선용 예약 노브로 보존한다.)
 STEALTHVM_SIDECHAN_MCU_OPT_CTRL_SHAPE="0"
 STEALTHVM_MCU_OPT_CTRL_RESET_VALUE="0x0"
 
-# Pre-Haswell auto-disable. Reads IA32_VMX_MISC at module-init time; if
-# host rate < 5 AND profile != OFF AND misc_rate != 0, forces profile=OFF
-# with a pr_err. Set misc_rate=0 for pass-through on legacy HW.
-# (STEALTHVM_NESTED_VMX_MISC_RATE already documented above.)
+# Pre-Haswell 자동 비활성. 모듈 초기화 시 IA32_VMX_MISC 를 읽어, host rate < 5 이고
+# profile != OFF 이고 misc_rate != 0 이면 pr_err 와 함께 profile=OFF 로 강제한다.
+# 레거시 HW 에서 pass-through 하려면 misc_rate=0 으로 둔다.
+# (STEALTHVM_NESTED_VMX_MISC_RATE 는 위에서 이미 문서화됨.)
 
 # ===============================================================
 # R10 D3 - Hyper-V TLFS v9 persona (module 30)
 # ===============================================================
-# Enables HV_X64_MSR_REFERENCE_TSC page writeback, STIMER0..3 default
-# config, SYNIC SIMP/SIEFP placement at profile-stable GPAs, CPUID leaves
-# 0x40000005 / 0x40000006 (implementation limits + hardware features),
-# and CRASH_CTL trap. Strict NO-OP until KVM_PATCH=true.
-# M6: this module defaults ENABLE=1 (here AND in modules/30-hv-v9-persona.sh).
-# It is NOT "default OFF" -- it is default ON but a strict NO-OP unless
-# KVM_PATCH=true (stock kvm.ko lacks the v9 params). To fully opt out, set this
-# to 0 (the module then logs "disabled" and exits 0). README reflects this.
+# HV_X64_MSR_REFERENCE_TSC 페이지 writeback, STIMER0..3 기본 설정,
+# profile-stable GPA 에 SYNIC SIMP/SIEFP 배치, CPUID leaf
+# 0x40000005 / 0x40000006 (구현 한계 + 하드웨어 기능), CRASH_CTL trap 을
+# 활성화한다. KVM_PATCH=true 가 되기 전까지 strict NO-OP.
+# M6: 이 모듈은 ENABLE=1 이 기본이다(여기 그리고 modules/30-hv-v9-persona.sh 둘 다).
+# "기본 OFF" 가 아니라 — 기본 ON 이되 KVM_PATCH=true 가 아니면 strict NO-OP 이다
+# (stock kvm.ko 에는 v9 param 이 없음). 완전히 opt-out 하려면 이를 0 으로 둔다(그러면
+# 모듈이 "disabled" 를 로그하고 exit 0). README 에 반영됨.
 STEALTHVM_HV_V9_ENABLE="1"
 STEALTHVM_HV_V9_REFERENCE_TSC="1"
 STEALTHVM_HV_V9_STIMER_DEFAULTS="1"
 STEALTHVM_HV_V9_SYNIC_SIMP_SIEFP="1"
 STEALTHVM_HV_V9_CPUID_40000005_6="1"
 STEALTHVM_HV_V9_CRASH_CTL="1"
-# SIMP/SIEFP GPA bases. M7: Hyper-V SIMP/SIEFP/REF_TSC pages are GUEST-RAM
-# pages the guest kernel allocates (TLFS 11/12/7.8.4); pinning a GPA here would
-# collide with the x86 MMIO hole or fight the guest allocator. The shipped
-# corpus (templates/hv-v9/reference-tsc-corpus.sh) therefore returns 0x0
-# ("dynamic") for every profile, and these knobs are an ENV/summary record
-# only -- the real KVM parameters live in module 17. Leave at 0x0 (recommended);
-# a non-zero value is an advanced override the corpus does not emit.
+# SIMP/SIEFP GPA base. M7: Hyper-V SIMP/SIEFP/REF_TSC 페이지는 guest 커널이
+# 할당하는 GUEST-RAM 페이지다(TLFS 11/12/7.8.4); 여기서 GPA 를 고정하면 x86 MMIO
+# hole 과 충돌하거나 guest allocator 와 다툰다. 그래서 배포 코퍼스
+# (templates/hv-v9/reference-tsc-corpus.sh)는 모든 프로파일에 대해 0x0("동적")을
+# 반환하며, 이 노브들은 ENV/요약 기록일 뿐 — 실제 KVM 파라미터는 모듈 17 에 있다.
+# 0x0 으로 둘 것(권장); 비영 값은 코퍼스가 방출하지 않는 고급 override 다.
 STEALTHVM_HV_V9_SIMP_GPA="0x0"
 STEALTHVM_HV_V9_SIEFP_GPA="0x0"
 
 # ===============================================================
 # R10 D4 - ACPI v7-v12 deep tables (module 31)
 # ===============================================================
-# Enables QEMU ACPI v7..v12 patch application via modules/09 re-run:
-#   v7  MADT helper only. The upstream emission loop is unchanged.
-#   v8  SRAT x2APIC affinity (NUMA with large core counts)
-#   v9  MCFG base alignment (ECAM base at profile-stable GPA)
-#   v10 OEM table-id uniformity (all 10 tables share OEM id/revision)
-#   v11 DMAR cap-mask (strip VT-d capability bits that fingerprint KVM)
+# modules/09 재실행을 통해 QEMU ACPI v7..v12 패치 적용을 활성화한다:
+#   v7  MADT helper 만. upstream 방출 루프는 변경 없음.
+#   v8  SRAT x2APIC affinity (코어 수가 많은 NUMA)
+#   v9  MCFG base 정렬 (ECAM base 를 profile-stable GPA 에)
+#   v10 OEM table-id 균일화 (10개 테이블이 OEM id/revision 공유)
+#   v11 DMAR cap-mask (KVM 을 지문화하는 VT-d capability 비트 제거)
 #   v12 BERT + PPTT (Boot Error Record Table + Processor Properties
-#       Topology Table; real HW ships these, synthetic ACPI omits them)
+#       Topology Table; 실제 HW 는 이를 포함하나 합성 ACPI 는 생략함)
 STEALTHVM_ACPI_DEEP_ENABLE="1"
 STEALTHVM_ACPI_DEEP_MADT_X2APIC="1"
 STEALTHVM_ACPI_DEEP_SRAT_X2APIC="1"
@@ -1390,34 +1406,29 @@ STEALTHVM_ACPI_DEEP_BERT_PPTT="0"
 # ===============================================================
 # R17 - AMD IBS shadow-reset (modules/37-amd-ibs-shaping.sh)
 # ===============================================================
-# AMD Instruction-Based Sampling exposes a 10-MSR window on every Zen
-# core (0xC0011030..0xC0011039; IBS_FETCH_CTL, IBS_FETCH_LINADDR,
+# AMD Instruction-Based Sampling 은 모든 Zen 코어에서 10-MSR 창을 노출한다
+# (0xC0011030..0xC0011039; IBS_FETCH_CTL, IBS_FETCH_LINADDR,
 # IBS_FETCH_PHYSADDR, IBS_OP_CTL, IBS_OP_RIP, IBS_OP_DATA, IBS_OP_DATA2,
-# IBS_OP_DATA3, IBS_DC_LINADDR, IBS_DC_PHYSADDR). The host kernel's
-# perf_events subsystem writes those MSRs whenever a sampler (perf-top,
-# amduprof, oprofile) is armed, and the enable/data residue leaks into
-# any guest that reads them via the MSR-passthrough fallback path. On a
-# cold physical host the enable bits (FETCH_CTL[48], OP_CTL[17]) are
-# clear and the data words are zero; module 37 reproduces that resting
-# state once at install time so KVM guests start from a quiescent IBS
-# window regardless of what perf the host was last running.
+# IBS_OP_DATA3, IBS_DC_LINADDR, IBS_DC_PHYSADDR). host 커널의 perf_events
+# 서브시스템은 샘플러(perf-top, amduprof, oprofile)가 무장될 때마다 이 MSR 들을
+# 쓰고, 그 enable/data 잔재가 MSR-passthrough 폴백 경로로 읽는 모든 guest 로
+# 샌다. 차가운 물리 host 에서는 enable 비트(FETCH_CTL[48], OP_CTL[17])가 clear 이고
+# data 워드는 0 이다; 모듈 37 은 설치 시 한 번 그 안정 상태를 재현해, host 가
+# 마지막에 무슨 perf 를 돌렸든 KVM guest 가 조용한 IBS 창에서 시작하도록 한다.
 #
-# The persona-intercept layer that shapes guest IBS reads from inside
-# kvm.ko ships separately (patches/kvm/amd-ibs-corpus.patch, not R17).
-# Module 37 is the host-side quiesce only; it writes zero to each of
-# the 10 MSRs on every host CPU via wrmsr(1).
+# kvm.ko 내부에서 guest IBS 읽기를 shaping 하는 persona-intercept 레이어는 별도로
+# 배포된다(patches/kvm/amd-ibs-corpus.patch, R17 아님). 모듈 37 은 host 측 quiesce
+# 만 담당하며, wrmsr(1) 로 모든 host CPU 에서 10개 MSR 각각에 0 을 쓴다.
 #
-# OPERATOR CONTRACT
-#   0 (default) : no-op. Module 37 logs that shaping is disabled and
-#                 exits 0. Safe on any host, AMD or Intel.
-#   1           : write 0 to all 10 IBS MSRs on every host CPU. Requires
-#                 root + msr-tools (wrmsr(1)) + the msr kernel module
-#                 (module 37 auto-modprobes msr). On an Intel host or on
-#                 an AMD host where the vendor_rewrite gate is closed
-#                 (STEALTHVM_VENDOR_REWRITE!=1 in /opt/stealthvm/profile-env),
-#                 module 37 short-circuits to no-op even with this set
-#                 to 1 so there is no risk of writing IBS MSRs on a CPU
-#                 that does not advertise them.
+# 운영자 계약
+#   0 (기본) : no-op. 모듈 37 은 shaping 비활성을 로그하고 exit 0. AMD/Intel 어느
+#              host 에서도 안전.
+#   1        : 모든 host CPU 에서 10개 IBS MSR 전부에 0 을 쓴다. root + msr-tools
+#              (wrmsr(1)) + msr 커널 모듈이 필요하다(모듈 37 이 msr 를 자동
+#              modprobe). Intel host 이거나, vendor_rewrite 게이트가 닫힌 AMD host
+#              (/opt/stealthvm/profile-env 의 STEALTHVM_VENDOR_REWRITE!=1)에서는 이
+#              값을 1 로 둬도 모듈 37 이 no-op 으로 단락되어, IBS 를 광고하지 않는
+#              CPU 에 IBS MSR 를 쓸 위험이 없다.
 #
 # CONF.D 자동 로드 (C1 수정됨)
 #   conf/stealthvm.conf.d/*.conf 는 이제 install.sh(check_config →
@@ -1432,71 +1443,63 @@ STEALTHVM_AMD_IBS_SHADOW_RESET="0"
 # ===============================================================
 # R20 - AMD RAPL operator overrides (modules/38-amd-rapl.sh)
 # ===============================================================
-# AMD RAPL emulation (patches/kvm/amd-rapl.patch +
-# patches/kvm/00-stealthvm-params-def.patch) exposes one operator-time
-# knob under /sys/module/kvm/parameters/ once the patched kvm.ko is
-# loaded. modules/36-amd-platform.sh writes the initial values to
-# /etc/modprobe.d/stealthvm-amd.conf so kvm.ko picks them up at insmod
-# (R19 F6 wired the per-profile STEALTHVM_PROFILE_TDP_UW into the m36
-# printf line); R20 F4 ships modules/38-amd-rapl.sh as the dedicated
-# operator-time override layer on top. m38 short-circuits on any non-AMD
-# profile and on any profile where R3 vendor rewrite has not been opted
-# in, so leaving the values below untouched on an Intel build is a
-# strict no-op.
+# AMD RAPL 에뮬레이션(patches/kvm/amd-rapl.patch +
+# patches/kvm/00-stealthvm-params-def.patch)은 패치된 kvm.ko 가 적재되면
+# /sys/module/kvm/parameters/ 아래에 운영자 시점 노브 하나를 노출한다.
+# modules/36-amd-platform.sh 가 초기값을 /etc/modprobe.d/stealthvm-amd.conf 에 써서
+# kvm.ko 가 insmod 시 집어가게 한다(R19 F6 가 per-profile STEALTHVM_PROFILE_TDP_UW
+# 를 m36 printf 라인에 배선); R20 F4 는 그 위의 전용 운영자 시점 override 레이어로
+# modules/38-amd-rapl.sh 를 배포한다. m38 은 non-AMD 프로파일이나 R3 vendor rewrite
+# 를 opt-in 하지 않은 프로파일에서 단락되므로, Intel 빌드에서 아래 값을 그대로 두면
+# strict no-op 이다.
 #
-# Separation of concerns (R20 F4):
-#   m36 modprobe.d     bootstrap values that kvm.ko reads at insmod.
-#                      Per-profile TDP seeded from templates/profile-
-#                      corpus.sh STEALTHVM_PROFILE_TDP_UW rows.
-#   m38 sysfs push     operator-time overrides written live, without a
-#                      kvm.ko reload. Lost on the next kvm.ko reload;
-#                      rerun m38 to re-pin.
+# 관심사 분리 (R20 F4):
+#   m36 modprobe.d     kvm.ko 가 insmod 시 읽는 부트스트랩 값. per-profile TDP 는
+#                      templates/profile-corpus.sh 의 STEALTHVM_PROFILE_TDP_UW
+#                      행에서 시드된다.
+#   m38 sysfs push     kvm.ko reload 없이 라이브로 쓰는 운영자 시점 override.
+#                      다음 kvm.ko reload 시 소실되므로, 다시 고정하려면 m38 재실행.
 #
-# OPERATOR CONTRACT
-#   STEALTHVM_AMD_RAPL_TDP_UW     Empty by default. When set, m38 writes
-#                                 the value verbatim to
+# 운영자 계약
+#   STEALTHVM_AMD_RAPL_TDP_UW     기본은 비어 있음. 설정하면 m38 이 값을
 #                                 /sys/module/kvm/parameters/stealthvm_
-#                                 amd_rapl_tdp_uw and the AMD RAPL
-#                                 energy accumulator starts advancing at
-#                                 the new rate on the next guest read of
-#                                 MSR 0xC001029A/B. Empty = kvm.ko
-#                                 default (= per-profile corpus value
-#                                 seeded through m36) stays in effect.
-#                                 Example overrides (microwatts):
-#                                   360000000   # Genoa 9654 (default)
+#                                 amd_rapl_tdp_uw 에 그대로 쓰고, 다음 guest 의
+#                                 MSR 0xC001029A/B 읽기부터 AMD RAPL 에너지
+#                                 누적기가 새 rate 로 전진한다. 비움 = kvm.ko
+#                                 기본값(= m36 을 통해 시드된 per-profile 코퍼스
+#                                 값)이 유지된다.
+#                                 override 예시(마이크로와트):
+#                                   360000000   # Genoa 9654 (기본)
 #                                   280000000   # Milan 7763
 #                                   400000000   # Bergamo 9754 OEM lift
-#                                   500000000   # Turin 9755 flagship
-#   (F1: STEALTHVM_AMD_RAPL_TASKSPEC and STEALTHVM_AMD_RAPL_CANONICAL were
-#    removed. Their kvm.ko params amd_rapl_taskspec / amd_rapl_canonical
-#    were declared + module_param'd + EXPORTed but implemented nowhere, so
-#    the sysfs nodes never existed on a real patched kvm.ko. The sole
-#    operator layer modules/38-amd-rapl.sh, out of this remediation subset,
-#    must drop any write-logic for them.)
+#                                   500000000   # Turin 9755 플래그십
+#   (F1: STEALTHVM_AMD_RAPL_TASKSPEC 와 STEALTHVM_AMD_RAPL_CANONICAL 는 제거됐다.
+#    그 kvm.ko param amd_rapl_taskspec / amd_rapl_canonical 은 선언 +
+#    module_param + EXPORT 됐으나 구현된 곳이 전혀 없어, 실제 패치된 kvm.ko 에
+#    sysfs 노드가 존재한 적이 없다. 이 remediation 서브셋의 유일한 운영자 레이어
+#    modules/38-amd-rapl.sh 는 그에 대한 write 로직을 모두 제거해야 한다.)
 STEALTHVM_AMD_RAPL_TDP_UW=""
 
-# STEALTHVM_HMAT master switch -- v12a-env-helpers.patch
-# "1" / "yes" / "on" enables HMAT emission; empty / "0" / "no" leaves it off.
-# When off, v14-amd-hmat-ccd.patch's helpers are compiled but inert.
+# STEALTHVM_HMAT 마스터 스위치 -- v12a-env-helpers.patch
+# "1" / "yes" / "on" 이면 HMAT 방출 활성화; 빈 값 / "0" / "no" 이면 끈다.
+# 끄면 v14-amd-hmat-ccd.patch 의 헬퍼는 컴파일되지만 비활성(inert)이다.
 STEALTHVM_HMAT=""
 
-# AMD HMAT latency and bandwidth dials (patches/qemu-acpi/v14-amd-hmat-ccd.patch)
-# R24 F3 (env-collisions gate): documented here for the static gate.
-# Each value is a plain integer. Unset = patch's built-in default is used.
+# AMD HMAT 지연/대역폭 다이얼(patches/qemu-acpi/v14-amd-hmat-ccd.patch).
+# R24 F3 (env-collisions 게이트): 정적 게이트를 위해 여기 문서화한다.
+# 각 값은 일반 정수다. 미설정 = 패치 내장 기본값 사용.
 #
-# Latency is nanoseconds, bandwidth is MB/s. "LOCAL" = same CCD, "CROSS_CCD"
-# = sibling CCD on the same socket, "CROSS_SOCKET" = across sockets with the
-# same CCD type, "CROSS_BOTH" = across sockets AND different CCD type.
-# Reasonable Zen 4 reference values:
+# 지연은 나노초, 대역폭은 MB/s. "LOCAL" = 같은 CCD, "CROSS_CCD" = 같은 소켓의
+# 형제 CCD, "CROSS_SOCKET" = 같은 CCD 타입이면서 소켓 간, "CROSS_BOTH" = 소켓 간
+# 이면서 CCD 타입도 다름. 합리적인 Zen 4 참조 값:
 #   LOCAL_RD_NS=12       LOCAL_WR_NS=14
 #   CROSS_CCD_RD_NS=85   CROSS_CCD_WR_NS=90
 #   CROSS_SOCKET_RD_NS=145 CROSS_SOCKET_WR_NS=155
 #   CROSS_BOTH_RD_NS=160 CROSS_BOTH_WR_NS=170
 #   LOCAL_BW_MBS=460800  CROSS_SOCKET_BW_MBS=76800
 #
-# Unset values fall back to the hard-coded defaults in v14-amd-hmat-ccd.patch
-# (see patch header for the full explanation).  Set these only if you want to
-# model a non-default Zen generation or socket topology.
+# 미설정 값은 v14-amd-hmat-ccd.patch 의 하드코딩 기본값으로 폴백한다(전체 설명은
+# patch header 참고). 기본과 다른 Zen 세대나 소켓 토폴로지를 모델링할 때만 설정한다.
 STEALTHVM_AMD_HMAT_LOCAL_RD_NS=""
 STEALTHVM_AMD_HMAT_LOCAL_WR_NS=""
 STEALTHVM_AMD_HMAT_CROSS_CCD_RD_NS=""

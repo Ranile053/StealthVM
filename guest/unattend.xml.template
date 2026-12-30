@@ -69,7 +69,7 @@
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <Path>powershell.exe -ExecutionPolicy Bypass -File C:\StealthVM\guest\verify.ps1 -ResidueStrict -JsonOut C:\StealthVM\firstboot-report.json</Path>
+          <Path>powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File C:\StealthVM\guest\verify.ps1 -ResidueStrict -JsonOut C:\StealthVM\firstboot-report.json</Path>
           <Description>StealthVM first-boot strict residue verify</Description>
         </RunSynchronousCommand>
       </RunSynchronous>

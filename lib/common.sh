@@ -137,42 +137,85 @@ bind_vfio() {
 # ── 설정 파일 로드 ──────────────────────────────────────────
 # 순서: stealthvm.conf → conf/stealthvm.conf.d/*.conf (이름순) → 하드웨어 매니페스트.
 # 뒤에 읽은 값이 이긴다. install.sh 와 모든 모듈이 이 함수를 쓰므로 같은 값을 본다.
+# 설치기가 값을 내보낸 뒤 모듈이 다시 읽으므로, 설정 파일은 두 번 읽어도 같은 결과여야 한다.
 load_config() {
-    local conf="${1:-stealthvm.conf}"
+    local conf="${1:-stealthvm.conf}" _stealthvm_trap=0
+    local _stealthvm_reinit_set="${STEALTHVM_TPM_REINIT+set}" _stealthvm_reinit="${STEALTHVM_TPM_REINIT:-}"
     [[ -f "$conf" ]] || die "설정 파일 없음: $conf — stealthvm.conf.example 참조"
+    # M2: 한 단계만 다른 설정을 읽으면 00 이 만든 파일과 06·07 이 쓰는 값이 갈린다.
+    if [[ -n "${STEALTHVM_CONF:-}" && ! "$STEALTHVM_CONF" -ef "$conf" ]]; then
+        die "STEALTHVM_CONF='$STEALTHVM_CONF' 는 이 단계가 읽는 $conf 와 다른 파일입니다 — 단계마다 다른 설정을 쓰게 되므로 중단합니다. STEALTHVM_CONF 를 해제하거나 그 내용을 $conf 로 옮기세요"
+    fi
     # H-07: sv_persist_id 가 값을 저장하지 못하면 set -e 가 여기서 멈춘다. 그래서
     # load_config 를 `||` 나 if 안에서 부르면 안 된다 (errexit 가 꺼진다).
-    # shellcheck source=/dev/null
-    source "$conf"
+    if [[ -z "$(trap -p EXIT)" ]]; then
+        trap _stealthvm_source_aborted EXIT
+        _stealthvm_trap=1
+    fi
+    _stealthvm_source "$conf"
     stealthvm_load_conf_d
+    if (( _stealthvm_trap )); then trap - EXIT; fi
+    # H4: 재초기화는 이번 실행의 환경 변수로만 승인한다. 설정에 남은 값은 다음 실행에서도
+    # 기존 키를 지우게 되므로 버린다. 설치기가 자식에게 내보내지도 않는다.
+    if [[ -n "${STEALTHVM_TPM_REINIT:-}" && "$STEALTHVM_TPM_REINIT" != 0 && "$STEALTHVM_TPM_REINIT" != "$_stealthvm_reinit" ]]; then
+        log_warn "설정 파일의 STEALTHVM_TPM_REINIT='$STEALTHVM_TPM_REINIT' 은 무시합니다 — vTPM 재초기화는 실행할 때마다 승인해야 합니다: sudo STEALTHVM_TPM_REINIT=1 bash modules/04-tpm-setup.sh"
+    fi
+    if [[ -n "$_stealthvm_reinit_set" ]]; then STEALTHVM_TPM_REINIT="$_stealthvm_reinit"; else unset STEALTHVM_TPM_REINIT; fi
     # 매니페스트 값은 설정 파일보다 나중에 적용해야 기본값에 덮이지 않는다.
     # 여기서는 메모리에만 적용한다. env 파일은 root 로 실행되는 모듈 00 만 쓴다 (M-01).
     stealthvm_apply_hw_profile -
-    stealthvm_select_system_ovmf || true   # 없으면 모듈 03 이 중단한다
-    # L-07: 06 은 이 값을 읽지 않고 cpu-pm=on 을 고정한다. 끈 줄 아는 일이 없게 알린다.
-    [[ "${OVERCOMMIT_CPU_PM:-on}" == on ]] \
-        || log_warn "OVERCOMMIT_CPU_PM='$OVERCOMMIT_CPU_PM' 는 효과가 없습니다 — 06 이 항상 cpu-pm=on 을 넣습니다"
-    # D-06: 00 이 쓰고 06·install.sh 가 읽는 profile-env 경로를 하나로 맞춘다.
-    : "${STEALTHVM_PROFILE_ENV_FILE:=${PROFILE_ENV_FILE:-${STEALTHVM_PREFIX:-/opt/stealthvm}/profile-env}}"
-    : "${PROFILE_ENV_FILE:=$STEALTHVM_PROFILE_ENV_FILE}"
+    stealthvm_select_ovmf || true   # 없으면 모듈 03 이 중단한다
+    stealthvm_resolve_profile_env_path
     log_ok "설정 로드: $conf"
 }
 
-# M-26: conf/stealthvm.conf.d/*.conf 를 이름순으로 읽는다. 뒤에 읽은 조각이 이긴다.
+# M1: 파일 하나를 읽는다. 앞부분만 적용된 채 다음 단계로 넘어가지 않도록, 도중에 실패하거나
+# exit 하는 파일은 이름을 알리고 실행을 끝낸다. 파일 안의 `set` 은 그 파일에만 효과가 있어
+# 호출자의 `set -a`(자동 내보내기)와 `set -e` 는 그대로다.
+_stealthvm_source() {
+    local -
+    [[ -f "$1" && -r "$1" ]] || die "설정 조각을 읽을 수 없음: $1"
+    _STEALTHVM_SOURCING="$1"
+    # shellcheck source=/dev/null
+    source "$1"
+    # errexit 가 꺼진 셸에서도 마지막 명령의 실패는 넘기지 않는다.
+    if (( $? != 0 )); then exit 1; fi
+    unset _STEALTHVM_SOURCING
+}
+_stealthvm_source_aborted() {
+    local rc=$?
+    if [[ -n "${_STEALTHVM_SOURCING:-}" ]]; then
+        log_err "설정을 끝까지 읽지 못해 중단합니다: $_STEALTHVM_SOURCING (종료 코드 $rc)"
+        if (( rc == 0 )); then rc=1; fi
+    fi
+    exit "$rc"
+}
+
+# M-26: conf/stealthvm.conf.d/*.conf 를 C 로케일의 이름순으로 읽는다. 뒤에 읽은 조각이 이긴다.
 # 함께 배포하는 조각은 `: "${이름=값}"` 형식이라 stealthvm.conf 에 있는 값을 바꾸지
 # 않는다. stealthvm.conf 를 덮어쓰려면 자기 조각에 `이름=값` 으로 적는다.
+# 인자: 디렉터리 (기본: 저장소의 conf/stealthvm.conf.d)
 stealthvm_load_conf_d() {
-    local _stealthvm_dir="${STEALTHVM_ROOT:-${_STEALTHVM_COMMON_DIR%/*}}/conf/stealthvm.conf.d"
+    local _stealthvm_dir="${1:-${STEALTHVM_ROOT:-${_STEALTHVM_COMMON_DIR%/*}}/conf/stealthvm.conf.d}"
     local _stealthvm_file _stealthvm_list
-    [[ -d "$_stealthvm_dir" ]] || return 0
+    [[ -e "$_stealthvm_dir" || -L "$_stealthvm_dir" ]] || return 0
+    [[ -d "$_stealthvm_dir" && -r "$_stealthvm_dir" && -x "$_stealthvm_dir" ]] \
+        || die "설정 조각 디렉터리를 읽을 수 없음: $_stealthvm_dir"
     _stealthvm_list="$(LC_ALL=C; shopt -s nullglob; printf '%s\n' "$_stealthvm_dir"/*.conf)" \
         || die "설정 조각 목록 조회 실패: $_stealthvm_dir"
     while IFS= read -r _stealthvm_file <&8; do
-        [[ -n "$_stealthvm_file" ]] || continue
-        [[ -f "$_stealthvm_file" && -r "$_stealthvm_file" ]] || die "설정 조각을 읽을 수 없음: $_stealthvm_file"
-        # shellcheck source=/dev/null
-        source "$_stealthvm_file"
+        if [[ -n "$_stealthvm_file" ]]; then _stealthvm_source "$_stealthvm_file"; fi
     done 8<<<"$_stealthvm_list"
+}
+
+# D-06/M2: 00 이 쓰고 06·install.sh 가 읽는 profile-env 는 한 파일이다. 이름이 둘이므로 한쪽만
+# 정하면 다른 쪽을 채우고, 서로 다르면 어느 단계도 파일을 쓰기 전에 멈춘다.
+stealthvm_resolve_profile_env_path() {
+    if [[ -n "${STEALTHVM_PROFILE_ENV_FILE:-}" && -n "${PROFILE_ENV_FILE:-}" && "$STEALTHVM_PROFILE_ENV_FILE" != "$PROFILE_ENV_FILE" ]]; then
+        die "STEALTHVM_PROFILE_ENV_FILE='$STEALTHVM_PROFILE_ENV_FILE' 과 PROFILE_ENV_FILE='$PROFILE_ENV_FILE' 이 다릅니다 — 00 이 쓴 파일을 06 이 읽지 않게 됩니다. 하나만 지정하세요"
+    fi
+    STEALTHVM_PROFILE_ENV_FILE="${STEALTHVM_PROFILE_ENV_FILE:-${PROFILE_ENV_FILE:-${STEALTHVM_PREFIX:-/opt/stealthvm}/profile-env}}"
+    PROFILE_ENV_FILE="$STEALTHVM_PROFILE_ENV_FILE"
 }
 
 # M-02: STEALTHVM_HW_PROFILE_JSON 의 쓰임을 정하고, 신원 매니페스트면 적용한다.
@@ -201,26 +244,61 @@ stealthvm_apply_hw_profile() {
     fi
     STEALTHVM_HW_PROFILE_ENV="$_stealthvm_out" hwprofile_resolve_from_env \
         || die "하드웨어 프로필 매니페스트 적용 실패 — 위 오류와 STEALTHVM_HW_PROFILE_JSON/MAP 을 확인하세요 (ACPI 판정에만 쓸 파일이면 STEALTHVM_HW_PROFILE_SCOPE=acpi)"
-    if [[ "${VM_SOCKETS:-}/${VM_CORES:-}/${VM_THREADS:-}/${VM_VCPUS:-}" =~ ^[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$ ]]; then
-        (( VM_VCPUS == VM_SOCKETS * VM_CORES * VM_THREADS )) \
-            || die "VM_VCPUS=$VM_VCPUS 가 VM_SOCKETS*VM_CORES*VM_THREADS=$((VM_SOCKETS * VM_CORES * VM_THREADS)) 와 다름 — 매핑이 네 값을 함께 정해야 합니다"
-        if [[ "${GUEST_CPUS:-}" =~ ^([0-9]{1,7})-([0-9]{1,7})$ ]] &&
-            (( 10#${BASH_REMATCH[2]} - 10#${BASH_REMATCH[1]} + 1 != VM_VCPUS )); then
-            log_warn "매니페스트가 VM_VCPUS=$VM_VCPUS 로 정했습니다. GUEST_CPUS=$GUEST_CPUS 도 CPU ${VM_VCPUS}개로 맞추세요 (05·06 이 다르면 중단합니다)."
-        fi
+    stealthvm_check_topology   # 매핑이 네 값을 함께 정해야 한다
+    if [[ "${GUEST_CPUS:-}" =~ ^([0-9]{1,7})-([0-9]{1,7})$ ]] &&
+        (( 10#${BASH_REMATCH[2]} - 10#${BASH_REMATCH[1]} + 1 != ${VM_VCPUS:-16} )); then
+        log_warn "매니페스트가 VM_VCPUS=${VM_VCPUS:-16} 로 정했습니다. GUEST_CPUS=$GUEST_CPUS 도 CPU ${VM_VCPUS:-16}개로 맞추세요 (05·06 이 다르면 중단합니다)."
     fi
 }
 
-# M-06: 직접 빌드하지 않으면 배포판 OVMF 의 CODE 와 VARS 를 한 쌍으로 고른다. 따로
-# 고르면 서로 다른 빌드가 짝지어질 수 있다. 06 이 secure='yes' 로 내보내므로 Secure Boot
-# 빌드만 본다. 직접 지정한 OVMF_CODE 는 바꾸지 않고, 아는 짝이면 VARS 만 채운다.
-# 0 = 짝을 정했거나 고를 필요가 없음, 1 = 짝을 찾지 못함.
-stealthvm_select_system_ovmf() {
-    local built=/opt/stealthvm/ovmf/OVMF_CODE.fd pair
-    [[ "${OVMF_BUILD_CUSTOM:-false}" != "true" ]] || return 0
-    if [[ -n "${OVMF_VARS_TEMPLATE:-}" && -n "${OVMF_CODE:-}" && "$OVMF_CODE" != "$built" ]]; then
-        return 0
+# M12: libvirt 는 vCPU 수와 토폴로지가 다른 정의를 거부한다. 06 이 XML 을 만들기 전과 매니페스트를
+# 적용한 뒤에 확인한다. 기본값은 06 의 템플릿과 같다.
+stealthvm_check_topology() {
+    local name value
+    local -a n=()
+    for name in VM_VCPUS:16 VM_SOCKETS:1 VM_CORES:8 VM_THREADS:2; do
+        value="${name#*:}" name="${name%:*}"
+        value="${!name:-$value}"
+        [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || die "$name='$value' — 1 이상의 정수여야 합니다"
+        n+=("$value")
+    done
+    (( n[0] == n[1] * n[2] * n[3] )) \
+        || die "VM_VCPUS=${n[0]} 가 VM_SOCKETS*VM_CORES*VM_THREADS=${n[1]}*${n[2]}*${n[3]}=$((n[1] * n[2] * n[3])) 와 다릅니다 — 네 값을 함께 맞추세요"
+}
+
+# M11: SMBIOS_SYS_UUID 가 비어 있으면 신원 저장소의 값을 쓴다. 예제 설정이 쓰는 것과 같은
+# 이름이다. 06 은 `create` 로 불러 없으면 한 번만 만들고, 07 은 저장된 값만 쓴다.
+stealthvm_resolve_vm_uuid() {
+    if [[ -z "${SMBIOS_SYS_UUID:-}" ]]; then
+        if [[ "${1:-}" == create ]]; then
+            SMBIOS_SYS_UUID="$(sv_persist_id SMBIOS_SYS_UUID sv_gen_uuid)" || die "VM UUID 를 저장할 수 없습니다: $STEALTHVM_IDENTITY_FILE"
+            log_info "SMBIOS_SYS_UUID 가 비어 있어 저장된 값을 씁니다: $SMBIOS_SYS_UUID ($STEALTHVM_IDENTITY_FILE)"
+        else
+            SMBIOS_SYS_UUID="$(_sv_identity_lookup SMBIOS_SYS_UUID "$STEALTHVM_IDENTITY_FILE")" \
+                || die "SMBIOS_SYS_UUID 가 설정에도 $STEALTHVM_IDENTITY_FILE 에도 없습니다 — 06-xml-generate.sh 를 먼저 실행하세요"
+        fi
     fi
+    [[ "$SMBIOS_SYS_UUID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] \
+        || die "SMBIOS_SYS_UUID='$SMBIOS_SYS_UUID' — UUID 형식이 아닙니다"
+}
+
+# M-06/M8: OVMF 의 CODE 와 VARS 템플릿을 한 쌍으로 정해 OVMF_CODE, OVMF_VARS_TEMPLATE 에 둔다.
+# 따로 고르면 서로 다른 빌드가 짝지어질 수 있으므로 03 과 06 은 여기서 정한 값만 쓴다.
+#   둘 다 지정               위치와 관계없이 그대로 쓴다
+#   OVMF_CODE 만 지정        아는 짝, 없으면 같은 디렉터리의 같은 이름(CODE → VARS)
+#   VARS 템플릿만 지정       그 파일의 아는 짝, 없으면 처음 찾은 배포판 CODE
+#   OVMF_BUILD_CUSTOM=true   비어 있는 OVMF_CODE 는 모듈 03 의 산출물이다
+#   그 밖                    배포판의 Secure Boot 빌드(06 이 secure='yes' 로 내보낸다). 예제 설정에
+#                            남아 있는 03 의 기본 산출물 경로는 지정하지 않은 것으로 본다
+# 0 = 짝을 정했음, 1 = 짝을 찾지 못함.
+stealthvm_select_ovmf() {
+    local build=/opt/stealthvm/ovmf pair found="" file
+    if [[ "${OVMF_BUILD_CUSTOM:-false}" == "true" ]]; then
+        : "${OVMF_CODE:=$build/OVMF_CODE.fd}"
+    elif [[ "${OVMF_CODE:-}" == "$build/OVMF_CODE.fd" && "${OVMF_VARS_TEMPLATE:-}" != "$build"/* ]]; then
+        OVMF_CODE=""
+    fi
+    if [[ -n "${OVMF_CODE:-}" && -n "${OVMF_VARS_TEMPLATE:-}" ]]; then return 0; fi
     for pair in \
         /usr/share/OVMF/OVMF_CODE_4M.ms.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd \
         /usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd \
@@ -232,16 +310,45 @@ stealthvm_select_system_ovmf() {
         /usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
         /usr/share/edk2/x64/OVMF_CODE.secboot.fd:/usr/share/edk2/x64/OVMF_VARS.fd \
         /usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd; do
-        if [[ -n "${OVMF_CODE:-}" && "$OVMF_CODE" != "$built" && "$OVMF_CODE" != "${pair%%:*}" ]]; then
-            continue
-        fi
-        if [[ -f "${pair%%:*}" && -f "${pair#*:}" ]]; then
-            OVMF_CODE="${pair%%:*}"
-            OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-${pair#*:}}"
-            return 0
-        fi
+        if [[ -n "${OVMF_CODE:-}" && "$OVMF_CODE" != "${pair%%:*}" ]]; then continue; fi
+        [[ -f "${pair%%:*}" && -f "${pair#*:}" ]] || continue
+        if [[ -z "$found" || "${pair#*:}" == "${OVMF_VARS_TEMPLATE:-}" ]]; then found="$pair"; fi
+        if [[ "${found#*:}" == "${OVMF_VARS_TEMPLATE:-${found#*:}}" ]]; then break; fi
     done
-    return 1
+    if [[ -n "$found" ]]; then
+        OVMF_CODE="${found%%:*}"
+        OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-${found#*:}}"
+        return 0
+    fi
+    [[ -n "${OVMF_CODE:-}" ]] || return 1
+    # OVMF_CODE_4M.secboot.fd → OVMF_VARS_4M.secboot.fd, 없으면 OVMF_VARS_4M.fd
+    file="${OVMF_CODE##*/}"
+    [[ "$file" == *CODE* ]] || return 1
+    file="${file/CODE/VARS}"
+    if [[ ! -f "${OVMF_CODE%/*}/$file" && -f "${OVMF_CODE%/*}/${file/.secboot/}" ]]; then file="${file/.secboot/}"; fi
+    OVMF_VARS_TEMPLATE="${OVMF_CODE%/*}/$file"
+}
+
+# M14: 쓰기와 같은 권한(sudo)으로 경로를 확인해 present, link(심볼릭 링크) 또는 absent 를 출력한다.
+# "볼 수 없음"은 "없음"이나 "링크가 아님"이 아니다. test -e 와 test -L 은 입출력 오류나 권한 문제도
+# 거짓으로 답하므로 쓰지 않는다. 커널이 ENOENT 로 답했을 때만 없는 것이고, 모르면 실패한다.
+stealthvm_path_state() {
+    local rc=0
+    sudo python3 -I -c '
+import os, stat, sys
+try:
+    sys.exit(12 if stat.S_ISLNK(os.lstat(sys.argv[1]).st_mode) else 0)
+except FileNotFoundError:
+    sys.exit(10)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(11)' "$1" || rc=$?
+    case "$rc" in
+        0)  echo present ;;
+        10) echo absent ;;
+        12) echo link ;;
+        *)  log_err "존재 여부를 확인할 수 없음 (rc=$rc): $1"; return 1 ;;
+    esac
 }
 
 # ── 다운로드 소스 무결성 검증 (SV-031 / SV-062) ─────────────
@@ -324,11 +431,16 @@ check_command() {
 #     # stealthvm-managed <소유자> <키>: isolcpus=4-19 ...
 # 그 값만 바꾸거나 지우고, 사용자가 넣은 값과 다르면 고치지 않고 중단한다. 두 모듈이
 # 같은 값을 원하면 한 번만 넣고, 둘 다 원하지 않게 됐을 때 지운다.
+#
+# M5: 커널은 GRUB_CMDLINE_LINUX 와 GRUB_CMDLINE_LINUX_DEFAULT 를 함께 받으므로 충돌은 두 키에서
+# 찾는다. 지웠지만 실행 중인 커널에 남아 있는 값은 부팅 ID 와 함께 적어 둔다. 재부팅하면 ID 가
+# 달라져 이 기록은 효력을 잃는다 (grub_pending_params).
+#     # stealthvm-removed <부팅 ID>: isolcpus=4-19 ...
 #   STEALTHVM_GRUB_OWNER  iommu (02, 기본) | perf (05)
 apply_grub_params() (
     local grub=/etc/default/grub key="${STEALTHVM_GRUB_KEY:-GRUB_CMDLINE_LINUX}"
     local owner="${STEALTHVM_GRUB_OWNER:-iommu}"
-    local tmp backup original
+    local tmp backup original boot running
     local -a update
     case "$DISTRO" in
         arch)   update=(grub-mkconfig -o /boot/grub/grub.cfg) ;;
@@ -344,15 +456,18 @@ apply_grub_params() (
     trap 'rm -f -- "$tmp"' EXIT
     cp -p -- "$grub" "$tmp" || die "GRUB 후보 복사 실패"
     original="$(sha256sum <"$tmp")" || die "GRUB 원본 확인 실패"
+    boot="$(cat /proc/sys/kernel/random/boot_id)" && running="$(cat /proc/cmdline)" \
+        || die "실행 중인 커널의 매개변수를 읽을 수 없음"
 
     # 원본을 실행하지 않고, 단일 활성 할당의 값만 수정한다.
-    python3 -I - "$tmp" "$key" "$owner" "$@" <<'PY' || die "GRUB 후보 검증 실패"
+    python3 -I - "$tmp" "$key" "$owner" "$boot" "$running" "$@" <<'PY' || die "GRUB 후보 검증 실패"
 from pathlib import Path
-import re, sys
+import re, shlex, sys
 
-path, key, owner, *params = sys.argv[1:]
+path, key, owner, boot, running, *params = sys.argv[1:]
 KEYS = ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT")
-data = Path(path).read_bytes().decode()
+REMOVED = re.compile(r"# stealthvm-removed (\S+): (.*)")
+data = before = Path(path).read_bytes().decode()
 if key not in KEYS:
     sys.exit("unsupported GRUB key")
 if owner not in ("iommu", "perf"):
@@ -367,20 +482,27 @@ for param in params:
     if wanted.setdefault(name, param) != param:
         sys.exit(f"{name} was requested twice: {wanted[name]} and {param}")
 
+gone = []  # every parameter this tool has set since the last boot, as far as the file records it
 if owner == "perf":
     # 이전 버전의 모듈 05 가 파일 끝에 붙이던 블록. 같은 값을 아래에서 다시 넣는다.
     begin, finish = "# >>> stealthvm cmdline (D4) >>>", "# <<< stealthvm cmdline (D4) <<<"
     if data.count(begin) != data.count(finish):
         sys.exit("damaged stealthvm cmdline (D4) block; remove it by hand")
-    data = re.sub(rf"(?ms)^{re.escape(begin)}$.*?^{re.escape(finish)}$\n?", "", data)
+    block = re.compile(rf"(?ms)^{re.escape(begin)}$.*?^{re.escape(finish)}$\n?")
+    gone += re.split(r"[\s\"']+", " ".join(block.findall(data)))
+    data = block.sub("", data)
 
 lines, marks = [], {}
 for line in data.split("\n"):
     mark = re.fullmatch(r"# stealthvm-managed (\w+) (\w+): (.*)", line)
+    record = REMOVED.fullmatch(line)
     if mark and mark[2] in KEYS:
         marks.setdefault((mark[1], mark[2]), []).extend(mark[3].split())
+    elif record:
+        gone += record[2].split() if record[1] == boot else []
     else:
         lines.append(line)
+gone += [token for tokens in marks.values() for token in tokens]
 if any(re.search(r"vfio[-_]pci\.ids\s*=", line) for line in lines if not line.lstrip().startswith("#")):
     sys.exit("existing global vfio-pci.ids policy requires operator review")
 
@@ -394,6 +516,23 @@ def assignment(name):
         sys.exit("unsupported GRUB quoting")
     return found[0], quoted[1], quoted[3], quoted[4]
 
+def tokens_of(name):
+    """The parameters that assignments of NAME contribute, however they are quoted. For reading only."""
+    found = []
+    for line in lines:
+        hit = re.match(rf"[ \t]*(?:export[ \t]+)?{name}\+?=(.*)", line)
+        if hit:
+            try:
+                found += (shlex.split(hit[1], comments=True) or [""])[0].split()
+            except ValueError:
+                found += re.split(r"[\s\"'\\]+", hit[1])
+    return found
+
+def conflict(target, present, param):
+    sys.exit(f"conflicting GRUB parameter: {target} has {' '.join(present)}, which this tool did not add, "
+             f"but the configuration asks for {param}. Remove the old one from /etc/default/grub "
+             "(older versions of this tool left no record of what they added) or change stealthvm.conf.")
+
 def replace(value, token, new=""):
     hit = re.search(rf"(?<!\S){re.escape(token)}(?!\S)", value)
     if not hit:
@@ -402,6 +541,26 @@ def replace(value, token, new=""):
     if new:
         return left + new + right
     return left.rstrip() + right if left.strip() else right.lstrip()
+
+# 이번에 쓰지 않는 키부터 본다. 관리자의 값과 다르면 멈추고, 같으면 다시 넣지 않는다. 다른 모듈이
+# 예전 설정으로 넣은 값은 새 값으로 바꾼다.
+unused = KEYS[key == KEYS[0]]
+theirs = [tokens for (name, target), tokens in marks.items() if target == unused and name != owner]
+shared = {token for tokens in theirs for token in tokens}
+leaving = set(marks.get((owner, unused), [])) - shared
+provided = set()
+for name, param in wanted.items():
+    present = [t for t in tokens_of(unused) if t.partition("=")[0] == name and t not in leaving]
+    foreign = [t for t in present if t not in shared]
+    if any(t != param for t in foreign):
+        conflict(unused, foreign, param)
+    if foreign:
+        provided.add(param)
+    for old in set(present) - {param}:
+        row, head, value, tail = assignment(unused)
+        lines[row] = head + replace(value, old, param) + tail
+        for tokens in theirs:
+            tokens[:] = [param if t == old else t for t in tokens]
 
 for target in KEYS:
     mine = marks.pop((owner, target), [])
@@ -417,6 +576,8 @@ for target in KEYS:
         if present == [param]:
             if param in managed:
                 keep.append(param)
+        elif not present and param in provided:
+            continue
         elif not present:
             value += (" " if value else "") + param
             keep.append(param)
@@ -429,9 +590,7 @@ for target in KEYS:
                     tokens[:] = [t for t in tokens if t not in present] + [param]
             keep.append(param)
         else:
-            sys.exit(f"conflicting GRUB parameter: {target} has {' '.join(present)}, which this tool did not add, "
-                     f"but the configuration asks for {param}. Remove the old one from /etc/default/grub "
-                     "(older versions of this tool left no record of what they added) or change stealthvm.conf.")
+            conflict(target, present, param)
     for token in mine:
         if token.partition("=")[0] not in want and not any(token in tokens for tokens in others.values()):
             value = replace(value, token)
@@ -439,6 +598,8 @@ for target in KEYS:
     for i, word in enumerate(words):
         if word.startswith("hugepagesz=") and word in want.values() and not (words[i + 1:i + 2] or [""])[0].startswith("hugepages="):
             sys.exit(f"{word} must be followed by hugepages=; put the existing hugepages= parameter in order first")
+        if word.startswith("hugepages=") and "hugepagesz" in want and not words[max(i - 1, 0)].startswith("hugepagesz="):
+            sys.exit(f"{word} must follow hugepagesz=; put the existing hugepagesz= parameter in order first")
     lines[row] = head + value + tail
     if keep:
         marks[owner, target] = keep
@@ -446,6 +607,12 @@ for target in KEYS:
 for (name, target), tokens in sorted(marks.items(), reverse=True):
     if tokens:
         lines.insert(assignment(target)[0], f"# stealthvm-managed {name} {target}: {' '.join(tokens)}")
+if lines == [line for line in before.split("\n") if not REMOVED.fullmatch(line)]:
+    sys.exit(0)  # an outdated record alone is no reason to rewrite the file
+active = tokens_of(KEYS[0]) + tokens_of(KEYS[1])
+gone = [t for t in dict.fromkeys(gone) if t in running.split() and t not in active]
+if gone:
+    lines.insert(assignment(key)[0], f"# stealthvm-removed {boot}: {' '.join(gone)}")
 Path(path).write_bytes("\n".join(lines).encode())
 PY
     bash -n "$tmp" || die "GRUB 문법 검사 실패"
@@ -466,6 +633,24 @@ PY
     fi
     log_ok "GRUB 설정 갱신 완료"
 )
+
+# M5: 재부팅해야 반영되는 커널 매개변수를 한 줄에 하나씩 출력한다. `+` 는 도구가 넣었지만 실행 중인
+# 커널에 없는 값, `-` 는 이번 부팅에서 지웠지만 실행 중인 커널에 남아 있는 값이다. 읽지 못하면 1.
+grub_pending_params() {
+    local grub=/etc/default/grub running boot line token
+    local -a tokens
+    [[ -r "$grub" ]] && running=" $(cat /proc/cmdline) " && boot="$(cat /proc/sys/kernel/random/boot_id)" || return 1
+    while IFS= read -r line; do
+        read -ra tokens <<<"${line#*: }"
+        for token in ${tokens[@]+"${tokens[@]}"}; do
+            if [[ "$line" == "# stealthvm-managed "* && "$running" != *" $token "* ]]; then
+                printf '+%s\n' "$token"
+            elif [[ "$line" == "# stealthvm-removed $boot: "* && "$running" == *" $token "* ]]; then
+                printf -- '-%s\n' "$token"
+            fi
+        done
+    done <"$grub"
+}
 
 # ── UUID 생성 ───────────────────────────────────────────────
 # 구현은 lib/identity.sh 하나다 (D-13). xxd 가 없는 host 에서도 동작한다.

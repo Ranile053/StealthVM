@@ -54,6 +54,7 @@ done
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/pv-enforce-guard.XXXXXX")" || setup_error "mktemp failed"
 trap 'rm -rf -- "$SB"' EXIT
+source "$ROOT/tests/sandbox-tools.sh"; deny_host_tools "$SB/denied"   # H3
 mkdir -p "$SB/repo/lib" "$SB/repo/modules" "$SB/opt" "$SB/bin" "$SB/tmp"
 
 # Copy source files with CR removed (Windows checkouts) and host paths
@@ -89,7 +90,8 @@ CMD="$(qargs -nodefaults -global "$ON" -global host-x86_64-cpu.enforce=on)"
 domain() {
     printf '%s\n' "<domain type='kvm' $1>" "  <name>pvguard</name>" \
         "  <uuid>11111111-2222-3333-4444-555555555555</uuid>" "  $2" \
-        "  <devices><tpm><backend type='emulator'/></tpm></devices>" \
+        "  <devices><disk type='file' device='disk'><source file='$SB/var-libvirt/images/pvguard.qcow2'/></disk>" \
+        "    <tpm><backend type='emulator'/></tpm></devices>" \
         "  <features>" "    <acpi/>" "    $3" "  </features>" \
         "  <qemu:commandline>" "$4" "  </qemu:commandline>" "</domain>"
 }
@@ -252,13 +254,14 @@ VM_NAME="pvguard"
 SMBIOS_SYS_UUID="11111111-2222-3333-4444-555555555555"
 OVMF_BUILD_CUSTOM="true"
 OVMF_VARS="$SB/vars.fd"
-NVME_PCI="0000:04:00.0"
 USB_DEVICES=()
 HV_POLICY="hidden"
 STEALTHVM_QA_FINALIZE_GATE="0"
 KVM_PV_ENFORCE_CPUID="\${PVG_KNOB:-on}"
 EOF
-    mkdir -p "$SB/opt/ovmf"
+    # The disk of the fixture domain exists, so that a call of qemu-img is a side effect of a refused run.
+    mkdir -p "$SB/opt/ovmf" "$SB/var-libvirt/images"
+    : > "$SB/var-libvirt/images/pvguard.qcow2"
     : > "$SB/vars.fd"
     : > "$SB/opt/ovmf/OVMF_CODE.fd"
     : > "$SB/opt/ovmf/OVMF_VARS.fd"

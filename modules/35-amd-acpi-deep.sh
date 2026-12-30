@@ -4,7 +4,7 @@
 # Orchestrates patches/qemu-acpi/v13..v17 (AMD SRAT per-CCD, HMAT+SLIT,
 # Zen4 PPTT, IVRS IVHD-11h + EFR + DTE, SP5/SP6 MCFG + canonical BDFs).
 #
-# Reads /opt/stealthvm/profile-env (single source of truth from m11) and
+# Reads /opt/stealthvm/profile-env (single source of truth from m00) and
 # /opt/stealthvm/iommu-env (from m18) to discover profile and OEM triad,
 # then resolves the AMD CPU persona from STEALTHVM_AMD_PROFILE through
 # an internal corpus (_ad_amd_resolve_profile), writes a merged
@@ -29,7 +29,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 
 : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
-: "${PROFILE_ENV_FILE:=${STEALTHVM_PREFIX}/profile-env}"
 : "${IOMMU_ENV_FILE:=${STEALTHVM_PREFIX}/iommu-env}"
 : "${AMD_ACPI_ENV_FILE:=${STEALTHVM_PREFIX}/amd-acpi-env}"
 : "${LIBVIRT_SNIPPET:=/etc/libvirt/qemu/stealthvm-amd-acpi.xml.inc}"
@@ -66,6 +65,7 @@ ad_uninstall() {
 
 ad_load_profile() {
     # L1: profile-env is written by modules/00-profile-env.sh, not module 11.
+    stealthvm_profile_env_resolve || die_m "cannot tell which profile-env to read"
     [[ -r "${PROFILE_ENV_FILE}" ]] \
         || die_m "profile env ${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first"
     chmod 0600 "${PROFILE_ENV_FILE}" 2>/dev/null || true
