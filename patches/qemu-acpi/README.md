@@ -63,10 +63,18 @@ freshly-extracted QEMU **11.0.3** source tree (`$STEALTHVM_PREFIX/build/qemu-acp
 
 ## Apply order (v3 -> v20; v2 retired in R22 F1)
 
-Module 09 iterates `patches/qemu-acpi/*.patch` in alphanumeric filename order
-and gates each patch on an orchestrator-written sentinel
+Module 09 iterates `patches/qemu-acpi/*.patch` in **version-sorted order**
+(`sort -V`, F3 fix) and gates each patch on an orchestrator-written sentinel
 (see `modules/09-qemu-acpi-hardening.sh` `gate_for` map).  `autovirt-base.patch`
 is applied first by `apply_autovirt_base()` and is **not** part of this loop.
+
+Version order (not bash's lexicographic glob) is what makes the runtime order
+match this table: `v3-delta` first, `v18`/`v19`/`v20` last. Under a bare glob
+`v3-delta` sorts *after* `v18`/`v19`/`v20` (`'v1' < 'v3'`), so the three patches
+that all edit `acpi-build.c` (`v3-delta`, `v18`, `v19`) applied in the wrong
+order and relied solely on fuzz-3 anchor non-overlap. `sort -V` fixes that;
+`check-qemu-apply-order.sh` verifies both `sort` and `sort -V` apply cleanly,
+so switching module 09 to `sort -V` is safe.
 
 | Patch                              | Round     | Gate sentinel            | 1-line summary |
 |------------------------------------|-----------|--------------------------|----------------|

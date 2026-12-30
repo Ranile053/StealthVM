@@ -12,6 +12,11 @@
 #   empty   an empty VM_NAME selects no guest, and the hook still succeeds
 #   chain   an administrator hook is preserved once and keeps running first for
 #           every guest, with its arguments, stdin and exit status intact
+#   hidden  the same when only sudo can see the hook, as with a 0700 /etc/libvirt;
+#           nothing is overwritten when sudo cannot tell or cannot read
+#   off     an administrator hook that is not executable stays switched off
+#   sample  templates/hooks/qemu, which is installed by hand, records the events of
+#           the VM that it names, and is kept like an administrator hook
 #
 # Usage: check-deploy-hook-isolation.sh [path/to/07-deploy.sh]
 # Exit:  0 pass | 1 fail | 2 setup error
@@ -36,7 +41,7 @@ sandbox() {
     mkdir -p "$S/bin" "$S/repo/modules" "$S/repo/lib" "$S/etc/libvirt/hooks" "$S/opt/stealthvm"
     for f in common identity; do tr -d '\r' <"$REPO_ROOT/lib/$f.sh" >"$S/repo/lib/$f.sh"; done
     printf '#!/bin/sh\nexec "$@"\n' >"$S/bin/sudo"
-    printf '#!/bin/sh\nexit 0\n' >"$S/bin/systemctl"
+    printf '#!/bin/sh\necho "$*" >>"%s/systemctl"\n' "$S" >"$S/bin/systemctl"
     cat >"$S/bin/pkill" <<STUB
 #!/bin/sh
 printf '%s\n' "\${0##*/}\${*:+ \$*}" >>"$S/actions"
@@ -88,6 +93,9 @@ expect() {
 t_target() {
     sandbox target
     generate 'VM_NAME="lab-vm"'
+    ln "$H" "$S/installed"
+    generate 'VM_NAME="lab-vm"'
+    expect "target: an identical hook is not replaced" test "$H" -ef "$S/installed"
     expect "target: no TPM or governor action for the selected VM" idle_for lab-vm
     expect "target: no action runs for other guests" idle_for neighbour lab-vm-2 lab ""
     echo 'VM_NAME=neighbour' >"$S/opt/stealthvm/stealthvm.conf"
@@ -107,6 +115,8 @@ t_target() {
     expect "target: a name full of shell syntax is matched literally" idle_for "$odd"
     expect "target: ... not as a pattern or a prefix" idle_for "${odd%\*}x" a "a b"
     expect "target: ... and is never executed" test ! -e "$S/ran"
+    # libvirt looks for the hook only when it starts.
+    expect "target: libvirt is restarted for the first hook only" test "$(grep -c '^restart' "$S/systemctl")" = 1
 }
 t_empty() {
     sandbox empty
@@ -138,16 +148,73 @@ ADMIN
     if generate 'VM_NAME=lab-vm' >/dev/null; then echo "FAIL: changed administrator hook overwritten"; fi
     expect "chain: later admin edits are preserved" grep -qx '# changed by administrator' "$H"
 }
+t_hidden() {
+    sandbox hidden
+    # This sudo finds everything below $S/etc in $S/root/etc, where the calling
+    # user does not see it. It fails for the command named in $S/denied.
+    local real="$S/root/etc/libvirt/hooks/qemu" denied
+    rm -r "$S/etc"
+    mkdir -p "${real%/*}"
+    cat >"$S/bin/sudo" <<STUB
+#!/usr/bin/env bash
+[[ "\$1" != "\$(cat "$S/denied" 2>/dev/null)" ]] || { echo "sudo: refused" >&2; exit 1; }
+args=()
+for arg in "\$@"; do
+    [[ "\$arg" != "$S/etc/"* ]] || arg="$S/root\${arg#"$S"}"
+    args+=("\$arg")
+done
+exec "\${args[@]}"
+STUB
+    printf '#!/bin/sh\n# administrator hook\n' >"$real"
+    chmod +x "$real"
+    cp -p "$real" "$S/original"
+    for denied in test cat; do
+        echo "$denied" >"$S/denied"
+        if generate 'VM_NAME=lab-vm' >/dev/null; then echo "FAIL: hidden: installed although sudo $denied fails"; fi
+        expect "hidden: the hook is not overwritten when sudo $denied fails" cmp -s "$S/original" "$real"
+        cp -p "$S/original" "$real"
+    done
+    rm "$S/denied"
+    generate 'VM_NAME=lab-vm'
+    expect "hidden: a hook that only sudo sees is preserved" cmp -s "$S/original" "$real.stealthvm-preserved"
+    expect "hidden: ... and the new hook is installed" grep -q '^VM_NAME=lab-vm$' "$real"
+    expect "hidden: no temporary file is left" test "$(ls -A "${real%/*}" | wc -l)" -eq 2
+}
+t_off() {
+    sandbox off
+    # No #! line: Git Bash would call the file executable because of it.
+    echo "echo admin >>'$S/actions'" >"$H"
+    chmod -x "$H"
+    generate 'VM_NAME=lab-vm'
+    expect "off: an administrator hook that is not executable is kept" grep -q '^echo admin' "$H.stealthvm-preserved"
+    expect "off: ... and still does not run" idle_for neighbour lab-vm
+}
+t_sample() {
+    sandbox sample
+    local log="$S/hook.log"
+    tr -d '\r' <"$REPO_ROOT/templates/hooks/qemu" | sed "s#/var/log/stealthvm-hook.log#$log#" >"$H"
+    chmod +x "$H"
+    expect "sample: takes no action as shipped" idle_for lab-vm ""
+    expect "sample: ... and records nothing" test ! -e "$log"
+    sed -i 's/^VM_NAME=.*/VM_NAME="lab-vm"/' "$H"
+    cp -p "$H" "$S/original"
+    generate 'VM_NAME=lab-vm'
+    expect "sample: 'hook' keeps it" cmp -s "$S/original" "$H.stealthvm-preserved"
+    expect "sample: takes no action for the VM that it names" idle_for neighbour lab-vm
+    expect "sample: ... but records its events" grep -q 'lab-vm/prepare' "$log"
+    expect "sample: ... and no others" test "$(grep -vc 'lab-vm/' "$log")" = 0
+}
 
 # Each scenario has its own sandbox, so they run side by side.
 echo "module 07 hook-isolation gate: $MOD07"
 declare -A pid=()
 fail=0
-for t in target empty chain; do
+scenarios=(target empty chain hidden off sample)
+for t in "${scenarios[@]}"; do
     "t_$t" >"$WORK/$t.out" 2>&1 &
     pid[$t]=$!
 done
-for t in target empty chain; do
+for t in "${scenarios[@]}"; do
     wait "${pid[$t]}" || { rc=$?; echo "FAIL: scenario $t aborted (exit $rc)" >>"$WORK/$t.out"; }
     cat "$WORK/$t.out"
     fail=$(( fail + $(grep -c '^FAIL: ' "$WORK/$t.out" || true) ))

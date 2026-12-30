@@ -159,8 +159,6 @@ fi
 # that m36 baked into /etc/modprobe.d/stealthvm-amd.conf) stays in
 # effect unless the operator explicitly overrides.
 : "${STEALTHVM_AMD_RAPL_TDP_UW:=}"
-: "${STEALTHVM_AMD_RAPL_TASKSPEC:=0}"
-: "${STEALTHVM_AMD_RAPL_CANONICAL:=1}"
 
 # ── Sysfs paths ────────────────────────────────────────────────
 # NB: TDP_UW keeps the full stealthvm_ prefix because the module_param_
@@ -174,8 +172,6 @@ fi
 # NOT be abbreviated (modprobe / sysfs silently ignore a write to a
 # non-existent attribute, which would mask a real breakage).
 SYSFS_TDP_UW="/sys/module/kvm/parameters/stealthvm_amd_rapl_tdp_uw"
-SYSFS_TASKSPEC="/sys/module/kvm/parameters/amd_rapl_taskspec"
-SYSFS_CANONICAL="/sys/module/kvm/parameters/amd_rapl_canonical"
 
 # ── Preflight ──────────────────────────────────────────────────
 # A non-root invocation is a configuration bug, not a sysfs-absence
@@ -225,8 +221,5 @@ fi
 # round-trips cleanly through a `cat /sys/module/kvm/parameters/...`
 # readback (which yields "Y"/"N" per bool semantics -- a well-known
 # idempotent asymmetry the operator can rely on).
-apply_sysfs "${SYSFS_TASKSPEC}" "${STEALTHVM_AMD_RAPL_TASKSPEC}" "amd_rapl_taskspec"
-apply_sysfs "${SYSFS_CANONICAL}" "${STEALTHVM_AMD_RAPL_CANONICAL}" "amd_rapl_canonical"
-
 log_info "${MODULE_NAME}: done (profile=${STEALTHVM_PROFILE_NAME})"
 exit 0

@@ -295,6 +295,44 @@ before its base `-mask.patch`) against pristine linux-6.6.
 41. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
 42. intel-debugctl-fidelity     (R23; Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow, pristine vmx/* regions; independent of svm-msr-fidelity)
 
+## Module parameters: single source of truth, naming policy, static gates (F1/F2)
+
+`include/linux/stealthvm-params.h` + `arch/x86/kvm/stealthvm_params.c`
+(`00-stealthvm-params-def.patch`) are the single source of truth for KVM-owned
+module parameters. Two static gates keep that registry honest:
+
+**F1 -- no dead knobs (`tests/check-kvm-symbol-collisions.sh`, invariant S7).**
+A header-exported symbol that is registered as a `module_param*()` MUST be read
+by at least one patch; otherwise it is a silent no-op knob (sysfs exists, but
+setting it does nothing). S7 failed CI for these orphans, now fixed:
+
+| Removed / rewired knob | Resolution |
+|------------------------|------------|
+| `stealthvm_amd_rapl_tdp_w` (watts, dead) | removed from the header + SSOT TU. AMD RAPL package TDP stays the one live knob `stealthvm_amd_rapl_tdp_uw` (**microwatts**), which `amd-rapl.patch` already defines and consumes file-static. One name, one unit -- no W↔µW 10⁶ drift. It is deliberately NOT re-homed to the SSOT (that would drop the prefix): the operator path (`stealthvm.conf.example` `STEALTHVM_AMD_RAPL_TDP_UW` -> module 38) writes the exact prefixed sysfs node `stealthvm_amd_rapl_tdp_uw`, so it is tracked as a legacy-prefixed knob (F2) instead. |
+| `stealthvm_amd_microcode_enable` (file-static, prefixed) | removed; `amd-microcode-version.patch` now consumes the header knob `stealthvm_amd_microcode` (sysfs `amd_microcode`), so the formerly dead header knob is live. |
+| `stealthvm_intel_msr_ignore` | removed (declared + exported + `module_param`'d, implemented nowhere). |
+| `stealthvm_amd_rapl_taskspec` | removed (unimplemented). |
+| `stealthvm_amd_rapl_canonical` | removed (unimplemented). |
+| `stealthvm_persona_ccds` | removed (the `cpuid.c` persona synthesis reads `cores_per_ccd`/`cores`/`threads`, never a CCD count; the QEMU-ACPI side has its own `STEALTHVM_AMD_CCD_COUNT`). |
+
+The F5 phantom HV externs (`stealthvm_hv_nested_hypercalls`, `…_nested_debug`,
+`…_direct_synic`, `…_vp_assist_nested_ctrl`, `stealthvm_hv_evmcs_v2`) -- EXPORT-only
+zero-init storage with no consumer -- were removed from both the header and the
+TU along with their orphan `STEALTHVM_HV_DIRECT_SYNIC_BIT` /
+`HV_VP_ASSIST_NESTED_CTRL_OFFSET` defines.
+
+**F2 -- sysfs naming policy (`tests/check-kvm-param-naming-policy.sh`).**
+The R12.1 "drop the `stealthvm_` prefix" rule is applied to SSOT-owned knobs and
+the R23-era standalone knobs, but **not** to the 61 legacy per-feature knobs
+that predate it (they are consumed by name by module 08/17/19, modprobe.d
+fragments, tests and `stealthvm.conf.example`, so a blanket rename is a separate
+workstream). The anti-fingerprint carve-out is therefore **partial**, which the
+header now states truthfully. The legacy set is frozen in
+`tests/kvm-legacy-prefixed-params.txt`; the gate enforces: SSOT knobs must be
+unprefixed (INV-A), no new prefixed param outside the frozen list (INV-B), and
+the list may only shrink (INV-C). Deliberately-unconsumed knobs (none today)
+go in `tests/kvm-unconsumed-param-allowlist.txt`.
+
 ## Fixed counter 3 (pmu-lbr.patch)
 Stock v6.6 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
 above 3 (`STEALTHVM_PMU_FIXED_COUNTERS`, or the icx-sp / spr-sp profile), the

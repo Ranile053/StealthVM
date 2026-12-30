@@ -1,10 +1,18 @@
-# modules/qemu.sh -- AutoVirt R3 spoof_acpi() function.
+# scripts/acpi/spoof_acpi.sh -- ACPI OEM/battery spoof (AutoVirt R3 origin,
+#                               StealthVM-native since R24 M9).
 #
-# This file contains the full replacement for the v2 spoof_acpi()
-# function.  Surrounding helpers (fmtr::info / fmtr::warn / fmtr::error),
-# global variables (ROOT_DIR, ROOT_ESC, OUT_DIR, LOG_FILE,
-# CPU_VIRTUALIZATION, SUDO_USER, USER) and other functions in
-# modules/qemu.sh are unchanged by R3 and not reproduced here.
+# This file defines spoof_acpi(); module 09 sources it. It was inherited from
+# AutoVirt's modules/qemu.sh, which set ROOT_DIR / ROOT_ESC / OUT_DIR /
+# LOG_FILE / CPU_VIRTUALIZATION / SUDO_USER / USER / QEMU_SRC as globals.
+#
+# R24 M9: the function is now SELF-CONTAINED -- it defaults every one of those
+# previously-global inputs from StealthVM conventions at the top of its subshell
+# (see the "StealthVM native integration" block below), so it runs under `set -u`
+# without "unbound variable" aborts whether module 09 provides the globals or it
+# is invoked standalone. The fmtr::* logging shims map to lib/common.sh log_*.
+# The OEM-identity seed is deterministic (STEALTHVM_SEED model), not the old
+# month-rotating seed. Cross-module OEM identity contract: see
+# docs/research/AUTOVIRT-ACPI-ANALYSIS.md (single-authority note).
 #
 # Users upgrading from v2: replace the v2 spoof_acpi() block in
 # modules/qemu.sh with the function below.  A sed-safe way to do this
@@ -50,6 +58,33 @@ spoof_acpi() {
   # AutoVirt R3 ACPI spoof.  See file header for the delta over v2.
   (
     set -euo pipefail
+
+    # ── StealthVM native integration (R24 M9) ────────────────────────────────
+    # spoof_acpi() was inherited verbatim from AutoVirt's modules/qemu.sh and
+    # relied on globals that the AutoVirt caller (module 09) set: ROOT_DIR,
+    # OUT_DIR, QEMU_SRC, LOG_FILE, ROOT_ESC, SUDO_USER, USER, CPU_VIRTUALIZATION.
+    # In the StealthVM tree those may be unset, and this subshell runs under
+    # `set -u`, so a bare ${ROOT_DIR}/${OUT_DIR}/${LOG_FILE}/${ROOT_ESC}/${USER}
+    # reference would abort with "unbound variable". Establish every previously
+    # global input here from StealthVM conventions (explicit + overridable), so
+    # the function is self-contained whether sourced by module 09 or run
+    # standalone. A caller that already exports these wins (:= only fills gaps).
+    : "${STEALTHVM_ROOT:=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd || printf '.')}"
+    : "${ROOT_DIR:=${STEALTHVM_ROOT}}"       # repo root (scripts/acpi/, model_oem_pool.txt)
+    : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+    : "${OUT_DIR:=${SPOOF_ACPI_OUT_DIR:-${STEALTHVM_PREFIX}/acpi-spoof}}"
+    : "${QEMU_SRC:=.}"                       # QEMU source tree (module 09 exports it)
+    : "${LOG_FILE:=/dev/stderr}"            # diagnostics sink (bare $LOG_FILE used below)
+    : "${ROOT_ESC:=}"                        # privilege prefix (e.g. "sudo"); empty = none
+    : "${SUDO_USER:=${USER:-root}}"
+    : "${USER:=${SUDO_USER:-root}}"
+    # CPU virtualization vendor (svm=AMD / vmx=Intel): selects the OEM pool and
+    # Creator ID. Derive from the host when the caller did not set it.
+    if [[ -z "${CPU_VIRTUALIZATION:-}" ]]; then
+        if   grep -qw svm /proc/cpuinfo 2>/dev/null; then CPU_VIRTUALIZATION=svm
+        elif grep -qw vmx /proc/cpuinfo 2>/dev/null; then CPU_VIRTUALIZATION=vmx
+        else CPU_VIRTUALIZATION=""; fi
+    fi
 
     # ---------------- arg parsing ----------------
     local DRY_RUN=${SPOOF_ACPI_DRY_RUN:-0}
@@ -249,9 +284,21 @@ spoof_acpi() {
       dma_sig_hex=$(printf '%s' "$dma_sig_hex" | LC_ALL=C tr 'a-f' 'A-F')
     fi
 
-    # ---------------- monthly-rotation seed ----------------
+    # ---------------- deterministic OEM-identity seed (R24 M9) ----------------
+    # The pre-fix seed mixed in `date -u +%Y%m`, so the ACPI OEM identity
+    # silently ROTATED at every UTC month boundary -- nondeterministic, and at
+    # odds with acpi-native-diff.py (which keys off a stable signature) and with
+    # the rest of the project's STEALTHVM_SEED model. Unify on STEALTHVM_SEED when
+    # present; otherwise fall back to a host-stable (machine-id + hostname) seed
+    # with NO time component, so repeated builds on the same host (or with the
+    # same STEALTHVM_SEED) are byte-identical. Rotate deliberately by changing
+    # STEALTHVM_SEED, not by waiting for a calendar month to tick over.
     local seed_src seed_hex
-    seed_src="$(cat /etc/machine-id 2>/dev/null || echo unknown)$(date -u +%Y%m)$(hostname 2>/dev/null)"
+    if [[ -n "${STEALTHVM_SEED:-}" ]]; then
+        seed_src="stealthvm-acpi-oem:${STEALTHVM_SEED}"
+    else
+        seed_src="stealthvm-acpi-oem:$(cat /etc/machine-id 2>/dev/null || echo unknown):$(hostname 2>/dev/null || echo host)"
+    fi
     seed_hex=$(printf '%s' "$seed_src" | sha256sum | awk '{print $1}')
     _next_rand() {
       local s="$seed_hex"

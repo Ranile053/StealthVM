@@ -9,9 +9,19 @@
 #
 # Optional settings:
 #   HWPROFILE_PYTHON  Python 3.8+ interpreter (default: python3, then python)
-#   HWPROFILE_MAP     mapping to use when none is given
+#   HWPROFILE_MAP     mapping to use when hwprofile_export or hwprofile_validate_env gets none
 #                     (default: examples/hardware-profile.map.json)
-# hwprofile_resolve_from_env has its own settings, listed there.
+# hwprofile_resolve_from_env, the stealthvm.conf hook, has its own settings, listed there.
+#
+# Fields without a value: a dump says null for what the host does not reveal (serials
+# without root, no TPM, fewer disks than the mapping expects). Such a field is left out by
+# name, so the caller's configured value stays. An unknown field, an invalid manifest or a
+# missing CPU field is still an error.
+#
+# Derived values: a mapping that feeds VM_SOCKETS, VM_CORES and VM_THREADS describes the
+# guest of stealthvm.conf. VM_CORES then becomes cores per socket (the manifest counts all of
+# them), and VM_VCPUS, SMBIOS_CPU_VERSION and SMBIOS_CPU_MANUFACTURER follow from the same
+# fields. Every function below uses these values, so an export and a later check agree.
 
 _HWPROFILE_ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || _HWPROFILE_ROOT=.
 _HWPROFILE_LAST_MAP=${_HWPROFILE_LAST_MAP:-}
@@ -20,7 +30,8 @@ _hwprofile_say() {
     printf 'hwprofile: %s\n' "$1" >&2
 }
 
-_hwprofile_tool() {
+# _hwprofile_python ARG...: run the first working Python, isolated from the environment.
+_hwprofile_python() {
     local python
     local -a candidates=(python3 python)
     if [[ -n ${HWPROFILE_PYTHON:-} ]]; then
@@ -29,12 +40,127 @@ _hwprofile_tool() {
     for python in "${candidates[@]}"; do
         # Run it: on Windows, python3 can be a stub that only opens the app store.
         if "$python" -I -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
-            "$python" -I "$_HWPROFILE_ROOT/scripts/hardware_profile.py" "$@"
+            "$python" -I "$@"
             return
         fi
     done
     _hwprofile_say 'no working Python 3.8+ found; set HWPROFILE_PYTHON'
     return 2
+}
+
+_hwprofile_tool() {
+    _hwprofile_python "$_HWPROFILE_ROOT/scripts/hardware_profile.py" "$@"
+}
+
+# _hwprofile_available MANIFEST MAPPING: if mapped fields have no value, print the names of
+# their variables on one line and the mapping without them on the next. Print nothing if all
+# have one, or if hardware_profile.py has to report the problem: it validates the manifest
+# and refuses unknown fields, and the guest cannot do without the CPU fields kept here.
+_hwprofile_available() {
+    _hwprofile_python -c '
+import json, sys
+
+NEEDED = {"cpu.vendor", "cpu.brand", "cpu.sockets", "cpu.physical_cores", "cpu.threads_per_core"}
+
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+def load(name):
+    with open(name, encoding="utf-8") as file:
+        return json.load(file, object_pairs_hook=unique)
+
+def missing(node, path):
+    for part in path.split("."):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isascii() and part.isdigit():
+            if int(part) >= len(node):
+                return True
+            node = node[int(part)]
+        else:
+            return node is None  # inside a null; otherwise an unknown field
+    return node is None
+
+try:
+    manifest, mapping = load(sys.argv[1]), load(sys.argv[2])
+    absent = [path for path in mapping if path not in NEEDED and missing(manifest, path)]
+    names = [mapping[path] if isinstance(mapping[path], str) else mapping[path]["name"] for path in absent]
+    kept = json.dumps({path: target for path, target in mapping.items() if path not in absent})
+    if absent and all(name.isidentifier() and name.isascii() for name in names):
+        sys.stdout.reconfigure(newline="\n")
+        print(" ".join(names))
+        print(kept)
+except Exception:
+    pass  # not usable here, so the tool reads the original files and says why
+' "$1" "$2"
+}
+
+# _hwprofile_env MANIFEST MAPPING: print the NAME=value lines to export, quoted for the shell.
+# A first line "# no value: NAME ..." lists the mapped variables that the manifest leaves open.
+_hwprofile_env() {
+    local plan lines line name status=0 temporary sockets physical threads logical
+    local -A value=()
+    plan=$(_hwprofile_available "$1" "$2") || return
+    if [[ -z $plan ]]; then
+        lines=$(_hwprofile_tool env "$1" --map "$2") || return
+    else
+        temporary=$(umask 077 && command mktemp -- "${TMPDIR:-/tmp}/hwprofile.XXXXXX") || {
+            _hwprofile_say "cannot use a temporary file in ${TMPDIR:-/tmp}"
+            return 2
+        }
+        { printf '%s\n' "${plan#*$'\n'}" >|"$temporary" && lines=$(_hwprofile_tool env "$1" --map "$temporary"); } ||
+            status=$?
+        command rm -f -- "$temporary"
+        if ((status != 0)); then
+            return "$status"
+        fi
+        plan=${plan%%$'\n'*}
+        _hwprofile_say "the manifest has no value for these, so the configured ones stay: $plan"
+        printf '# no value: %s\n' "$plan"
+    fi
+    while IFS= read -r line; do
+        value[${line%%=*}]=${line#*=}
+    done <<<"$lines"
+    if [[ -z ${value[VM_SOCKETS]:-} || -z ${value[VM_CORES]:-} || -z ${value[VM_THREADS]:-} ]]; then
+        printf '%s\n' "$lines"
+        return 0
+    fi
+
+    # <topology> can only say sockets * cores per socket * threads.
+    sockets=${value[VM_SOCKETS]} physical=${value[VM_CORES]} threads=${value[VM_THREADS]}
+    for name in "$sockets" "$physical" "$threads"; do
+        if [[ ! $name =~ ^[1-9][0-9]{0,5}$ ]]; then
+            _hwprofile_say 'VM_SOCKETS, VM_CORES and VM_THREADS must be mapped to positive counts'
+            return 1
+        fi
+    done
+    logical=${value[STEALTHVM_HW_CPU_LOGICAL]:-${value[VM_VCPUS]:-$((physical * threads))}}
+    if ((physical % sockets != 0)) || ! _hwprofile_same "$logical" "$((physical * threads))" ||
+        ! _hwprofile_same "${value[VM_VCPUS]:-$logical}" "$logical" ||
+        _hwprofile_same "${value[STEALTHVM_HW_CPU_THREADS_UNIFORM]:-true}" false; then
+        _hwprofile_say 'this CPU is not sockets * cores * threads (mixed core types, offline CPUs or uneven sockets); use a mapping without cpu.sockets, cpu.physical_cores and cpu.threads_per_core and set VM_SOCKETS, VM_CORES, VM_THREADS and VM_VCPUS in stealthvm.conf'
+        return 1
+    fi
+    while IFS= read -r line; do
+        case $line in
+            VM_CORES=*) printf 'VM_CORES=%d\n' "$((physical / sockets))" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <<<"$lines"
+    if [[ -z ${value[VM_VCPUS]+set} ]]; then
+        printf 'VM_VCPUS=%d\n' "$logical"
+    fi
+    if [[ -n ${value[CPUID_BRAND]+set} && -z ${value[SMBIOS_CPU_VERSION]+set} ]]; then
+        printf 'SMBIOS_CPU_VERSION=%s\n' "${value[CPUID_BRAND]}"
+    fi
+    if [[ -z ${value[SMBIOS_CPU_MANUFACTURER]+set} ]]; then
+        case ${value[CPUID_VENDOR]:-} in
+            GenuineIntel) printf "SMBIOS_CPU_MANUFACTURER='%s'\n" 'Intel(R) Corporation' ;;
+            AuthenticAMD) printf "SMBIOS_CPU_MANUFACTURER='%s'\n" 'Advanced Micro Devices, Inc.' ;;
+        esac
+    fi
 }
 
 # _hwprofile_same A B: compare exactly. [[ ]] ignores case if the caller set nocasematch.
@@ -116,11 +242,18 @@ _hwprofile_remember_map() {
     esac
 }
 
-# _hwprofile_derive MANIFEST MAPPING: fill the caller's array _hwprofile_values by name.
+# _hwprofile_derive MANIFEST MAPPING: fill the caller's array _hwprofile_values by name, and
+# _hwprofile_open with the mapped variables that have no value in the manifest.
 _hwprofile_derive() {
-    local _hwprofile_lines _hwprofile_line
-    _hwprofile_lines=$(_hwprofile_tool env "$1" --map "$2") || return
+    local _hwprofile_lines _hwprofile_line _hwprofile_word
+    _hwprofile_lines=$(_hwprofile_env "$1" "$2") || return
     while IFS= read -r _hwprofile_line; do
+        if [[ $_hwprofile_line == '# no value: '* ]]; then
+            for _hwprofile_word in ${_hwprofile_line#'# no value: '}; do
+                _hwprofile_open[$_hwprofile_word]=1
+            done
+            continue
+        fi
         eval "_hwprofile_values[${_hwprofile_line%%=*}]=${_hwprofile_line#*=}"
     done <<<"$_hwprofile_lines"
 }
@@ -153,7 +286,7 @@ hwprofile_export() {
         return 2
     fi
     _hwprofile_map=${3:-${HWPROFILE_MAP:-$_HWPROFILE_ROOT/examples/hardware-profile.map.json}}
-    _hwprofile_lines=$(_hwprofile_tool env "$2" --map "$_hwprofile_map") || return
+    _hwprofile_lines=$(_hwprofile_env "$2" "$_hwprofile_map") || return
 
     while IFS= read -r _hwprofile_line; do
         if [[ $(declare -p "${_hwprofile_line%%=*}" 2>/dev/null) =~ ^declare\ -[^\ ]*r ]]; then
@@ -181,7 +314,7 @@ hwprofile_apply_env() {
         return 2
     fi
     # "env" validates the very bytes it maps; a separate "validate" would read the file twice.
-    _hwprofile_lines=$(_hwprofile_tool env "$1" --map "$2") || return
+    _hwprofile_lines=$(_hwprofile_env "$1" "$2") || return
     _hwprofile_assignable "$_hwprofile_lines" || return
     if [[ $3 == - ]]; then
         _hwprofile_load_unnamed "$_hwprofile_lines" || return
@@ -197,8 +330,8 @@ hwprofile_apply_env() {
 # For a config hook: apply the manifest that the environment names, or do nothing and return
 # 0 if it names none. Any failure is reported and returned; there is no fallback.
 #   STEALTHVM_HW_PROFILE_JSON  manifest; unset or empty means "not used"
-#   STEALTHVM_HW_PROFILE_MAP   mapping (default: examples/hardware-profile.map.json in
-#                             STEALTHVM_ROOT or, without that, in the current directory)
+#   STEALTHVM_HW_PROFILE_MAP   mapping (default: templates/hardware-profile.map.json in
+#                             STEALTHVM_ROOT or, without that, in the tree of this file)
 #   STEALTHVM_HW_PROFILE_ENV   env file to write, or "-" (default: hardware-profile.env in
 #                             STEALTHVM_PREFIX or, without that, in /opt/stealthvm)
 hwprofile_resolve_from_env() {
@@ -207,7 +340,7 @@ hwprofile_resolve_from_env() {
     if [[ -z $_hwprofile_manifest ]]; then
         return 0
     fi
-    _hwprofile_map=${STEALTHVM_HW_PROFILE_MAP:-${STEALTHVM_ROOT:-$(pwd)}/examples/hardware-profile.map.json}
+    _hwprofile_map=${STEALTHVM_HW_PROFILE_MAP:-${STEALTHVM_ROOT:-$_HWPROFILE_ROOT}/templates/hardware-profile.map.json}
     _hwprofile_output=${STEALTHVM_HW_PROFILE_ENV:-${STEALTHVM_PREFIX:-/opt/stealthvm}/hardware-profile.env}
     if [[ ! -f $_hwprofile_manifest || ! -r $_hwprofile_manifest ]]; then
         _hwprofile_say "STEALTHVM_HW_PROFILE_JSON is not a readable file: $_hwprofile_manifest"
@@ -224,12 +357,31 @@ hwprofile_resolve_from_env() {
     }
 }
 
+# hwprofile_is_acpi_only MANIFEST
+# Return 0 if the file only answers the ACPI_*_MODE=native questions of stealthvm.conf: the
+# older {"hardware_profile": {"acpi": ...}} form, or an "acpi" object without any identity
+# section. Return 1 for anything else, including a file that cannot be read.
+hwprofile_is_acpi_only() {
+    _hwprofile_python -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as file:
+        top = json.load(file)
+    only = isinstance(top, dict) and bool({"acpi", "hardware_profile"} & set(top)) and not (
+        {"schema_version", "meta", "cpu", "smbios", "nic", "tpm", "disks"} & set(top))
+except Exception:
+    only = False
+sys.exit(0 if only else 1)
+' "$1"
+}
+
 # hwprofile_strict_check MANIFEST MAPPING NAME...
 # Final gate: every NAME must be mapped, set in this shell and equal to its manifest value.
+# A NAME that the manifest leaves open is reported, but there is nothing to compare.
 # Every problem is reported, by position and length instead of value, before returning.
 hwprofile_strict_check() {
     local - _hwprofile_name _hwprofile_status=0
-    local -A _hwprofile_values=()
+    local -A _hwprofile_values=() _hwprofile_open=()
     set +xv
     if [[ $# -lt 3 ]]; then
         _hwprofile_say 'usage: hwprofile_strict_check MANIFEST MAPPING NAME...'
@@ -244,7 +396,9 @@ hwprofile_strict_check() {
 
     _hwprofile_derive "$1" "$2" || return
     for _hwprofile_name in "${@:3}"; do
-        if [[ -z ${_hwprofile_values[$_hwprofile_name]+set} ]]; then
+        if [[ -n ${_hwprofile_open[$_hwprofile_name]+set} ]]; then
+            _hwprofile_say "$_hwprofile_name: the manifest has no value, so nothing was compared"
+        elif [[ -z ${_hwprofile_values[$_hwprofile_name]+set} ]]; then
             _hwprofile_say "$_hwprofile_name is not in the mapping"
             _hwprofile_status=2
         elif [[ -z ${!_hwprofile_name+set} ]]; then
@@ -268,7 +422,7 @@ hwprofile_validate_env() {
     local - _hwprofile_manifest=${1:-} _hwprofile_map _hwprofile_line
     local _hwprofile_name _hwprofile_status=0
     local -a _hwprofile_expected=()
-    local -A _hwprofile_values=()
+    local -A _hwprofile_values=() _hwprofile_open=()
     set +xv
     _hwprofile_map=${_HWPROFILE_LAST_MAP:-${HWPROFILE_MAP:-$_HWPROFILE_ROOT/examples/hardware-profile.map.json}}
     if [[ $# -gt 0 ]]; then
@@ -296,6 +450,11 @@ hwprofile_validate_env() {
     _hwprofile_derive "$_hwprofile_manifest" "$_hwprofile_map" || return
     for _hwprofile_line in "${_hwprofile_expected[@]}"; do
         _hwprofile_name=${_hwprofile_line%%=*}
+        if [[ -n ${_hwprofile_open[$_hwprofile_name]+set} ]]; then
+            _hwprofile_say "mismatch: a value of $_hwprofile_name was expected, but the manifest has none"
+            _hwprofile_status=$((_hwprofile_status > 1 ? _hwprofile_status : 1))
+            continue
+        fi
         if [[ -z ${_hwprofile_values[$_hwprofile_name]+set} ]]; then
             _hwprofile_say "$_hwprofile_name is not in the mapping"
             _hwprofile_status=2

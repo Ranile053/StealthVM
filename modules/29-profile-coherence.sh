@@ -24,7 +24,9 @@ FASTPATH_ENV_FILE="${STEALTHVM_PREFIX}/fastpath-env"
 SIDECHAN_ENV_FILE="${STEALTHVM_PREFIX}/sidechan-env"
 SMBIOS_ENV_FILE="${STEALTHVM_PREFIX}/smbios-env"
 COHERENCE_ENV_FILE="${STEALTHVM_PREFIX}/coherence-env"
-PROFILE_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/profile-corpus.sh"
+# F-16: renamed from the ambiguous profile-corpus.sh (basename-collided with
+# templates/profile-corpus.sh, the real persona corpus) to sidechan-model-corpus.sh.
+PROFILE_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/sidechan-model-corpus.sh"
 PROCBASED_CORPUS="${STEALTHVM_ROOT}/templates/sidechan/procbased-ctls2-corpus.sh"
 SIDECHAN_PATCH="${STEALTHVM_ROOT}/patches/kvm/sidechan-msrs.patch"
 NESTED_PATCH="${STEALTHVM_ROOT}/patches/kvm/nested-vmx-msr-mask.patch"
@@ -79,20 +81,34 @@ co_preflight() {
     source "${PROFILE_ENV_FILE}"
     : "${STEALTHVM_PROFILE_NAME:?missing STEALTHVM_PROFILE_NAME}"
     : "${STEALTHVM_PROFILE_INT:?missing STEALTHVM_PROFILE_INT}"
-    case "${STEALTHVM_PROFILE_NAME}:${STEALTHVM_PROFILE_INT}" in
-        adl:1|adl-p:1|rpl:1|rpl-s:1)   CO_PROFILE_FAMILY="adl" ;;
-        skx:2|skx-sp:2|clx:2|clx-sp:2) CO_PROFILE_FAMILY="skx" ;;
-        icx:3|icx-sp:3)                CO_PROFILE_FAMILY="icx" ;;
-        spr:4|spr-sp:4)                CO_PROFILE_FAMILY="spr" ;;
-        off:0) log "profile=off; coherence gate is a no-op"; exit 0 ;;
-        *) die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT}" ;;
-    esac
-    log "source of truth: profile=${STEALTHVM_PROFILE_NAME} int=${STEALTHVM_PROFILE_INT}"
+    # F-04/D1: validate against the canonical lib/profile-env.sh table (sourced
+    # via common.sh) and collapse to the base family for the Intel-only checks
+    # below (rpl*/clx* -> adl/skx, exactly as lib/profile-env.sh does). off and
+    # AMD personas are a clean no-op for THIS (Intel) coherence gate -- not a
+    # bogus "mismatch" die. The previous hardcoded Intel-only case drifted from
+    # the shared encoder and hard-failed every valid AMD (int 5..8) persona.
+    if ! stealthvm_profile_validate "${STEALTHVM_PROFILE_NAME}" "${STEALTHVM_PROFILE_INT}"; then
+        die_m "profile-env name/int mismatch: ${STEALTHVM_PROFILE_NAME}/${STEALTHVM_PROFILE_INT} (not a canonical lib/profile-env.sh pair)"
+    fi
+    if (( STEALTHVM_PROFILE_INT == 0 )); then
+        log "profile=off; coherence gate is a no-op"; exit 0
+    fi
+    if (( STEALTHVM_PROFILE_INT >= 5 )); then
+        log "profile=${STEALTHVM_PROFILE_NAME} (int=${STEALTHVM_PROFILE_INT}) is an AMD persona; the Intel profile-coherence gate is a no-op (AMD coherence is owned by the AMD stack); skipping"
+        exit 0
+    fi
+    CO_PROFILE_FAMILY="$(stealthvm_profile_base "${STEALTHVM_PROFILE_NAME}")" \
+        || die_m "cannot resolve base family for ${STEALTHVM_PROFILE_NAME}"
+    log "source of truth: profile=${STEALTHVM_PROFILE_NAME} int=${STEALTHVM_PROFILE_INT} family=${CO_PROFILE_FAMILY}"
 }
 co_check_fastpath_env() {
     [[ -r "${FASTPATH_ENV_FILE}" ]] || die_m "${FASTPATH_ENV_FILE} missing; run modules/24-fastpath-nested.sh first"
     local nested
-    nested=$(set +u; . "${FASTPATH_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE:-}")
+    # F-13: module 24 now records the resolved integer as
+    # STEALTHVM_NESTED_VMX_MASK_PROFILE_INT (the old name doubled as the conf
+    # selector). Prefer the new field; fall back to the legacy name so an
+    # env written by a pre-F-13 module 24 still validates during an upgrade.
+    nested=$(set +u; . "${FASTPATH_ENV_FILE}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE_INT:-${STEALTHVM_NESTED_VMX_MASK_PROFILE:-}}")
     # Canonical decimal only, compared as a string. Inside (( )) a value such as
     # 08 is an invalid octal literal: the test errors out as "false" and the
     # mismatch would be logged as ok.

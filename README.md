@@ -35,7 +35,7 @@ PowerShell 스크립트가 게스트-내부 아티팩트를 다룬다. 두 계�
 | 하드웨어 passthrough (GPU/NVMe/NIC/USB) | VFIO full passthrough + virtio 블랙리스트 | 02, 06, 12 |
 | 타이밍 | CPU 핀닝/hugepages + TSC 10 ppm 게이트 + rdtsc-flatten | 05, 16, 19 |
 | TPM / 측정부팅 | swtpm 제조사 위조 + EK/PCR0 + OVMF Secure Boot 요청 (키 등록·부팅 별도 검증) | 03, 04, 13 |
-| HV persona / 중첩 (opt-in) | TLFS v8/v9 persona, nested enlightenment (기본 OFF) | 17, 30, 32 |
+| HV persona / 중첩 | TLFS v8/v9 persona(모듈 30: 기본 `STEALTHVM_HV_V9_ENABLE=1`, 단 `KVM_PATCH=true` 전까지 strict NO-OP), nested enlightenment(모듈 32: 노브 기본 전부 OFF) | 17, 30, 32 |
 | AMD Zen4/Zen5 persona | SMBIOS/ACPI/MSR/PCI/RAPL/CPPC/IBS corpus | 33–38 |
 | 게스트 아티팩트 | verify.ps1 / cleanup.ps1 (게스트 이미지 의존) | Guest Scripts |
 
@@ -254,7 +254,7 @@ IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택�
 | 21–23 | R8.1 · `i` | preempt-timer fire-latency · pcihp AML 식별자 제거 · per-VM UUID→KVM anchor |
 | 24–28 | R9.1 · `j` | VMX fastpath / nested-VMX mask / perf-MSR #GP / AppArmor / anchor 마이그 / sidechan MSR |
 | 29 | R10 | persona↔MSR↔ACPI cross-module coherence 게이트(불일치 시 bail-out) |
-| 30–31 | R10 · `k` | Hyper-V TLFS v9 persona(opt-in) · ACPI deep tables v7–v12(QEMU) |
+| 30–31 | R10 · `k` | Hyper-V TLFS v9 persona(기본 `STEALTHVM_HV_V9_ENABLE=1`; `KVM_PATCH=true` 전까지 strict NO-OP, 끄려면 `STEALTHVM_HV_V9_ENABLE=0`) · ACPI deep tables v7–v12(QEMU) |
 | 32 | R12 · `m` | Hyper-V nested enlightenment(sysfs `hv_*`, **기본 전부 OFF**) |
 | 33–38 | R11–R20 · `l` | AMD Zen4/Zen5 persona: SMBIOS/MSR/ACPI(SRAT/HMAT/PPTT/IVRS)/platform/IBS/RAPL |
 
@@ -319,6 +319,12 @@ HOST_CPUS="0-3"
 
 AMD persona 는 `conf/stealthvm.conf.d/30-r11-amd.conf`, Hyper-V nested 노브는
 `conf/stealthvm.conf.d/32-hv-nested.conf`(기본 전부 OFF)에서 토글합니다.
+이 조각들은 `install.sh`(`check_config` → `stealthvm_load_conf_d`)가 `stealthvm.conf`
+를 읽은 **뒤** 사전순으로 소싱하므로(메뉴·`--full`·`--module` 모두 동일), 조각에
+설정한 값이 `stealthvm.conf` 의 기본값을 덮어씁니다. AMD 스택은 opt-in 입니다:
+`30-r11-amd.conf` 의 `STEALTHVM_PROFILE_NAME=genoa-9654` 줄 주석을 해제해야 활성화되며
+(기본은 주석 처리되어 Intel 빌드가 유지됨), `STEALTHVM_PERSONA`/`STEALTHVM_AMD_PROFILE`
+는 그 이름에서 자동 유도됩니다(별도 선택자를 직접 설정하지 마십시오).
 
 ## vs AutoVirt
 
@@ -662,7 +668,7 @@ R7 draft 는 `Device(PEHP){ _HID=ACPI0033 }` 에 `Memory32Fixed(0xFEC00000, 0x10
 ### Apply order
 1. `modules/01-base-setup.sh` — conditional modprobe config (shaping only when patched kvm.ko loaded).
 2. `modules/02..20` — unchanged R7.1 flow.
-3. `modules/21-preempt-timer-latency.sh` — reads `/opt/stealthvm/rdtsc-env`.
+3. `modules/21-preempt-timer-latency.sh` — reads `/opt/stealthvm/rdtsc-env` (verify only; `stealthvm_tsc_deadline_fire_ns` is owned/pushed by module 19's `stealthvm-rdtsc-shape.service`, F-10).
 4. `modules/22-pcihp-hardening.sh` — reads `/opt/stealthvm/smbios-env`; emits XML + QEMU marker.
 5. `modules/23-vm-uuid-plumbing.sh` — installs `/usr/local/sbin/stealthvm-set-vm-uuid` + libvirt hook.
 

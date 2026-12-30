@@ -19,11 +19,41 @@ check_cpu_placement
 check_page_size
 [[ "${VM_NAME:-}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "안전하지 않은 VM_NAME"
 
+# ── 공유 산출물 읽기 ────────────────────────────────────────
+# 0 = 읽을 수 있는 파일, 1 = 없음. 있는데 읽을 수 없거나 유무를 알 수 없으면 중단한다.
+# 모듈 00 은 profile-env 를 0600 root 로 만든다. 일반 사용자로 실행했을 때 이것을
+# "없음"으로 보면 예제 기본값으로 만든 XML 이 조용히 나온다.
+shared_file_readable() {
+    local file="$1" dir
+    if [[ -f "$file" && -r "$file" ]]; then return 0; fi
+    dir="$(dirname -- "$file")"
+    while [[ ! -e "$dir" && "$dir" != / && "$dir" != . ]]; do dir="$(dirname -- "$dir")"; done
+    if [[ -e "$file" || -L "$file" || ! -d "$dir" || ! -x "$dir" ]]; then
+        die "$file 을 읽을 수 없습니다 — 권한과 종류를 확인하거나 sudo 로 실행하세요 (없는 것으로 보지 않습니다)"
+    fi
+    return 1
+}
+
+# /opt/stealthvm 의 env 파일은 VM 하나의 설정으로 만들지만 이름에 VM 이 없다.
+# 0 = 사용, 1 = 없음. STEALTHVM_ENV_VM="<VM_NAME>" 표시가 다른 VM 이면 중단한다.
+# 표시는 선택 사항이다. 설정이 파일보다 나중에 바뀌었으면 경고만 한다.
+shared_env_usable() {
+    local file="$1" producer="$2" vm
+    shared_file_readable "$file" || return 1
+    vm="$(sed -n "s/^STEALTHVM_ENV_VM=[\"']\{0,1\}\([^\"']*\).*/\1/p" "$file" | tail -1)"
+    if [[ -n "$vm" && "$vm" != "$VM_NAME" ]]; then
+        die "$file 은 다른 VM('$vm')의 산출물입니다 — '$VM_NAME' 설정으로 modules/$producer 를 다시 실행하세요"
+    fi
+    if [[ "$SCRIPT_DIR/stealthvm.conf" -nt "$file" ]]; then
+        log_warn "stealthvm.conf 가 $file 보다 나중에 바뀌었습니다 — 관련 설정을 고쳤다면 modules/$producer 를 다시 실행하세요"
+    fi
+}
+
 # ── R6 D1: TSC/ARAT/HPET env (모듈 16 산출물) ───────────────
 # 출처를 증명할 수 없는 주파수는 XML에 지정하지 않는다.
 TSC_ENV_FILE="${TSC_ENV_FILE:-/opt/stealthvm/tsc-env}"
 tsc_frequency=""
-if read_tsc_record "$TSC_ENV_FILE"; then
+if shared_file_readable "$TSC_ENV_FILE" && read_tsc_record "$TSC_ENV_FILE"; then
     tsc_frequency=" frequency='$HOST_TSC_HZ'"
 else
     log_warn "TSC 증빙 누락·만료·불일치 — 주파수 미지정, 정밀도 미검증"
@@ -38,8 +68,10 @@ fi
 # profile-env 가 없으면 conf/환경의 STEALTHVM_PROFILE_TSX_CTRL(또는 0x0)로 폴백.
 # 이 파일은 모듈 00 이 0600 root:root 로 생성하는 신뢰 산출물이다(다른
 # /opt/stealthvm/*-env 로드와 동일한 취급).
-PROFILE_ENV_FILE="${PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}"
-if [[ -r "$PROFILE_ENV_FILE" ]]; then
+PROFILE_ENV_FILE="${PROFILE_ENV_FILE:-${STEALTHVM_PROFILE_ENV_FILE:-/opt/stealthvm/profile-env}}"
+profile_env_loaded=0
+if shared_env_usable "$PROFILE_ENV_FILE" 00-profile-env.sh; then
+    profile_env_loaded=1
     # shellcheck disable=SC1090
     source "$PROFILE_ENV_FILE"
     log_info "profile-env 로드: profile=${STEALTHVM_PROFILE_NAME:-?} TSX_CTRL=${STEALTHVM_PROFILE_TSX_CTRL:-?}"
@@ -50,9 +82,28 @@ fi
 : "${STEALTHVM_PROFILE_TSX_CTRL:=0x0}"
 : "${STEALTHVM_GUEST_TSX_CPUID:=auto}"
 
+# H-09: profile-env 가 없거나 이전 프로필의 것이면 STEALTHVM_PROFILE 과 다른 CPU 기능이
+# 나온다. 이름은 모듈 00 처럼 코퍼스로 풀어 별칭(adl = adl-p)을 같은 프로필로 본다.
+check_profile_env() {
+    local corpus="$SCRIPT_DIR/templates/profile-corpus.sh" canon tsx
+    [[ -n "${STEALTHVM_PROFILE:-}" ]] || return 0
+    canon="$(bash "$corpus" resolve "$STEALTHVM_PROFILE")" \
+        || die "STEALTHVM_PROFILE='$STEALTHVM_PROFILE' 을 해석할 수 없습니다"
+    if (( profile_env_loaded )); then
+        [[ "${STEALTHVM_PROFILE_NAME:-}" == "$canon" ]] \
+            || die "$PROFILE_ENV_FILE 은 '${STEALTHVM_PROFILE_NAME:-?}' 프로필인데 STEALTHVM_PROFILE 은 '$canon' 입니다 — modules/00-profile-env.sh 를 다시 실행하세요"
+        return 0
+    fi
+    # 파일이 없으면 폴백 값이 선택한 프로필의 값과 같을 때만 진행한다.
+    tsx="$(bash "$corpus" env "$canon" | sed -n 's/^STEALTHVM_PROFILE_TSX_CTRL=//p')"
+    (( ${tsx:-0} == STEALTHVM_PROFILE_TSX_CTRL )) \
+        || die "프로필 '$canon' 의 TSX_CTRL 은 $tsx 인데 폴백 값은 $STEALTHVM_PROFILE_TSX_CTRL 입니다 — modules/00-profile-env.sh 를 먼저 실행하세요"
+}
+check_profile_env
+
 # ── R6 D3: IOMMU env (모듈 18 산출물) ───────────────────────
 IOMMU_ENV_FILE="${IOMMU_ENV_FILE:-/opt/stealthvm/iommu-env}"
-if [[ -r "$IOMMU_ENV_FILE" ]]; then
+if shared_env_usable "$IOMMU_ENV_FILE" 18-iommu-acpi.sh; then
     # shellcheck disable=SC1090
     source "$IOMMU_ENV_FILE"
     log_info "IOMMU env 로드: STEALTHVM_IOMMU_VENDOR=${STEALTHVM_IOMMU_VENDOR:-?}"
@@ -60,12 +111,9 @@ else
     log_warn "IOMMU env 없음 — 18-iommu-acpi.sh 를 먼저 실행하세요 (IOMMU 기능 생략)"
 fi
 
-# ── R7 D2: PCI topology env (모듈 20 산출물) ────────────────
-PCI_TOPO_ENV_FILE="${PCI_TOPO_ENV_FILE:-/opt/stealthvm/pci-topology-env}"
-if [[ -r "$PCI_TOPO_ENV_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$PCI_TOPO_ENV_FILE"
-    log_info "PCI topology env 로드: XHCI_SLOT=${STEALTHVM_PCI_XHCI_SLOT:-?}, IGPU_SLOT=${STEALTHVM_PCI_IGPU_SLOT:-?}"
+# 모듈 20 의 PCI 슬롯 값은 도메인 XML 에 쓰지 않는다. 게스트 xHCI 는 02:00.0 고정이다.
+if [[ -e "${PCI_TOPO_ENV_FILE:-/opt/stealthvm/pci-topology-env}" ]]; then
+    log_warn "pci-topology-env 의 슬롯 값은 도메인 XML 에 적용되지 않습니다 (xHCI 는 02:00.0 고정)"
 fi
 
 # ── R23 F7: WAET 정책 env (모듈 09 산출물) ──────────────────
@@ -75,7 +123,7 @@ fi
 # 패치된 QEMU(v18-waet-mode)가 ACPI 빌드 시 g_getenv 로 읽는다. 파일이 없으면
 # (정책 미설정) <qemu:env> 를 넣지 않으므로 업스트림 기본(WAET 방출)이 유지된다.
 WAET_ENV_FILE="${WAET_ENV_FILE:-/opt/stealthvm/acpi-waet-env}"
-if [[ -r "$WAET_ENV_FILE" ]]; then
+if shared_env_usable "$WAET_ENV_FILE" 09-qemu-acpi-hardening.sh; then
     # shellcheck disable=SC1090
     source "$WAET_ENV_FILE"
     log_info "WAET env 로드: STEALTHVM_ACPI_WAET_MODE=${STEALTHVM_ACPI_WAET_MODE:-?} (policy=${STEALTHVM_ACPI_WAET_POLICY:-?})"
@@ -88,7 +136,7 @@ fi
 # 시 g_getenv 로 읽는다. 파일이 없으면(정책 미설정) 주입하지 않으므로 업스트림
 # 기본(DMAR/IVRS 방출)이 유지된다.
 IOMMU_ACPI_ENV_FILE="${IOMMU_ACPI_ENV_FILE:-/opt/stealthvm/acpi-iommu-env}"
-if [[ -r "$IOMMU_ACPI_ENV_FILE" ]]; then
+if shared_env_usable "$IOMMU_ACPI_ENV_FILE" 09-qemu-acpi-hardening.sh; then
     # shellcheck disable=SC1090
     source "$IOMMU_ACPI_ENV_FILE"
     log_info "IOMMU ACPI env 로드: STEALTHVM_ACPI_DMAR_MODE=${STEALTHVM_ACPI_DMAR_MODE:-?} STEALTHVM_ACPI_IVRS_MODE=${STEALTHVM_ACPI_IVRS_MODE:-?}"
@@ -101,26 +149,18 @@ fi
 # 로 읽어 q35 ICH9 SMBus device_id 를 PCH 세대 값으로 바꾼다. 파일이 없거나
 # off 면 주입하지 않으므로 stock ICH9 ID(업스트림 동일)가 유지된다.
 ICH9_PROFILE_ENV_FILE="${ICH9_PROFILE_ENV_FILE:-/opt/stealthvm/ich9-profile-env}"
-if [[ -r "$ICH9_PROFILE_ENV_FILE" ]]; then
+if shared_env_usable "$ICH9_PROFILE_ENV_FILE" 09-qemu-acpi-hardening.sh; then
     # shellcheck disable=SC1090
     source "$ICH9_PROFILE_ENV_FILE"
     log_info "ICH9 프로파일 env 로드: STEALTHVM_ICH9_PROFILE=${STEALTHVM_ICH9_PROFILE:-?} (source=${STEALTHVM_ICH9_PROFILE_SOURCE:-?})"
 fi
 
-: "${STEALTHVM_PCI_XHCI_SLOT:=}"
-: "${STEALTHVM_PCI_XHCI_FUNC:=0x0}"
-: "${STEALTHVM_PCI_IGPU_SLOT:=}"
-: "${STEALTHVM_PCI_IGPU_FUNC:=0x0}"
-: "${STEALTHVM_DSDT_IOMMU_HID:=}"
-: "${STEALTHVM_DSDT_IOMMU_SEGMENT:=0}"
 : "${STEALTHVM_IOMMU_MODEL:=}"
-: "${STEALTHVM_IOMMU_VENDOR:=}"
 : "${STEALTHVM_IOMMU_IOAPIC_DRIVER:=kvm}"
 : "${STEALTHVM_IOMMU_INTREMAP:=off}"
 : "${STEALTHVM_IOMMU_CACHING_MODE:=off}"
 : "${STEALTHVM_IOMMU_EIM:=off}"
 : "${STEALTHVM_IOMMU_DEV_IOTLB:=off}"
-: "${STEALTHVM_RMRR_RANGES:=}"
 
 # ── R4 D1: SMBIOS overrides (모듈 10 산출물) ────────────────
 SMBIOS_ENV="/opt/stealthvm/smbios-overrides.env"
@@ -128,7 +168,11 @@ SMBIOS_EXTRA_ARGS="/opt/stealthvm/smbios-extra-args.xml"
 # AR-69: the overrides file is a single GLOBAL path with no VM in its name.
 # 두 파일을 한 번씩만 읽는다. 교체 도중의 불완전한 쌍도 거부한다.
 smbios_extra=""
-if [[ -e "$SMBIOS_ENV" || -e "$SMBIOS_EXTRA_ARGS" ]]; then
+_found=0
+for _file in "$SMBIOS_ENV" "$SMBIOS_EXTRA_ARGS"; do
+    if shared_file_readable "$_file"; then _found=1; fi
+done
+if (( _found )); then
     [[ -s "$SMBIOS_ENV" && -s "$SMBIOS_EXTRA_ARGS" ]] || die "SMBIOS 산출물 쌍 누락"
     _env="$(cat "$SMBIOS_ENV")" || die "SMBIOS env 읽기 실패"
     smbios_extra="$(cat "$SMBIOS_EXTRA_ARGS")" || die "SMBIOS 조각 읽기 실패"
@@ -145,7 +189,7 @@ fi
 NIC_HARDENING_CONF="/opt/stealthvm/nic-hardening.conf"
 # AR-69: same VM-ownership guard as the SMBIOS overrides — don't apply another
 # VM's MAC / interface mode through this shared global file.
-if [[ -f "$NIC_HARDENING_CONF" ]]; then
+if shared_file_readable "$NIC_HARDENING_CONF"; then
     _nic_vm="$(sed -n 's/^STEALTHVM_NIC_VM=//p' "$NIC_HARDENING_CONF" | head -1 | tr -d '"')"
     if [[ -n "$_nic_vm" && "$_nic_vm" != "${VM_NAME:-}" ]]; then
         log_warn "NIC 하드닝 설정이 다른 VM('$_nic_vm')용 — 현재 VM 에 적용하지 않음 (AR-69). 12-nic-hardening.sh 재실행 필요"
@@ -245,6 +289,150 @@ resolve_emulator_bin() {
     printf '%s\n' "/usr/bin/qemu-system-x86_64"
 }
 
+# <type machine=…> 값을 출력한다. $1 = 에뮬레이터. STEALTHVM_MACHINE_TYPE 이 우선한다.
+# QEMU 가 기본값을 지원하지 않으면(예: Debian 12 의 7.2) 그 QEMU 의 최신 q35 를 쓴다.
+# 템플릿의 PCIe 구성과 secure loader 때문에 q35 만 허용한다.
+resolve_machine_type() {
+    local want="${STEALTHVM_MACHINE_TYPE:-}" type list alias
+    type="${want:-pc-q35-8.2}"
+    [[ "$type" =~ ^pc-q35-[A-Za-z0-9.-]+$ ]] \
+        || die "STEALTHVM_MACHINE_TYPE='$want' — 버전이 있는 q35 머신 타입만 쓸 수 있습니다 (예: pc-q35-8.2)"
+    list="$(timeout 10 "$1" -machine help 2>/dev/null)" || list=""
+    if [[ "$list" != *pc-q35-* ]]; then
+        log_warn "$1 의 머신 타입 목록을 확인하지 못했습니다 — $type 지원 여부 미검증"
+    elif [[ $'\n'"$list" != *$'\n'"$type "* ]]; then
+        [[ -z "$want" ]] || die "STEALTHVM_MACHINE_TYPE='$want' — $1 이 지원하지 않습니다 ('-machine help' 로 확인)"
+        alias="$(sed -n 's/^q35 .*(alias of \(pc-q35-[A-Za-z0-9.-]*\)).*/\1/p' <<< "$list")"
+        [[ -n "$alias" ]] || die "$1 은 $type 을 지원하지 않습니다 — STEALTHVM_MACHINE_TYPE 을 지정하세요"
+        log_warn "$1 은 $type 을 지원하지 않아 $alias 를 씁니다 — QEMU 를 올려도 유지하려면 STEALTHVM_MACHINE_TYPE 으로 고정하세요"
+        type="$alias"
+    fi
+    printf '%s\n' "$type"
+}
+
+# 같은 빌드의 OVMF CODE 와 VARS 템플릿을 고른다 → 호출자의 ovmf_code, ovmf_vars_template.
+#   OVMF_BUILD_CUSTOM=true  모듈 03 의 산출물 또는 OVMF_CODE
+#   그 밖                    산출물 경로로 남은 OVMF_CODE 는 무시하고 배포판 파일을 찾는다
+# OVMF_VARS_TEMPLATE 은 항상 우선한다. 경로를 직접 지정하므로 libvirt 의 펌웨어 자동
+# 선택(firmware='efi', <firmware>)과 섞지 않는다. 그 방식은 디스크립터가 있는 펌웨어만
+# 찾고, libvirt 9.0 은 섞인 정의를 거부한다.
+select_ovmf() {
+    local build="/opt/stealthvm/ovmf" pair code vars file
+    ovmf_code="${OVMF_CODE:-}"
+    ovmf_vars_template="${OVMF_VARS_TEMPLATE:-}"
+    if [[ "${OVMF_BUILD_CUSTOM:-false}" == "true" ]]; then
+        : "${ovmf_code:=$build/OVMF_CODE.fd}"
+    elif [[ "$ovmf_code" == "$build"/* ]]; then
+        log_info "OVMF_BUILD_CUSTOM 이 true 가 아니므로 OVMF_CODE=$ovmf_code 대신 배포판 OVMF 를 찾습니다"
+        ovmf_code=""
+    fi
+    if [[ -z "$ovmf_code" ]]; then
+        # <loader secure='yes'> 에는 SMM 을 지원하는 빌드가 필요하다. 키가 등록된 VARS 를 먼저 찾는다.
+        for pair in \
+            "/usr/share/OVMF/OVMF_CODE_4M.ms.fd /usr/share/OVMF/OVMF_VARS_4M.ms.fd" \
+            "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd /usr/share/OVMF/OVMF_VARS_4M.fd" \
+            "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd" \
+            "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd" \
+            "/usr/share/OVMF/OVMF_CODE.secboot.fd /usr/share/OVMF/OVMF_VARS.fd"; do
+            read -r code vars <<< "$pair"
+            if [[ -f "$code" && -f "$vars" ]]; then
+                ovmf_code="$code"
+                : "${ovmf_vars_template:=$vars}"
+                break
+            fi
+        done
+        [[ -n "$ovmf_code" ]] \
+            || die "SMM 을 지원하는 배포판 OVMF_CODE·OVMF_VARS 쌍이 없습니다 — OVMF 패키지를 설치하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 지정하세요"
+    elif [[ -z "$ovmf_vars_template" ]]; then
+        # OVMF_CODE_4M.secboot.fd → OVMF_VARS_4M.secboot.fd, 없으면 OVMF_VARS_4M.fd
+        file="${ovmf_code##*/}"
+        ovmf_vars_template="${ovmf_code%/*}/${file/CODE/VARS}"
+        [[ -f "$ovmf_vars_template" ]] || ovmf_vars_template="${ovmf_code%/*}/$(sed 's/CODE/VARS/; s/\.secboot//' <<< "$file")"
+    fi
+    [[ "$ovmf_code" != "$ovmf_vars_template" ]] \
+        || die "OVMF_CODE='$ovmf_code' 와 짝이 되는 VARS 를 알 수 없습니다 — OVMF_VARS_TEMPLATE 을 지정하세요"
+    for file in "$ovmf_code" "$ovmf_vars_template"; do
+        shared_file_readable "$file" \
+            || die "OVMF 파일이 없습니다: $file — modules/03-ovmf-build.sh 를 실행하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 확인하세요"
+    done
+}
+
+# VM 이름과 OUI 마다 MAC 을 한 번만 만들어 identity 저장소에 둔다. sv_persist_id 는
+# 저장하지 못해도 새 난수를 성공으로 돌려주므로 두 번 읽어 확인한다.
+persistent_mac() {
+    local oui="${NIC_MAC_OUI:-E8:9A:8F}" key mac
+    if [[ ! "$oui" =~ ^[0-9A-Fa-f][02468ACEace](:[0-9A-Fa-f]{2}){2}$ ]]; then
+        log_err "NIC_MAC_OUI='$oui' — 유니캐스트 OUI 가 아닙니다 (예: E8:9A:8F)"
+        return 1
+    fi
+    key="NIC_MAC_$(printf '%s %s' "$VM_NAME" "${oui^^}" | sha256sum | cut -c1-12)"
+    mac="$(sv_persist_id "$key" gen_mac "$oui")"
+    if [[ "$mac" != "$(sv_persist_id "$key" gen_mac "$oui")" ]]; then
+        log_err "MAC 주소를 저장할 수 없습니다: ${STEALTHVM_IDENTITY_FILE:-?} — 소유자와 쓰기 권한을 확인하세요"
+        return 1
+    fi
+    printf '%s\n' "$mac"
+}
+
+# USB_DEVICES 항목 하나를 "0x046d 0xc08b"(벤더 제품)로 출력한다.
+parse_usb_device() {
+    local id='(0[xX])?([0-9a-fA-F]{1,4})'
+    if [[ "$1" =~ ^vendorid=$id,productid=$id$ ]]; then
+        printf '0x%04x 0x%04x\n' "0x${BASH_REMATCH[2]}" "0x${BASH_REMATCH[4]}"
+    elif [[ "$1" =~ ^productid=$id,vendorid=$id$ ]]; then
+        printf '0x%04x 0x%04x\n' "0x${BASH_REMATCH[4]}" "0x${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+}
+
+# LG_SHMEM_SIZE 를 MiB 로 출력한다. 단위가 없으면 MiB 다. QEMU 는 2의 거듭제곱만 받는다.
+shmem_size_mib() {
+    local raw="${LG_SHMEM_SIZE:-128M}" mib
+    if [[ "$raw" =~ ^([1-9][0-9]{0,5})(M|MiB|G|GiB)?$ ]]; then
+        mib="${BASH_REMATCH[1]}"
+        if [[ "${BASH_REMATCH[2]}" == G* ]]; then mib=$((mib * 1024)); fi
+        if (( (mib & (mib - 1)) == 0 )); then
+            printf '%s\n' "$mib"
+            return 0
+        fi
+    fi
+    log_err "LG_SHMEM_SIZE='$raw' — 2의 거듭제곱인 크기를 M 또는 G 단위로 지정하세요 (예: 128M)"
+    return 1
+}
+
+# iommu-env 의 설정으로 <devices> 안에 넣을 <iommu> 를 출력한다. 모델이 없으면 빈 출력.
+# <iommu model='amd'> 는 최신 libvirt 에만 있다. 없는 버전에서는 스키마 검사가 거부한다.
+iommu_device_xml() {
+    local model="$STEALTHVM_IOMMU_MODEL" intremap="$STEALTHVM_IOMMU_INTREMAP" options
+    [[ -n "$model" ]] || return 0
+    options="intremap='$intremap' iotlb='$STEALTHVM_IOMMU_DEV_IOTLB'"
+    case "$model" in
+        intel)
+            if [[ "$STEALTHVM_IOMMU_EIM" == "on" && "$intremap" != "on" ]]; then
+                log_err "STEALTHVM_IOMMU_EIM=on 에는 STEALTHVM_IOMMU_INTREMAP=on 이 필요합니다"
+                return 1
+            fi
+            options+=" caching_mode='$STEALTHVM_IOMMU_CACHING_MODE' eim='$STEALTHVM_IOMMU_EIM'"
+            ;;
+        amd) ;;
+        *)
+            log_err "STEALTHVM_IOMMU_MODEL='$model' — intel 또는 amd 여야 합니다"
+            return 1
+            ;;
+    esac
+    if [[ "$intremap" == "on" && "$STEALTHVM_IOMMU_IOAPIC_DRIVER" != "qemu" ]]; then
+        log_err "STEALTHVM_IOMMU_INTREMAP=on 에는 STEALTHVM_IOMMU_IOAPIC_DRIVER=qemu 가 필요합니다 (현재 '$STEALTHVM_IOMMU_IOAPIC_DRIVER')"
+        return 1
+    fi
+    printf "\n\n    <iommu model='%s'>\n      <driver %s/>\n    </iommu>" "$model" "$options"
+}
+
+# virtio 장치는 쓰지 않는다. $1 에서 찾은 항목을 출력한다.
+virtio_devices() {
+    grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$1" || true
+}
+
 # ── R23: Intel SGX (lib/sgx-policy.sh, docs/sgx-passthrough.md) ──
 # generate_xml 의 지역 변수 sgx_* 를 채운다. SGX_MODE=off 이고 host CPU 에 SGX 가
 # 없으면 모두 빈 문자열로 남아 생성 XML 이 바이트 단위로 그대로다.
@@ -333,9 +521,15 @@ generate_xml() {
     hv_policy="$(resolve_hv_policy)" || return 1
     if [[ "$hv_policy" == "hidden" ]]; then
         hypervclock_present="no"
+    elif [[ -n "${HV_NO_NONARCH_CORESHARING:-}" ]]; then
+        log_info "HV_NO_NONARCH_CORESHARING 은 적용하지 않습니다 — libvirt <hyperv> 에 해당 요소가 없습니다"
     fi
     # hidden: <hyperv>를 생략하고 hypervclock도 꺼야 한다. 활성 hypervclock은
     # <hyperv> 블록이 없어도 libvirt가 hv-time=on을 만들기 때문이다.
+    case "${OVERCOMMIT_CPU_PM:-on}" in
+        on|off) ;;
+        *) die "OVERCOMMIT_CPU_PM='$OVERCOMMIT_CPU_PM' — on 또는 off 여야 합니다" ;;
+    esac
 
     # R23: 아래 템플릿은 항상 kvm-pv-enforce-cpuid=on 을 내보낸다. conf 가 이를
     # 끄려고 하면 무시하지 않고 여기서 중단한다.
@@ -435,30 +629,20 @@ generate_xml() {
             ;;
     esac
 
-    local emulator_bin
+    local emulator_bin machine_type
     emulator_bin="$(resolve_emulator_bin)"
-    log_info "QEMU 에뮬레이터: $emulator_bin"
+    machine_type="$(resolve_machine_type "$emulator_bin")" || exit 1
+    log_info "QEMU 에뮬레이터: $emulator_bin ($machine_type)"
 
-    local ovmf_code="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE.fd}"
+    # VM 별 변수 저장소(ovmf_vars)는 libvirt 가 첫 시작 때 VARS 템플릿으로 만든다.
+    local ovmf_code ovmf_vars_template
     local ovmf_vars="${OVMF_VARS:-/var/lib/libvirt/qemu/nvram/${VM_NAME}_VARS.fd}"
-    # SV-029: the per-VM varstore (ovmf_vars) is *initialized from* the
-    # pristine OVMF_VARS template, so <nvram template=...> must point at VARS,
-    # not CODE. Discover the VARS template once (operator override wins).
-    local ovmf_vars_template="${OVMF_VARS_TEMPLATE:-}"
-    if [[ -z "$ovmf_vars_template" ]]; then
-        local _vt
-        for _vt in /opt/stealthvm/ovmf/OVMF_VARS.fd \
-                   /usr/share/OVMF/OVMF_VARS.fd \
-                   /usr/share/edk2/ovmf/OVMF_VARS.fd; do
-            [[ -f "$_vt" ]] && { ovmf_vars_template="$_vt"; break; }
-        done
-    fi
+    select_ovmf
+    log_info "OVMF: $ovmf_code + $ovmf_vars_template"
+    log_warn "Secure Boot 는 VARS 템플릿에 키가 등록돼 있어야 켜집니다 — 등록 여부와 부팅은 확인하지 않았습니다"
     local tpm_dir="${TPM_DIR:-/var/lib/swtpm/$VM_NAME}"
     local vm_uuid
     vm_uuid="${SMBIOS_SYS_UUID:-$(gen_uuid)}"
-
-    # 도메인 검증 전에는 VARS를 만들지 않는다. 초기화는 libvirt가 담당한다.
-    log_warn "Secure Boot 요청만 기록 — 키 등록·부팅 미검증"
 
     # ── CPU 핀닝 XML ───────────────────────────────────────
     local cpupin_xml=""
@@ -477,14 +661,14 @@ generate_xml() {
         done
         if [[ -n "${HOST_CPUS:-}" ]]; then
             cpupin_xml+="    <emulatorpin cpuset='${HOST_CPUS}'/>"$'\n'
-            cpupin_xml+="    <iothreadpin iothread='1' cpuset='${HOST_CPUS}'/>"$'\n'
         fi
     fi
 
     # ── R4 D2: 벤더 종속 feature fragment (AMD topoext 전용) ─
-    local vendor_feature_frag=""
-    if [[ -r "/opt/stealthvm/cpuid/topoext-feature.xml" ]]; then
-        vendor_feature_frag="$(cat /opt/stealthvm/cpuid/topoext-feature.xml)"
+    # 예전 AMD 설정이 남긴 조각을 Intel VM 에 넣지 않도록 벤더를 확인한다.
+    local vendor_feature_frag="" topoext_file="/opt/stealthvm/cpuid/topoext-feature.xml"
+    if [[ "${CPUID_VENDOR:-GenuineIntel}" == "AuthenticAMD" ]] && shared_file_readable "$topoext_file"; then
+        vendor_feature_frag="$(cat "$topoext_file")" || die "$topoext_file 읽기 실패"
     fi
 
     # ── TSX: guest CPUID RTM/HLE 를 effective IA32_TSX_CTRL 과 정렬 ──
@@ -520,13 +704,18 @@ generate_xml() {
         local gpu_dom gpu_bus gpu_slot gpu_func _bdf
         _bdf="$(_parse_pci_bdf "$GPU_PCI")" || die "GPU_PCI 주소 오류: $GPU_PCI"
         read -r gpu_dom gpu_bus gpu_slot gpu_func <<< "$_bdf"
+        local rom_file=""
+        if [[ -n "${GPU_VBIOS:-}" ]]; then
+            [[ "$GPU_VBIOS" == /* ]] || die "GPU_VBIOS='$GPU_VBIOS' — 절대경로여야 합니다"
+            rom_file="file='$(xml_escape "$GPU_VBIOS")' "
+        fi
         devices_xml+="
     <!-- GPU Passthrough -->
     <hostdev mode='subsystem' type='pci' managed='yes'>
       <source>
         <address domain='${gpu_dom}' bus='${gpu_bus}' slot='${gpu_slot}' function='${gpu_func}'/>
       </source>
-      <rom ${GPU_VBIOS:+file=\'$(xml_escape "$GPU_VBIOS")\' }bar='on'/>
+      <rom ${rom_file}bar='on'/>
       <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x0'/>
     </hostdev>"
 
@@ -577,14 +766,16 @@ generate_xml() {
         local nic_dev="${NIC_HARDENING_DEV:-}"
 
         case "$net_model" in
+            e1000e|rtl8139) ;;
             virtio|virtio-net|virtio-net-pci|virtio-net-device)
                 log_warn "NET_MODEL='${net_model}' (virtio) 차단 — e1000e 강제"
                 net_model="e1000e"
                 ;;
+            *) die "NET_MODEL='$net_model' — e1000e 또는 rtl8139 만 쓸 수 있습니다 (모듈 12 의 NIC_HARDENING_MODEL 이 우선합니다)" ;;
         esac
 
         if [[ -z "$mac" ]]; then
-            mac=$(gen_mac "${NIC_MAC_OUI:-E8:9A:8F}")
+            mac="$(persistent_mac)" || die "MAC 주소를 정할 수 없습니다"
         fi
 
         if [[ "$nic_mode" == "direct" && -n "$nic_dev" ]]; then
@@ -619,12 +810,12 @@ generate_xml() {
       </source>
     </hostdev>"
     else
-        for usb_dev in "${USB_DEVICES[@]}"; do
-            [[ -n "$usb_dev" ]] || continue
-            local vid pid
-            vid=$(echo "$usb_dev" | grep -oP 'vendorid=\K[^,]+')
-            pid=$(echo "$usb_dev" | grep -oP 'productid=\K[^,]+')
-            [[ -n "$vid" && -n "$pid" ]] || continue
+        local usb_index usb_ids vid pid
+        for usb_index in "${!USB_DEVICES[@]}"; do
+            [[ -n "${USB_DEVICES[usb_index]}" ]] || continue
+            usb_ids="$(parse_usb_device "${USB_DEVICES[usb_index]}")" \
+                || die "USB_DEVICES[$usb_index]='${USB_DEVICES[usb_index]}' 형식 오류 — \"vendorid=0x046d,productid=0xc08b\" 형식이어야 합니다"
+            read -r vid pid <<< "$usb_ids"
             devices_xml+="
     <hostdev mode='subsystem' type='usb' managed='yes'>
       <source>
@@ -637,40 +828,23 @@ generate_xml() {
 
     # Looking Glass IVSHMEM
     if [[ "${LOOKING_GLASS:-false}" == "true" ]]; then
+        local shmem_mib
+        shmem_mib="$(shmem_size_mib)" || die "Looking Glass 설정 오류"
         devices_xml+="
     <!-- Looking Glass IVSHMEM -->
     <shmem name='looking-glass'>
       <model type='ivshmem-plain'/>
-      <size unit='M'>${LG_SHMEM_SIZE:-128}</size>
+      <size unit='M'>${shmem_mib}</size>
     </shmem>"
     fi
 
-    # SV-028: libvirt's <page> wants a numeric size plus a KiB/MiB/GiB unit.
-    # The old form emitted size='1G' unit='G' (both invalid) and the unit's
-    # `${HUGEPAGE_SIZE: -1}` substring had no default, so it aborted under
-    # set -u when HUGEPAGE_SIZE was unset. Parse number + suffix robustly.
-    local hp_raw hp_num hp_letter hp_unit
-    hp_raw="${HUGEPAGE_SIZE:-1G}"
-    hp_num="${hp_raw//[^0-9]/}"      # digits only
-    hp_letter="${hp_raw//[0-9]/}"    # non-digits only
-    case "${hp_letter^^}" in
-        GI*|G*) hp_unit="GiB" ;;
-        MI*|M*) hp_unit="MiB" ;;
-        KI*|K*) hp_unit="KiB" ;;
-        "")     hp_unit="KiB" ;;     # bare number -> KiB (libvirt default)
-        *)      hp_unit="GiB" ;;
-    esac
-    hp_num="${hp_num:-1}"
+    # 크기는 check_page_size 가 1G 와 2M 으로 제한한다.
+    local hp_num="1" hp_unit="GiB"
+    if [[ "${HUGEPAGE_SIZE:-1G}" == "2M" ]]; then hp_num="2"; hp_unit="MiB"; fi
 
-    # SV-029: emit <nvram template=VARS> only when a template was found;
-    # otherwise emit a bare <nvram> so libvirt (firmware='efi') can resolve it
-    # instead of being pointed at a non-existent / wrong (CODE) template.
-    local nvram_xml
-    if [[ -n "$ovmf_vars_template" ]]; then
-        nvram_xml="<nvram template='$(xml_escape "$ovmf_vars_template")'>$(xml_escape "$ovmf_vars")</nvram>"
-    else
-        nvram_xml="<nvram>$(xml_escape "$ovmf_vars")</nvram>"
-    fi
+    local nvram_xml iommu_xml
+    nvram_xml="<nvram template='$(xml_escape "$ovmf_vars_template")'>$(xml_escape "$ovmf_vars")</nvram>"
+    iommu_xml="$(iommu_device_xml)" || die "IOMMU 설정 오류 — $IOMMU_ENV_FILE 과 stealthvm.conf 의 STEALTHVM_IOMMU_* 를 확인하세요"
 
     # 기본 백엔드의 유일한 소유자는 libvirt다. external은 07 배포 대상이 아니다.
     local tpm_sock="$tpm_dir/swtpm-sock"
@@ -715,7 +889,7 @@ generate_xml() {
         local _edid_vmf; _edid_vmf="$(printf '%s' "${VM_NAME:-vm}" | tr -c 'A-Za-z0-9._-' '_')"
         local _edid_file="${_edid_dir}/${_edid_vmf}.edid"
         local _edid_manifest="${_edid_dir}/${_edid_vmf}.manifest.json"
-        if [[ -r "${_edid_manifest}" ]]; then
+        if shared_file_readable "${_edid_manifest}"; then
             edid_meta="
       <stealthvm:edid connector='$(xml_escape "${EDID_DUMMY_CONNECTOR:-auto}")' consumer='host'>
         <stealthvm:edidFile>$(xml_escape "${_edid_file}")</stealthvm:edidFile>
@@ -753,17 +927,12 @@ generate_xml() {
   </memoryBacking>
 
   <vcpu placement='static'>${VM_VCPUS:-16}</vcpu>
-  <iothreads>2</iothreads>
 
   <cputune>
 ${cpupin_xml}  </cputune>
 
-  <os firmware='efi'>
-    <type arch='x86_64' machine='pc-q35-8.2'>hvm</type>
-    <firmware>
-      <feature enabled='yes' name='secure-boot'/>
-      <feature enabled='yes' name='enrolled-keys'/>
-    </firmware>
+  <os>
+    <type arch='x86_64' machine='${machine_type}'>hvm</type>
     <loader readonly='yes' secure='yes' type='pflash'>$(xml_escape "$ovmf_code")</loader>
     ${nvram_xml}
     <boot dev='hd'/>
@@ -810,7 +979,6 @@ ${cpupin_xml}  </cputune>
          qemu:commandline 의 x-force-cpuid-0x1f 로 열거한다(CPUID_1F_MODE). -->
     <topology sockets='${VM_SOCKETS:-1}' dies='1' cores='${VM_CORES:-8}' threads='${VM_THREADS:-2}'/>
     <cache mode='passthrough'/>
-    <vendor>${CPUID_VENDOR:-GenuineIntel}</vendor>
     <feature policy='disable' name='hypervisor'/>
     <feature policy='require' name='invtsc'/>
     <feature policy='require' name='x2apic'/>
@@ -844,7 +1012,6 @@ cat <<HYPERV
       <tlbflush state='${HV_TLBFLUSH:-on}'/>
       <ipi state='${HV_IPI:-on}'/>
       <evmcs state='${HV_EVMCS:-on}'/>
-      <no-nonarch-coresharing state='${HV_NO_NONARCH_CORESHARING:-on}'/>
     </hyperv>
 HYPERV
 fi )
@@ -857,13 +1024,6 @@ fi )
     <smm state='on'/>
     <ioapic driver='${STEALTHVM_IOMMU_IOAPIC_DRIVER:-kvm}'/>
     <pmu state='on'/>
-$( if [[ -n "${STEALTHVM_IOMMU_MODEL}" ]]; then
-cat <<IOMMU
-    <iommu model='${STEALTHVM_IOMMU_MODEL}'>
-      <driver intremap='${STEALTHVM_IOMMU_INTREMAP}' caching_mode='${STEALTHVM_IOMMU_CACHING_MODE}' eim='${STEALTHVM_IOMMU_EIM}' iotlb='${STEALTHVM_IOMMU_DEV_IOTLB}'/>
-    </iommu>
-IOMMU
-fi )
   </features>
 
   <clock offset='localtime'>
@@ -891,7 +1051,7 @@ fi )
 $(if [[ -z "${NVME_PCI:-}" ]]; then
 cat <<DISK
     <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2' cache='writeback' io='threads' discard='unmap' iothread='1'/>
+      <driver name='qemu' type='qcow2' cache='writeback' io='threads' discard='unmap'/>
       <source file='$(xml_escape "/var/lib/libvirt/images/${VM_NAME}.qcow2")'/>
       <target dev='sda' bus='sata'/>
     </disk>
@@ -921,12 +1081,7 @@ ${devices_xml}${sgx_memdev_xml}
     <input type='keyboard' bus='ps2'/>
 
     <!-- virtio 디바이스 완전 금지 (R4 D3 블랙리스트에서 재확인) -->
-    <memballoon model='none'/>
-
-    <!-- 직렬/병렬 포트 비활성 -->
-    <serial type='none'/>
-    <console type='none'/>
-
+    <memballoon model='none'/>${iommu_xml}
   </devices>
 
   <!-- ═══ QEMU 커맨드라인 추가 인자 (R4 D2 + D4) ═══ -->
@@ -942,16 +1097,16 @@ ${devices_xml}${sgx_memdev_xml}
     <qemu:arg value='host-x86_64-cpu.model-id=$(xml_escape "${CPUID_BRAND:-Intel(R) Core(TM) i7-11800H @ 2.30GHz}")'/>
 ${cpuid_1f_cmdline}
 
-    <!-- R4 D2+D4: CPU power management passthrough.
+$( if [[ "${OVERCOMMIT_CPU_PM:-on}" == "on" ]]; then
+cat <<CPU_PM
+    <!-- R4 D2+D4: CPU power management passthrough (OVERCOMMIT_CPU_PM).
          KVM_X86_DISABLE_EXITS_APERFMPERF + HLT + MWAIT + PAUSE 를 한 번에 활성화.
          RDTSC;CPUID;RDTSC 지터 ~1000 cycle -> ~100-300 cycle.
          APERF/MPERF 읽기를 호스트 카운터로 직통. -->
     <qemu:arg value='-overcommit'/>
     <qemu:arg value='cpu-pm=on'/>
-
-    <!-- R4 D4: KVM halt-poll 축소 — 핀닝된 vCPU 가 즉시 반응 -->
-    <qemu:arg value='-global'/>
-    <qemu:arg value='kvm.halt-poll-ns=200000'/>
+CPU_PM
+fi )
 
     <!-- RTC 안정화 -->
     <qemu:arg value='-rtc'/>
@@ -974,13 +1129,6 @@ ${ich9_env_cmdline}${sgx_qemu_args}
 
 </domain>
 XMLEOF
-
-    # libvirt 에는 serial/console 의 type='none' 이 없어 define 이 거부된다
-    # (domain_conf.c 의 virDomainChr 열거형과 RNG 스키마 모두). SGX_MODE=off 의 XML 은
-    # 바꾸지 않아야 하므로 새 모드에서만 뺀다. 생략해도 포트는 생기지 않는다.
-    if [[ "$sgx_mode" == "passthrough" ]]; then
-        sed -i -e "/^ *<serial type='none'\/>/d" -e "/^ *<console type='none'\/>/d" "$tmp_xml"
-    fi
 
     # SV-006: fail loudly if generation produced nothing usable (now on the TEMP
     # candidate, before it can replace the live file).
@@ -1015,7 +1163,7 @@ XMLEOF
     # on the already-live file and `rm`'d it on a hit; doing it here means a
     # violation discards only the temp and never deletes the previous good file.
     local virtio_hits
-    virtio_hits="$(grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$tmp_xml" || true)"
+    virtio_hits="$(virtio_devices "$tmp_xml")"
     if [[ -n "$virtio_hits" ]]; then
         log_err "virtio 디바이스 감지 — 후보 폐기, 기존 $OUTPUT_XML 유지. 매치: ${virtio_hits//$'\n'/ | }"
         rm -f "$tmp_xml"
@@ -1055,7 +1203,7 @@ validate_xml() {
     # the file — the pre-R23 `rm -f "$OUTPUT_XML"` destroyed the operator's only
     # on-disk definition.
     local virtio_hits
-    virtio_hits=$(grep -oE "(model[[:space:]]+type='virtio[^']*'|type='virtio[^']*'|model[[:space:]]+name='virtio[^']*')" "$OUTPUT_XML" || true)
+    virtio_hits="$(virtio_devices "$OUTPUT_XML")"
     if [[ -n "$virtio_hits" ]]; then
         log_err "virtio 디바이스 감지 (설치본) — 매치: ${virtio_hits//$'\n'/ | }"
         die "virtio 블랙리스트 위반 — 배포 차단 ($OUTPUT_XML 은 삭제하지 않음, 수동 검토)"
@@ -1071,9 +1219,8 @@ main() {
     echo ""
     log_info "VM 정의:   sudo virsh define $OUTPUT_XML"
     log_info "VM 시작:   sudo virsh start $VM_NAME"
-    log_info "VM 콘솔:   sudo virsh console $VM_NAME"
     echo ""
-    log_info "다음 단계: 07-deploy.sh 또는 직접 virsh 명령 사용"
+    log_info "다음 단계: 07-deploy.sh 또는 직접 virsh 명령 사용 (OS 를 처음 설치한다면 07-deploy.sh install <iso>)"
     log_info "주의: 직접 virsh define/start 는 07 의 PV enforce 가드를 거치지 않습니다 — docs/pv-msr-enforce-checklist.md 의 확인 명령을 먼저 실행하세요"
 }
 

@@ -43,15 +43,29 @@ PROFILE_INT=0
 
 mkdir -p "${STEALTHVM_RUN_DIR}"
 
+# F-04/D1: resolve the mask profile through the canonical lib/profile-env.sh
+# map (sourced via common.sh) instead of a hardcoded Intel-only table that
+# drifted from it. Accepts the canonical names AND their sub-models (adl-p,
+# rpl, rpl-s, skx-sp, clx, clx-sp, icx-sp, spr-sp, ...) plus the raw ints 0..8,
+# case-insensitively. AMD base families (ints 5..8) are NOT Intel VMX nested-
+# mask targets, so they collapse to off(0) with a clear message rather than a
+# bogus "unknown profile" die (the false "mismatch" this finding is about).
 fp_profile_to_int() {
-    case "$1" in
-        off|OFF|0)   printf '0' ;;
-        adl|ADL|1)   printf '1' ;;
-        skx|SKX|2)   printf '2' ;;
-        icx|ICX|3)   printf '3' ;;
-        spr|SPR|4)   printf '4' ;;
-        *)           die_m "unknown STEALTHVM_NESTED_VMX_MASK_PROFILE='$1' (adl|skx|icx|spr|off)" ;;
-    esac
+    local in="${1:-}" lc int=""
+    lc="${in,,}"
+    if [[ "${lc}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        stealthvm_profile_decode_name "${lc}" >/dev/null 2>&1 \
+            || die_m "STEALTHVM_NESTED_VMX_MASK_PROFILE int '${in}' out of range (canonical 0..8)"
+        int="${lc}"
+    else
+        int="$(stealthvm_profile_encode_int "${lc}")" \
+            || die_m "unknown STEALTHVM_NESTED_VMX_MASK_PROFILE='${in}' (see lib/profile-env.sh stealthvm_profile_names: off|adl|adl-p|rpl|skx|skx-sp|icx|icx-sp|spr|spr-sp|genoa|bergamo|siena|turin...)"
+    fi
+    if (( int >= 5 )); then
+        warn "STEALTHVM_NESTED_VMX_MASK_PROFILE='${in}' is an AMD profile (int ${int}); the Intel nested-VMX mask does not apply -> treating as off(0)"
+        int=0
+    fi
+    printf '%s' "${int}"
 }
 
 fp_preflight() {
@@ -66,27 +80,28 @@ fp_preflight() {
 
     PROFILE_INT=$(fp_profile_to_int "${STEALTHVM_NESTED_VMX_MASK_PROFILE}")
 
-    # AR-14: this module takes its mask profile from the standalone
-    # STEALTHVM_NESTED_VMX_MASK_PROFILE, while modules/28 and the coherence
-    # gate (modules/29) read /opt/stealthvm/profile-env. stealthvm.conf
-    # documents the two MUST stay in lockstep ("Mismatch is itself a
-    # fingerprint ... MUST match STEALTHVM_PROFILE_INT"). Rather than silently
-    # emit a mask that disagrees with the active persona, REPORT the conflict
-    # and fail closed when this module is actually shaping (PROFILE_INT != 0)
-    # and a readable profile-env carries a different base-family int. We do
-    # NOT auto-rewrite this module's input from profile-env (that is a source-
-    # unification change, out of scope here); we only refuse incoherent input.
-    # If profile-env is absent (24 run before 00/11), the check is skipped and
-    # prior behaviour is preserved.
-    if [[ "${PROFILE_INT}" -ne 0 ]]; then
-        local pe pe_int
-        pe="${STEALTHVM_PROFILE_ENV_FILE:-${STEALTHVM_PREFIX}/profile-env}"
-        if [[ -r "${pe}" ]]; then
-            pe_int=$( set +u; . "${pe}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_PROFILE_INT:-}" )
-            if [[ "${pe_int}" =~ ^[0-9]+$ && "${pe_int}" != "${PROFILE_INT}" ]]; then
-                die_m "STEALTHVM_NESTED_VMX_MASK_PROFILE='${STEALTHVM_NESTED_VMX_MASK_PROFILE}' (int ${PROFILE_INT}) 가 활성 ${pe} 의 STEALTHVM_PROFILE_INT=${pe_int} 와 충돌합니다. 두 값을 lockstep 로 맞추거나(STEALTHVM_PROFILE 에 일치) 이 오버라이드를 제거하세요."
-            fi
-        fi
+    # AR-14 / F-04: this module shapes the Intel nested-VMX MSR mask only. The
+    # mask profile comes from the standalone STEALTHVM_NESTED_VMX_MASK_PROFILE,
+    # but the ACTIVE persona is owned by /opt/stealthvm/profile-env (written by
+    # modules/00). Read its int so AMD/sub-model personas no longer trip a
+    # hardcoded Intel-only table. stealthvm.conf documents that the two MUST stay
+    # in lockstep ("Mismatch is itself a fingerprint ... MUST match
+    # STEALTHVM_PROFILE_INT"); we do NOT auto-rewrite the override (a source-
+    # unification change, out of scope), only refuse incoherent input. If
+    # profile-env is absent (24 run before 00/11) the check is skipped.
+    local pe pe_int=""
+    pe="${STEALTHVM_PROFILE_ENV_FILE:-${STEALTHVM_PREFIX}/profile-env}"
+    if [[ -r "${pe}" ]]; then
+        pe_int=$( set +u; . "${pe}" >/dev/null 2>&1 || true; printf '%s' "${STEALTHVM_PROFILE_INT:-}" )
+    fi
+    if [[ "${pe_int}" =~ ^(0|[1-9][0-9]*)$ ]] && (( pe_int >= 5 )); then
+        # Active persona is AMD: the Intel nested-VMX mask does not apply. No-op
+        # cleanly (F-04) instead of dying with a bogus "mismatch" just because
+        # the mask override still carries its Intel default.
+        log "active persona int=${pe_int} is AMD; Intel nested-VMX mask is a no-op (forcing off/0)"
+        PROFILE_INT=0
+    elif [[ "${PROFILE_INT}" -ne 0 && "${pe_int}" =~ ^(0|[1-9][0-9]*)$ && "${pe_int}" != "${PROFILE_INT}" ]]; then
+        die_m "STEALTHVM_NESTED_VMX_MASK_PROFILE='${STEALTHVM_NESTED_VMX_MASK_PROFILE}' (int ${PROFILE_INT}) 가 활성 ${pe} 의 STEALTHVM_PROFILE_INT=${pe_int} 와 충돌합니다. 두 값을 lockstep 로 맞추거나(STEALTHVM_PROFILE 에 일치) 이 오버라이드를 제거하세요."
     fi
 
     case "${STEALTHVM_FASTPATH_SHAPE_ENABLED}" in
@@ -172,7 +187,11 @@ fp_write_env() {
 # Generated by modules/24-fastpath-nested.sh @ $(date -u +%Y-%m-%dT%H:%M:%SZ)
 # Persona-stable constants (NOT seed-derived); 0600 for mode-parity.
 STEALTHVM_FASTPATH_SHAPE_ENABLED=${STEALTHVM_FASTPATH_SHAPE_ENABLED}
-STEALTHVM_NESTED_VMX_MASK_PROFILE=${PROFILE_INT}
+# F-13: record the RESOLVED INTEGER under a distinct name so it no longer
+# collides semantically with the conf knob STEALTHVM_NESTED_VMX_MASK_PROFILE
+# (an operator-facing SELECTOR: a profile name OR an int). The int sink that
+# module 29 compares and the apply script pushes is _INT; the name stays _NAME.
+STEALTHVM_NESTED_VMX_MASK_PROFILE_INT=${PROFILE_INT}
 STEALTHVM_NESTED_VMX_MASK_PROFILE_NAME=${STEALTHVM_NESTED_VMX_MASK_PROFILE}
 EOF
     install -m 0600 -o root -g root "${tmp}" "${FASTPATH_ENV_FILE}"
@@ -191,7 +210,7 @@ chown root:root "${FASTPATH_ENV_FILE}" 2>/dev/null || true
 # shellcheck disable=SC1090
 source "${FASTPATH_ENV_FILE}"
 : "${STEALTHVM_FASTPATH_SHAPE_ENABLED:?}"
-: "${STEALTHVM_NESTED_VMX_MASK_PROFILE:?}"
+: "${STEALTHVM_NESTED_VMX_MASK_PROFILE_INT:?}"
 [[ -d /sys/module/kvm       ]] || modprobe kvm       || true
 [[ -d /sys/module/kvm_intel ]] || modprobe kvm_intel || true
 if [[ -w /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled ]]; then
@@ -199,10 +218,10 @@ if [[ -w /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled ]]; t
         > /sys/module/kvm_intel/parameters/stealthvm_fastpath_shape_enabled
 fi
 if [[ -w /sys/module/kvm_intel/parameters/stealthvm_nested_vmx_mask_profile ]]; then
-    printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE}" \
+    printf '%s' "${STEALTHVM_NESTED_VMX_MASK_PROFILE_INT}" \
         > /sys/module/kvm_intel/parameters/stealthvm_nested_vmx_mask_profile
 fi
-unset STEALTHVM_FASTPATH_SHAPE_ENABLED STEALTHVM_NESTED_VMX_MASK_PROFILE STEALTHVM_NESTED_VMX_MASK_PROFILE_NAME
+unset STEALTHVM_FASTPATH_SHAPE_ENABLED STEALTHVM_NESTED_VMX_MASK_PROFILE_INT STEALTHVM_NESTED_VMX_MASK_PROFILE_NAME
 exit 0
 EOT
     chmod 0750 "${APPLY_DST}"; chown root:root "${APPLY_DST}"

@@ -2,6 +2,13 @@
 # ═══════════════════════════════════════════════════════════════
 #  모듈 03: 커스텀 OVMF 빌드 (ACPI OEM ID 패치)
 #  BOCHS/BXPC 시그니처를 실제 OEM 값으로 교체
+#
+#  OVMF_BUILD_CUSTOM=true   고정 리비전의 edk2 를 매번 깨끗한 상태에서 패치·빌드
+#  OVMF_BUILD_CUSTOM=false  배포판 OVMF 의 CODE/VARS 쌍을 확인만 함
+#
+#  $BUILD_DIR/edk2-source.manifest 에 리비전, 사용한 값, 바뀐 파일 수, 산출물 해시를
+#  남긴다. build=complete 가 아니면 그 실행은 끝나지 않은 것이다.
+#  Secure Boot 키 등록은 하지 않는다 (VM 의 펌웨어 설정이나 virt-fw-vars 로 별도 수행).
 # ═══════════════════════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$SCRIPT_DIR/lib/common.sh"
@@ -10,6 +17,23 @@ load_config "$SCRIPT_DIR/stealthvm.conf"
 BUILD_DIR="/opt/stealthvm/build"
 EDK2_DIR="$BUILD_DIR/edk2"
 OUTPUT_DIR="/opt/stealthvm/ovmf"
+MANIFEST="$BUILD_DIR/edk2-source.manifest"
+
+# L-09: 값을 쓰기 전에 기본값을 정하고 검사한다.
+# ACPI 규격상 OEM ID 는 6바이트, OEM Table ID 는 8바이트, Creator ID 는 4바이트다.
+# 소스의 문자열 리터럴에 들어가므로 따옴표와 역슬래시는 허용하지 않는다.
+oem_value() {   # 인자: 설정 이름, 바이트 수, 기본값
+    local LC_ALL=C value="${!1:-$3}"
+    [[ "$value" =~ ^[\ -~]+$ && "$value" != *[\"\\]* && ${#value} -le $2 ]] \
+        || die "$1='$value' — 따옴표와 역슬래시를 뺀 ASCII 1~$2자여야 합니다"
+    printf "%-${2}s" "$value"
+}
+
+resolve_oem_values() {
+    OEM_ID="$(oem_value ACPI_OEM_ID 6 ALASKA)" || exit 1
+    OEM_TABLE="$(oem_value ACPI_OEM_TABLE_ID 8 'A M I ')" || exit 1
+    OEM_CREATOR="$(oem_value ACPI_CREATOR_ID 4 'AMI ')" || exit 1
+}
 
 install_build_deps() {
     detect_distro
@@ -20,110 +44,134 @@ install_build_deps() {
             $PKG_INSTALL nasm iasl python git base-devel
             ;;
         debian)
-            $PKG_INSTALL nasm iasl python3 python3-distutils \
+            # python3-distutils 는 최근 배포판에서 없어졌고 이 빌드도 쓰지 않는다.
+            $PKG_INSTALL nasm iasl python3 \
                          git build-essential uuid-dev
             ;;
         fedora)
             $PKG_INSTALL nasm iasl python3 git gcc gcc-c++ make \
                          libuuid-devel
             ;;
+        *) die "OVMF 빌드 의존성을 모르는 배포판: $DISTRO" ;;
     esac
 }
 
+# 관리 파일은 임시 파일을 거쳐 한 번에 바꾼다.
+write_manifest() {
+    local tmp
+    tmp="$(mktemp "$MANIFEST.XXXXXX")" && cat >"$tmp" && chmod 0644 "$tmp" && mv -f -- "$tmp" "$MANIFEST" \
+        || die "매니페스트 기록 실패: $MANIFEST"
+}
+
 clone_edk2() {
-    log_step "edk2 소스 클론 (고정 리비전)"
+    log_step "edk2 소스 준비 (고정 리비전)"
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
 
     # AR-26: build only from a PINNED, immutable revision in a clean workspace.
-    # The previous code cloned the moving 'main' branch (--depth 1 of whatever
-    # HEAD happened to be) and, on re-runs, `git pull --ff-only`ed it -- so two
-    # runs at the same StealthVM commit could compile different edk2 source, and
-    # a stale prior worktree left at another revision was reused as-is. We pin
-    # to EDK2_REV (a tag/branch) and optionally EDK2_COMMIT (an exact SHA),
-    # discard any cache whose checkout does not match the pin, and never pull a
-    # moving branch. The resolved commit is recorded for reproducibility.
+    # We pin to EDK2_REV (a tag/branch) and optionally EDK2_COMMIT (an exact
+    # SHA), discard any cache whose checkout does not match the pin, and never
+    # pull a moving branch. The resolved commit is recorded for reproducibility.
     local want_rev="${EDK2_REV:-edk2-stable202405}"
     local want_commit="${EDK2_COMMIT:-}"
+    local have_rev="" staging head_sha head_desc
 
-    if [[ -d "$EDK2_DIR/.git" ]]; then
-        local have_rev
+    if [[ -e "$EDK2_DIR" ]]; then
         have_rev="$(git -C "$EDK2_DIR" describe --tags --exact-match 2>/dev/null \
-                    || git -C "$EDK2_DIR" rev-parse HEAD 2>/dev/null || echo '')"
+                    || git -C "$EDK2_DIR" rev-parse HEAD 2>/dev/null || true)"
         if [[ "$have_rev" != "$want_rev" && ( -z "$want_commit" || "$have_rev" != "$want_commit" ) ]]; then
-            log_warn "기존 edk2 작업트리 리비전('$have_rev')이 고정값('$want_rev')과 불일치 — 오염 캐시 폐기 후 재클론"
-            rm -rf "$EDK2_DIR"
+            log_warn "기존 edk2 작업트리('${have_rev:-확인 불가}')가 고정값('$want_rev')과 불일치 — 폐기 후 재클론"
+            sudo rm -rf -- "$EDK2_DIR" || die "이전 edk2 작업트리 삭제 실패: $EDK2_DIR"
         fi
     fi
 
-    if [[ ! -d "$EDK2_DIR/.git" ]]; then
-        git clone --branch "$want_rev" --depth 1 \
-            https://github.com/tianocore/edk2.git "$EDK2_DIR" \
+    if [[ ! -e "$EDK2_DIR" ]]; then
+        # 받는 도중 끊긴 클론이 다음 실행에 쓰이지 않도록 다 받은 뒤 이름을 바꾼다.
+        rm -rf -- "$BUILD_DIR"/edk2.clone.*
+        staging="$(mktemp -d "$BUILD_DIR/edk2.clone.XXXXXX")" || die "클론 디렉터리 생성 실패"
+        git -c advice.detachedHead=false clone --branch "$want_rev" --depth 1 \
+            https://github.com/tianocore/edk2.git "$staging/edk2" \
             || die "edk2 고정 리비전 '$want_rev' 클론 실패 (stealthvm.conf 의 EDK2_REV 확인)"
+        mv -T -- "$staging/edk2" "$EDK2_DIR" || die "edk2 작업트리 설치 실패"
+        rmdir -- "$staging"
     fi
     cd "$EDK2_DIR"
-    git submodule update --init --recursive || die "edk2 submodule 초기화 실패"
+
+    # H-12: 이전 실행이 바꾼 소스와 빌드 결과를 모두 되돌린다. 남겨 두면 찾을 원본
+    # 문자열이 없어 새 ACPI_OEM_* 값이 적용되지 않는다.
+    git reset -q --hard HEAD && git clean -ffdxq || die "edk2 작업트리 초기화 실패"
+    git submodule update --init --recursive --force || die "edk2 submodule 초기화 실패"
+    git submodule foreach -q --recursive 'git reset -q --hard && git clean -ffdxq' \
+        || die "edk2 submodule 정리 실패"
+    [[ -z "$(git status --porcelain)" ]] || die "edk2 작업트리가 깨끗하지 않음: $EDK2_DIR"
 
     # Verify immutability of the checkout; NEVER `git pull`.
-    local head_sha head_desc
-    head_sha="$(git -C "$EDK2_DIR" rev-parse HEAD)"
-    head_desc="$(git -C "$EDK2_DIR" describe --tags --always 2>/dev/null || echo "$head_sha")"
+    head_sha="$(git rev-parse HEAD)" || die "edk2 HEAD 조회 실패"
+    head_desc="$(git describe --tags --always 2>/dev/null || echo "$head_sha")"
     if [[ -n "$want_commit" && "$head_sha" != "$want_commit" ]]; then
         die "edk2 HEAD $head_sha 가 고정 커밋 EDK2_COMMIT=$want_commit 와 불일치 — 빌드 중단"
     fi
-    printf 'edk2_rev=%s\nedk2_commit=%s\nedk2_describe=%s\nrecorded=%s\n' \
-        "$want_rev" "$head_sha" "$head_desc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        | sudo tee "$BUILD_DIR/edk2-source.manifest" >/dev/null
+    printf 'edk2_rev=%s\nedk2_commit=%s\nedk2_describe=%s\nrecorded=%s\nbuild=incomplete\n' \
+        "$want_rev" "$head_sha" "$head_desc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | write_manifest
     log_ok "edk2 소스 준비 완료 (rev=$want_rev commit=$head_sha)"
 }
 
+# patch_sources PATTERN DIRS EXTENSIONS SED_ARG...
+# PATTERN 이 있는 파일에 sed 를 적용하고, 실제로 달라진 파일 수를 PATCHED 에 둔다.
+# 검색이나 sed 가 실패하면 중단한다. 예전에는 실패해도 "패치 완료"로 보고했다.
+patch_sources() {
+    local pattern="$1" ext file rc=0 work
+    local -a dirs=() include=()
+    read -ra dirs <<<"$2"
+    for ext in $3; do include+=("--include=*.$ext"); done
+    shift 3
+    PATCHED=0
+    work="$(mktemp -d "$BUILD_DIR/patch.XXXXXX")" || die "패치 임시 디렉터리 생성 실패"
+    grep -rlZE "${include[@]}" -- "$pattern" "${dirs[@]}" >"$work/list" || rc=$?
+    (( rc <= 1 )) || die "소스 검색 실패: ${dirs[*]}"
+    while IFS= read -r -d '' file <&7; do
+        sed "$@" -- "$file" >"$work/new" || die "sed 실패: $file"
+        if ! cmp -s -- "$file" "$work/new"; then
+            cat -- "$work/new" >"$file" || die "패치 기록 실패: $file"
+            log_info "  패치됨: $file"
+            PATCHED=$((PATCHED + 1))
+        fi
+    done 7<"$work/list"
+    rm -rf -- "$work"
+}
+
+sed_escape() { printf '%s' "$1" | sed 's/[&/\\]/\\&/g'; }
+
 patch_acpi_oem() {
-    log_step "ACPI OEM ID 패치 — BOCHS/BXPC → ${ACPI_OEM_ID}/${ACPI_OEM_TABLE_ID}"
+    log_step "ACPI OEM ID 패치 — BOCHS/BXPC → '${OEM_ID}'/'${OEM_TABLE}'"
     cd "$EDK2_DIR"
-
-    local oem_id="${ACPI_OEM_ID:-ALASKA}"
-    local oem_table="${ACPI_OEM_TABLE_ID:-A M I }"
-    local creator="${ACPI_CREATOR_ID:-AMI }"
-
-    # OEM ID 는 정확히 6바이트, OEM Table ID 는 8바이트, Creator ID 는 4바이트
-    # 패딩 추가
-    oem_id=$(printf '%-6s' "$oem_id")
-    oem_table=$(printf '%-8s' "$oem_table")
-    creator=$(printf '%-4s' "$creator")
+    local id table creator
+    id="$(sed_escape "$OEM_ID")" table="$(sed_escape "$OEM_TABLE")" creator="$(sed_escape "$OEM_CREATOR")"
 
     # ── OvmfPkg 내 ACPI 테이블 소스 패치 ───────────────────
-    log_info "DSDT/SSDT/FADT 패치 중..."
-
     # ASL 파일에서 OEM ID 교체 (BOCHS → 타겟)
-    find OvmfPkg/ -name '*.asl' -o -name '*.aslc' -o -name '*.c' -o -name '*.h' | \
-    while read -r f; do
-        if grep -qE '(BOCHS|BXPC|BXDSDT|BXSSDTSU|BXSSDT|BXFADT)' "$f" 2>/dev/null; then
-            sed -i \
-                -e "s/\"BOCHS \"/\"${oem_id}\"/g" \
-                -e "s/\"BOCHS\"/\"${oem_id}\"/g" \
-                -e "s/\"BXPC    \"/\"${oem_table}\"/g" \
-                -e "s/\"BXPC\"/\"${creator}\"/g" \
-                -e "s/\"BXDSDT  \"/\"${oem_table}\"/g" \
-                -e "s/\"BXSSDTSU\"/\"${oem_table}\"/g" \
-                -e "s/\"BXSSDT  \"/\"${oem_table}\"/g" \
-                -e "s/\"BXFADT  \"/\"${oem_table}\"/g" \
-                "$f"
-            log_info "  패치됨: $f"
-        fi
-    done
+    patch_sources '(BOCHS|BXPC|BXDSDT|BXSSDTSU|BXSSDT|BXFADT)' OvmfPkg 'asl aslc c h' \
+        -e "s/\"BOCHS \"/\"${id}\"/g" \
+        -e "s/\"BOCHS\"/\"${id}\"/g" \
+        -e "s/\"BXPC    \"/\"${table}\"/g" \
+        -e "s/\"BXPC\"/\"${creator}\"/g" \
+        -e "s/\"BXDSDT  \"/\"${table}\"/g" \
+        -e "s/\"BXSSDTSU\"/\"${table}\"/g" \
+        -e "s/\"BXSSDT  \"/\"${table}\"/g" \
+        -e "s/\"BXFADT  \"/\"${table}\"/g"
+    ACPI_PATCHED=$PATCHED
 
     # QEMU 하드웨어 모델 문자열 교체
-    find OvmfPkg/ MdePkg/ -name '*.c' -o -name '*.h' | \
-    while read -r f; do
-        if grep -qE '(QEMU|Standard PC|BOCHS)' "$f" 2>/dev/null; then
-            sed -i \
-                -e 's/QEMU Standard PC/ASUS System Product/g' \
-                -e 's/QEMU/ASUS/g' \
-                "$f" 2>/dev/null || true
-        fi
-    done
+    patch_sources '(QEMU|Standard PC|BOCHS)' 'OvmfPkg MdePkg' 'c h' \
+        -e 's/QEMU Standard PC/ASUS System Product/g' \
+        -e 's/QEMU/ASUS/g'
+    MODEL_PATCHED=$PATCHED
 
-    log_ok "ACPI OEM ID 패치 완료"
+    if (( ACPI_PATCHED > 0 )); then
+        log_ok "ACPI OEM ID 패치: ${ACPI_PATCHED}개 파일, 모델 문자열: ${MODEL_PATCHED}개 파일"
+    else
+        log_warn "이 edk2 리비전에는 바꿀 ACPI OEM 문자열이 없음 — ACPI_OEM_ID/ACPI_OEM_TABLE_ID/ACPI_CREATOR_ID 는 이 펌웨어에 반영되지 않습니다 (모델 문자열: ${MODEL_PATCHED}개 파일)"
+    fi
 }
 
 patch_smbios_defaults() {
@@ -132,27 +180,38 @@ patch_smbios_defaults() {
 
     # OVMF 가 EFI 에 노출하는 기본 SMBIOS 값 교체
     # (QEMU -smbios 옵션이 우선하지만 fallback 값도 클린하게)
-    find OvmfPkg/ -name '*.c' -o -name '*.h' | \
-    while read -r f; do
-        sed -i \
-            -e 's/"EFI Development Kit II \/ OVMF"/"American Megatrends Inc."/g' \
-            -e 's/"EDK II"/"AMI"/g' \
-            -e 's/"OVMF"/"UEFI"/g' \
-            "$f" 2>/dev/null || true
-    done
+    patch_sources '"(EFI Development Kit II / OVMF|EDK II|OVMF)"' OvmfPkg 'c h' \
+        -e 's/"EFI Development Kit II \/ OVMF"/"American Megatrends Inc."/g' \
+        -e 's/"EDK II"/"AMI"/g' \
+        -e 's/"OVMF"/"UEFI"/g'
+    SMBIOS_PATCHED=$PATCHED
+    log_info "SMBIOS 기본값 패치: ${SMBIOS_PATCHED}개 파일"
+}
 
-    log_ok "SMBIOS 기본값 패치 완료"
+# H-13: edksetup.sh 는 WORKSPACE 등을 기본값 없이 참조하므로 set -u 에서 끝나고,
+# 내부 실패를 종료 코드로 알리지 않는다. 이 구간만 풀고 결과를 직접 확인한다.
+load_edk2_environment() {
+    local rc=0
+    # 다른 edk2 트리의 값이 환경에 남아 있으면 그쪽을 빌드하게 된다.
+    unset EDK_TOOLS_PATH CONF_PATH PACKAGES_PATH
+    export WORKSPACE="$EDK2_DIR"
+    set +euo pipefail
+    # shellcheck source=/dev/null
+    source ./edksetup.sh
+    rc=$?
+    set -euo pipefail
+    (( rc == 0 )) && [[ "${WORKSPACE:-}" == "$EDK2_DIR" && -n "${EDK_TOOLS_PATH:-}" && -f "$EDK2_DIR/Conf/target.txt" ]] \
+        && command -v build >/dev/null 2>&1 \
+        || die "edk2 빌드 환경 초기화 실패 (edksetup.sh rc=$rc)"
 }
 
 build_ovmf() {
     log_step "OVMF 빌드 시작"
     cd "$EDK2_DIR"
-
-    # 빌드 환경 초기화
-    source edksetup.sh
+    load_edk2_environment
 
     # BaseTools 빌드
-    make -C BaseTools -j"$(nproc)"
+    make -C BaseTools -j"$(nproc)" || die "edk2 BaseTools 빌드 실패"
 
     # OVMF 빌드 — Secure Boot + TPM + SMM
     build \
@@ -166,76 +225,61 @@ build_ovmf() {
         -D NETWORK_IP6_ENABLE \
         -D FD_SIZE_4MB \
         -j "$BUILD_DIR/build.log" \
-        -n "$(nproc)"
-
-    # 결과물 복사
-    sudo mkdir -p "$OUTPUT_DIR"
-    local fw_dir="$EDK2_DIR/Build/OvmfX64/RELEASE_GCC5/FV"
-    sudo cp "$fw_dir/OVMF_CODE.fd" "$OUTPUT_DIR/OVMF_CODE.fd"
-    sudo cp "$fw_dir/OVMF_VARS.fd" "$OUTPUT_DIR/OVMF_VARS.fd"
-
-    log_ok "OVMF 빌드 완료:"
-    log_ok "  CODE: $OUTPUT_DIR/OVMF_CODE.fd"
-    log_ok "  VARS: $OUTPUT_DIR/OVMF_VARS.fd"
+        -n "$(nproc)" || die "OVMF 빌드 실패 — 로그: $BUILD_DIR/build.log"
 }
 
-enroll_secureboot_keys() {
-    log_step "Secure Boot 키 다운로드 (MS 키)"
-
-    local keys_dir="$BUILD_DIR/secureboot-keys"
-    mkdir -p "$keys_dir"
-    cd "$keys_dir"
-
-    # AR-27: download / verify / enroll / boot-check are DISTINCT states. The
-    # previous code ran three `wget ... || true` and printed "준비 완료"
-    # unconditionally, so a total download failure was reported as a ready
-    # trust state. We now track each certificate's download + non-empty check,
-    # fail closed if any is missing, and NEVER claim the keys are enrolled or
-    # verified -- enrollment happens later (first boot / virt-fw-vars) and is
-    # reported as an explicit still-pending state.
-    local ms_base="https://raw.githubusercontent.com/microsoft/secureboot_objects/main"
-    local -a names=(MsUefiCa MsWinPca MsKek)
-    local -a urls=(
-        "$ms_base/MicCorUEFCA2011_2011-06-27.crt"
-        "$ms_base/MicWinProPCA2011_2011-10-19.crt"
-        "$ms_base/MicCorKEKCA2011_2011-06-24.crt"
-    )
-    local i ok=0
-    local -a failed=()
-    for i in "${!names[@]}"; do
-        local out="${names[$i]}.crt"
-        if wget -q "${urls[$i]}" -O "$out" && [[ -s "$out" ]]; then
-            log_info "  다운로드 확인: ${out} ($(wc -c <"$out") bytes)"
-            ok=$((ok + 1))
-        else
-            rm -f "$out"
-            failed+=("${names[$i]}")
-            log_warn "  다운로드 실패: ${names[$i]}"
-        fi
+# CODE 와 VARS 를 모두 복사하고 대조한 뒤에 교체한다. 한쪽만 새것인 상태를 만들지 않는다.
+install_ovmf() {
+    local fw_dir="$EDK2_DIR/Build/OvmfX64/RELEASE_GCC5/FV" name head
+    for name in OVMF_CODE.fd OVMF_VARS.fd; do
+        [[ -s "$fw_dir/$name" ]] || die "빌드 산출물 없음: $fw_dir/$name"
     done
+    sudo mkdir -p "$OUTPUT_DIR"
+    for name in OVMF_CODE.fd OVMF_VARS.fd; do
+        sudo install -m 0644 -- "$fw_dir/$name" "$OUTPUT_DIR/.$name.new" &&
+            sudo cmp -s -- "$fw_dir/$name" "$OUTPUT_DIR/.$name.new" || die "OVMF 산출물 복사 실패: $name"
+    done
+    sudo mv -f -- "$OUTPUT_DIR/.OVMF_VARS.fd.new" "$OUTPUT_DIR/OVMF_VARS.fd" &&
+        sudo mv -f -- "$OUTPUT_DIR/.OVMF_CODE.fd.new" "$OUTPUT_DIR/OVMF_CODE.fd" || die "OVMF 산출물 교체 실패"
 
-    if (( ${#failed[@]} > 0 )); then
-        die "Secure Boot 키 다운로드 ${ok}/${#names[@]} 성공, 실패: ${failed[*]} — 네트워크/URL 확인 후 재실행. 등록은 수행되지 않았고 신뢰 상태는 미검증."
-    fi
+    head="$(grep -v '^build=' "$MANIFEST")" || die "매니페스트 읽기 실패: $MANIFEST"
+    {
+        printf '%s\n' "$head"
+        printf "acpi_oem_id='%s'\nacpi_oem_table_id='%s'\nacpi_creator_id='%s'\n" "$OEM_ID" "$OEM_TABLE" "$OEM_CREATOR"
+        printf 'patched_acpi_files=%d\npatched_model_files=%d\npatched_smbios_files=%d\n' \
+            "$ACPI_PATCHED" "$MODEL_PATCHED" "$SMBIOS_PATCHED"
+        printf 'source_diff_sha256=%s\n' "$(git -C "$EDK2_DIR" diff --binary | sha256sum | cut -d' ' -f1)"
+        for name in OVMF_CODE.fd OVMF_VARS.fd; do
+            printf '%s_sha256=%s\n' "$name" "$(sha256sum <"$OUTPUT_DIR/$name" | cut -d' ' -f1)"
+        done
+        echo 'build=complete'
+    } | write_manifest
 
-    # Downloaded only. Enrollment + boot verification are NOT done here.
-    log_ok "Secure Boot 키 다운로드 완료 (${ok}/${#names[@]}, ${keys_dir})"
-    log_warn "등록 미수행/미검증 상태: VM 첫 부팅 OVMF Setup 또는 virt-fw-vars 로 VARS 에 주입한 뒤 등록을 확인해야 함 (이 모듈은 다운로드까지만 보장)"
+    log_ok "OVMF 빌드 완료 (기록: $MANIFEST):"
+    log_ok "  CODE: $OUTPUT_DIR/OVMF_CODE.fd"
+    log_ok "  VARS: $OUTPUT_DIR/OVMF_VARS.fd"
+    log_warn "Secure Boot 키는 등록되지 않음 — VM 의 펌웨어 설정이나 virt-fw-vars 로 등록한 뒤 부팅으로 확인하세요"
 }
 
 main() {
     if [[ "${OVMF_BUILD_CUSTOM:-false}" != "true" ]]; then
+        # M-06: load_config 가 고른 쌍을 확인한다. 06 도 같은 값을 쓴다.
         log_info "OVMF 커스텀 빌드 비활성 (stealthvm.conf: OVMF_BUILD_CUSTOM=true 로 변경)"
-        log_info "시스템 OVMF 사용: /usr/share/OVMF/ 또는 /usr/share/edk2/ovmf/"
+        stealthvm_select_system_ovmf \
+            || die "배포판의 Secure Boot OVMF 를 찾지 못함 — ovmf(Debian)/edk2-ovmf 패키지를 설치하거나 OVMF_CODE 와 OVMF_VARS_TEMPLATE 을 함께 지정하거나 OVMF_BUILD_CUSTOM=true 로 빌드하세요"
+        [[ -f "$OVMF_CODE" && -f "$OVMF_VARS_TEMPLATE" ]] \
+            || die "지정한 OVMF 파일 없음: OVMF_CODE=$OVMF_CODE OVMF_VARS_TEMPLATE=$OVMF_VARS_TEMPLATE"
+        log_ok "배포판 OVMF 사용: CODE=$OVMF_CODE, VARS 템플릿=$OVMF_VARS_TEMPLATE"
         return 0
     fi
 
+    resolve_oem_values
     install_build_deps
     clone_edk2
     patch_acpi_oem
     patch_smbios_defaults
     build_ovmf
-    enroll_secureboot_keys
+    install_ovmf
 
     log_step "완료"
     log_info "다음 단계: 04-tpm-setup.sh"

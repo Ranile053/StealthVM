@@ -36,7 +36,9 @@ import json, sys
 m = json.load(open(sys.argv[1], encoding="utf-8"))
 need = {
     "cpu.brand": "CPUID_BRAND", "cpu.vendor": "CPUID_VENDOR",
-    "cpu.physical_cores": "VM_CORES", "cpu.threads_per_core": "VM_THREADS",
+    "cpu.sockets": "VM_SOCKETS", "cpu.physical_cores": "VM_CORES", "cpu.threads_per_core": "VM_THREADS",
+    "cpu.logical_cpus": "STEALTHVM_HW_CPU_LOGICAL",
+    "cpu.threads_per_core_uniform": "STEALTHVM_HW_CPU_THREADS_UNIFORM",
     "smbios.system_manufacturer": "SMBIOS_SYS_MANUFACTURER",
     "nic.oui": "NIC_MAC_OUI", "tpm.manufacturer": "TPM_MANUFACTURER",
     "disks.0.model": "STEALTHVM_HW_DISK_MODEL",
@@ -109,6 +111,22 @@ PY
 ) >"$TMP/load.out" 2>"$TMP/load.err" \
     && ok "load_config applies manifest after config and overrides conflicting identity" \
     || bad "load_config applies manifest after config and overrides conflicting identity" "$(cat "$TMP/load.err")"
+
+# The entry points set neither STEALTHVM_ROOT nor a mapping, and may start anywhere.
+sed -i '/^STEALTHVM_HW_PROFILE_\(MAP\|ENV\)=/d' "$TMP/test.conf"
+(
+    set -euo pipefail
+    unset STEALTHVM_ROOT STEALTHVM_HW_PROFILE_MAP STEALTHVM_HW_PROFILE_ENV
+    export STEALTHVM_PREFIX="$TMP/prefix"
+    cd "$TMP"
+    source "$ROOT/lib/common.sh"
+    load_config "$TMP/test.conf"
+    [[ "$CPUID_BRAND" != Sentinel* && "$SMBIOS_CPU_VERSION" == "$CPUID_BRAND" ]]
+    (( VM_VCPUS == VM_SOCKETS * VM_CORES * VM_THREADS ))
+    [[ ! -e "$TMP/prefix" ]]
+) >"$TMP/anywhere.out" 2>"$TMP/anywhere.err" \
+    && ok "load_config works from any directory, writes no file and gives a coherent topology" \
+    || bad "load_config works from any directory, writes no file and gives a coherent topology" "$(tail -3 "$TMP/anywhere.err")"
 
 # ── empty knob preserves legacy values ─────────────────────────────────────
 cat > "$TMP/legacy.conf" <<'EOF'

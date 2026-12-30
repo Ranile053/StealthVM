@@ -162,6 +162,37 @@ stealthvm_profile_base() {
     stealthvm_profile_decode_name "${i}"
 }
 
+# stealthvm_persona_from_profile [name]
+#
+#   R24 C2: SINGLE AUTHORITY for the STEALTHVM_PERSONA selector. Derive the
+#   canonical persona (amd-genoa / amd-bergamo / amd-siena / amd-turin, or
+#   intel-<base>) from a profile NAME (default STEALTHVM_PROFILE_NAME) so no
+#   module has to require a separately hand-set fourth selector. Before this
+#   helper, modules/33 died on an unset STEALTHVM_PERSONA for which no conf
+#   file, module, or default ever existed, which stopped the whole AMD bundle
+#   at its first module under install.sh's `set -e`.
+#
+#   Prints the persona on stdout and returns 0 for any profile that maps to a
+#   base family; returns 1 (prints nothing) for `off` or an unknown name, so
+#   the caller can treat "no persona" as a clean no-op rather than a hard
+#   failure.
+#
+#   Example:
+#       $ stealthvm_persona_from_profile genoa-9654   # -> amd-genoa
+#       $ stealthvm_persona_from_profile turin-9755   # -> amd-turin
+#       $ stealthvm_persona_from_profile adl-p        # -> intel-adl
+#       $ stealthvm_persona_from_profile off          # -> (nothing, returns 1)
+stealthvm_persona_from_profile() {
+    local name="${1:-${STEALTHVM_PROFILE_NAME:-}}" base
+    base=$(stealthvm_profile_base "${name}") || return 1
+    case "${base}" in
+        off|"")                     return 1 ;;
+        genoa|bergamo|siena|turin)  printf 'amd-%s' "${base}" ;;
+        *)                          printf 'intel-%s' "${base}" ;;
+    esac
+    return 0
+}
+
 # stealthvm_profile_validate <name> <int>
 #
 #   Return 0 iff (name, int) is a valid canonical pair under the table
@@ -274,10 +305,20 @@ stealthvm_require_vendor_rewrite_active() {
         echo "[$caller] vendor_rewrite gate: STEALTHVM_PROFILE_NAME unset; skipping AMD step" >&2
         return 1
     fi
-    case "$pname" in
-        amd-*|genoa-*|bergamo-*|siena-*|turin-*)
-            # Explicit AMD base-family profile: gate open.
-            : ;;
+    # F-05: accept AMD base-family NAMES (genoa|bergamo|siena|turin) as well as
+    # their sub-models (genoa-9654, bergamo-9754, ...). The previous glob
+    # `genoa-*|bergamo-*|siena-*|turin-*` required a trailing "-<suffix>", so the
+    # canonical base names themselves fell through to the reject branch -- the
+    # exact opposite of this gate's documented intent ("Explicit AMD base-family
+    # profile: gate open"). Resolve the base family through the single source of
+    # truth (stealthvm_profile_base) so every present and future AMD sub-model is
+    # handled by one table. The old `amd-*` pattern was dead code (no canonical
+    # profile name begins with `amd-`) and is removed.
+    local base=""
+    base="$(stealthvm_profile_base "$pname" 2>/dev/null || true)"
+    case "$base" in
+        genoa|bergamo|siena|turin)
+            : ;;  # AMD base family (or any of its sub-models): gate open.
         *)
             echo "[$caller] vendor_rewrite gate: profile '$pname' is not an AMD base-family profile; skipping AMD step" >&2
             return 1 ;;

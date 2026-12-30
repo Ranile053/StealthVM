@@ -389,9 +389,14 @@ t wired "profile alias (int 3 = icx-sp)"       "STEALTHVM_PROFILE=3"            
 t wired "explicit count beats the profile"     "STEALTHVM_PROFILE=icx-sp STEALTHVM_PMU_FIXED_COUNTERS=3"  3
 t wired "explicit 0 keeps the host count"      "STEALTHVM_PROFILE=icx-sp STEALTHVM_PMU_FIXED_COUNTERS=0"  0
 t wired "leading zero is decimal, not octal"   "STEALTHVM_PMU_FIXED_COUNTERS=010"     10
-t wired "PERF_METRICS in PERF_CAPS: warning"   "STEALTHVM_PROFILE=icx-sp"             4 'WARN.*PERF_METRICS'
+# F-06: the warning is a property of an explicit bit-15 PERF_CAPS value, not of
+# the shipped conf.example default (which is now empty -> per-brand auto, bit 15
+# clear). Set the legacy bit-15 value explicitly to still exercise the warning.
+t wired "PERF_METRICS in PERF_CAPS: warning"   "STEALTHVM_PROFILE=icx-sp STEALTHVM_PERF_CAPS=0x6C7FA83" 4 'WARN.*PERF_METRICS'
 t wired "no such warning without the bit"      "STEALTHVM_PROFILE=icx-sp STEALTHVM_PERF_CAPS=0x6C77A83" 4 "" PERF_METRICS
 t wired "nor with the brand's PERF_CAPS"       "STEALTHVM_PROFILE=icx-sp STEALTHVM_PERF_CAPS=" 4 "" PERF_METRICS
+# F-06: the shipped conf.example PERF_CAPS default (empty) must NOT warn.
+t wired "shipped default PERF_CAPS: no warning" "STEALTHVM_PROFILE=icx-sp"            4 "" PERF_METRICS
 t wired "nor with three counters"              "STEALTHVM_PROFILE=clx-sp"             3 "" PERF_METRICS
 for v in 32 100 -1 abc 0x4 3.5 '"3 4"'; do
     t refused "module 15 refuses $v"           "STEALTHVM_PMU_FIXED_COUNTERS=$v"

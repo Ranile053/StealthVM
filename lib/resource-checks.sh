@@ -33,6 +33,38 @@ check_page_size() {
     esac
 }
 
+# VM_RAM(GiB)을 담는 데 필요한 HUGEPAGE_SIZE 페이지 수를 출력한다 (D-07: 02·05 공용).
+hugepages_needed() {
+    local ram="${VM_RAM:-16}"
+    check_page_size
+    [[ "$ram" =~ ^[1-9][0-9]{0,6}$ ]] || die "잘못된 VM_RAM: $ram"
+    if [[ "${HUGEPAGE_SIZE:-1G}" == 2M ]]; then ram=$((ram * 512)); fi
+    printf '%s' "$ram"
+}
+
+# 부팅할 때 예약할 HUGEPAGE_COUNT 가 VM 하나를 담는지 확인한다.
+check_hugepage_count() {
+    local count="${HUGEPAGE_COUNT:-16}" needed
+    needed="$(hugepages_needed)" || exit 1
+    [[ "$count" =~ ^[1-9][0-9]{0,9}$ ]] && (( count >= needed )) ||
+        die "HUGEPAGE_COUNT=$count 부족 — VM_RAM=${VM_RAM:-16}, HUGEPAGE_SIZE=${HUGEPAGE_SIZE:-1G} 이면 $needed 이상이어야 합니다"
+}
+
+# 지금 남은 hugepage 로 VM 을 시작할 수 있는지 본다. 풀을 바꾸지 않는다.
+# 인자: /sys/kernel/mm/hugepages. 0 = 충분, 1 = 부족(수량 출력), 2 = 조회 실패
+hugepage_shortage() {
+    local kb=1048576 needed free reserved
+    needed="$(hugepages_needed)" || return 2
+    if [[ "${HUGEPAGE_SIZE:-1G}" == 2M ]]; then kb=2048; fi
+    free="$(cat "$1/hugepages-${kb}kB/free_hugepages" 2>/dev/null)" || return 2
+    reserved="$(cat "$1/hugepages-${kb}kB/resv_hugepages" 2>/dev/null)" || return 2
+    [[ "$free" =~ ^[0-9]{1,12}$ && "$reserved" =~ ^[0-9]{1,12}$ ]] || return 2
+    if (( free - reserved < needed )); then
+        printf 'free=%s reserved=%s need=%s' "$free" "$reserved" "$needed"
+        return 1
+    fi
+}
+
 # 현재 부팅·같은 설정의 24시간 이내 CPUID.15 자료만 읽고 셸 코드로 실행하지 않는다.
 read_tsc_record() {
     local file="$1" boot now key value delta

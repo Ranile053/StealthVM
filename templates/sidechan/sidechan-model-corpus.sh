@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# templates/sidechan/profile-corpus.sh -- StealthVM R9.1 D4
+# templates/sidechan/sidechan-model-corpus.sh -- StealthVM R9.1 D4
+# (F-16: renamed from profile-corpus.sh, which collided by basename with
+#  templates/profile-corpus.sh -- the real persona corpus module 15 sources.
+#  This file is the side-channel ARCH_CAP/TSX_CTRL reference + verify model
+#  that modules 28/29 check for presence.)
 #
 # Operator-only reference corpus for IA32_ARCH_CAPABILITIES (MSR 0x10A)
 # and companion side-channel MSRs under the StealthVM sidechan-msrs

@@ -1,0 +1,85 @@
+# tests/kvm-legacy-prefixed-params.txt -- FROZEN inventory for finding F2.
+#
+# The R12.1 sysfs naming policy (see include/linux/stealthvm-params.h) drops the
+# stealthvm_ prefix for SSOT-owned knobs (arch/x86/kvm/stealthvm_params.c) and the
+# R23-era standalone knobs. The knobs BELOW predate that policy and still expose
+# the stealthvm_ prefix at /sys/module/kvm[_intel|_amd]/parameters/stealthvm_*.
+# They are kept prefixed ON PURPOSE (for now): each is consumed BY NAME by
+# module 08/17/19 lookups, modprobe.d fragments, tests and/or
+# stealthvm.conf.example, so a blanket rename is a separate, out-of-scope
+# workstream. Documenting them here makes the fingerprint carve-out HONEST
+# (it is PARTIAL, not total) and auditable.
+#
+# Enforced by tests/check-kvm-param-naming-policy.sh:
+#   * A NEW prefixed module_param NOT on this list fails the gate (no new drift).
+#   * A list entry that no longer exists as a prefixed param fails the gate
+#     (STALE -- the list may only shrink: rename/remove -> delete the line).
+#   * Every SSOT (header-exported) module_param MUST be non-prefixed.
+#
+# Format: one bare sysfs param name per line; trailing "# <owning-patch>" is an
+# informational provenance comment. Blank lines and lines starting with '#' are
+# ignored by the gate.
+#
+# Count at freeze time (post-F1): 61 legacy-prefixed params.
+# ---------------------------------------------------------------------
+stealthvm_amd_rapl_tdp_uw               # amd-rapl.patch (F1: kept prefixed+file-static; operator writes this exact sysfs node via stealthvm.conf.example STEALTHVM_AMD_RAPL_TDP_UW -> module 38)
+stealthvm_cache_fidelity                # invd-wbinvd-fidelity.patch
+stealthvm_fastpath_shape_enabled        # fastpath-preempt-timer.patch
+stealthvm_hide_ds_without_lbr           # pmu-lbr.patch
+stealthvm_hv_apic_freq_hz               # hv-msr-shape.patch
+stealthvm_hv_cpuid_40000005             # hv-cpuid-40000005-6.patch
+stealthvm_hv_cpuid_40000006             # hv-cpuid-40000005-6.patch
+stealthvm_hv_crash_log_ratelimit_sec    # hv-crash-ctl.patch
+stealthvm_hv_crash_reset                # hv-persona-full.patch
+stealthvm_hv_crash_v9_passthrough       # hv-crash-ctl.patch
+stealthvm_hv_enable                     # hv-msr-shape.patch
+stealthvm_hv_get_vp_idx                 # hv-persona-full.patch
+stealthvm_hv_guest_os_id_strict         # hv-msr-shape.patch
+stealthvm_hv_guest_os_id_vendor_check   # hv-persona-full.patch
+stealthvm_hv_hypercall_microsoft        # hv-msr-shape.patch
+stealthvm_hv_ipi_lat_ns_max             # hv-persona-full.patch
+stealthvm_hv_ipi_lat_ns_min             # hv-persona-full.patch
+stealthvm_hv_ipi_latency                # hv-persona-full.patch
+stealthvm_hv_partition_salt             # hv-msr-shape.patch
+stealthvm_hv_ref_tsc_recompute          # hv-msr-shape.patch
+stealthvm_hv_ref_tsc_v9                 # hv-reference-tsc.patch
+stealthvm_hv_stimer_persona             # hv-stimer-defaults.patch
+stealthvm_hv_synic_simp_v9              # hv-synic-simp-siefp.patch
+stealthvm_hv_time_ref_partition         # hv-persona-full.patch
+stealthvm_hv_tlfs5                      # hv-msr-shape.patch
+stealthvm_hv_tlfs_v8                    # hv-persona-full.patch
+stealthvm_hv_tsc_freq_hz                # hv-msr-shape.patch
+stealthvm_hv_vp_assist_full             # hv-persona-full.patch
+stealthvm_hv_vp_index_crc               # hv-msr-shape.patch
+stealthvm_lock_perf_msrs                # pmu-lbr.patch
+stealthvm_mcu_opt_ctrl_reset_value      # mcu-opt-ctrl-shadow.patch
+stealthvm_msr_energy_rate_mj_s          # msr-gp-shaping.patch
+stealthvm_msr_gp_shaping                # msr-gp-shaping.patch
+stealthvm_msr_model                     # msr-gp-shaping.patch
+stealthvm_mtrr_smrr                     # mtrr-shaping.patch
+stealthvm_mtrr_vcnt                     # mtrr-shaping.patch
+stealthvm_mtrr_wc                       # mtrr-shaping.patch
+stealthvm_nested_vmx_mask_profile       # nested-vmx-msr-mask.patch
+stealthvm_nested_vmx_misc_rate          # nested-vmx-preempt-disable.patch
+stealthvm_perf_caps                     # pmu-lbr.patch
+stealthvm_perf_msr_gp_shaping           # perf-msrs-gp-shaping.patch
+stealthvm_platform_info                 # pmu-lbr.patch
+stealthvm_pmu_version                   # pmu-lbr.patch
+stealthvm_profile_tsx_ctrl              # tsx-ctrl-write-shadow.patch
+stealthvm_rdtsc_hide_vmexit             # rdtsc-flatten.patch
+stealthvm_rdtsc_max_subtract_cycles     # rdtsc-flatten.patch
+stealthvm_rdtsc_sigma                   # rdtsc-flatten.patch
+stealthvm_rdtsc_vmexit_budget_cycles    # rdtsc-flatten.patch
+stealthvm_sidechan_mcu_opt_ctrl_shape   # mcu-opt-ctrl-shadow.patch
+stealthvm_sidechan_msrs_enable          # sidechan-msrs.patch
+stealthvm_sidechan_msrs_profile         # sidechan-msrs.patch
+stealthvm_smm_latency_max_us            # smm-latency.patch
+stealthvm_smm_latency_min_us            # smm-latency.patch
+stealthvm_smrr_base                     # mtrr-shaping.patch
+stealthvm_smrr_mask                     # mtrr-shaping.patch
+stealthvm_tsc_deadline_arm_cycles       # tsc-deadline-latency.patch
+stealthvm_tsc_deadline_fire_mode        # tsc-deadline-latency.patch
+stealthvm_tsc_deadline_fire_ns          # tsc-deadline-latency.patch
+stealthvm_tsx_ctrl_shadow_enable        # tsx-ctrl-write-shadow.patch
+stealthvm_turbo_ratio                   # pmu-lbr.patch
+stealthvm_vmcall_fallback_ud            # vmcall-fallback-ud.patch

@@ -101,22 +101,40 @@ stealthvm_tsx_clears_guest_cpuid() {
 #     "disable" -> emit <feature policy='disable' name='rtm'|'hle'/>
 #     "host"    -> emit nothing (host-passthrough/model advertises as-is)
 #   override (optional): auto (default; value-driven) | disable | passthrough.
-#   An unknown override prints "host" and returns 1 (fail-safe: never
-#   silently advertise). This is the hook for "unless profile semantics say
-#   otherwise" -- a caller can force a disposition without editing this file.
+#
+#   M8 (platform report): FAIL CLOSED. Two inputs used to silently fall through
+#   to "host" (keep advertising RTM/HLE) -- the exact "never silently advertise"
+#   violation this library warns against:
+#     * an UNKNOWN override (e.g. a typo like "disabled"), and
+#     * an UNPARSEABLE effective TSX_CTRL value.
+#   Both now print the CONSERVATIVE policy "disable" (hide guest RTM/HLE), warn
+#   on stderr, and return non-zero so a caller that checks the status still sees
+#   the error. A KNOWN passthrough/host/keep override stays "host" (an explicit,
+#   valid operator decision, not fail-open).
 stealthvm_tsx_rtm_hle_policy() {
     local value="${1-}" override="${2:-auto}"
     case "${override,,}" in
         disable)                 printf 'disable\n'; return 0 ;;
         passthrough|host|keep)   printf 'host\n';    return 0 ;;
         auto|'')                 : ;;
-        *)                       printf 'host\n';    return 1 ;;
+        *)
+            printf 'disable\n'
+            echo "[tsx-policy] WARNING: unknown TSX RTM/HLE override='${override}'; failing closed to policy=disable (hiding guest RTM/HLE). Valid overrides: auto|disable|passthrough." >&2
+            return 1 ;;
     esac
-    if stealthvm_tsx_clears_guest_cpuid "$value"; then
-        printf 'disable\n'
-    else
-        printf 'host\n'
-    fi
+    local rc
+    stealthvm_tsx_clears_guest_cpuid "$value"; rc=$?
+    case "$rc" in
+        0) printf 'disable\n'; return 0 ;;   # bit0/bit1 set -> hide RTM/HLE
+        1) printf 'host\n';    return 0 ;;   # parseable, neither bit -> host
+        *)
+            # Unparseable effective value: do NOT fall through to 'host'. Hide
+            # RTM/HLE conservatively + warn + return non-zero. (stealthvm_tsx_
+            # preflight separately surfaces rc=3 for operator diagnostics.)
+            printf 'disable\n'
+            echo "[tsx-policy] WARNING: effective TSX_CTRL='${value:-<unset>}' is unparseable; failing closed to policy=disable (hiding guest RTM/HLE)." >&2
+            return 1 ;;
+    esac
 }
 
 # stealthvm_tsx_cpu_feature_xml <value> [indent] [override]
@@ -125,6 +143,9 @@ stealthvm_tsx_rtm_hle_policy() {
 #   disable lines when the policy is "disable"; emits NOTHING otherwise.
 #   Only ever touches rtm/hle -> all other CPU features are left untouched.
 #   indent defaults to 4 spaces (the module-06 <cpu> child indent).
+#   M8: an unknown override or unparseable value now resolves to policy=disable
+#   (fail closed), so this helper EMITS the rtm/hle disable lines in that case
+#   rather than silently emitting nothing (which would advertise RTM/HLE).
 stealthvm_tsx_cpu_feature_xml() {
     local value="${1-}" indent="${2:-    }" override="${3:-auto}" pol
     pol="$(stealthvm_tsx_rtm_hle_policy "$value" "$override")" || true

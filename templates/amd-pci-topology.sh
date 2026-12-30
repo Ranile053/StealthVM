@@ -88,7 +88,20 @@ amd_topology_qemu_args() {
         out+=" -device pcie-root-port,id=amd_rp${idx},addr=${slot}"
         idx=$(( idx + 1 ))
     done
-    out+=" -device amd-psp,device-id=${STEALTHVM_AMD_TOPOLOGY_PSP_ID},addr=${STEALTHVM_AMD_TOPOLOGY_PSP_BDF#*:}"
+    # H4: emit the PSP device ONLY when STEALTHVM_AMD_PSP is on (the single gate
+    # shared with modules/36 and the libvirt fragment), and NORMALIZE its slot
+    # through _amd_libvirt_psp_addr -- the exact rule the libvirt path uses. The
+    # pre-fix line emitted PSP unconditionally with addr=${...PSP_BDF#*:}, i.e.
+    # the raw OEM ECAM label 60.5 (slot 0x60 > the PCI 5-bit max 0x1f), which
+    # QEMU rejects with 'PCI slot out of range'. An operator STEALTHVM_AMD_PSP_BDF
+    # override wins; otherwise the topology row's PSP BDF is used.
+    if [[ "${STEALTHVM_AMD_PSP:-0}" == "1" ]]; then
+        local psp_bdf psp_addr
+        psp_bdf="${STEALTHVM_AMD_PSP_BDF:-${STEALTHVM_AMD_TOPOLOGY_PSP_BDF}}"
+        psp_addr="$(_amd_libvirt_psp_addr "${psp_bdf}")" \
+            || { printf 'amd-pci-topology: bad PSP BDF %q for %s\n' "${psp_bdf}" "${prof}" >&2; return 1; }
+        out+=" -device amd-psp,device-id=${STEALTHVM_AMD_TOPOLOGY_PSP_ID},addr=${psp_addr}"
+    fi
     printf '%s\n' "${out# }"
 }
 
@@ -98,9 +111,13 @@ amd_topology_qemu_args() {
 # BDF/ID; nothing below hardcodes a Genoa-only layout.
 # ---------------------------------------------------------------------
 
-# Convert a corpus PSP label (00:60.5, i.e. the shifted ECAM devfn byte)
-# or a conventional BDF into QEMU's `addr=<slot>.<function>` form.
-_amd_libvirt_psp_addr() {
+# H4 single normalization rule. Convert a corpus PSP label (00:60.5, i.e. the
+# shifted ECAM devfn byte) or a conventional BDF into a normalized, in-range
+# "bus:slot.func" string (slot <= 0x1f). This is the ONE place the slot>0x1f
+# fold-down (>>3) lives; every PSP emitter (QEMU args, libvirt fragment, and
+# modules/36's STEALTHVM_AMD_PSP_BDF derivation) funnels through it so the three
+# paths can never drift to different address rules again.
+amd_psp_bdf_normalize() {
     local bdf="${1:?psp bdf required}" bus dev fn dev_num
     IFS=':.' read -r bus dev fn <<<"${bdf}"
     [[ -n "${bus}" && -n "${dev}" && -n "${fn}" ]] || return 1
@@ -110,7 +127,16 @@ _amd_libvirt_psp_addr() {
     if (( dev_num > 0x1f )); then
         dev_num=$(( dev_num >> 3 ))
     fi
-    printf '0x%02x.0x%x' "${dev_num}" $(( 16#${fn} ))
+    printf '%s:%02x.%x' "${bus}" "${dev_num}" $(( 16#${fn} ))
+}
+
+# Convert a PSP BDF into QEMU's `addr=<slot>.<function>` form (0x0c.0x5),
+# built on amd_psp_bdf_normalize so the slot fold-down rule is shared.
+_amd_libvirt_psp_addr() {
+    local norm sf
+    norm="$(amd_psp_bdf_normalize "${1:?psp bdf required}")" || return 1
+    sf="${norm#*:}"                       # slot.func, e.g. 0c.5
+    printf '0x%s.0x%s' "${sf%%.*}" "${sf#*.}"
 }
 
 _amd_emit_libvirt_fragment_for_profile() {
@@ -156,6 +182,16 @@ _amd_emit_libvirt_fragment_for_profile() {
         idx=$(( idx + 1 ))
     done
 
+    # L5 contract note: this virtio-net-pci is part of the AMD PCI *topology
+    # fixture* (a device hung off a GPP root port to mirror the observed EPYC
+    # layout), NOT the guest's primary NIC. The guest NIC is governed by
+    # NET_MODEL (stealthvm.conf default e1000e; virtio auto-rejected) via module
+    # 12 -- these are different planes, so there is no real conflict with the NET
+    # whitelist. The root-port BDFs below mirror functions seen on real silicon
+    # via lspci; function 0 of slots 0x01/0x03 is provided by the Q35 machine's
+    # own root complex, so the function>0 ports here enumerate normally. The
+    # persona-coverage gate (tests/check-amd-persona-coverage.sh) pins this
+    # emitter's root-port count and PSP addr, so changes must stay row-driven.
     printf "  <qemu:arg value='-netdev'/>\n"
     printf "  <qemu:arg value='user,id=svnet0'/>\n"
     printf "  <qemu:arg value='-device'/>\n"
@@ -192,7 +228,7 @@ amd_turin_emit_libvirt_fragment() {
 # the caller's shell; export the helpers for nested subshell consumers too.
 if [[ "${STEALTHVM_LIB:-0}" == "1" ]]; then
     export -f amd_topology_list amd_topology_resolve amd_topology_qemu_args \
-        _amd_topology_lookup _amd_libvirt_psp_addr \
+        _amd_topology_lookup amd_psp_bdf_normalize _amd_libvirt_psp_addr \
         _amd_emit_libvirt_fragment_for_profile \
         amd_genoa_emit_libvirt_fragment amd_bergamo_emit_libvirt_fragment \
         amd_siena_emit_libvirt_fragment amd_turin_emit_libvirt_fragment

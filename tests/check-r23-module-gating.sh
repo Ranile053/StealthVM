@@ -43,7 +43,7 @@ done
 lno() { local n; n="$(grep -m1 -nF -- "$2" "$1" 2>/dev/null | cut -d: -f1)" || true; printf '%s' "$n"; }
 
 # ---- mod15: stock line unconditional, stealthvm_* gated on KVM_PATCH --------
-s15=$(lno "$M15" "options kvm ignore_msrs=1 report_ignored_msrs=0 enable_pmu=1")
+s15=$(lno "$M15" "options kvm ignore_msrs=0 enable_pmu=1")
 g15=$(lno "$M15" 'if [[ "${KVM_PATCH:-false}" == "true" ]]; then')
 m15=$(lno "$M15" "stealthvm_mtrr_vcnt=")
 if [[ -z "$s15" || -z "$g15" || -z "$m15" ]]; then
@@ -64,10 +64,20 @@ elif (( g17 < o17 )); then
 else
     err "mod17: KVM_PATCH guard($g17) must precede stealthvm_hv_enable options line($o17)"
 fi
-if [[ -n "$(lno "$M17" 'if [[ "$STEALTHVM_HV_TLFS_V8" == "1" && "${KVM_PATCH}" == "true" ]]; then')" ]]; then
-    ok "mod17: TLFS-v8 drop-in additionally gated on KVM_PATCH"
+# F-14: stealthvm_hv_tlfs_v8 is folded into the single KVM_PATCH-gated
+# `options kvm stealthvm_hv_*` line (gate verified above) instead of a second
+# /etc/modprobe.d/stealthvm-hv.conf drop-in written after main().
+if grep -Eq 'options kvm stealthvm_hv_enable=1 .*stealthvm_hv_tlfs_v8=' "$M17"; then
+    ok "mod17: stealthvm_hv_tlfs_v8 folded into the single KVM_PATCH-gated options line"
 else
-    err "mod17: TLFS-v8 block not gated on KVM_PATCH (patch-only stealthvm_hv_tlfs_v8)"
+    err "mod17: stealthvm_hv_tlfs_v8 not on the main 'options kvm stealthvm_hv_*' line (F-14)"
+fi
+# The retired second drop-in must no longer be WRITTEN (a removal/cleanup line
+# that references the path is fine; a `tee -a .../stealthvm-hv.conf` is the bug).
+if grep -Eq 'tee -a[^\n]*stealthvm-hv\.conf' "$M17"; then
+    err "mod17: still appends to a second /etc/modprobe.d/stealthvm-hv.conf drop-in (F-14)"
+else
+    ok "mod17: no second stealthvm-hv.conf 'options kvm' drop-in written"
 fi
 
 # ---- mod24: kvm_intel param path + spr/4 profile ---------------------------
@@ -81,10 +91,13 @@ if [[ -n "$(lno "$M24" '/sys/module/kvm/parameters/stealthvm_fastpath_shape_enab
 else
     ok "mod24: no stale kvm (non-intel) path for fastpath_shape_enabled"
 fi
-if [[ -n "$(lno "$M24" 'spr|SPR|4)')" ]]; then
-    ok "mod24: fp_profile_to_int accepts spr/SPR/4"
+# F-04: fp_profile_to_int now resolves via the canonical lib/profile-env.sh
+# encoder (covers off/adl..spr + sub-models + ints 0..8, AMD -> no-op) instead
+# of a hardcoded Intel-only case that drifted from the shared table.
+if grep -Eq 'stealthvm_profile_encode_int' "$M24"; then
+    ok "mod24: fp_profile_to_int resolves via canonical stealthvm_profile_encode_int (F-04)"
 else
-    err "mod24: fp_profile_to_int missing spr/SPR/4 case"
+    err "mod24: fp_profile_to_int does not use stealthvm_profile_encode_int (F-04)"
 fi
 
 # ---- mod29: c741 -> spr family ---------------------------------------------
@@ -126,29 +139,26 @@ else
     ok "mod06: no '-no-hpet' qemu:arg (HPET off via <timer> element)"
 fi
 
-# ---- cleanup.ps1: Win32_Product deferred to -Apply -------------------------
-if grep -Fq 'CurrentVersion\Uninstall' "$PS1"; then
-    ok "cleanup.ps1: read-only Uninstall-registry detection present"
+# ---- cleanup: R23 shared residue model, no Win32_Product enumeration --------
+# R23 moved registry inventory/removal into lib/GuestResidue.ps1 (single source
+# of truth for cleanup, strict verify, and finalize). The old inline
+# Win32_Product path was retired; the shared model reads the read-only
+# Uninstall hives instead and never enumerates MSI products.
+RESIDUE="${REPO_ROOT}/guest/lib/GuestResidue.ps1"
+if grep -Fq 'CurrentVersion\Uninstall' "$RESIDUE"; then
+    ok "cleanup shared model: read-only Uninstall-registry detection present"
 else
-    err "cleanup.ps1: missing read-only Uninstall-registry detection"
+    err "cleanup shared model: missing read-only Uninstall-registry detection"
 fi
-a_ps=$(lno "$PS1" '$agents = @(')
-w_ps=$(lno "$PS1" 'Get-WmiObject Win32_Product')
-if [[ -z "$a_ps" || -z "$w_ps" ]]; then
-    err "cleanup.ps1: missing anchor (agents=$a_ps win32=$w_ps)"
+if grep -Fq 'Get-VmcResidueInventory' "$PS1" && grep -Fq 'Invoke-VmcRemoval' "$PS1"; then
+    ok "cleanup.ps1 delegates inventory/removal to the shared residue model"
 else
-    verdict=$(awk -v a="$a_ps" -v w="$w_ps" '
-        NR>a && NR<w {
-            if (index($0,"if (-not $Apply)")>0) guard=NR
-            if (index($0,"continue")>0 && guard>0 && cont==0) cont=NR
-        }
-        END { if (guard>0 && cont>0 && guard<cont) print "OK"; else print "BAD:guard="guard":cont="cont }
-    ' "$PS1")
-    if [[ "$verdict" == "OK" ]]; then
-        ok "cleanup.ps1: default path short-circuits (-not \$Apply -> continue) before Win32_Product enumeration"
-    else
-        err "cleanup.ps1: Win32_Product enumeration not deferred behind -Apply ($verdict)"
-    fi
+    err "cleanup.ps1 no longer delegates to the shared residue model"
+fi
+if grep -Eq '^[[:space:]]*[^#].*Get-WmiObject[[:space:]]+Win32_Product' "$PS1" "$RESIDUE"; then
+    err "cleanup still enumerates Win32_Product (MSI self-heal side effect)"
+else
+    ok "cleanup does not enumerate Win32_Product (read-only registry inventory)"
 fi
 
 if (( fail == 0 )); then

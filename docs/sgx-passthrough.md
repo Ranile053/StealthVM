@@ -120,7 +120,7 @@ AppArmor를 쓰는 host에서 libvirt가 11.3.0보다 낮으면 `virt-aa-helper`
 - `<maxMemory>`와 NUMA 셀은 libvirt가 메모리 장치에 요구한다. QEMU 자체는 EPC에 `-maxmem`이 필요 없다. EPC는 `<maxMemory>`에서 RAM을 뺀 여유분에 들어가야 하므로 값은 RAM + EPC다.
 - 셀을 생략하면 libvirt가 RAM에서 EPC를 뺀 크기로 셀을 만들어 1 GiB hugepage 배수가 깨진다. 그래서 RAM 전체 크기로 직접 적는다.
 - `slots`는 DIMM 전용이라 생략한다. libvirt 9.4.0까지는 필수 속성이어서 최소 버전이 9.5.0이다.
-- 기존 템플릿의 `<serial type='none'/>`과 `<console type='none'/>`은 libvirt에 없는 형식이라 passthrough에서만 뺀다. [기본 모드의 기존 문제](#알려진-한계)를 참고한다.
+- 템플릿의 `<serial type='none'/>`과 `<console type='none'/>`은 libvirt에 없는 형식이라 C-01 수정으로 모든 모드에서 뺐다. passthrough와 기본 모드 모두 유효한 XML을 생성한다.
 
 ### QEMU 인자
 
@@ -239,7 +239,7 @@ host에서는 `/var/log/libvirt/qemu/<VM>.log`에서 실제 QEMU 인자를 확�
 - EPC 섹션은 하나이고 guest NUMA 노드 0에 붙는다. 어느 host 노드의 EPC를 쓸지는 지정하지 않는다.
 - guest에서 보이는 구성이 달라진다. 노드 1개짜리 SRAT와 ACPI 장치 `INT0E0C`가 추가된다.
 - define 후 `virsh dumpxml`의 `<memory>`는 RAM + EPC로 표시된다.
-- **기본 모드의 기존 문제:** 템플릿의 `<serial type='none'/>`과 `<console type='none'/>`은 libvirt 스키마에 맞지 않고 파서도 거부하는 값이다. libvirt 소스대로라면 `SGX_MODE="off"`로 생성한 XML은 `virsh define`에서 거부된다. SGX 변경 이전부터 있던 문제이며, 기본 XML을 바꾸지 않는다는 요구에 따라 고치지 않았다. 해결하려면 `modules/06-xml-generate.sh` 템플릿에서 두 줄을 지운다.
+- **기본 모드의 XML 유효성:** 템플릿의 `<serial type='none'/>`과 `<console type='none'/>`은 libvirt 스키마에 맞지 않는 값이어서 C-01 수정으로 모든 모드에서 제거했다. 이제 `SGX_MODE="off"`와 passthrough 모두 유효한 XML을 생성한다.
 
 ## 검증 범위
 

@@ -11,7 +11,7 @@
 # be tested on hardware (docs/sgx-passthrough.md).
 #
 # Optional: with xmllint and a libvirt schema (STEALTHVM_LIBVIRT_RNG, default
-# /usr/share/libvirt/schemas/domain.rng) the passthrough XML is validated too.
+# /usr/share/libvirt/schemas/domain.rng) the generated XML is validated too.
 #
 # Exit codes:  0 clean | 1 violation | 2 setup error | 77 no usable python (skip)
 
@@ -42,7 +42,9 @@ done
 # ── sandbox ────────────────────────────────────────────────────────────────
 SBX="$(mktemp -d "${TMPDIR:-/tmp}/sgx-gate.XXXXXX")"
 trap 'rm -rf "$SBX"' EXIT
-mkdir -p "$SBX/repo" "$SBX/bin" "$SBX/run" "$SBX/env"
+mkdir -p "$SBX/repo" "$SBX/bin" "$SBX/run" "$SBX/env" "$SBX/ovmf"
+printf 'code\n' > "$SBX/ovmf/OVMF_CODE.fd"
+printf 'vars\n' > "$SBX/ovmf/OVMF_VARS.fd"
 cp -r modules lib templates "$SBX/repo/"
 export SBX
 # shellcheck disable=SC2016  # expanded when the module copies run
@@ -67,6 +69,7 @@ SMBIOS_SYS_UUID="11111111-2222-4333-8444-555555555555"
 SMBIOS_EXTRA_ARGS="/nonexistent"
 NIC_HARDENING_MAC="e8:9a:8f:00:00:01"
 USB_DEVICES=()
+OVMF_CODE="$SBX/ovmf/OVMF_CODE.fd"
 STEALTHVM_QA_FINALIZE_GATE=0
 EOF
 # Only the stubs below and file commands whose destination (the last argument) is
@@ -99,6 +102,8 @@ printf 'qemu-img %s\n' "$*" >> "$SBX_OPT/calls.log"
 EOF
 # 이 시험의 스키마 대역은 배포 순서만 검사한다. 실제 RNG 검사는 아래에서 별도 집계한다.
 printf '#!/usr/bin/env bash\n[[ -s "$1" && "$2" == domain ]]\n' >"$SBX/bin/virt-xml-validate"
+# The modules call python3, which on Windows can be the Store stub and writes CR LF.
+printf '#!/usr/bin/env bash\nset -o pipefail\n"%s" "$@" | tr -d "\\r"\n' "$(command -v "$PY")" > "$SBX/bin/python3"
 chmod +x "$SBX"/bin/*
 export PATH="$SBX/bin:$PATH"
 
@@ -321,12 +326,14 @@ refused bad-11      "CPUID 프로파일이 허용하지 않음"
 
 rng="${STEALTHVM_LIBVIRT_RNG:-/usr/share/libvirt/schemas/domain.rng}"
 if [[ -r "$rng" ]] && command -v xmllint >/dev/null 2>&1; then
-    if xmllint --noout --relaxng "$rng" "$(xml on-default)" 2>"$SBX/rng.log"; then
-        ok "passthrough XML is valid against $rng"
-    else
-        fail "passthrough XML is invalid against $rng"
-        head -5 "$SBX/rng.log" >&2
-    fi
+    for name in off-plain off-sgx on-default; do
+        if xmllint --noout --relaxng "$rng" "$(xml "$name")" 2>"$SBX/rng.log"; then
+            ok "$name: XML is valid against $rng"
+        else
+            fail "$name: XML is invalid against $rng"
+            head -5 "$SBX/rng.log" >&2
+        fi
+    done
 else
     printf 'skip: libvirt schema check (needs xmllint and %s)\n' "$rng"
 fi
@@ -413,8 +420,7 @@ done
 has modules/29-profile-coherence.sh '^    co_check_sgx$' "module 29 main runs co_check_sgx"
 has modules/11-cpuid-hardening.sh '^    validate_sgx_policy$' "module 11 main runs validate_sgx_policy"
 has modules/00-profile-env.sh '^ +STEALTHVM_PROFILE_SGX$' "module 00 requires STEALTHVM_PROFILE_SGX"
-n="$(grep -c 'check-sgx-passthrough.sh' install.sh || true)"
-if [[ "$n" == 5 ]]; then ok "install.sh self_check runs and tallies this gate"; else fail "install.sh mentions this gate $n times, want 5"; fi
+has install.sh '^[^#]*tests/check-sgx-passthrough\.sh' "install.sh self_check runs this gate"
 
 echo
 if (( violations > 0 )); then

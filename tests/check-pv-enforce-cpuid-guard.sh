@@ -250,6 +250,7 @@ prepare_modules() {
     cat > "$SB/repo/stealthvm.conf" <<EOF
 VM_NAME="pvguard"
 SMBIOS_SYS_UUID="11111111-2222-3333-4444-555555555555"
+OVMF_BUILD_CUSTOM="true"
 OVMF_VARS="$SB/vars.fd"
 NVME_PCI="0000:04:00.0"
 USB_DEVICES=()
@@ -257,7 +258,12 @@ HV_POLICY="hidden"
 STEALTHVM_QA_FINALIZE_GATE="0"
 KVM_PV_ENFORCE_CPUID="\${PVG_KNOB:-on}"
 EOF
+    mkdir -p "$SB/opt/ovmf"
     : > "$SB/vars.fd"
+    : > "$SB/opt/ovmf/OVMF_CODE.fd"
+    : > "$SB/opt/ovmf/OVMF_VARS.fd"
+    # The modules call python3, which on Windows can be the Store stub and writes CR LF.
+    printf '#!/usr/bin/env bash\nset -o pipefail\n"%s" "$@" | tr -d "\\r"\n' "$PY" > "$SB/bin/python3"
     cat > "$SB/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 # Run the command, but never with an absolute path outside the sandbox.

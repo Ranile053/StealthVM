@@ -6,6 +6,12 @@
 # (R23: tsc-adjust-multisocket.patch dropped -- dead/architecturally-unsound
 #  per-socket IA32_TSC_ADJUST seed; upstream TSC_ADJUST is preserved as-is.)
 # into KVM_SRC_DIR, installs stealthvm-preempt-timer-latency.service.
+#
+# F-10: stealthvm_tsc_deadline_fire_ns is a SINGLE kvm.ko param OWNED by module
+# 19 (stealthvm-rdtsc-shape.service). This module no longer pushes it (that was a
+# duplicate sysfs write of the same knob from the same rdtsc-env); its service
+# now only orders after module 19's and VERIFIES the value. Single owner, other
+# only depends.
 
 set -Eeuo pipefail
 
@@ -114,18 +120,32 @@ pt_apply_patches() {
 }
 
 pt_install_systemd() {
+    # F-10: stealthvm_tsc_deadline_fire_ns is a SINGLE kvm.ko module param OWNED
+    # by module 19 (stealthvm-rdtsc-shape.service pushes it from rdtsc-env; see
+    # docs/kvm-build-validation.md -- rdtsc-flatten + preempt-timer patches share
+    # one definition in lapic.c). This unit used to push the SAME knob from the
+    # SAME rdtsc-env, so the two services dual-owned it and could drift. It now
+    # only VERIFIES (read-only) that module 19 applied the value, ordering AFTER
+    # stealthvm-rdtsc-shape.service -- "single owner, other only depends".
     cat > "${APPLY_DST}" <<'EOT'
 #!/usr/bin/env bash
+# StealthVM R8.1 D1 preempt-timer verifier (F-10).
+# Module 19 (stealthvm-rdtsc-shape.service) OWNS stealthvm_tsc_deadline_fire_ns.
+# This helper NEVER writes it; it only reports drift so the two services cannot
+# diverge. Runs after module 19's service via the unit ordering below.
 set -Eeuo pipefail
 RDTSC_ENV_FILE="${RDTSC_ENV_FILE:-/opt/stealthvm/rdtsc-env}"
-[[ -r "${RDTSC_ENV_FILE}" ]] || exit 1
-chmod 0600 "${RDTSC_ENV_FILE}" 2>/dev/null || true
+PARAM=/sys/module/kvm/parameters/stealthvm_tsc_deadline_fire_ns
+[[ -r "${RDTSC_ENV_FILE}" ]] || exit 0
 # shellcheck disable=SC1090
 source "${RDTSC_ENV_FILE}"
 : "${TSC_DEADLINE_FIRE_NS:?}"
-[[ -d /sys/module/kvm ]] || modprobe kvm
-if [[ -w /sys/module/kvm/parameters/stealthvm_tsc_deadline_fire_ns ]]; then
-    printf '%s' "${TSC_DEADLINE_FIRE_NS}" > /sys/module/kvm/parameters/stealthvm_tsc_deadline_fire_ns
+if [[ -r "${PARAM}" ]]; then
+    cur="$(cat "${PARAM}" 2>/dev/null || true)"
+    [[ "${cur}" == "${TSC_DEADLINE_FIRE_NS}" ]] \
+        || echo "[preempt-pt-verify] WARN ${PARAM}=${cur} != rdtsc-env ${TSC_DEADLINE_FIRE_NS} (owner: stealthvm-rdtsc-shape.service / module 19)" >&2
+else
+    echo "[preempt-pt-verify] ${PARAM} absent (pre-reboot / unpatched kvm); nothing to verify" >&2
 fi
 unset TSC_DEADLINE_FIRE_NS
 exit 0
@@ -134,7 +154,7 @@ EOT
 
     cat > "${UNIT_DST}" <<EOT
 [Unit]
-Description=StealthVM R8.1 D1 - VMX preempt-timer fire-latency
+Description=StealthVM R8.1 D1 - VMX preempt-timer fire-latency (verify; module 19 owns the knob)
 DefaultDependencies=no
 After=systemd-modules-load.service local-fs.target stealthvm-rdtsc-shape.service
 Before=libvirtd.service
@@ -146,12 +166,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=${APPLY_DST}
 ProtectSystem=strict
-ReadWritePaths=/sys/module/kvm/parameters
 ReadOnlyPaths=${RDTSC_ENV_FILE}
 NoNewPrivileges=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_SYS_MODULE
+CapabilityBoundingSet=
 UMask=0077
 
 [Install]

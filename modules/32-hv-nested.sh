@@ -168,7 +168,21 @@ hvn_preflight() {
         fi
     fi
 
+    # M4: source the GENERATED profile-env file so the vendor_rewrite gate sees
+    # STEALTHVM_PROFILE_NAME / STEALTHVM_VENDOR_REWRITE (written by
+    # modules/00-profile-env.sh). lib/profile-env.sh (sourced at the top) only
+    # provides the gate FUNCTION; the scalars it reads come from this file. The
+    # pre-fix module defined PROFILE_ENV_FILE but never sourced it, so the gate
+    # always saw the scalars unset and silently clamped the AMD nested-TLB knob
+    # to 0 even on a valid AMD persona.
     if [[ "${STEALTHVM_HV_AMD_NESTED_TLB}" == "1" ]]; then
+        if [[ -r "${PROFILE_ENV_FILE}" ]]; then
+            # shellcheck disable=SC1090
+            source "${PROFILE_ENV_FILE}"
+            log "sourced ${PROFILE_ENV_FILE} for vendor_rewrite gate (profile=${STEALTHVM_PROFILE_NAME:-<unset>})"
+        else
+            warn "${PROFILE_ENV_FILE} missing; run modules/00-profile-env.sh first — AMD nested-TLB gate will treat vendor_rewrite as closed"
+        fi
         if ! stealthvm_require_vendor_rewrite_active "${MODULE_NAME}"; then
             warn "STEALTHVM_HV_AMD_NESTED_TLB=1 but vendor_rewrite gate closed; clamping to 0"
             STEALTHVM_HV_AMD_NESTED_TLB=0
@@ -250,7 +264,11 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=${APPLY_DST}
 ProtectSystem=strict
-ReadWritePaths=/sys/module/kvm/parameters
+# M4: leading '-' makes the path OPTIONAL. kvm.ko may not be loaded when this
+# oneshot runs (the ExecStart apply script itself does `modprobe kvm`), so a
+# non-'-' ReadWritePaths on an absent /sys/module/kvm/parameters would fail the
+# mount-namespace setup and the service would never reach its own modprobe.
+ReadWritePaths=-/sys/module/kvm/parameters
 ReadOnlyPaths=${ENV_FILE}
 NoNewPrivileges=yes
 LockPersonality=yes

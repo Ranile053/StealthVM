@@ -89,6 +89,26 @@ eq "override passthrough" host  "$(stealthvm_tsx_rtm_hle_policy 0x3 passthrough)
 is_false "unknown override returns error" stealthvm_tsx_rtm_hle_policy 0x3 bogus
 
 # ---------------------------------------------------------------------------
+# M8 (platform report): an unknown override OR an unparseable effective value
+# must FAIL CLOSED (conservatively disable RTM/HLE), never silently fall through
+# to 'host' (which keeps advertising RTM/HLE).
+section "M8 fail-closed (unknown override / unparseable value)"
+eq "unknown override -> disable (not host)"          disable "$(stealthvm_tsx_rtm_hle_policy 0x0 bogus 2>/dev/null)"
+eq "unparseable value (empty override) -> disable"   disable "$(stealthvm_tsx_rtm_hle_policy 0xZ '' 2>/dev/null)"
+eq "unparseable value (auto) -> disable"             disable "$(stealthvm_tsx_rtm_hle_policy nonsense 2>/dev/null)"
+is_false "unparseable value returns non-zero"        stealthvm_tsx_rtm_hle_policy 0xZ
+# Known passthrough/host overrides are a valid operator choice -> still 'host'.
+eq "known passthrough override stays host"           host    "$(stealthvm_tsx_rtm_hle_policy 0x3 passthrough)"
+# The XML helper must EMIT the disable lines when failing closed, not stay empty.
+fragbad="$(stealthvm_tsx_cpu_feature_xml 0xZ 2>/dev/null)"
+contains "unparseable value emits rtm disable"       "$fragbad" "name='rtm'"
+contains "unparseable value emits hle disable"       "$fragbad" "name='hle'"
+fragovr="$(stealthvm_tsx_cpu_feature_xml 0x0 '    ' bogus 2>/dev/null)"
+contains "unknown override emits rtm disable"        "$fragovr" "name='rtm'"
+# A parseable value with neither bit still advertises host (emits nothing).
+eq "0x0 (auto) still emits no fragment"              "" "$(stealthvm_tsx_cpu_feature_xml 0x0 2>/dev/null)"
+
+# ---------------------------------------------------------------------------
 section "feature XML fragment"
 frag0="$(stealthvm_tsx_cpu_feature_xml 0x0)"
 frag3="$(stealthvm_tsx_cpu_feature_xml 0x3)"

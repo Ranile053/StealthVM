@@ -340,11 +340,15 @@ write_args() {
         loc="${PROF_RAM_LOC_BASE}-${i}"
         bank="${PROF_RAM_BANK_BASE}-${i}"
         if (( i == 0 )); then sn="$DIMM_SN_A"; else sn="$DIMM_SN_B"; fi
-        xml_arg "type=17,loc_pfx=${loc},bank=${bank},manufacturer=${PROF_RAM_MFG},serial=${sn},asset=${PROF_RAM_PART},part=${PROF_RAM_PART},speed=${PROF_RAM_SPEED}"
+        # SV-036 / F4: comma-escape every free-text value (loc_pfx/bank/
+        # manufacturer/serial/asset/part); speed is numeric so it is left raw.
+        xml_arg "type=17,loc_pfx=$(smbios_esc "${loc}"),bank=$(smbios_esc "${bank}"),manufacturer=$(smbios_esc "${PROF_RAM_MFG}"),serial=$(smbios_esc "${sn}"),asset=$(smbios_esc "${PROF_RAM_PART}"),part=$(smbios_esc "${PROF_RAM_PART}"),speed=${PROF_RAM_SPEED}"
     done
     # Type 22 — Chassis Type ∈ {9,10,14} 이면 반드시
     if [[ "$PROF_CHASSIS_TYPE" == "10" || "$PROF_CHASSIS_TYPE" == "9" || "$PROF_CHASSIS_TYPE" == "14" ]]; then
-        xml_arg "type=22,manufacturer=${PROF_BATT_MFG},location=${PROF_BATT_LOC},serial=${BATT_SN},part=Primary,oem-string=0"
+        # SV-036 / F4: comma-escape free-text manufacturer/location/serial
+        # (part=Primary and oem-string=0 are fixed literals).
+        xml_arg "type=22,manufacturer=$(smbios_esc "${PROF_BATT_MFG}"),location=$(smbios_esc "${PROF_BATT_LOC}"),serial=$(smbios_esc "${BATT_SN}"),part=Primary,oem-string=0"
     fi
     # Type 7/8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
     echo "      <!-- R4 note: Type 7/8/9 는 QEMU -smbios 미지원. OVMF SMBIOS 제너레이터 패치 필요 -->"

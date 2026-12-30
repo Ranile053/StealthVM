@@ -22,6 +22,9 @@
 #                                                  refuse on cross-row drift
 #   STEALTHVM_PROFILE_ENV_FILE      (default /opt/stealthvm/profile-env)
 #
+# Order (M-21): every check that can fail runs before the first write, so a
+# failed run leaves the previous profile-env, and nothing else, in place.
+#
 # R13: extracted verbatim from templates/profile-corpus.sh (B11 fix).
 # Only addition: explicit sourcing of lib/profile-env.sh so the canonical
 # profile-name <-> int helpers are available to this writer and any
@@ -40,15 +43,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # may not have copied .example into place yet in a fresh checkout);
 # tolerate its absence but still prefer its values when present.
 STEALTHVM_CONF="${STEALTHVM_CONF:-${STEALTHVM_ROOT}/stealthvm.conf}"
-if [[ -r "${STEALTHVM_CONF}" ]]; then
-    # shellcheck disable=SC1090
-    . "${STEALTHVM_CONF}"
-fi
-
-# Optional host-dump hardware identity manifest: authoritative when configured.
-if declare -F hwprofile_resolve_from_env >/dev/null 2>&1 && [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]]; then
-    : "${STEALTHVM_HW_PROFILE_MAP:=${STEALTHVM_ROOT}/templates/hardware-profile.map.json}"
-    hwprofile_resolve_from_env || die "하드웨어 프로필 매니페스트 적용 실패 — STEALTHVM_HW_PROFILE_JSON/MAP과 파일 권한 확인"
+if [[ -e "${STEALTHVM_CONF}" ]]; then
+    # Same loader as every other module: conf.d fragments and the optional
+    # hardware manifest are applied too (in memory; see pe_write_hw_env).
+    load_config "${STEALTHVM_CONF}"
 fi
 
 MODULE_NAME="00-profile-env"
@@ -67,8 +65,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 
 CORPUS="${STEALTHVM_ROOT}/templates/profile-corpus.sh"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
-
-mkdir -p "${STEALTHVM_RUN_DIR}"
 
 pe_preflight() {
     [[ "${STEALTHVM_PROFILE_ENV_ENABLE}" == "1" ]] || { log "disabled"; exit 0; }
@@ -159,6 +155,10 @@ pe_write_env() {
         die_m "rendered profile-env for '${canon}' failed schema verification; \
 live file left unchanged (see stderr)"
     fi
+    # M-09: mark the VM this shared env belongs to; module 06 refuses a file
+    # stamped for another VM. Marking after verification keeps the profile
+    # schema check untouched.
+    printf 'STEALTHVM_ENV_VM=%q\n' "${VM_NAME:-}" >> "${tmp}"
 
     # Serialise the atomic replace so two concurrent module-00 runs cannot
     # interleave a half-written file. flock on a sibling lockfile; degrade to
@@ -251,8 +251,18 @@ temporarily bypass (NOT recommended)."
     fi
 }
 
+# M-01: the only writer of the manifest's env file. load_config applies the
+# manifest in memory, so modules that run without root do not need to write
+# below /opt/stealthvm.
+pe_write_hw_env() {
+    [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]] || return 0
+    stealthvm_apply_hw_profile \
+        "${STEALTHVM_HW_PROFILE_ENV:-${STEALTHVM_PREFIX}/hardware-profile.env}"
+}
+
 pe_summary() {
     local canon="$1"
+    mkdir -p "${STEALTHVM_RUN_DIR}"
     {
         printf 'module: %s\n' "${MODULE_NAME}"
         printf 'timestamp: %s\n' "$(date -Iseconds)"
@@ -271,12 +281,12 @@ main() {
     pe_preflight
     local canon
     canon=$(pe_resolve_profile)
-    # AR-12: pe_write_env now verifies the candidate body against the
-    # profile's vendor schema BEFORE atomically activating it, so a separate
-    # post-install pe_verify_env step is gone (it used to run after the bad
-    # file was already live).
-    pe_write_env "${canon}"
+    # M-21: validate the modules first. pe_write_env then verifies the candidate
+    # body against the profile's vendor schema before it replaces the live file
+    # (AR-12), so nothing after that point can reject the new profile-env.
     pe_validate_modules "${canon}"
+    pe_write_env "${canon}"
+    pe_write_hw_env
     pe_summary "${canon}"
     log "done"
 }

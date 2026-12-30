@@ -135,21 +135,113 @@ bind_vfio() {
 }
 
 # ── 설정 파일 로드 ──────────────────────────────────────────
+# 순서: stealthvm.conf → conf/stealthvm.conf.d/*.conf (이름순) → 하드웨어 매니페스트.
+# 뒤에 읽은 값이 이긴다. install.sh 와 모든 모듈이 이 함수를 쓰므로 같은 값을 본다.
 load_config() {
     local conf="${1:-stealthvm.conf}"
     [[ -f "$conf" ]] || die "설정 파일 없음: $conf — stealthvm.conf.example 참조"
+    # H-07: sv_persist_id 가 값을 저장하지 못하면 set -e 가 여기서 멈춘다. 그래서
+    # load_config 를 `||` 나 if 안에서 부르면 안 된다 (errexit 가 꺼진다).
     # shellcheck source=/dev/null
     source "$conf"
-    # When a host-dump-derived hardware manifest is configured, it is the
-    # authoritative identity source. The manifest values are applied AFTER the
-    # config is sourced so later config defaults cannot silently undo them.
-    if declare -F hwprofile_resolve_from_env >/dev/null 2>&1 && [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]]; then
-        if [[ -z "${STEALTHVM_HW_PROFILE_MAP:-}" ]]; then
-            STEALTHVM_HW_PROFILE_MAP="${STEALTHVM_ROOT:-$(pwd)}/templates/hardware-profile.map.json"
-        fi
-        hwprofile_resolve_from_env || die "하드웨어 프로필 매니페스트 적용 실패 — STEALTHVM_HW_PROFILE_JSON/MAP과 파일 권한 확인"
-    fi
+    stealthvm_load_conf_d
+    # 매니페스트 값은 설정 파일보다 나중에 적용해야 기본값에 덮이지 않는다.
+    # 여기서는 메모리에만 적용한다. env 파일은 root 로 실행되는 모듈 00 만 쓴다 (M-01).
+    stealthvm_apply_hw_profile -
+    stealthvm_select_system_ovmf || true   # 없으면 모듈 03 이 중단한다
+    # L-07: 06 은 이 값을 읽지 않고 cpu-pm=on 을 고정한다. 끈 줄 아는 일이 없게 알린다.
+    [[ "${OVERCOMMIT_CPU_PM:-on}" == on ]] \
+        || log_warn "OVERCOMMIT_CPU_PM='$OVERCOMMIT_CPU_PM' 는 효과가 없습니다 — 06 이 항상 cpu-pm=on 을 넣습니다"
+    # D-06: 00 이 쓰고 06·install.sh 가 읽는 profile-env 경로를 하나로 맞춘다.
+    : "${STEALTHVM_PROFILE_ENV_FILE:=${PROFILE_ENV_FILE:-${STEALTHVM_PREFIX:-/opt/stealthvm}/profile-env}}"
+    : "${PROFILE_ENV_FILE:=$STEALTHVM_PROFILE_ENV_FILE}"
     log_ok "설정 로드: $conf"
+}
+
+# M-26: conf/stealthvm.conf.d/*.conf 를 이름순으로 읽는다. 뒤에 읽은 조각이 이긴다.
+# 함께 배포하는 조각은 `: "${이름=값}"` 형식이라 stealthvm.conf 에 있는 값을 바꾸지
+# 않는다. stealthvm.conf 를 덮어쓰려면 자기 조각에 `이름=값` 으로 적는다.
+stealthvm_load_conf_d() {
+    local _stealthvm_dir="${STEALTHVM_ROOT:-${_STEALTHVM_COMMON_DIR%/*}}/conf/stealthvm.conf.d"
+    local _stealthvm_file _stealthvm_list
+    [[ -d "$_stealthvm_dir" ]] || return 0
+    _stealthvm_list="$(LC_ALL=C; shopt -s nullglob; printf '%s\n' "$_stealthvm_dir"/*.conf)" \
+        || die "설정 조각 목록 조회 실패: $_stealthvm_dir"
+    while IFS= read -r _stealthvm_file <&8; do
+        [[ -n "$_stealthvm_file" ]] || continue
+        [[ -f "$_stealthvm_file" && -r "$_stealthvm_file" ]] || die "설정 조각을 읽을 수 없음: $_stealthvm_file"
+        # shellcheck source=/dev/null
+        source "$_stealthvm_file"
+    done 8<<<"$_stealthvm_list"
+}
+
+# M-02: STEALTHVM_HW_PROFILE_JSON 의 쓰임을 정하고, 신원 매니페스트면 적용한다.
+#   STEALTHVM_HW_PROFILE_SCOPE
+#     auto     (기본) ACPI 값만 든 파일은 acpi, 나머지는 identity 로 본다
+#     identity CPU·토폴로지·SMBIOS·NIC·TPM 값까지 적용한다
+#     acpi     모듈 09 의 ACPI_*_MODE=native 판정에만 쓰고 여기서는 적용하지 않는다
+# 인자: 값을 저장할 env 파일 또는 "-" (메모리에만 적용)
+stealthvm_apply_hw_profile() {
+    local _stealthvm_out="${1:--}" _stealthvm_scope="${STEALTHVM_HW_PROFILE_SCOPE:-auto}"
+    [[ -n "${STEALTHVM_HW_PROFILE_JSON:-}" ]] || return 0
+    case "$_stealthvm_scope" in
+        acpi)
+            log_info "STEALTHVM_HW_PROFILE_SCOPE=acpi — 매니페스트를 ACPI native 판정에만 사용"
+            return 0 ;;
+        auto|identity) ;;
+        *) die "STEALTHVM_HW_PROFILE_SCOPE='$_stealthvm_scope' 는 auto, identity, acpi 중 하나여야 합니다" ;;
+    esac
+    declare -F hwprofile_resolve_from_env >/dev/null 2>&1 \
+        || die "lib/hardware-profile.sh 가 없어 STEALTHVM_HW_PROFILE_JSON 을 적용할 수 없음"
+    if hwprofile_is_acpi_only "$STEALTHVM_HW_PROFILE_JSON"; then
+        [[ "$_stealthvm_scope" == auto ]] \
+            || die "STEALTHVM_HW_PROFILE_SCOPE=identity 인데 매니페스트에 ACPI 값만 있음: $STEALTHVM_HW_PROFILE_JSON"
+        log_warn "매니페스트에 ACPI 값만 있음 — ACPI native 판정에만 사용하고 CPU·SMBIOS 는 stealthvm.conf 값을 유지"
+        return 0
+    fi
+    STEALTHVM_HW_PROFILE_ENV="$_stealthvm_out" hwprofile_resolve_from_env \
+        || die "하드웨어 프로필 매니페스트 적용 실패 — 위 오류와 STEALTHVM_HW_PROFILE_JSON/MAP 을 확인하세요 (ACPI 판정에만 쓸 파일이면 STEALTHVM_HW_PROFILE_SCOPE=acpi)"
+    if [[ "${VM_SOCKETS:-}/${VM_CORES:-}/${VM_THREADS:-}/${VM_VCPUS:-}" =~ ^[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*/[1-9][0-9]*$ ]]; then
+        (( VM_VCPUS == VM_SOCKETS * VM_CORES * VM_THREADS )) \
+            || die "VM_VCPUS=$VM_VCPUS 가 VM_SOCKETS*VM_CORES*VM_THREADS=$((VM_SOCKETS * VM_CORES * VM_THREADS)) 와 다름 — 매핑이 네 값을 함께 정해야 합니다"
+        if [[ "${GUEST_CPUS:-}" =~ ^([0-9]{1,7})-([0-9]{1,7})$ ]] &&
+            (( 10#${BASH_REMATCH[2]} - 10#${BASH_REMATCH[1]} + 1 != VM_VCPUS )); then
+            log_warn "매니페스트가 VM_VCPUS=$VM_VCPUS 로 정했습니다. GUEST_CPUS=$GUEST_CPUS 도 CPU ${VM_VCPUS}개로 맞추세요 (05·06 이 다르면 중단합니다)."
+        fi
+    fi
+}
+
+# M-06: 직접 빌드하지 않으면 배포판 OVMF 의 CODE 와 VARS 를 한 쌍으로 고른다. 따로
+# 고르면 서로 다른 빌드가 짝지어질 수 있다. 06 이 secure='yes' 로 내보내므로 Secure Boot
+# 빌드만 본다. 직접 지정한 OVMF_CODE 는 바꾸지 않고, 아는 짝이면 VARS 만 채운다.
+# 0 = 짝을 정했거나 고를 필요가 없음, 1 = 짝을 찾지 못함.
+stealthvm_select_system_ovmf() {
+    local built=/opt/stealthvm/ovmf/OVMF_CODE.fd pair
+    [[ "${OVMF_BUILD_CUSTOM:-false}" != "true" ]] || return 0
+    if [[ -n "${OVMF_VARS_TEMPLATE:-}" && -n "${OVMF_CODE:-}" && "$OVMF_CODE" != "$built" ]]; then
+        return 0
+    fi
+    for pair in \
+        /usr/share/OVMF/OVMF_CODE_4M.ms.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd \
+        /usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd \
+        /usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.fd \
+        /usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.ms.fd \
+        /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd:/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd \
+        /usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.secboot.fd \
+        /usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.fd \
+        /usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd \
+        /usr/share/edk2/x64/OVMF_CODE.secboot.fd:/usr/share/edk2/x64/OVMF_VARS.fd \
+        /usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd; do
+        if [[ -n "${OVMF_CODE:-}" && "$OVMF_CODE" != "$built" && "$OVMF_CODE" != "${pair%%:*}" ]]; then
+            continue
+        fi
+        if [[ -f "${pair%%:*}" && -f "${pair#*:}" ]]; then
+            OVMF_CODE="${pair%%:*}"
+            OVMF_VARS_TEMPLATE="${OVMF_VARS_TEMPLATE:-${pair#*:}}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # ── 다운로드 소스 무결성 검증 (SV-031 / SV-062) ─────────────
@@ -225,9 +317,17 @@ check_command() {
     command -v "$1" &>/dev/null || die "'$1' 미설치 — 먼저 base-setup 모듈 실행"
 }
 
-# 모듈 02 전용. 각 매개변수를 별도로 쓰면 두 번째 편집부터 최초 백업을 잃는다.
+# /etc/default/grub 을 고치는 유일한 함수 (모듈 02·05). 인자는 이 소유자가 원하는
+# 매개변수 전체다. 한 번에 넘겨야 최초 백업을 잃지 않는다. 인자가 없으면 제거만 한다.
+#
+# M-13/M-17: 도구가 넣은 값을 같은 파일의 주석에 적어 둔다.
+#     # stealthvm-managed <소유자> <키>: isolcpus=4-19 ...
+# 그 값만 바꾸거나 지우고, 사용자가 넣은 값과 다르면 고치지 않고 중단한다. 두 모듈이
+# 같은 값을 원하면 한 번만 넣고, 둘 다 원하지 않게 됐을 때 지운다.
+#   STEALTHVM_GRUB_OWNER  iommu (02, 기본) | perf (05)
 apply_grub_params() (
     local grub=/etc/default/grub key="${STEALTHVM_GRUB_KEY:-GRUB_CMDLINE_LINUX}"
+    local owner="${STEALTHVM_GRUB_OWNER:-iommu}"
     local tmp backup original
     local -a update
     case "$DISTRO" in
@@ -246,35 +346,107 @@ apply_grub_params() (
     original="$(sha256sum <"$tmp")" || die "GRUB 원본 확인 실패"
 
     # 원본을 실행하지 않고, 단일 활성 할당의 값만 수정한다.
-    python3 -I - "$tmp" "$key" "$@" <<'PY' || die "GRUB 후보 검증 실패"
+    python3 -I - "$tmp" "$key" "$owner" "$@" <<'PY' || die "GRUB 후보 검증 실패"
 from pathlib import Path
 import re, sys
 
-path, key, *params = sys.argv[1:]
+path, key, owner, *params = sys.argv[1:]
+KEYS = ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT")
 data = Path(path).read_bytes().decode()
-if key not in ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"):
+if key not in KEYS:
     sys.exit("unsupported GRUB key")
-active = [line for line in data.splitlines() if not line.lstrip().startswith("#")]
-if any(re.search(r"vfio[-_]pci\.ids\s*=", line) for line in active):
-    sys.exit("existing global vfio-pci.ids policy requires operator review")
-lines = list(re.finditer(rf"(?m)^[ \t]*{key}=(.*)$", data))
-if len(lines) != 1:
-    sys.exit(f"expected one active {key} assignment")
-line = lines[0]
-quoted = re.fullmatch(r"""(["'])(.*?)\1[ \t]*""", line[1])
-if not quoted or quoted[1] in quoted[2]:
-    sys.exit("unsupported GRUB quoting")
-value = quoted[2]
+if owner not in ("iommu", "perf"):
+    sys.exit("unknown GRUB owner")
+wanted = {}
 for param in params:
-    if not re.fullmatch(r"[a-z_]+=[a-zA-Z0-9,-]+", param):
-        sys.exit("invalid GRUB parameter")
-    existing = [v for v in value.split() if v.partition("=")[0] == param.partition("=")[0]]
-    if existing and existing != [param]:
-        sys.exit(f"conflicting GRUB parameter {param}")
-    if not existing:
-        value += (" " if value else "") + param
-start, end = quoted.span(2)
-Path(path).write_bytes((data[:line.start(1)+start] + value + data[line.start(1)+end:]).encode())
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*(=[A-Za-z0-9_.,:/+@%=-]+)?", param):
+        sys.exit(f"invalid GRUB parameter: {param!r}")
+    name = param.partition("=")[0]
+    if re.fullmatch(r"vfio[-_]pci\.ids", name):
+        sys.exit("refusing a global vfio-pci.ids policy")
+    if wanted.setdefault(name, param) != param:
+        sys.exit(f"{name} was requested twice: {wanted[name]} and {param}")
+
+if owner == "perf":
+    # 이전 버전의 모듈 05 가 파일 끝에 붙이던 블록. 같은 값을 아래에서 다시 넣는다.
+    begin, finish = "# >>> stealthvm cmdline (D4) >>>", "# <<< stealthvm cmdline (D4) <<<"
+    if data.count(begin) != data.count(finish):
+        sys.exit("damaged stealthvm cmdline (D4) block; remove it by hand")
+    data = re.sub(rf"(?ms)^{re.escape(begin)}$.*?^{re.escape(finish)}$\n?", "", data)
+
+lines, marks = [], {}
+for line in data.split("\n"):
+    mark = re.fullmatch(r"# stealthvm-managed (\w+) (\w+): (.*)", line)
+    if mark and mark[2] in KEYS:
+        marks.setdefault((mark[1], mark[2]), []).extend(mark[3].split())
+    else:
+        lines.append(line)
+if any(re.search(r"vfio[-_]pci\.ids\s*=", line) for line in lines if not line.lstrip().startswith("#")):
+    sys.exit("existing global vfio-pci.ids policy requires operator review")
+
+def assignment(name):
+    found = [i for i, line in enumerate(lines) if re.match(rf"[ \t]*{name}=", line)]
+    if len(found) != 1:
+        sys.exit(f"expected one active {name} assignment" + (
+            "; run modules/05-performance.sh boot first, it migrates the old '(D4)' block" if "stealthvm cmdline (D4)" in data else ""))
+    quoted = re.fullmatch(rf"""([ \t]*{name}=(["']))(.*?)(\2[ \t]*)""", lines[found[0]])
+    if not quoted or quoted[2] in quoted[3]:
+        sys.exit("unsupported GRUB quoting")
+    return found[0], quoted[1], quoted[3], quoted[4]
+
+def replace(value, token, new=""):
+    hit = re.search(rf"(?<!\S){re.escape(token)}(?!\S)", value)
+    if not hit:
+        return value
+    left, right = value[:hit.start()], value[hit.end():]
+    if new:
+        return left + new + right
+    return left.rstrip() + right if left.strip() else right.lstrip()
+
+for target in KEYS:
+    mine = marks.pop((owner, target), [])
+    want = wanted if target == key else {}
+    if not mine and not want:
+        continue
+    row, head, value, tail = assignment(target)
+    others = {o: marks[o, k] for o, k in list(marks) if k == target}
+    managed = set(mine).union(*others.values())
+    keep = []
+    for name, param in want.items():
+        present = [t for t in value.split() if t.partition("=")[0] == name]
+        if present == [param]:
+            if param in managed:
+                keep.append(param)
+        elif not present:
+            value += (" " if value else "") + param
+            keep.append(param)
+        elif set(present) <= managed:
+            value = replace(value, present[0], param)
+            for extra in present[1:]:
+                value = replace(value, extra)
+            for tokens in others.values():
+                if set(tokens) & set(present):
+                    tokens[:] = [t for t in tokens if t not in present] + [param]
+            keep.append(param)
+        else:
+            sys.exit(f"conflicting GRUB parameter: {target} has {' '.join(present)}, which this tool did not add, "
+                     f"but the configuration asks for {param}. Remove the old one from /etc/default/grub "
+                     "(older versions of this tool left no record of what they added) or change stealthvm.conf.")
+    for token in mine:
+        if token.partition("=")[0] not in want and not any(token in tokens for tokens in others.values()):
+            value = replace(value, token)
+    words = value.split()
+    for i, word in enumerate(words):
+        if word.startswith("hugepagesz=") and word in want.values() and not (words[i + 1:i + 2] or [""])[0].startswith("hugepages="):
+            sys.exit(f"{word} must be followed by hugepages=; put the existing hugepages= parameter in order first")
+    lines[row] = head + value + tail
+    if keep:
+        marks[owner, target] = keep
+
+for (name, target), tokens in sorted(marks.items(), reverse=True):
+    if tokens:
+        lines.insert(assignment(target)[0], f"# stealthvm-managed {name} {target}: {' '.join(tokens)}")
+Path(path).write_bytes("\n".join(lines).encode())
 PY
     bash -n "$tmp" || die "GRUB 문법 검사 실패"
     if cmp -s -- "$tmp" "$grub"; then log_info "GRUB 변경 없음"; return 0; fi
@@ -296,11 +468,10 @@ PY
 )
 
 # ── UUID 생성 ───────────────────────────────────────────────
-gen_uuid() { cat /proc/sys/kernel/random/uuid; }
+# 구현은 lib/identity.sh 하나다 (D-13). xxd 가 없는 host 에서도 동작한다.
+gen_uuid() { sv_gen_uuid; }
 
-gen_serial() {
-    head -c 8 /dev/urandom | xxd -p | tr '[:lower:]' '[:upper:]'
-}
+gen_serial() { sv_gen_hex 8; }
 
 gen_mac() {
     # 실제 하드웨어 OUI 사용 (Intel: 00:1B:21, Realtek: 00:E0:4C 등)
@@ -350,9 +521,9 @@ log_module_start() {
     # clobber each other.
     printf -v "_STEALTHVM_MODULE_START_${safe}" '%s' "${SECONDS}"
     if [[ -n "${desc}" ]]; then
-        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC} — ${desc}"
+        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC} — ${desc}" >&2
     else
-        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC}"
+        echo -e "\n${BOLD}${CYAN}▶ START: ${name}${NC}" >&2
     fi
 }
 
@@ -366,7 +537,7 @@ log_module_end() {
     if [[ "${start}" =~ ^[0-9]+$ ]]; then
         elapsed=$(( SECONDS - start ))
     fi
-    echo -e "${GREEN}✔ END: ${name} (${elapsed}s)${NC}"
+    echo -e "${GREEN}✔ END: ${name} (${elapsed}s)${NC}" >&2
 }
 
 require_cmd() {

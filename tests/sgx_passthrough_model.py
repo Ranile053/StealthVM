@@ -142,13 +142,6 @@ def without_sgx(root):
     return root
 
 
-def without_null_ports(root):
-    """Passthrough also drops <serial|console type='none'>, which libvirt rejects."""
-    root = copy.deepcopy(root)
-    drop(root, "devices", lambda e: e.tag in ("serial", "console") and e.get("type") == "none")
-    return root
-
-
 def check(state, root, baseline, want):
     """Return a list of problems (empty when the XML is as expected)."""
     bad = []
@@ -161,6 +154,8 @@ def check(state, root, baseline, want):
     expect("cpu mode", root.find("cpu").get("mode"), "host-passthrough")
     expect("raw -cpu argument", "-cpu" in qemu_args(root), False)
     expect("libvirt define errors", libvirt_errors(root), [])
+    # libvirt has no character device type "none".
+    expect("devices of type none", [e.tag for e in root.findall("devices/*[@type='none']")], [])
     expect("QEMU SGX arguments outside libvirt",
            [a for a in qemu_args(root) if re.search("epc", a)], [])
 
@@ -185,8 +180,6 @@ def check(state, root, baseline, want):
                                     f'"prealloc":true,"size":{epc * 1024}}}'])
         expect("guest SGX", guest_sgx(root), "full")
         expect("guest SGX without KVM support", guest_sgx(root, kvm_has_sgx=False), "refused")
-        baseline = without_null_ports(baseline)
-        expect("null serial/console", canonical(root), canonical(without_null_ports(root)))
     else:
         expect("EPC devices", epc_devices(root), [])
         expect("maxMemory", root.find("maxMemory"), None)
@@ -281,6 +274,11 @@ def selftest():
     ET.SubElement(changed.find("cpu"), "feature", policy="disable", name="aes")
     expect("checker rejects an unrelated CPU change", check("hidden", changed, plain, {}),
            ["XML differs from the baseline outside the SGX elements"])
+    changed = copy.deepcopy(hidden)
+    ET.SubElement(changed.find("devices"), "serial", type="none")
+    expect("checker rejects <serial type='none'> even if the baseline has it",
+           check("hidden", changed, without_sgx(changed), {}),
+           ["devices of type none: got ['serial'], want []"])
     return not bad
 
 
