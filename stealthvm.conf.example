@@ -300,6 +300,14 @@ ACPI_OEM_TABLE_ID="XPS1596"
 ACPI_CREATOR_ID="AMI "
 
 # ── QEMU ACPI 하드닝 (모듈 09, 고급) ─────────────────────
+# true이면 사전 검사에서 별도의 격리 빌드 승인 기록과 실제 산출물을 대조한다.
+# 전체 설치는 09를 자동 실행하지 않는다. 설치 매니페스트만으로는 승인되지 않는다.
+#   • 모듈 09 QEMU 재빌드가 필요 없으면 이 값을 "false" 로 둔다(기본). 그러면 빌드
+#     게이트의 QEMU 레인이 선택되지 않아 설치를 막지 않는다.
+#   • 커스텀 빌드 QEMU 를 배포하려면 "true" 로 두고, 격리 빌드 승인 기록을
+#     STEALTHVM_BUILD_VERIFIED_RECORD(JSON), 실제 산출물을 STEALTHVM_QEMU_ARTIFACT 로
+#     게이트에 전달한다. 준비 절차·JSON 스키마·거부 진단은 docs/kvm-build-validation.md
+#     ("Reproducing the log's QEMU_ACPI_BUILD=true refusal") 참조.
 QEMU_ACPI_BUILD="false"
 QEMU_ACPI_VERSION="11.0.3"
 QEMU_BUILD_TYPE="release"
