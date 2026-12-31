@@ -78,6 +78,11 @@ function Remove-Item {
         if (IsReg $LiteralPath) {
             $k = RegPath $LiteralPath
             Change "remove-key $k"
+            # A real guest refused to delete the key of a present device with this
+            # message. Whether it also refuses a key with only stale nodes is not
+            # known; here that succeeds. "locked" names keys that cannot be deleted.
+            $held = @($global:T.m.dev | Where-Object { $_.Present -and "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\$($_.InstanceId)\".StartsWith("$k\", 'OrdinalIgnoreCase') })
+            if ($held.Count -or $global:T.m.locked -contains $k) { throw "Cannot delete a subkey tree because the subkey does not exist." }
             foreach ($x in @($global:T.m.reg.Keys | Where-Object { $_ -eq $k -or $_.StartsWith("$k\", 'OrdinalIgnoreCase') })) { $global:T.m.reg.Remove($x) }
             return
         }
@@ -100,7 +105,11 @@ function Get-PnpDevice {
         Boom "device $InstanceId"
         return ($global:T.m.dev | Where-Object { $_.InstanceId -eq $InstanceId })
     }
-    if ($PresentOnly) { Boom "present"; return @($global:T.m.dev | Where-Object { $_.Present }) }
+    if ($PresentOnly) {
+        Boom "present"
+        if ($global:T.m.broken -contains "present-empty") { return }
+        return @($global:T.m.dev | Where-Object { $_.Present })
+    }
     Boom "ghosts"
     return $global:T.m.dev
 }
@@ -176,7 +185,7 @@ function Reset {
     $reg["$UNINST\NoName"] = @{ SystemComponent = 1 }
     $reg["$UNINST\{0000-1}"] = @{ DisplayName = "VMware Tools"; QuietUninstallString = '"C:\x y\un.exe" /S' }
     $global:T.m = @{
-        reg = $reg; denied = @(); broken = @()
+        reg = $reg; denied = @(); broken = @(); locked = @()
         rc = @{ sc = 0; pnputil = 0; enum = 0; start = 0; wevtutil = 0; winmgmt = 0 }
         disks = @([pscustomobject]@{ Index = 0; PNPDeviceID = "SCSI\DISK" }, [pscustomobject]@{ Index = 1; PNPDeviceID = "USB\DISK" })
         nics = @([pscustomobject]@{ Name = "Ethernet"; Status = "Up"; PnPDeviceID = "PCI\NIC" }, [pscustomobject]@{ Name = "Old"; Status = "Disconnected"; PnPDeviceID = "PCI\OLD" })
@@ -276,8 +285,10 @@ try {
     Check "bus driver and active NIC driver kept" (@($global:T.calls | Where-Object { $_ -match 'vmbus|vmxnet3' }).Count -eq 0) ($global:T.calls -join " | ")
     Reset
     (Dev "PCI\NIC").InstanceId = "PCI\VEN_15AD&DEV_0740\3&1"; $global:T.m.nics[0].PnPDeviceID = "PCI\VEN_15AD&DEV_0740\3&1"
-    $null = Pass
+    $r = Pass
     Check "registry tree of the NIC in use kept" ($global:T.calls -notcontains "remove-key $VMW1" -and $global:T.calls -contains "remove-key $VMW2")
+    # A present device is kept anyway, so the reason shows that this rule applied.
+    Check "... as a device in use" (@($r.rep.protected_items | Where-Object { $_.target -like "*VEN_15AD&DEV_0740" -and $_.reason -like "device node in use*" }).Count -eq 1)
 
     Write-Output "[4] registry allowlist is compared with the key that would be deleted"
     foreach ($a in @("HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_15AD&DEV_0740", "HKLM\system\currentcontrolset\enum\pci\ven_15ad&dev_0740\", $VMW1,
@@ -310,6 +321,8 @@ try {
         "pnputil fails"             = { $global:T.m.rc.enum = 5 }
         "driver package without INF"= { $global:T.m.store = "Microsoft PnP Utility`r`n`r`nPublished Name: ?`r`nProvider Name: VMware, Inc." }
         "device list fails"         = { $global:T.m.broken = @("ghosts") }
+        "present device list fails" = { $global:T.m.broken = @("present") }
+        "no present device listed"  = { $global:T.m.broken = @("present-empty") }
     }
     foreach ($c in $cases.GetEnumerator()) {
         Reset; & $c.Value; $r = Pass
@@ -325,6 +338,8 @@ try {
     Check "3010 (reboot needed) counts as removed" (@($r.acts | Where-Object { $_.category -eq "product" })[0].action -eq "removed")
     Reset; $global:T.m.rc.sc = 5; $r = Pass
     Check "service still there: its driver file is kept" (@($global:T.calls | Where-Object { $_ -like 'remove-file*' }).Count -eq 0 -and $r.rep.overall_pass -eq $false)
+    Reset; $global:T.m.locked = @($VMW1); $r = Pass
+    Check "a registry key that cannot be deleted is failed and stays residue" (@($r.acts | Where-Object { $_.category -eq "registry" -and $_.action -eq "failed" }).Count -eq 1 -and $r.rep.overall_pass -eq $false)
 
     Write-Output "[7] finalize-qa-image.ps1"
     $fin = @{ ReportDir = "$box\reports"; VmName = "a/b"; VmUuid = "u" }
@@ -408,6 +423,35 @@ try {
         Reset; [IO.File]::WriteAllText("$box\rep.json", $c.Value[0]); $rc = Run "sysprep-generalize.ps1" ($sys + @{ RequireFinalizeReport = "$box\rep.json" })
         Check "report: $($c.Key)" ($rc -eq $c.Value[1] -and ((& $sysprepRan) -eq ($rc -eq 0))) "$rc $out"
     }
+
+    Write-Output "[11] keys of present devices are not residue"
+    # QEMU xHCI and fw_cfg: present, and not on the way to the system disk or a NIC.
+    $xhci = "PCI\VEN_1B36&DEV_000D&SUBSYS_11001AF4&REV_01"; $fwcfg = "ACPI\QEMU0002"
+    function AddNode([string]$id, [bool]$present = $true) {
+        $global:T.m.reg["$ENUM\$id"] = @{}
+        $global:T.m.dev += [pscustomobject]@{ InstanceId = $id; Service = ""; Parent = "ACPI\ROOT"; Present = $present; FriendlyName = $id }
+    }
+    Reset; AddNode "$xhci\4&918AF89&0&0009"; AddNode "$fwcfg\3&11583659&0"
+    (Dev "$fwcfg\3&11583659&0").InstanceId = "$fwcfg\3&11583659&0".ToLowerInvariant()   # ids ignore case
+    $r = Pass
+    Check "present devices: nothing of them is touched" (@($global:T.calls | Where-Object { $_ -match 'VEN_1B36|QEMU0002' }).Count -eq 0) ($global:T.calls -join " | ")
+    Check "present devices: listed as kept, with the reason" (@($r.rep.protected_items | Where-Object { $_.target -match 'VEN_1B36|QEMU0002' -and $_.reason -like '*present device*' }).Count -eq 2)
+    Check "present devices: no failed removal, the report passes" ($r.rep.cleanup_summary.failed -eq 0 -and $r.rep.overall_pass -eq $true) ($r.rep.residue_items | ConvertTo-Json -Compress)
+    Check "present devices: leftovers still go" ($global:T.calls -contains "remove-key $VMW1" -and $global:T.calls -contains "remove-key $VMW2")
+    Reset; AddNode "$xhci\4&918AF89&0&0009"; AddNode "$fwcfg\3&11583659&0"; $rc = Run "finalize-qa-image.ps1" $fin
+    Check "present devices: finalize exits 0" ($rc -eq 0) "$rc $out"
+    Reset; AddNode "$fwcfg\3&11583659&0" $false; $r = Pass
+    Check "stale node only: its key and node are removed" ($global:T.calls -contains "remove-key $ENUM\$fwcfg" -and $global:T.calls -contains "pnputil /remove-device $fwcfg\3&11583659&0") ($global:T.calls -join " | ")
+    Check "stale node only: the report passes" ($r.rep.overall_pass -eq $true)
+    Reset; AddNode "$xhci\4&918AF89&0&0009"; AddNode "$xhci\4&918AF89&0&0010" $false; $r = Pass
+    Check "present and stale node under one key: only the stale node goes" ($global:T.calls -notcontains "remove-key $ENUM\$xhci" -and $global:T.calls -contains "pnputil /remove-device $xhci\4&918AF89&0&0010" -and $r.rep.overall_pass -eq $true) ($global:T.calls -join " | ")
+    Reset; AddNode "ACPI\QEMU00021\0"; $global:T.m.reg["$ENUM\$fwcfg\0"] = @{}; $null = Pass
+    Check "a present device does not keep a key whose name only starts its own" ($global:T.calls -contains "remove-key $ENUM\$fwcfg" -and $global:T.calls -notcontains "remove-key $ENUM\ACPI\QEMU00021") ($global:T.calls -join " | ")
+    Reset; AddNode "$fwcfg\3&11583659&0"; $global:T.m.broken = @("present"); $r = Pass
+    Check "present devices not listed: the registry step removes no Enum key" (@($global:T.calls | Where-Object { $_ -like "remove-key $ENUM\*" }).Count -eq 0) ($global:T.calls -join " | ")
+    Check "present devices not listed: the registry result is unknown" (@($r.rep.checks | Where-Object { $_.category -eq "registry" })[0].result -eq "unknown")
+    Reset; $global:T.m.broken = @("present"); $rc = Run "finalize-qa-image.ps1" $fin
+    Check "present devices not listed: finalize exits 2" ($rc -eq 2) "$rc $out"
 } catch {
     Write-Output "  FAIL: test stopped: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
     $fail++

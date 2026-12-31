@@ -364,7 +364,7 @@ VM 구성 점검 항목 10축을 점검하고 통과율을 표시합니다:
 ### cleanup.ps1
 VM 아티팩트 제거 스크립트. **기본 실행은 읽기 전용 인벤토리**이며 아무것도 바꾸지 않습니다 — 실제 제거는 **`-Apply`(opt-in)** 로만 수행합니다(`guest/cleanup.ps1:13-19`). 대상:
 - VirtIO/QEMU 드라이버·서비스 잔여물 — 단, **부팅-임계 저장소 드라이버(viostor/vioscsi, Start=Boot/System)는 항상 보존**(삭제 시 INACCESSIBLE_BOOT_DEVICE)
-- 레지스트리 VM 흔적(VBox/VMware/SPICE/QEMU; 부팅-임계 VEN_1AF4 enum 은 보존)
+- 레지스트리 VM 흔적(VBox/VMware/SPICE/QEMU; 부팅-임계 VEN_1AF4 enum 과 현재 연결된 장치의 Enum 키는 보존)
 - Guest Agent 서비스, 유령 디바이스/드라이버 패키지(해석 불가 INF 는 보존)
 - 이벤트 로그·WMI 는 기본 미변경(인벤토리만); `-Apply` 에서만 clear/recompile, 실패는 명시 보고
 

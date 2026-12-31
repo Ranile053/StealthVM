@@ -55,6 +55,10 @@ a folder outside the image, or the backups become part of it.
 Nothing is removed while the services of the system disk or of an active NIC
 are unknown. See "Boot / active-NIC protection" in the design document.
 
+A registry key under `Enum` that holds a present device is not residue: it is
+reported as kept, because the host supplies that device. See "Present devices"
+in the design document.
+
 ## Ordering
 
 build-time `finalize-qa-image.ps1` (PASS) → `sysprep-generalize.ps1`
