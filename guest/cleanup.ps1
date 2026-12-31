@@ -1,160 +1,173 @@
-# ═══════════════════════════════════════════════════════════════
-#  StealthVM 게스트 클린업 스크립트
-#  Windows 게스트 내에서 실행 — VM 아티팩트 제거
-#  관리자 권한 필수: powershell -ExecutionPolicy Bypass -File cleanup.ps1
-# ═══════════════════════════════════════════════════════════════
+﻿# ===============================================================
+#  StealthVM 게스트 클린업 스크립트 (guest cleanup)
+#  Windows 게스트 내에서 실행 — VM 게스트 도구/드라이버 잔여물 제거
+#  관리자 권한 필수: powershell -NoProfile -ExecutionPolicy RemoteSigned -File cleanup.ps1
+#
+#  기본 동작은 읽기 전용 인벤토리(아무것도 바꾸지 않음). 실제 제거는
+#  -Apply 를 명시해야 수행. 무인 이미지 빌드에서는 cleanup 을 직접 쓰지
+#  말고 finalize-qa-image.ps1 (항상 -Apply) 를 사용하세요.
+#
+#  -Apply 는 아래 목록에 표시된 잔여물만 제거합니다. 일반 이벤트 로그와 WMI 는
+#  잔여물이 아니므로 별도 옵션(-ClearEventLog, -RecompileWmiMof)으로만 바뀌고,
+#  이때 백업 폴더와 승인 번호가 필요합니다.
+#
+#  종료 코드: 0 완료 | 1 일부 작업 실패 | 2 실행 불가 또는 일부 항목을 확인하지 못함
+# ===============================================================
 
 #Requires -RunAsAdministrator
-$ErrorActionPreference = "SilentlyContinue"
+#
+# AR-67: Runtime = Windows PowerShell 5.1+ (Desktop). File encoding = UTF-8 WITH
+# BOM, required so the Windows PowerShell loader reads the non-ASCII (Korean /
+# box-drawing) text in this file correctly on every system locale.
+
+param(
+    # AR-08 / AR-09: destructive cleanup is OPT-IN for interactive use. The
+    # DEFAULT run performs a read-only inventory / diagnosis and changes NOTHING
+    # on the guest. Pass -Apply to actually remove artifacts. Even with -Apply,
+    # boot-critical storage and active-NIC drivers are preserved on every code
+    # path (the protection lives in lib\GuestResidue.ps1, shared with strict
+    # verify and the finalize orchestrator so all three agree on the set).
+    [switch]$Apply,
+
+    # Optional documented residue allowlist (one entry per line, '#' comments;
+    # entry = target name/INF/key/instance-id, or 'vendor:<name>'). Allowlisted
+    # residue is reported but never removed.
+    [string]$AllowlistPath = "",
+
+    # General Windows maintenance, not residue removal. Each action needs its
+    # own option together with -Apply, -MaintenanceBackupDir and -ApprovalRef.
+    # -ClearEventLog takes the names of the logs to back up and clear;
+    # -RecompileWmiMof backs up the WMI repository and runs mofcomp on
+    # System32\wbem\*.mof.
+    [string[]]$ClearEventLog = @(),
+    [switch]$RecompileWmiMof,
+    [string]$MaintenanceBackupDir = "",
+    [string]$ApprovalRef = ""
+)
+
+$ErrorActionPreference = "Stop"
+trap { Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+
+# Load the shared residue model (single source of truth).
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $here "lib\GuestResidue.ps1")
+. (Join-Path $here "lib\GuestMaintenance.ps1")
+
+# "powershell -File" passes a,b as one string.
+$ClearEventLog = @($ClearEventLog | ForEach-Object { "$_".Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+$maintenanceDir = ""
+if ($Apply -and ($ClearEventLog.Count -gt 0 -or $RecompileWmiMof)) {
+    $maintenanceDir = New-VmcMaintenanceDir -BackupDir $MaintenanceBackupDir -ApprovalRef $ApprovalRef   # refuses before any change
+}
 
 Write-Host ""
-Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
+Write-Host "================================================" -ForegroundColor Cyan
 Write-Host "  StealthVM Guest Cleanup" -ForegroundColor Cyan
-Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
+Write-Host "================================================" -ForegroundColor Cyan
+
+if ($Apply) {
+    Write-Host "  MODE: APPLY (destructive) - opt-in enabled" -ForegroundColor Red
+} else {
+    Write-Host "  MODE: INVENTORY (read-only) - pass -Apply to remove artifacts" -ForegroundColor Green
+}
+
+$allow = @()
+try { $allow = @(Read-VmcAllowlist -Path $AllowlistPath) } catch { Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+if ($allow.Count -gt 0) { Write-Host ("  Allowlist: {0} entry(ies) from {1}" -f $allow.Count, $AllowlistPath) -ForegroundColor DarkCyan }
 Write-Host ""
 
-function Remove-IfExists {
-    param([string]$Path, [string]$Description)
-    if (Test-Path $Path) {
-        Remove-Item -Path $Path -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "[REMOVED] $Description" -ForegroundColor Yellow
-    }
+# ── 보호 대상 (boot/active) 요약 ────────────────────────────
+# 시스템/부팅 볼륨을 받치는 스토리지 드라이버와 활성 NIC 드라이버는 절대
+# 제거하지 않는다. 탐지가 불확실하면 storage/net 전체를 보존(fail-safe).
+$inv = Get-VmcResidueInventory -Allowlist $allow
+$prot = $inv.protection
+Write-Host "[ Protected drivers (never removed) ]" -ForegroundColor Cyan
+Write-Host ("  boot storage services : {0}" -f ((@($prot.boot_storage) -join ", "))) -ForegroundColor DarkYellow
+Write-Host ("  active NIC services   : {0}" -f ((@($prot.active_nic)   -join ", "))) -ForegroundColor DarkYellow
+if (-not (Test-VmcProtectionComplete $prot)) {
+    Write-Host "  [BLOCKED] services of the system disk or an active NIC were not determined; nothing is removed (fail-safe)" -ForegroundColor Red
 }
-
-# ── 1. VirtIO 드라이버 잔여물 ──────────────────────────────
-Write-Host "[ VirtIO / QEMU Artifacts ]" -ForegroundColor Cyan
-
-$virtioServices = @("viostor", "vioscsi", "vioser", "BalloonService", "netkvm", "pvpanic-pci")
-foreach ($svc in $virtioServices) {
-    $service = Get-Service $svc -ErrorAction SilentlyContinue
-    if ($service) {
-        Stop-Service $svc -Force -ErrorAction SilentlyContinue
-        sc.exe delete $svc 2>$null
-        Write-Host "[REMOVED] Service: $svc" -ForegroundColor Yellow
-    }
-}
-
-# VirtIO 드라이버 파일
-$virtioDriverPaths = @(
-    "$env:SystemRoot\System32\drivers\viostor.sys",
-    "$env:SystemRoot\System32\drivers\vioscsi.sys",
-    "$env:SystemRoot\System32\drivers\netkvm.sys",
-    "$env:SystemRoot\System32\drivers\balloon.sys",
-    "$env:SystemRoot\System32\drivers\pvpanic.sys",
-    "$env:SystemRoot\System32\drivers\vioinput.sys",
-    "$env:SystemRoot\System32\drivers\viorng.sys"
-)
-foreach ($path in $virtioDriverPaths) {
-    Remove-IfExists $path "VirtIO driver: $(Split-Path $path -Leaf)"
-}
-
-# ── 2. 레지스트리 클린업 ───────────────────────────────────
+foreach ($o in $inv.incomplete) { Write-Host ("  [UNKNOWN] {0}: {1}" -f $o.category, $o.detail) -ForegroundColor Red }
 Write-Host ""
-Write-Host "[ Registry Cleanup ]" -ForegroundColor Cyan
 
-$regPaths = @(
-    # VirtIO PCI 디바이스 열거
-    "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1AF4*",
-    # QEMU PCI 디바이스
-    "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1B36*",
-    # QEMU ACPI
-    "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\QEMU*",
-    # VirtualBox
-    "HKLM:\SOFTWARE\Oracle\VirtualBox*",
-    "HKLM:\SYSTEM\CurrentControlSet\Services\VBox*",
-    # VMware
-    "HKLM:\SOFTWARE\VMware, Inc.\VMware Tools",
-    "HKLM:\SYSTEM\CurrentControlSet\Services\vmci",
-    "HKLM:\SYSTEM\CurrentControlSet\Services\vmhgfs",
-    "HKLM:\SYSTEM\CurrentControlSet\Services\VMTools",
-    # SPICE
-    "HKLM:\SYSTEM\CurrentControlSet\Services\spice-agent",
-    "HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_1B36&DEV_0100*"
-)
-
-foreach ($path in $regPaths) {
-    $items = Get-Item $path -ErrorAction SilentlyContinue
-    if ($items) {
-        foreach ($item in $items) {
-            Remove-Item -Path $item.PSPath -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Host "[REMOVED] Registry: $($item.PSPath)" -ForegroundColor Yellow
-        }
-    }
+# ── VM 게스트 도구/드라이버 잔여물 (VMware/VBox/Parallels/Hyper-V/virtio/QEMU) ──
+# Uninstall 키 / Services / driver binary / DriverStore / Enum·Class 레지스트리
+# / ghost(비존재) 디바이스를 근거 기반으로만 대상화. 임의 키 삭제 없음.
+Write-Host "[ VM guest-tool residue ]" -ForegroundColor Cyan
+$present = @($inv.items | Where-Object { $_.present })
+if ($present.Count -eq 0) {
+    Write-Host "  (none found)" -ForegroundColor Green
 }
 
-# ── 3. QEMU Guest Agent 제거 ──────────────────────────────
+$actions = @(Invoke-VmcRemoval -Inventory $inv -Apply:$Apply)
+$failed = @($actions | Where-Object { $_.action -eq "failed" }).Count
+foreach ($a in $actions) {
+    switch ($a.action) {
+        "would-remove"        { Write-Host ("[WOULD REMOVE] {0}: {1}" -f $a.category, $a.target) -ForegroundColor DarkCyan }
+        "removed"             { Write-Host ("[REMOVED] {0}: {1} ({2})" -f $a.category, $a.target, $a.detail) -ForegroundColor Yellow }
+        "failed"              { Write-Host ("[FAILED]  {0}: {1} : {2}" -f $a.category, $a.target, $a.detail) -ForegroundColor Red }
+        "kept-protected"      { Write-Host ("[KEPT] {0}: {1} — {2}" -f $a.category, $a.target, $a.detail) -ForegroundColor DarkYellow }
+        "kept-allowlisted"    { Write-Host ("[KEPT] {0}: {1} — allowlisted" -f $a.category, $a.target) -ForegroundColor DarkYellow }
+        "kept-undeterminable" { Write-Host ("[KEPT] {0}: {1} — {2}" -f $a.category, $a.target, $a.detail) -ForegroundColor DarkYellow }
+    }
+}
 Write-Host ""
-Write-Host "[ Guest Agents ]" -ForegroundColor Cyan
 
-$agents = @("QEMU Guest Agent", "QEMU-GA", "Spice Agent", "spice-webdavd")
-foreach ($agent in $agents) {
-    $app = Get-WmiObject Win32_Product | Where-Object { $_.Name -match $agent }
-    if ($app) {
-        $app.Uninstall()
-        Write-Host "[REMOVED] $agent" -ForegroundColor Yellow
-    }
+# ── 호스트가 제어하는 디바이스 이름 (게스트에서 변경 불가) 보고 ─────
+Write-Host "[ Host-controlled device names (cannot be changed from the guest) ]" -ForegroundColor Cyan
+$hostCtl = @(Get-VmcHostControlledDevices)
+if ($hostCtl.Count -eq 0) {
+    Write-Host "  (none detected)" -ForegroundColor Green
+} else {
+    foreach ($d in $hostCtl) { Write-Host ("  [HOST] {0} [{1}]" -f $d.name, $d.instance_id) -ForegroundColor DarkYellow }
+    Write-Host "  (PCI/ACPI identities are set by the hypervisor; change them on the host side — e.g. modules/10/12.)" -ForegroundColor DarkGray
 }
-
-$agentServices = @("QEMU-GA", "qemu-ga", "spice-agent", "spice-webdavd")
-foreach ($svc in $agentServices) {
-    $service = Get-Service $svc -ErrorAction SilentlyContinue
-    if ($service) {
-        Stop-Service $svc -Force -ErrorAction SilentlyContinue
-        sc.exe delete $svc 2>$null
-        Write-Host "[REMOVED] Agent service: $svc" -ForegroundColor Yellow
-    }
-}
-
-# ── 4. 디바이스 관리자 유령 디바이스 제거 ──────────────────
 Write-Host ""
-Write-Host "[ Ghost Devices ]" -ForegroundColor Cyan
 
-# 환경변수 설정으로 유령 디바이스 표시
-$env:DEVMGR_SHOW_NONPRESENT_DEVICES = 1
-
-# pnputil 로 VirtIO/QEMU 드라이버 패키지 제거
-$driverPackages = pnputil /enum-drivers 2>$null | Select-String -Pattern "VirtIO|Red Hat|QEMU|qemu" -Context 0,5
-if ($driverPackages) {
-    foreach ($match in $driverPackages) {
-        $oemInf = ($match.Context.PostContext | Select-String "oem\d+\.inf").Matches.Value
-        if ($oemInf) {
-            pnputil /delete-driver $oemInf /force 2>$null
-            Write-Host "[REMOVED] Driver package: $oemInf" -ForegroundColor Yellow
-        }
-    }
+# ── 일반 유지보수 (잔여물 아님 — 별도 옵션으로만 실행) ─────────
+# AR-09: event logs carry general forensic/operational history and the MOF
+# files general WMI state, so -Apply alone never changes them.
+# NOTE (item 4): clearing logs does NOT reset the machine GUID. Identity reset
+# is done by sysprep /generalize — see guest/sysprep-generalize.ps1.
+Write-Host "[ General maintenance (not residue; preserved by default) ]" -ForegroundColor Cyan
+if ($ClearEventLog.Count -eq 0 -and -not $RecompileWmiMof) {
+    Write-Host "  (not requested: event logs and WMI are left as they are)" -ForegroundColor Green
 }
-
-# ── 5. 이벤트 로그 클린업 ─────────────────────────────────
-Write-Host ""
-Write-Host "[ Event Log Cleanup ]" -ForegroundColor Cyan
-
-# VM 관련 이벤트가 기록된 로그 정리 (선택적)
-$logsToClean = @(
-    "Microsoft-Windows-Hyper-V-VmSwitch-Operational",
-    "Microsoft-Windows-Kernel-PnP/Configuration"
-)
-
-foreach ($logName in $logsToClean) {
+foreach ($logName in $ClearEventLog) {
+    if (-not $Apply) { Write-Host "[WOULD CLEAR] Event log: $logName (backup first)" -ForegroundColor DarkCyan; continue }
     try {
-        [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.ClearLog($logName)
-        Write-Host "[CLEANED] Event log: $logName" -ForegroundColor Yellow
-    } catch {}
+        $backup = Clear-VmcEventLog -Name $logName -Dir $maintenanceDir
+        Write-Host "[CLEARED] Event log: $logName (backup: $backup)" -ForegroundColor Yellow
+    } catch { $failed++; Write-Host "[FAILED]  $($_.Exception.Message)" -ForegroundColor Red }
+}
+if ($RecompileWmiMof -and -not $Apply) {
+    Write-Host "[WOULD RECOMPILE] WMI MOF files (repository backup first)" -ForegroundColor DarkCyan
+} elseif ($RecompileWmiMof) {
+    try {
+        $mofFailures = @(Update-VmcWmiMof -Dir $maintenanceDir)
+        $failed += $mofFailures.Count
+        foreach ($m in $mofFailures) { Write-Host "[FAILED]  mofcomp: $m" -ForegroundColor Red }
+        if ($mofFailures.Count -eq 0) { Write-Host "[OK] WMI recompile complete" -ForegroundColor Green }
+    } catch { $failed++; Write-Host "[FAILED]  $($_.Exception.Message)" -ForegroundColor Red }
 }
 
-# ── 6. WMI 캐시 갱신 ──────────────────────────────────────
+# ── 결과 ───────────────────────────────────────────────────
+$removed = @($actions | Where-Object { $_.action -eq "removed" }).Count
 Write-Host ""
-Write-Host "[ WMI Rebuild ]" -ForegroundColor Cyan
-
-# WMI 리포지토리 재컴파일 (캐시된 VM 정보 제거)
-Write-Host "  WMI MOF 재컴파일 중..." -ForegroundColor DarkGray
-Get-ChildItem "$env:SystemRoot\System32\wbem\*.mof" | ForEach-Object {
-    mofcomp.exe $_.FullName 2>$null | Out-Null
+Write-Host "================================================" -ForegroundColor Cyan
+if ($Apply) { Write-Host ("  Removed: {0}, failed: {1}, not observed: {2}" -f $removed, $failed, $inv.incomplete.Count) -ForegroundColor Gray }
+else { Write-Host ("  Inventory only, no changes were made. Not observed: {0}" -f $inv.incomplete.Count) -ForegroundColor Gray }
+if ($failed -gt 0) {
+    Write-Host "  [FAIL] cleanup is NOT complete; see the FAILED lines above" -ForegroundColor Red
+} elseif ($inv.incomplete.Count -gt 0) {
+    Write-Host "  [INCOMPLETE] see the UNKNOWN lines above" -ForegroundColor Red
+} elseif ($Apply) {
+    Write-Host "  Cleanup complete. Reboot recommended." -ForegroundColor Green
+    Write-Host "  재부팅 후 verify.ps1 -ResidueStrict 로 결과 확인" -ForegroundColor Green
+} else {
+    Write-Host "  Re-run with -Apply to remove the items listed above." -ForegroundColor Green
 }
-Write-Host "[OK] WMI 재컴파일 완료" -ForegroundColor Green
-
-# ── 완료 ───────────────────────────────────────────────────
-Write-Host ""
-Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
-Write-Host "  Cleanup complete. Reboot recommended." -ForegroundColor Green
-Write-Host "  재부팅 후 verify.ps1 로 결과 확인" -ForegroundColor Green
-Write-Host "════════════════════════════════════════════════" -ForegroundColor Cyan
+Write-Host "================================================" -ForegroundColor Cyan
+if ($failed -gt 0) { exit 1 }
+if ($inv.incomplete.Count -gt 0) { exit 2 }
+exit 0

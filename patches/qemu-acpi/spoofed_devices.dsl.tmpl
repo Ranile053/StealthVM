@@ -37,6 +37,15 @@ DefinitionBlock ("spoofed_devices.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__"
 {
     External (\_SB.PCI0.LPCB.EC0,      DeviceObj)
     External (\_SB.PCI0.LPCB.EC0.BAT0, DeviceObj)
+    /*
+     * SV-055: BAT0.ACS / BAT0.BCNT are integer Names defined in
+     * fake_battery.dsl (Name (ACS, One) / Name (BCNT, 0)); this SSDT
+     * reads them (^BAT0.ACS in FAN0._FST, BAT0.BCNT in TZ0._TMP).
+     * Under an opaque External(...BAT0, DeviceObj) iasl cannot resolve
+     * the children and errors "Object does not exist", so declare them.
+     */
+    External (\_SB.PCI0.LPCB.EC0.BAT0.ACS,  IntObj)
+    External (\_SB.PCI0.LPCB.EC0.BAT0.BCNT, IntObj)
 
     /* Fan: child of EC0 (real Intel laptop firmware layout). */
     Scope (\_SB.PCI0.LPCB.EC0)

@@ -1,0 +1,133 @@
+# StealthVM R23 F8 -- v19-dmar-mode
+#
+# Subject: [PATCH v19] qemu-acpi: operator-selectable DMAR/IVRS emission policy
+#
+# Problem
+# -------
+# Pristine QEMU 11.0.3 emits the Intel VT-d DMAR (build_dmar_q35) and the
+# AMD-Vi IVRS (build_amd_iommu) tables unconditionally whenever an IOMMU
+# device is present in the machine, from acpi_build():
+#
+#     if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
+#         acpi_add_table(table_offsets, tables_blob);
+#         build_amd_iommu(tables_blob, tables->linker, ...);
+#     } else if (object_dynamic_cast(OBJECT(iommu), TYPE_INTEL_IOMMU_DEVICE)) {
+#         acpi_add_table(table_offsets, tables_blob);
+#         build_dmar_q35(tables_blob, tables->linker, ...);
+#     }
+#
+# acpi_add_table() records table_data->len into table_offsets (see
+# hw/acpi/aml-build.c), and that offset becomes an RSDT/XSDT entry, so the
+# table cannot be dropped by neutering the builder alone -- the slot and the
+# RSDT reference must be suppressed together (the same structural point the
+# R23 F7 WAET patch, v18-waet-mode, had to make).  On physical machines the
+# presence of a DMAR/IVRS is a platform-profile attribute; a machine whose
+# firmware ships no VT-d/AMD-Vi remapping unit carries no such table.  A QA
+# guest that must byte-match a specific hardware ACPI dump therefore needs to
+# be able to keep an IOMMU *device* (for intremap / assigned-device function)
+# while NOT advertising the matching ACPI table -- device and table are
+# decoupled here on purpose.
+#
+# The pre-R23-F8 queue only *shaped* the DMAR/IVRS bodies (v4-iommu: DMAR
+# Flags/RMRR/ATSR + IVRS Type-1/4 ranges; v11-dmar-cap-mask: VT-d CAP/ECAP;
+# v16-ivrs-cap-mask: IVHD Flags; v17-amd-mcfg-ivrs: amd_iommu BDF) -- it never
+# made the emission itself conditional.
+#
+# Design (mirrors v18-waet-mode)
+# ------------------------------
+# A single self-contained static helper, stealthvm_iommu_acpi_should_emit(),
+# reads a per-table mode env var at ACPI build time:
+#     STEALTHVM_ACPI_DMAR_MODE  -> Intel VT-d DMAR branch
+#     STEALTHVM_ACPI_IVRS_MODE  -> AMD-Vi IVRS branch
+# Both are wired per-domain by the libvirt <qemu:env> elements module 06
+# emits, and populated by modules/09 resolve_iommu_acpi_policy() from the
+# operator ACPI_DMAR_MODE / ACPI_IVRS_MODE policy (native|omit|keep).  The
+# three-way "native" resolution (consume acpi.present.DMAR / acpi.present.IVRS
+# / acpi.iommu_table_present from the hardware-profile JSON, or fail closed)
+# happens in module 09 BEFORE the variable is set, so the C layer only decides
+# emit-or-not:
+#     unset / "" / "keep" / unknown -> emit  (upstream behaviour, default)
+#     "omit"                        -> suppress table + slot + RSDT ref
+#     residual "native"             -> emit  (fail-safe: module 09 should have
+#                                      resolved this to keep/omit already)
+# With both vars unset the acpi_build() output is byte-identical to upstream,
+# so this applies unconditionally (module 09 gate "-"), like v18-waet-mode.
+# It is deliberately independent of hw/acpi/stealthvm.c (the v12a TU): the
+# helper is local to acpi-build.c, so it applies even when the acpi-deep / AMD
+# orchestrators are disabled.
+#
+# Trade-off (validate before shipping "omit"): removing the DMAR/IVRS while an
+# intel-iommu/amd-iommu device is still present means the guest's IOMMU driver
+# finds no remapping-unit table and will not bind.  That is intended for a
+# byte-match-the-dump QA profile that also has no IOMMU device, but it is a
+# real, guest-visible change that MUST be confirmed on a running guest.  No
+# built QEMU + guest exists here, so coverage is static only (apply-clean +
+# hunk-count + pristine-symbol + collation + compile-shape); the runtime
+# driver-bind impact of "omit" is NOT verified here.
+#
+# Integrator note: anchored to PRISTINE 11.0.3.  Hunk 1 adds the static helper
+# just above the unique ASCII anchor "For a given PCI host bridge, walk and
+# insert DMAR scope" (between insert_scope and dmar_host_bridges) -- a region
+# no other shipped qemu-acpi patch touches (v8 inserts above, at build_srat;
+# v4 edits build_dmar_q35's body below).  Hunk 2 wraps the two IOMMU dispatch
+# branches in acpi_build(); that block (AMD/INTEL/VIRTIO dynamic-cast chain)
+# is pristine and untouched by v8 (HMAT above) / v15 (PPTT below) / v3-delta
+# (after WAET) / v18 (wraps WAET), so it applies under BOTH the `sort` and
+# `sort -V` collations the R24 F4 gate exercises, independent of apply order.
+# Dry-run:
+#   git apply --check patches/qemu-acpi/v19-dmar-mode.patch   # pristine
+#
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index f622b91..8356297 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1523,6 +1523,24 @@ insert_scope(PCIBus *bus, PCIDevice *dev, void *opaque)
+     build_append_int_noprefix(scope_blob, PCI_FUNC(dev->devfn), 1);
+ }
+ 
++/*
++ * StealthVM R23 (v19-dmar-mode): operator-selectable IOMMU ACPI table policy.
++ * Reads a per-table mode env var (STEALTHVM_ACPI_DMAR_MODE for the Intel VT-d
++ * DMAR, STEALTHVM_ACPI_IVRS_MODE for the AMD-Vi IVRS) from the QEMU process
++ * environment at ACPI build time (wired per-domain via libvirt <qemu:env>).
++ * "omit" suppresses the table entirely (no acpi_add_table slot / RSDT
++ * reference / table bytes); any other value -- including unset, "keep", and a
++ * residual "native" that modules/09 did not resolve to keep/omit -- preserves
++ * upstream behaviour (emit), so a misconfiguration never silently drops a
++ * table that a guest's IOMMU driver may require.
++ */
++static bool stealthvm_iommu_acpi_should_emit(const char *mode_var)
++{
++    const char *mode = g_getenv(mode_var);
++
++    return !(mode && !strcmp(mode, "omit"));
++}
++
+ /* For a given PCI host bridge, walk and insert DMAR scope */
+ static int
+ dmar_host_bridges(Object *obj, void *opaque)
+@@ -2051,13 +2069,17 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+                    x86ms->oem_table_id);
+     }
+     if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
+-        acpi_add_table(table_offsets, tables_blob);
+-        build_amd_iommu(tables_blob, tables->linker, x86ms->oem_id,
+-                        x86ms->oem_table_id);
++        if (stealthvm_iommu_acpi_should_emit("STEALTHVM_ACPI_IVRS_MODE")) {
++            acpi_add_table(table_offsets, tables_blob);
++            build_amd_iommu(tables_blob, tables->linker, x86ms->oem_id,
++                            x86ms->oem_table_id);
++        }
+     } else if (object_dynamic_cast(OBJECT(iommu), TYPE_INTEL_IOMMU_DEVICE)) {
+-        acpi_add_table(table_offsets, tables_blob);
+-        build_dmar_q35(tables_blob, tables->linker, x86ms->oem_id,
+-                       x86ms->oem_table_id);
++        if (stealthvm_iommu_acpi_should_emit("STEALTHVM_ACPI_DMAR_MODE")) {
++            acpi_add_table(table_offsets, tables_blob);
++            build_dmar_q35(tables_blob, tables->linker, x86ms->oem_id,
++                           x86ms->oem_table_id);
++        }
+     } else if (object_dynamic_cast(OBJECT(iommu), TYPE_VIRTIO_IOMMU_PCI)) {
+         PCIDevice *pdev = PCI_DEVICE(iommu);
+ 
+

@@ -1,0 +1,13 @@
+[Unit]
+Description=StealthVM R10 D1 anchor-cookie TTL GC (timer)
+ConditionPathExists=/opt/stealthvm/anchor-migration-env
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+RandomizedDelaySec=10
+AccuracySec=5
+Unit=stealthvm-anchor-cookie-gc.service
+
+[Install]
+WantedBy=timers.target

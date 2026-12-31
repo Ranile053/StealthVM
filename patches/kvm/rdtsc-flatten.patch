@@ -1,0 +1,494 @@
+# StealthVM R7 D1 — rdtsc-flatten  (accounting-fix revision)
+#
+# Compensates the host-side VMEXIT handling cost visible to guest RDTSC by
+# folding a bounded host surplus out of vcpu->arch.l1_tsc_offset.
+#
+# ── Measurement (the accounting fix) ──────────────────────────────────
+# The compensated interval is the HOST-SIDE gap from a VMEXIT to the next
+# VMENTRY. stealthvm_rdtsc_post_exit() snapshots the host TSC at VMEXIT into
+# stealthvm_rdtsc_last_exit_tsc. The following stealthvm_rdtsc_pre_enter()
+# consumes that snapshot, computes host_gap = rdtsc_ordered() - snapshot, and
+# folds the bounded surplus out of the guest TSC base just before re-entry.
+#
+# The guest does not execute during this host-only gap. The previous revision
+# timed pre_enter..post_exit (the whole vendor run, including guest workload)
+# and subtracted that from l1_tsc_offset, so a long workload made guest TSC
+# jump backward or stall. The new arithmetic subtracts at most host_gap
+# (stealthvm_rdtsc_calc_subtract), keeping guest-visible TSC monotonically
+# nondecreasing across each compensated exit.
+#
+# Exit snapshots are also dropped at the start of every KVM_RUN invocation and
+# before vcpu_block(), so userspace residency and halted/idle time are never
+# charged as exit-handling cost. In-kernel exits such as CPUID stay inside one
+# vcpu_run() call and remain covered. pre_enter() consumes snapshots even when
+# the feature is disabled, and post_exit() clears them when disabled, so a
+# stale timestamp cannot fire after disable/re-enable.
+#
+# ── v6.6 KVM integration ──────────────────────────────────────────────
+# Offset updates use the canonical kvm_vcpu_write_tsc_offset(vcpu, l1_offset)
+# helper. It updates both vcpu->arch.l1_tsc_offset and vcpu->arch.tsc_offset
+# (including nested-L2 recomputation), then invokes the Linux v6.6 one-argument
+# vendor callback static_call(kvm_x86_write_tsc_offset)(vcpu). The previous
+# revision wrote only l1_tsc_offset and passed a stale second callback argument.
+#
+# ── BLOCKER-1 invariant preserved ─────────────────────────────────────
+# WRMSR(IA32_TSC, X); RDMSR(IA32_TSC) must read back X (plus natural advance).
+# kvm_{set,get}_msr_common() flags MSR_IA32_TSC and MSR_IA32_TSC_ADJUST exits
+# through stealthvm_rdtsc_tsc_msr_pending. The handler runs after post_exit()
+# for that exit, so the next pre_enter() consumes the pending flag before any
+# compensation, records last_tsc_msr_exit = exit_counter, and skips that entry.
+# The following two entries are skipped by the shadow-window check
+# (exit_counter - last_tsc_msr_exit <= 2). This covers the common pattern
+# WRMSR(IA32_TSC, X); <0..2 unrelated exits>; RDMSR(IA32_TSC)==X and keeps the
+# gate vendor-neutral across VMX and SVM.
+#
+# ── Safety gates (stealthvm_rdtsc_compensation_safe) ──────────────────
+# Compensation is skipped for that entry when it cannot be applied correctly:
+#   * nested guest mode (is_guest_mode): tsc_offset is the combined L1+L2
+#     offset, recomputed on each nested transition.
+#   * active hardware TSC scaling (l1_tsc_scaling_ratio != default): host_gap
+#     is in host cycles, while the offset uses post-scale guest-TSC units.
+#   * live Hyper-V reference-TSC page (hv_tsc_page_status SET / GUEST_CHANGED /
+#     HOST_CHANGED): the guest reads the page without a VMEXIT, so changing
+#     the offset alone would desynchronize that clock.
+# Host TSC regression (now <= last_exit) also skips compensation. TSC-deadline
+# timers remain keyed on the monotonic guest TSC and may observe at most the
+# bounded per-exit adjustment.
+#
+# ── R23 exit-class (special exits) ────────────────────────────────────
+# The budget folding above is for CHEAP in-kernel exits (e.g. CPUID), whose
+# real host overhead is a few hundred cycles. An expensive cache-flush exit
+# (INVD/WBINVD, patches/kvm/invd-wbinvd-fidelity.patch) is NOT such an exit:
+# flattening its real flush+exit cost to ~32 cycles would make WBINVD look
+# instantaneous, which is itself a tell. That handler sets the per-vCPU
+# vcpu->arch.stealthvm_rdtsc_special_exit flag; pre_enter consumes it and
+# SKIPS compensation for that one entry, leaving the full host gap (the real
+# flush+exit cost) in the guest TSC. Guest-visible TSC still only moves
+# forward (we never add), so monotonicity holds and the WBINVD delta stays a
+# realistic, cache-miss-dominated value rather than a fixed 32 cycles.
+#
+# All behavior is gated on stealthvm_rdtsc_hide_vmexit=1 (module default 0;
+# module 19 enables it). With the switch at 0, hooks are no-ops and clear any
+# carried calibration state.
+#
+# Module params:
+#   stealthvm_rdtsc_hide_vmexit            0644 bool  master switch
+#   stealthvm_rdtsc_vmexit_budget_cycles   0644 uint  host cycles left in-guest
+#   stealthvm_rdtsc_sigma                  0644 uint  1..3 jitter mask selector
+#   stealthvm_rdtsc_max_subtract_cycles    0644 uint  per-exit safety cap (65536)
+#
+# Apply order (modules/19-rdtsc-shaping.sh):
+#   rdtsc-flatten.patch -> tsc-deadline-latency.patch
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -808,6 +808,45 @@
+ 	 */
+ 	struct fpu_guest guest_fpu;
+ 
++	/* ── StealthVM R7 D1 state (zero-initialised with kvm_vcpu_arch) ──
++	 *
++	 * stealthvm_rdtsc_last_exit_tsc:
++	 *   host rdtsc_ordered() snapshot taken in the post-VMEXIT hook. The
++	 *   pre-VMENTRY hook consumes it to measure the host-side VMEXIT->
++	 *   VMENTRY overhead (which never includes guest execution). 0 means
++	 *   "no exit pending", so the pre-VMENTRY hook is a no-op.
++	 *
++	 * stealthvm_rdtsc_exit_counter:
++	 *   monotonically bumped on every VMEXIT; the clock for the TSC-MSR
++	 *   shadow window below.
++	 *
++	 * stealthvm_rdtsc_last_tsc_msr_exit:
++	 *   exit_counter value at the most recent VMEXIT whose handler touched
++	 *   MSR_IA32_TSC / MSR_IA32_TSC_ADJUST. Compensation stays off while
++	 *   (exit_counter - last_tsc_msr_exit) <= shadow window, so
++	 *   WRMSR(IA32_TSC, X); RDMSR(IA32_TSC) == X holds across intervening
++	 *   unrelated exits.
++	 *
++	 * stealthvm_rdtsc_tsc_msr_pending:
++	 *   set by kvm_{set,get}_msr_common() at the TSC MSR cases and consumed
++	 *   by the post-VMEXIT hook. Cross-vendor substitute for VMX's
++	 *   EXIT_REASON_MSR_{WRITE,READ} / SVM's SVM_EXIT_MSR.
++	 *
++	 * stealthvm_rdtsc_special_exit:
++	 *   R23 exit-class flag. Set by a cache-flushing exit handler (INVD /
++	 *   WBINVD, patches/kvm/invd-wbinvd-fidelity.patch) so the next
++	 *   pre-VMENTRY hook EXCLUDES that exit from the vmexit budget -- the
++	 *   real cache-flush + exit cost stays in the guest TSC instead of
++	 *   collapsing to the ~32-cycle budget (a 32-cycle WBINVD would itself
++	 *   be a tell). Consumed (cleared) at every pre_enter, enabled or not,
++	 *   so a stale flag never suppresses a later ordinary exit.
++	 */
++	u64  stealthvm_rdtsc_last_exit_tsc;
++	u64  stealthvm_rdtsc_exit_counter;
++	u64  stealthvm_rdtsc_last_tsc_msr_exit;
++	bool stealthvm_rdtsc_tsc_msr_pending;
++	bool stealthvm_rdtsc_special_exit;
++
+ 	u64 xcr0;
+ 	u64 guest_supported_xcr0;
+ 	u64 ia32_xss;
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -41,6 +41,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/export.h>
+ #include <linux/moduleparam.h>
++#include <linux/random.h>
+ #include <linux/mman.h>
+ #include <linux/highmem.h>
+ #include <linux/iommu.h>
+@@ -83,6 +84,7 @@
+ #include <asm/emulate_prefix.h>
+ #include <asm/sgx.h>
+ #include <asm/virt.h>
++#include <asm/tsc.h>
+ 
+ #include <clocksource/hyperv_timer.h>
+ 
+@@ -1283,6 +1285,255 @@
+ 		kvm_x86_call(write_tsc_multiplier)(vcpu);
+ }
+ 
++/* ───── StealthVM R7 D1: hide host VMEXIT cost from guest-visible RDTSC ───── */
++
++static bool stealthvm_rdtsc_hide_vmexit __read_mostly;
++module_param_named(stealthvm_rdtsc_hide_vmexit,
++		   stealthvm_rdtsc_hide_vmexit, bool, 0644);
++MODULE_PARM_DESC(stealthvm_rdtsc_hide_vmexit,
++	"If 1, subtract host-side VMEXIT->VMENTRY overhead from l1_tsc_offset so "
++	"guest RDTSC pairs that straddle a VMEXIT look like a ~budget-cycle delta.");
++
++static uint stealthvm_rdtsc_vmexit_budget_cycles __read_mostly = 32U;
++module_param_named(stealthvm_rdtsc_vmexit_budget_cycles,
++		   stealthvm_rdtsc_vmexit_budget_cycles, uint, 0644);
++MODULE_PARM_DESC(stealthvm_rdtsc_vmexit_budget_cycles,
++	"Host cycles in the VMEXIT->VMENTRY window left in the guest TSC "
++	"(modelled after bare-metal pipe delay); only overhead beyond it is hidden.");
++
++static uint stealthvm_rdtsc_sigma __read_mostly = 1U;
++module_param_named(stealthvm_rdtsc_sigma,
++		   stealthvm_rdtsc_sigma, uint, 0644);
++MODULE_PARM_DESC(stealthvm_rdtsc_sigma,
++	"Gaussian-ish jitter selector (1..3).  0 disables jitter.");
++
++static uint stealthvm_rdtsc_max_subtract_cycles __read_mostly = 65536U;
++module_param_named(stealthvm_rdtsc_max_subtract_cycles,
++		   stealthvm_rdtsc_max_subtract_cycles, uint, 0644);
++MODULE_PARM_DESC(stealthvm_rdtsc_max_subtract_cycles,
++	"Upper bound in cycles - never subtract more than this per VMEXIT.");
++
++/* Shadow window in VMEXITs. A value of 2 covers the common pattern
++ *   WRMSR(IA32_TSC) ; <0..2 unrelated natural exits> ; RDMSR(IA32_TSC)
++ * where the guest injects a preempt-notifier, interrupt, or page-fault
++ * exit between the write and the read-back and still expects the written
++ * value to be observable. Larger values trade persona accuracy for
++ * invariant safety; 2 is the published upstream/VBox tolerance. */
++#define STEALTHVM_RDTSC_TSC_MSR_SHADOW_EXITS  2ULL
++
++static inline u64 stealthvm_rdtsc_jitter_mask(void)
++{
++	switch (READ_ONCE(stealthvm_rdtsc_sigma)) {
++	case 0:  return 0ULL;
++	case 1:  return 0x1ULL;		/* 0..1  cycle */
++	case 2:  return 0x3ULL;		/* 0..3  cycles */
++	default: return 0x7ULL;		/* 0..7  cycles (sigma>=3) */
++	}
++}
++
++/*
++ * stealthvm_rdtsc_mark_tsc_msr_exit - invoked from kvm_set_msr_common() and
++ * kvm_get_msr_common() at the MSR_IA32_TSC / MSR_IA32_TSC_ADJUST cases to flag
++ * that the current VMEXIT is a TSC-affecting MSR op. A flag set by the common
++ * dispatcher keeps this vendor-neutral (VMX EXIT_REASON_MSR_{WRITE,READ} / SVM
++ * SVM_EXIT_MSR) without reaching into to_vmx()/to_svm() from common code.
++ *
++ * BLOCKER 1 invariant: after WRMSR(IA32_TSC, X) the offset written by
++ * kvm_synchronize_tsc()/adjust_tsc_offset_guest() must survive the enclosing
++ * VMEXIT/VMENTRY round-trip so the matching RDMSR(IA32_TSC) == X (+ natural
++ * advance). The pre_enter compensation therefore skips this exit and the
++ * following shadow window.
++ */
++void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu)
++{
++	if (likely(!READ_ONCE(stealthvm_rdtsc_hide_vmexit)))
++		return;
++	vcpu->arch.stealthvm_rdtsc_tsc_msr_pending = true;
++}
++
++/*
++ * stealthvm_rdtsc_calc_subtract - pure arithmetic kernel of the compensation.
++ *
++ * @host_gap: host cycles elapsed in the VMEXIT->next-VMENTRY window. This is
++ *            host-side overhead ONLY -- the guest does not execute during this
++ *            interval -- which is the whole point of the redesign.
++ * @budget:   host cycles deliberately left in the guest TSC.
++ * @cap:      hard upper bound on cycles removed per exit.
++ * @jitter:   random 0..mask dither.
++ *
++ * Returns cycles to remove from the guest TSC base, ALWAYS <= host_gap. The
++ * guest TSC advanced by host_gap of real host time while the guest was
++ * stopped, so removing at most host_gap keeps guest-visible TSC monotonically
++ * nondecreasing across the exit. Workload/guest execution time is never part
++ * of host_gap and can never be subtracted.
++ */
++static inline u64 stealthvm_rdtsc_calc_subtract(u64 host_gap, u64 budget,
++						u64 cap, u64 jitter)
++{
++	u64 surplus;
++
++	if (host_gap <= budget)
++		return 0;
++	surplus = host_gap - budget;
++	if (surplus > cap)
++		surplus = cap;
++	if (jitter >= surplus)
++		jitter = 0;
++	surplus -= jitter;
++	/* Monotonicity backstop: never remove more than the real host gap. */
++	if (surplus > host_gap)
++		surplus = host_gap;
++	return surplus;
++}
++
++/*
++ * stealthvm_rdtsc_compensation_safe - gate out combinations that cannot be
++ * compensated correctly (documented residual limits in the patch header):
++ *   - nested guest (L2): vcpu->arch.tsc_offset is the combined L1+L2 offset,
++ *     recomputed on each nested transition; folding host overhead into L1's
++ *     offset mid-L2 is not well-defined.
++ *   - active hardware TSC scaling: host_gap is in HOST cycles but the offset
++ *     is applied in GUEST-TSC units (post-scale), so a raw host-cycle
++ *     subtraction would be the wrong magnitude.
++ *   - live Hyper-V reference-TSC page: the guest reads time from the page
++ *     WITHOUT a VMEXIT via KVM-computed scale/offset; silently changing
++ *     l1_tsc_offset would desync the page and can push HV reference time
++ *     backward. Skip until the page is torn down / recomputed by KVM.
++ */
++static inline bool stealthvm_rdtsc_compensation_safe(struct kvm_vcpu *vcpu)
++{
++	if (is_guest_mode(vcpu))
++		return false;
++
++	if (vcpu->arch.l1_tsc_scaling_ratio != kvm_caps.default_tsc_scaling_ratio)
++		return false;
++
++	switch (to_kvm_hv(vcpu->kvm)->hv_tsc_page_status) {
++	case HV_TSC_PAGE_SET:
++	case HV_TSC_PAGE_GUEST_CHANGED:
++	case HV_TSC_PAGE_HOST_CHANGED:
++		return false;
++	default:
++		break;
++	}
++	return true;
++}
++
++/*
++ * stealthvm_rdtsc_pre_enter - pre-VMENTRY hook.
++ *
++ * Measures the host-side overhead of the just-finished VMEXIT as
++ * (now - last_exit_tsc): the VMEXIT->VMENTRY interval, which contains NO guest
++ * execution, and folds the bounded surplus out of the guest TSC base via the
++ * canonical kvm_vcpu_write_tsc_offset() path. The exit snapshot is taken by
++ * stealthvm_rdtsc_post_exit().
++ *
++ * Corrected measurement direction: the previous revision timed
++ * pre_enter..post_exit (bracketing the vendor run, i.e. the guest's own
++ * workload) and subtracted that, corrupting guest time and breaking
++ * monotonicity after long guest execution.
++ */
++static inline void stealthvm_rdtsc_pre_enter(struct kvm_vcpu *vcpu)
++{
++	u64 last_exit, now, host_gap, sub, budget, cap, jitter;
++
++	/*
++	 * Always consume the previous-exit snapshot.  In particular, a
++	 * snapshot left behind while the feature is disabled must never be
++	 * paired with a later timestamp after the feature is re-enabled.
++	 */
++	last_exit = vcpu->arch.stealthvm_rdtsc_last_exit_tsc;
++	vcpu->arch.stealthvm_rdtsc_last_exit_tsc = 0;
++
++	if (likely(!READ_ONCE(stealthvm_rdtsc_hide_vmexit))) {
++		vcpu->arch.stealthvm_rdtsc_tsc_msr_pending = false;
++		vcpu->arch.stealthvm_rdtsc_special_exit = false;
++		return;
++	}
++
++	/*
++	 * R23 exit-class: a cache-flushing INVD/WBINVD exit set this flag. Do
++	 * NOT fold its (large, real) flush+exit cost toward the vmexit budget;
++	 * consume the flag and leave the full host gap in the guest TSC so the
++	 * guest observes a realistic WBINVD cost, not a ~32-cycle no-op. Any
++	 * low-cost exit (e.g. CPUID) keeps the default budget below.
++	 */
++	if (unlikely(vcpu->arch.stealthvm_rdtsc_special_exit)) {
++		vcpu->arch.stealthvm_rdtsc_special_exit = false;
++		return;
++	}
++
++	/*
++	 * BLOCKER-1: the TSC/TSC_ADJUST MSR handler runs after post_exit()
++	 * flagged the current exit.  Consume that flag here, before measuring
++	 * the gap, and arm the shadow window from the same exit_counter value.
++	 * The entry following the MSR exit is thus never compensated.
++	 */
++	if (unlikely(vcpu->arch.stealthvm_rdtsc_tsc_msr_pending)) {
++		vcpu->arch.stealthvm_rdtsc_tsc_msr_pending = false;
++		vcpu->arch.stealthvm_rdtsc_last_tsc_msr_exit =
++			vcpu->arch.stealthvm_rdtsc_exit_counter;
++		return;
++	}
++
++	/* BLOCKER-1: never compensate on/inside the shadow window of a
++	 * TSC(_ADJUST) MSR op, so WRMSR(IA32_TSC, X); RDMSR(IA32_TSC) reads
++	 * back X (+ natural advance). */
++	if (unlikely(vcpu->arch.stealthvm_rdtsc_last_tsc_msr_exit &&
++		     (vcpu->arch.stealthvm_rdtsc_exit_counter -
++		      vcpu->arch.stealthvm_rdtsc_last_tsc_msr_exit) <=
++		     STEALTHVM_RDTSC_TSC_MSR_SHADOW_EXITS))
++		return;
++
++	if (unlikely(!last_exit))
++		return;
++
++	if (unlikely(!stealthvm_rdtsc_compensation_safe(vcpu)))
++		return;
++
++	now = rdtsc_ordered();
++	if (unlikely(now <= last_exit))
++		return;		/* TSC regressed (migration): never subtract */
++
++	host_gap = now - last_exit;
++	budget   = READ_ONCE(stealthvm_rdtsc_vmexit_budget_cycles);
++	cap      = READ_ONCE(stealthvm_rdtsc_max_subtract_cycles);
++	jitter   = get_random_u32() & stealthvm_rdtsc_jitter_mask();
++
++	sub = stealthvm_rdtsc_calc_subtract(host_gap, budget, cap, jitter);
++	if (!sub)
++		return;
++
++	/* Canonical KVM path: updates l1_tsc_offset AND vcpu->arch.tsc_offset
++	 * (incl. nested recompute) and invokes the vendor write_tsc_offset(vcpu)
++	 * callback -- the v6.6 one-argument prototype -- so the internal offset
++	 * and the hardware VMCS/VMCB TSC_OFFSET stay consistent. */
++	kvm_vcpu_write_tsc_offset(vcpu, vcpu->arch.l1_tsc_offset - sub);
++}
++
++/*
++ * stealthvm_rdtsc_post_exit - post-VMEXIT hook.
++ *
++ * Bumps the shadow-window clock, records TSC-MSR exits, and snapshots the host
++ * TSC at the moment of VMEXIT. The NEXT pre_enter uses that snapshot to
++ * compute host-side overhead; this hook never changes the guest TSC offset.
++ */
++static inline void stealthvm_rdtsc_post_exit(struct kvm_vcpu *vcpu)
++{
++	if (likely(!READ_ONCE(stealthvm_rdtsc_hide_vmexit))) {
++		vcpu->arch.stealthvm_rdtsc_last_exit_tsc = 0;
++		vcpu->arch.stealthvm_rdtsc_tsc_msr_pending = false;
++		return;
++	}
++
++	/* Monotonic VMEXIT clock for the shadow window (every exit). */
++	vcpu->arch.stealthvm_rdtsc_exit_counter++;
++
++	/* Timestamp the VMEXIT; pre_enter measures (next_entry - this_exit). */
++	vcpu->arch.stealthvm_rdtsc_last_exit_tsc = rdtsc_ordered();
++}
++
++
+ static inline bool kvm_check_tsc_unstable(void)
+ {
+ #ifdef CONFIG_X86_64
+@@ -8448,7 +8699,9 @@
+ 		WARN_ON_ONCE((kvm_vcpu_apicv_activated(vcpu) != kvm_vcpu_apicv_active(vcpu)) &&
+ 			     (kvm_get_apic_mode(vcpu) != LAPIC_MODE_DISABLED));
+ 
++		stealthvm_rdtsc_pre_enter(vcpu);
+ 		exit_fastpath = kvm_x86_call(vcpu_run)(vcpu, run_flags);
++		stealthvm_rdtsc_post_exit(vcpu);
+ 		if (likely(exit_fastpath != EXIT_FASTPATH_REENTER_GUEST))
+ 			break;
+ 
+@@ -8648,6 +8901,13 @@
+ {
+ 	bool hv_timer;
+ 
++	/*
++	 * A halted/idle interval is not VMEXIT-to-VMENTRY handling cost.
++	 * Drop any snapshot from the exit that led here so wake-up cannot
++	 * charge the block duration to the guest clock.
++	 */
++	vcpu->arch.stealthvm_rdtsc_last_exit_tsc = 0;
++
+ 	if (!kvm_arch_vcpu_runnable(vcpu)) {
+ 		/*
+ 		 * Switch to the software timer before halt-polling/blocking as
+@@ -8973,6 +9233,13 @@
+ 	if (r)
+ 		return r;
+ 
++	/*
++	 * Start each userspace-visible run with no pending exit snapshot.
++	 * In-kernel exits such as CPUID stay within one vcpu_run() invocation,
++	 * so their VMEXIT-to-next-entry overhead is still compensated.
++	 */
++	vcpu->arch.stealthvm_rdtsc_last_exit_tsc = 0;
++
+ 	vcpu_load(vcpu);
+ 	kvm_sigset_activate(vcpu);
+ 	kvm_run->flags = 0;
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -17,6 +17,7 @@
+ extern u64  stealthvm_platform_info;
+ extern u64  stealthvm_turbo_ratio;
+ extern bool stealthvm_lock_perf_msrs;
++extern void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu);
+ 
+ static bool stealthvm_is_intel_guest(struct kvm_vcpu *vcpu)
+ {
+@@ -1599,6 +1600,9 @@
+ 		kvm_set_lapic_tscdeadline_msr(vcpu, data);
+ 		break;
+ 	case MSR_IA32_TSC_ADJUST:
++		/* StealthVM R7 D1 BLOCKER-1: IA32_TSC_ADJUST also moves the TSC
++		 * offset; treat it like IA32_TSC for the compensation shadow. */
++		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
+ 		if (guest_cpu_cap_has(vcpu, X86_FEATURE_TSC_ADJUST)) {
+ 			if (!msr_info->host_initiated) {
+ 				s64 adj = data - vcpu->arch.ia32_tsc_adjust_msr;
+@@ -1644,6 +1648,10 @@
+ 		vcpu->arch.msr_ia32_power_ctl = data;
+ 		break;
+ 	case MSR_IA32_TSC:
++		/* StealthVM R7 D1 BLOCKER-1: flag this TSC MSR op so the pre_enter
++		 * compensation skips this exit and its shadow window, preserving
++		 * WRMSR(IA32_TSC, X); RDMSR(IA32_TSC) == X. */
++		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
+ 		if (msr_info->host_initiated) {
+ 			kvm_synchronize_tsc(vcpu, &data);
+ 		} else if (!vcpu->arch.guest_tsc_protected) {
+@@ -1986,6 +1994,8 @@
+ 		msr_info->data = vcpu->arch.msr_ia32_power_ctl;
+ 		break;
+ 	case MSR_IA32_TSC: {
++		/* BLOCKER-1 gate: see kvm_set_msr_common above. */
++		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
+ 		/*
+ 		 * Intel SDM states that MSR_IA32_TSC read adds the TSC offset
+ 		 * even when not intercepted. AMD manual doesn't explicitly
+@@ -2041,6 +2051,8 @@
+ 		msr_info->data = kvm_get_lapic_tscdeadline_msr(vcpu);
+ 		break;
+ 	case MSR_IA32_TSC_ADJUST:
++		/* BLOCKER-1 gate: see kvm_set_msr_common above. */
++		stealthvm_rdtsc_mark_tsc_msr_exit(vcpu);
+ 		msr_info->data = (u64)vcpu->arch.ia32_tsc_adjust_msr;
+ 		break;
+ 	case MSR_IA32_MISC_ENABLE:

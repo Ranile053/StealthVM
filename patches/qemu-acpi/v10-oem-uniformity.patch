@@ -1,0 +1,94 @@
+# StealthVM R10 D4 - v10-oem-uniformity  (SV-025 realign)
+#
+# autovirt-base.patch rewrites acpi_table_begin() in hw/acpi/aml-build.c to
+# emit ACPI_BUILD_APPNAME6 / ACPI_BUILD_APPNAME8 directly for EVERY table,
+# so the 14-byte OEM slug is already byte-uniform at compile time.  The
+# original v10 instead assumed local oem_id/oem_table_id variables (a form
+# of acpi_table_begin() that exists in neither pristine 11.0.3 nor the
+# post-autovirt-base tree); with -F3 it force-applied and left two
+# assignments to UNDECLARED locals -> the file could not compile (SV-025).
+#
+# This realign composes with autovirt-base instead of fighting it:
+#   1. Adds stealthvm_acpi_oem_id() / stealthvm_acpi_oem_table_id() /
+#      stealthvm_acpi_oem_uniformity_enabled() just above acpi_table_begin().
+#   2. Wraps the base's ACPI_BUILD_APPNAME6 / ACPI_BUILD_APPNAME8 arguments
+#      so STEALTHVM_ACPI_OEM_ID / STEALTHVM_ACPI_OEM_TABLE_ID (seeded by
+#      modules/10-smbios-hardening) override the uniform default at runtime
+#      when STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1; otherwise the base default
+#      is returned unchanged (no behavioural change when the flag is off).
+#
+# Depends on autovirt-base.patch (applied first by modules/09 and the QEMU
+# apply harness).  Gated: STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY unset/"0"
+# reproduces the base ACPI_BUILD_APPNAME* output byte-for-byte.
+
+diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -1706,6 +1706,46 @@
+     return var;
+ }
+ 
++/*
++ * StealthVM R10 D4 v10 (SV-025 realign): unified OEM header lookup.
++ *
++ * autovirt-base.patch makes acpi_table_begin() emit ACPI_BUILD_APPNAME6 /
++ * ACPI_BUILD_APPNAME8 for every table, so the OEM slug is already uniform
++ * at compile time.  These helpers let STEALTHVM_ACPI_OEM_ID /
++ * STEALTHVM_ACPI_OEM_TABLE_ID override that default at runtime (per
++ * persona) when STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY=1.  When the flag is
++ * unset or the env value is empty they return the base default unchanged.
++ */
++static bool stealthvm_acpi_oem_uniformity_enabled(void)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY");
++    return (e && e[0] == '1');
++}
++
++static const char *stealthvm_acpi_oem_id(const char *fallback)
++{
++    const char *s = g_getenv("STEALTHVM_ACPI_OEM_ID");
++    if (!stealthvm_acpi_oem_uniformity_enabled()) {
++        return fallback;
++    }
++    if (!s || s[0] == '\0') {
++        return fallback;
++    }
++    return s;
++}
++
++static const char *stealthvm_acpi_oem_table_id(const char *fallback)
++{
++    const char *s = g_getenv("STEALTHVM_ACPI_OEM_TABLE_ID");
++    if (!stealthvm_acpi_oem_uniformity_enabled()) {
++        return fallback;
++    }
++    if (!s || s[0] == '\0') {
++        return fallback;
++    }
++    return s;
++}
++
+ void acpi_table_begin(AcpiTable *desc, GArray *array)
+ {
+ 
+@@ -1725,8 +1765,18 @@
+     build_append_int_noprefix(array, 0, 4);                       /* Length */
+     build_append_int_noprefix(array, desc->rev, 1);               /* Revision */
+     build_append_int_noprefix(array, 0, 1);                       /* Checksum */
+-    build_append_padded_str(array, ACPI_BUILD_APPNAME6, 6, '\0'); /* OEMID */
+-    build_append_padded_str(array, ACPI_BUILD_APPNAME8, 8, '\0'); /* OEM Table ID */
++    /*
++     * SV-025: env-overridable OEM-ID / OEM-TABLE-ID.  Falls back to the
++     * autovirt-base ACPI_BUILD_APPNAME* default when
++     * STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY is off or the env value is empty,
++     * so the uniform compile-time slug is preserved by default.
++     */
++    build_append_padded_str(array,
++                            stealthvm_acpi_oem_id(ACPI_BUILD_APPNAME6),
++                            6, '\0');
++    build_append_padded_str(array,
++                            stealthvm_acpi_oem_table_id(ACPI_BUILD_APPNAME8),
++                            8, '\0');
+     build_append_int_noprefix(array, 1, 4);                       /* OEM Revision */
+     g_array_append_vals(array, "ACPI", 4);                        /* Creator ID */
+     build_append_int_noprefix(array, 1, 4);                       /* Creator Revision */

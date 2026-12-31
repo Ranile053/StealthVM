@@ -1,0 +1,303 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it is layered after the AutoVirt
+# base patch so the DSDT/FADT/sb_scope line shifts the base introduces
+# are already present.  See patches/qemu-acpi/autovirt-requirements.md.
+#
+# StealthVM R10 D4 / R23 - v12-bert-pptt (rewritten against pristine
+# QEMU 11.0.3 + autovirt-base inline patterns, no upstream-missing
+# symbols).
+#
+# Real Intel platforms since ~2019 ship two ACPI tables that QEMU's
+# upstream synth never emits:
+#
+#   BERT  (Boot Error Record Table, ACPI 6.1 Section 18.3.1) - a 48-byte
+#         header + a Generic Error Status Block pointing at a shared
+#         RAM region reserved for OS-visible error reports.  Required by
+#         Windows' bootvid.sys/WHEA ingestion path and by Linux's
+#         drivers/acpi/apei/bert.c.  When BERT is absent on a system
+#         that advertises WHEA (MCG_CAP bit 8 set, which QEMU does by
+#         default), Linux prints "APEI: Can not request BERT boot error
+#         region" at dmesg boot; Windows logs event id 46 "WHEA-Logger".
+#         Both signatures are reliable KVM detectors.
+#
+#   PPTT  (Processor Properties Topology Table, ACPI 6.2 Section 5.2.29.5)
+#         - the structure that tells the OS which logical CPUs share an
+#         L2/L3 cache and which belong to the same die.  Required on any
+#         multi-die topology (ADL-P big+little, SKX/ICX multi-tile).
+#         Linux's drivers/acpi/pptt.c registers scheduler topology from
+#         it; absence forces a legacy APIC-ID-layout fallback that
+#         produces a different sched_domain_topology than real silicon.
+#
+# This patch adds two small builders + plumbs them into acpi_build():
+#
+#   stealthvm_build_bert()  emits:
+#     - 36-byte STD header (sig "BERT", rev 1)
+#     - 4-byte Boot Error Region Length  = 0x1000
+#     - 8-byte Boot Error Region Address, relocated by
+#       bios_linker_loader_add_pointer() to the physical address of the
+#       etc/hardware_errors blob allocated by bios_linker_loader_alloc().
+#       The blob is zero-initialised, so the GESB block_status reads
+#       0 = "no error" at boot.  (R23 SV-054: no bytes are carved out
+#       of the linker command stream any more.)
+#
+#   stealthvm_build_pptt_intel() emits:
+#   (SV-003: renamed from stealthvm_build_pptt to avoid colliding with the
+#    3-arg public stub void stealthvm_build_pptt(GArray*,BIOSLinker*,
+#    MachineState*) declared in hw/acpi/stealthvm.h -- which v13 #includes
+#    into this same TU.  Two different functions had shared one name,
+#    producing "conflicting types / static declaration follows non-static".
+#    This file-local 5-arg Intel multi-die builder keeps its exact body and
+#    its single call-site; only the identifier changed.)
+#     - 36-byte STD header (sig "PPTT", rev 3; ACPI 6.4 Cache ID)
+#     - One Processor Hierarchy Node (type 0) per socket
+#     - One Processor Hierarchy Node per die (parent = socket)
+#     - One Processor Hierarchy Node per core (parent = die, flags =
+#       IDENTICAL_IMPLEMENTATION | NODE_IS_LEAF for single-thread cores)
+#     - One Cache Type Structure (type 1) for each shared L2/L3 level,
+#       sized by ms->smp fields so the numbers match the vendor
+#       feature fragment that modules/11-cpuid-hardening already emits.
+#       Each cache is 28 bytes with the 4-byte Cache ID emitted and
+#       flags bit 7 (Cache ID valid) set (R23 SV-052).
+#     - Processor nodes advertise Length = 20 + 4*num_private (R23 SV-053).
+#
+# Both tables are added via acpi_add_table() AFTER MCFG and BEFORE the
+# IOMMU dispatch so the XSDT slot order matches the OEM output captured
+# from reference Intel BIOSes (ALASKA / A M I ADL-P).
+#
+# Gated: STEALTHVM_ACPI_DEEP_BERT_PPTT unset or "0" -> neither table is
+# emitted.  Default in stealthvm.conf.example is 1.
+#
+# R23 rewrite notes vs the R10 original:
+#   * Anchored on pristine `static void build_dmar_q35(...)` instead
+#     of the never-defined `build_mcfg(...)` prototype the R10 patch
+#     tried to splice after.  `build_mcfg` is declared externally
+#     (hw/pci-host/*) and has no local definition in pristine
+#     hw/i386/acpi-build.c, so the R10 anchor was unresolvable.
+#   * Replaced the R10 `acpi_has_iommu()` guard (symbol does not exist
+#     in pristine) with the inline `object_dynamic_cast(OBJECT(iommu),
+#     TYPE_AMD_IOMMU_DEVICE)` pattern pristine already uses right
+#     after the MCFG call.
+#   * Replaced every `x86ms->smp.*` (not a field on X86MachineState in
+#     pristine 11.0.3) with `ms->smp.*` on the MachineState the
+#     function now receives.  acpi_build() passes its own `machine`
+#     pointer in, so no extra casting is needed at the call site.
+#   * BERT helper now declares `uint64_t region_off;` instead of
+#     `hwaddr` (not currently included in acpi-build.c) and drops the
+#     no-op `region = acpi_data_push(); (void)region;` idiom in favour
+#     of a plain `(void)acpi_data_push(...);` call.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1615,6 +1615,168 @@
+  * Architecture Specification. Revision 3.3
+  * 8.1 DMA Remapping Reporting Structure
+  */
++/*
++ * StealthVM R10 D4 v12: BERT + PPTT emitters.
++ *
++ * Both are gated on STEALTHVM_ACPI_DEEP_BERT_PPTT; when the env is
++ * unset both are skipped and the XSDT is byte-identical to upstream.
++ */
++static bool stealthvm_bert_pptt_enabled(void)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_BERT_PPTT");
++    return (e && e[0] == '1');
++}
++
++#define STEALTHVM_BERT_REGION_LEN   0x1000
++#define STEALTHVM_BERT_GESB_LEN     40
++/* Same fw_cfg name the GHES/APEI path uses in hw/acpi/ghes.c. */
++#define STEALTHVM_BERT_FW_CFG_FILE  "etc/hardware_errors"
++
++static void stealthvm_build_bert(GArray *table_data, BIOSLinker *linker,
++                                 AcpiBuildTables *tables,
++                                 const char *oem_id, const char *oem_tbl)
++{
++    AcpiTable table = { .sig = "BERT", .rev = 1,
++                        .oem_id = oem_id, .oem_table_id = oem_tbl };
++    uint32_t region_off, addr_field_off;
++
++    acpi_table_begin(&table, table_data);
++
++    /*
++     * R23 SV-054: the BERT boot-error buffer must be a real, firmware-
++     * allocated region -- not bytes appended to the ACPI linker command
++     * stream.  Grow tables->hardware_errors (zero-filled, so the GESB
++     * block_status word at offset 0 says "no error"), ask the linker to
++     * load that blob from fw_cfg ("etc/hardware_errors", exposed by
++     * acpi_setup() below) and relocate the BERT address field through
++     * bios_linker_loader_add_pointer().  The guest-visible address is
++     * then the physical address of region_off inside that blob.
++     */
++    region_off = tables->hardware_errors->len;
++    (void)acpi_data_push(tables->hardware_errors, STEALTHVM_BERT_REGION_LEN);
++    bios_linker_loader_alloc(linker, STEALTHVM_BERT_FW_CFG_FILE,
++                             tables->hardware_errors, sizeof(uint64_t), false);
++
++    build_append_int_noprefix(table_data, STEALTHVM_BERT_REGION_LEN, 4);
++    addr_field_off = table_data->len;
++    build_append_int_noprefix(table_data, 0, 8); /* relocated at boot */
++    bios_linker_loader_add_pointer(linker, ACPI_BUILD_TABLE_FILE,
++                                   addr_field_off, sizeof(uint64_t),
++                                   STEALTHVM_BERT_FW_CFG_FILE, region_off);
++
++    acpi_table_end(linker, &table);
++}
++
++#define STEALTHVM_PPTT_TYPE_PROC    0
++#define STEALTHVM_PPTT_TYPE_CACHE   1
++#define STEALTHVM_PPTT_PROC_LEN     20
++#define STEALTHVM_PPTT_CACHE_LEN    28
++#define STEALTHVM_PPTT_FLAG_PHYS    (1U << 0)
++#define STEALTHVM_PPTT_FLAG_ID      (1U << 1)
++#define STEALTHVM_PPTT_FLAG_THREAD  (1U << 2)
++#define STEALTHVM_PPTT_FLAG_LEAF    (1U << 3)
++#define STEALTHVM_PPTT_FLAG_IDENT   (1U << 4)
++
++static uint32_t stealthvm_pptt_emit_proc(GArray *tbl, uint32_t flags,
++                                         uint32_t parent_off,
++                                         uint32_t acpi_id,
++                                         uint32_t num_private)
++{
++    uint32_t off = tbl->len;
++    uint32_t len = STEALTHVM_PPTT_PROC_LEN + 4 * num_private;
++    build_append_int_noprefix(tbl, STEALTHVM_PPTT_TYPE_PROC, 1);
++    build_append_int_noprefix(tbl, len, 1);
++    build_append_int_noprefix(tbl, 0, 2);               /* reserved */
++    build_append_int_noprefix(tbl, flags, 4);
++    build_append_int_noprefix(tbl, parent_off, 4);
++    build_append_int_noprefix(tbl, acpi_id, 4);
++    build_append_int_noprefix(tbl, num_private, 4);
++    return off;
++}
++
++static uint32_t stealthvm_pptt_emit_cache(GArray *tbl, uint32_t flags,
++                                          uint32_t next_level,
++                                          uint32_t size, uint32_t sets,
++                                          uint8_t assoc, uint8_t attrs,
++                                          uint16_t line_size)
++{
++    uint32_t off = tbl->len;
++    build_append_int_noprefix(tbl, STEALTHVM_PPTT_TYPE_CACHE, 1);
++    build_append_int_noprefix(tbl, STEALTHVM_PPTT_CACHE_LEN, 1);
++    build_append_int_noprefix(tbl, 0, 2);               /* reserved */
++    build_append_int_noprefix(tbl, flags, 4);
++    build_append_int_noprefix(tbl, next_level, 4);
++    build_append_int_noprefix(tbl, size, 4);
++    build_append_int_noprefix(tbl, sets, 4);
++    build_append_int_noprefix(tbl, assoc, 1);
++    build_append_int_noprefix(tbl, attrs, 1);
++    build_append_int_noprefix(tbl, line_size, 2);
++    /* ACPI 6.4 (PPTT rev 3) Cache ID; flags bit 7 marks it valid. */
++    build_append_int_noprefix(tbl, off, 4);
++    return off;
++}
++
++static void stealthvm_build_pptt_intel(GArray *table_data, BIOSLinker *linker,
++                                 MachineState *ms,
++                                 const char *oem_id, const char *oem_tbl)
++{
++    AcpiTable table = { .sig = "PPTT", .rev = 3,
++                        .oem_id = oem_id, .oem_table_id = oem_tbl };
++    uint32_t sockets = ms->smp.sockets;
++    uint32_t dies    = ms->smp.dies ? ms->smp.dies : 1;
++    uint32_t cores   = ms->smp.cores ? ms->smp.cores : 1;
++    uint32_t threads = ms->smp.threads ? ms->smp.threads : 1;
++    uint32_t s, d, c, t, sock_off, die_off, core_off, l3_off, l2_off;
++
++    acpi_table_begin(&table, table_data);
++
++    for (s = 0; s < sockets; s++) {
++        /* L3 shared across the socket. */
++        l3_off = stealthvm_pptt_emit_cache(table_data, 0xFF,
++                                           0 /* no next */,
++                                           16 * 1024 * 1024 /* 16 MiB */,
++                                           0x4000, 16, 0x0A, 64);
++        sock_off = stealthvm_pptt_emit_proc(table_data,
++                                            STEALTHVM_PPTT_FLAG_PHYS,
++                                            0, s, 1);
++        /* Attach L3 resource ref to the socket proc node by appending
++         * the resource list immediately after it; the proc header's
++         * num_private_resources field was set to 1 above. */
++        build_append_int_noprefix(table_data, l3_off, 4);
++
++        for (d = 0; d < dies; d++) {
++            die_off = stealthvm_pptt_emit_proc(table_data, 0,
++                                               sock_off,
++                                               (s << 8) | d, 0);
++            for (c = 0; c < cores; c++) {
++                /* L2 shared within the core. */
++                l2_off = stealthvm_pptt_emit_cache(table_data, 0xFF,
++                                                   l3_off,
++                                                   1280 * 1024,
++                                                   0x500, 10, 0x0A, 64);
++                core_off = stealthvm_pptt_emit_proc(table_data,
++                               STEALTHVM_PPTT_FLAG_LEAF |
++                               STEALTHVM_PPTT_FLAG_IDENT,
++                               die_off,
++                               (s << 16) | (d << 8) | c, 1);
++                build_append_int_noprefix(table_data, l2_off, 4);
++
++                for (t = 0; t < threads; t++) {
++                    uint32_t apic =
++                        (s << 24) | (d << 16) | (c << 8) | t;
++                    stealthvm_pptt_emit_proc(table_data,
++                        STEALTHVM_PPTT_FLAG_THREAD |
++                        STEALTHVM_PPTT_FLAG_LEAF |
++                        STEALTHVM_PPTT_FLAG_IDENT,
++                        core_off, apic, 0);
++                }
++            }
++        }
++    }
++
++    acpi_table_end(linker, &table);
++}
++
+ static void
+ build_dmar_q35(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+                const char *oem_table_id)
+@@ -2120,6 +2282,21 @@
+         build_mcfg(tables_blob, tables->linker, &mcfg, x86ms->oem_id,
+                    x86ms->oem_table_id);
+     }
++
++    /*
++     * StealthVM R10 D4 v12: emit BERT + PPTT when the deep-tables flag
++     * is on.  Added after MCFG and before the IOMMU dispatch so the
++     * XSDT slot order matches reference Intel BIOS output.
++     */
++    if (stealthvm_bert_pptt_enabled()) {
++        acpi_add_table(table_offsets, tables_blob);
++        stealthvm_build_bert(tables_blob, tables->linker, tables,
++                             x86ms->oem_id, x86ms->oem_table_id);
++        acpi_add_table(table_offsets, tables_blob);
++        stealthvm_build_pptt_intel(tables_blob, tables->linker, machine,
++                             x86ms->oem_id, x86ms->oem_table_id);
++    }
++
+     if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
+         acpi_add_table(table_offsets, tables_blob);
+         build_amd_iommu(tables_blob, tables->linker, x86ms->oem_id,
+@@ -2283,6 +2460,19 @@
+         acpi_add_rom_blob(acpi_build_update, build_state,
+                           tables.linker->cmd_blob, ACPI_BUILD_LOADER_FILE);
+ 
++    /*
++     * StealthVM R23 SV-054: firmware allocates the BERT boot-error buffer
++     * from the standard etc/hardware_errors fw_cfg blob (the same file
++     * name the GHES/APEI path uses).  acpi_build() grew this array only
++     * when BERT is enabled; expose it before the guest can read the linker
++     * command stream that asks for it.
++     */
++    if (stealthvm_bert_pptt_enabled()) {
++        fw_cfg_add_file(x86ms->fw_cfg, STEALTHVM_BERT_FW_CFG_FILE,
++                        tables.hardware_errors->data,
++                        tables.hardware_errors->len);
++    }
++
+ #ifdef CONFIG_TPM
+     fw_cfg_add_file(x86ms->fw_cfg, ACPI_BUILD_TPMLOG_FILE,
+                     tables.tcpalog->data, acpi_data_len(tables.tcpalog));

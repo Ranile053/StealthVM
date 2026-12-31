@@ -1,0 +1,69 @@
+# shellcheck shell=bash
+# KVM 패치를 커널 소스에 적용하고, 빌드한 모듈을 설치한다. lib/file-txn.sh 다음에 읽는다.
+#
+#   stealthvm_kvm_patch_install NAME TREE PATCH...
+#
+# 끝까지 성공하거나 이전 상태로 되돌린다. 패치가 바꿀 소스와 이미 설치된 모듈을 먼저 백업하므로,
+# 패치가 중간까지만 적용되었거나 빌드가 실패해도 원본으로 돌아간다. 복원을 확인하지 못하면 백업을
+# 남기고 위치를 알린다. 빌드가 만든 중간 파일은 지우지 않는다. 모두 이미 적용된 트리는 건너뛴다.
+
+stealthvm_kvm_patch_install() {
+    local name="$1" tree="$2" release patch out line ko applied=0 files=() kos=()
+    shift 2
+    release="$(uname -r)" || die "커널 버전을 확인하지 못함"
+    txn_begin "$name-kvm"
+
+    for patch in "$@"; do
+        # 역적용이 되면 이미 적용된 것이다. 앞뒤 문맥이 짧은 패치는 두 번 적용될 수 있어 먼저 확인한다.
+        if _stealthvm_kvm_patch "$tree" "$patch" -R --dry-run >/dev/null; then
+            log_info "이미 적용됨: ${patch##*/}"
+            continue
+        fi
+        out="$(_stealthvm_kvm_patch "$tree" "$patch" --dry-run)" \
+            || die "이 커널 소스에 맞지 않는 패치: ${patch##*/}"
+        files=()
+        while IFS= read -r line; do
+            [[ "$line" =~ ^(checking|patching)\ file\  ]] || continue
+            [[ "$line" =~ ^[a-z]+\ file\ ([^\ \']+)(\ \(renamed\ from\ ([^\ \']+)\))?$ ]] \
+                || die "패치가 바꿀 파일을 알 수 없음: ${patch##*/}: $line"
+            files+=("$tree/${BASH_REMATCH[1]}")
+            [[ -z "${BASH_REMATCH[3]:-}" ]] || files+=("$tree/${BASH_REMATCH[3]}")
+        done <<<"$out"
+        (( ${#files[@]} > 0 )) || die "패치가 바꿀 파일을 알 수 없음: ${patch##*/}"
+        txn_track "${files[@]}"
+        _stealthvm_kvm_patch "$tree" "$patch" || die "패치 적용 실패: ${patch##*/}"
+        applied=$((applied + 1))
+        log_info "패치 적용: ${patch##*/}"
+    done
+    if (( applied == 0 )); then
+        txn_commit
+        return 0
+    fi
+
+    make -C "$tree" M=arch/x86/kvm modules -j"$(nproc)" || die "KVM 모듈 빌드 실패"
+    for ko in kvm.ko kvm-intel.ko kvm-amd.ko; do
+        [[ ! -r "$tree/arch/x86/kvm/$ko" ]] || kos+=("$ko")
+    done
+    [[ "${kos[0]:-}" == kvm.ko ]] || die "빌드 결과에 kvm.ko 가 없음"
+    txn_track "${kos[@]/#//lib/modules/$release/updates/}"
+    if ! _stealthvm_kvm_publish "$tree/arch/x86/kvm" "$release" "${kos[@]}"; then
+        # 모듈 목록은 되돌린 파일로 다시 만들어야 한다.
+        if txn_rollback; then
+            log_warn "커널 소스와 설치된 모듈을 이전 상태로 복원했습니다"
+            depmod -a "$release" || log_err "모듈 목록 갱신 실패. 직접 실행하세요: depmod -a $release"
+        fi
+        die "KVM 모듈 설치 실패"
+    fi
+    txn_commit
+    log_warn "패치한 KVM 모듈은 재부팅한 뒤에 적재됩니다"
+}
+
+_stealthvm_kvm_patch() {   # TREE PATCH [OPTION...]
+    (cd "$1" && LC_ALL=C patch -p1 --force --no-backup-if-mismatch -r - "${@:3}") <"$2" 2>&1
+}
+
+_stealthvm_kvm_publish() {   # 빌드 폴더, 커널 버전, 파일...
+    local ko
+    for ko in "${@:3}"; do install -D -m 0644 "$1/$ko" "/lib/modules/$2/updates/$ko" || return 1; done
+    depmod -a "$2"
+}

@@ -1,0 +1,129 @@
+# StealthVM R8.1 D1 - preempt-timer-latency
+#
+# Closes the VMX preemption-timer fire-latency gap R7.1 flagged unshipped
+# (README.md:309). Adds fire-side shaping at handle_preemption_timer
+# (EXIT_REASON 52). ndelay() is legal here (VMEXIT handler context:
+# preemption / IRQs enabled).
+#
+# R18 F6: adds the stealthvm_tsc_deadline_fire_delay helper to lapic.c and
+# the one call site in vmx.c.  Consumes stealthvm_tsc_deadline_fire_ns
+# (module_param owned by R7 D1 tsc-deadline-latency.patch; previously this
+# patch redefined it, which broke the kvm.ko build when both patches were
+# applied).  Strict NO-OP until the param is set non-zero.
+#
+# R17 F6 scope note (why this patch intentionally does NOT touch
+# arch/x86/kvm/vmx/nested.c):
+#
+#   The target of this shim is the LAPIC-timer fire path that KVM backs
+#   with the hardware VMX preemption timer (hv_timer; see
+#   handle_fastpath_preemption_timer -> kvm_lapic_expired_hv_timer in
+#   vmx.c, and vmx_set_hv_timer / vmx_update_hv_timer).  On that path a
+#   genuine hardware EXIT_REASON_PREEMPTION_TIMER (basic reason 52) fires
+#   and lands in handle_preemption_timer(), which is where this patch
+#   installs its one call site.  That call site shapes LAPIC TSC_DEADLINE
+#   emulation for BOTH L1 and L2 guests when hv_timer backing is active -
+#   the hardware exit routes L2's hv_timer fires through L0's
+#   handle_preemption_timer() too, so the single site is sufficient for
+#   TSC_DEADLINE coverage at every guest depth.
+#
+#   The nested VMX preemption timer (vmcs12.vmx_preemption_timer_value,
+#   SDM Vol.3 "VMX-preemption timer", programmed by an L1 hypervisor to
+#   preempt its L2) is a DIFFERENT architectural feature and takes a
+#   different code path:
+#
+#     vmx_start_preemption_timer()  nested.c  arms an hrtimer
+#     vmx_preemption_timer_fn()     nested.c  hrtimer cb, hardirq ctx,
+#                                             sets nested.preemption_
+#                                             timer_expired + kicks vCPU
+#     vmx_check_nested_events()     nested.c  in process context, sees
+#                                             the flag and SYNTHESIZES
+#                                             nested_vmx_vmexit(
+#                                               EXIT_REASON_PREEMPTION_
+#                                               TIMER, 0, 0) to L1
+#
+#   That synthesized L2->L1 exit never produces a hardware EXIT_REASON 52
+#   and never reaches handle_preemption_timer() in vmx.c, so the hook in
+#   this patch has no natural call site in nested.c.  The hrtimer callback
+#   itself runs in hardirq and MUST NOT ndelay (see R7 D1's long comment
+#   in tsc-deadline-latency.patch on why a hardirq busy-wait stamps the
+#   host softirq-tail pacing onto every guest-visible delta - the exact
+#   fingerprint these patches exist to erase).
+#
+#   The hrtimer -> kick -> task-reschedule -> vmx_check_nested_events ->
+#   nested_vmx_vmexit -> VMENTRY-to-L1 sequence already carries host-side
+#   scheduling, softirq-tail, and IPI-delivery variance that masks the
+#   0..31 ns jitter stealthvm_tsc_deadline_fire_delay() would add in
+#   process context at line 4152 of nested.c, so an additional hook there
+#   would not meaningfully change the shape of L1's measured distribution.
+#
+#   If a future audit identifies the nested-vmx-preempt-timer L1->L2
+#   deadline as a distinct detection vector (L1 timing its own L2's
+#   VMX-preempt-timer fire to fingerprint L0's hrtimer emulation), it
+#   gets its own patch with its own module param and its own gate -
+#   folding it into this patch would conflate LAPIC TSC_DEADLINE fire
+#   shaping with nested-VMX-preempt-timer fire shaping and make the
+#   NO-OP contract of stealthvm_tsc_deadline_fire_ns ambiguous.
+#
+#   R16 F1 regen's drop of the nested.c hook ("optional for primary
+#   EXIT_REASON 52 path") is reaffirmed here for the reasons above.
+
+diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
+--- a/arch/x86/kvm/lapic.c
++++ b/arch/x86/kvm/lapic.c
+@@ -27,6 +27,7 @@
+ #include <linux/export.h>
+ #include <linux/math64.h>
+ #include <linux/slab.h>
++#include <linux/random.h>
+ #include <linux/delay.h>
+ #include <linux/moduleparam.h>
+ #include <asm/apic.h>
+@@ -165,6 +166,33 @@
+ #define mod_64(x, y) ((x) % (y))
+ #endif
+ 
++/*
++ * R8.1 D1: process-context fire-latency shaping for the VMX preempt-
++ * timer path. Called from handle_preemption_timer(); 0..31 ns jitter
++ * prevents histogram quantization to a single bin.
++ *
++ * R18 F6: stealthvm_tsc_deadline_fire_ns is the module_param already
++ * defined by R7 D1 (tsc-deadline-latency.patch) in this same TU; a
++ * second definition here used to redefine it and broke the kvm.ko
++ * build.  Only the helper that reads it lives here now.
++ */
++void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu)
++{
++	u32 ns, jitter, total;
++
++	if (!vcpu)
++		return;
++	ns = READ_ONCE(stealthvm_tsc_deadline_fire_ns);
++	if (!ns)
++		return;
++	if (ns > 4096U)
++		ns = 4096U;
++	jitter = get_random_u32() & 0x1fU;
++	total = ns + jitter;
++	ndelay((unsigned long)total);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_tsc_deadline_fire_delay);
++
+ /* 14 is the version for Xeon and Pentium 8.4.8*/
+ #define APIC_VERSION			0x14UL
+ #define LAPIC_MMIO_LENGTH		(1 << 12)
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -6232,8 +6232,11 @@
+ 	return EXIT_FASTPATH_REENTER_GUEST;
+ }
+ 
++extern void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu);
++
+ static int handle_preemption_timer(struct kvm_vcpu *vcpu)
+ {
++	stealthvm_tsc_deadline_fire_delay(vcpu);
+ 	/*
+ 	 * This non-fastpath handler is reached if and only if the preemption
+ 	 * timer was being used to emulate a guest timer while L2 is active.

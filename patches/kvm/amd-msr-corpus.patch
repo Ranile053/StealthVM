@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000006 Mon Sep 17 00:00:00 2001
+From: StealthVM R11 D3 <stealthvm@local>
+Subject: [PATCH] KVM: x86: AMD-vendor MSR shaping + cross-vendor shim + sysfs
+
+Intercept MSR range [0xC001_0000, 0xC001_FFFF] when stealthvm_amd_persona=1
+and return Zen4-shaped values via a per-vCPU shadow (struct stealthvm_amd_shadow
+on struct vcpu_svm). x86.c dispatches to the SVM shim from kvm_set_msr_common
+on all write paths, and from kvm_get_msr_common for the AMD RAPL extension
+MSRs 0xC001029C/D/E (R14 M22: only these three cases; the broader CPPC range
+0xC00102B0-0xC00102B4 stays with amd-cppc.patch to avoid a switch/case
+duplicate with amd-cppc's dedicated stealthvm_amd_cppc_req_shadow handler
+-- R14 F6 M23).
+
+R23 CLARIFICATION (VM_CR) -- despite the [0xC001_0000, 0xC001_FFFF] range
+above, this shim does NOT handle VM_CR (0xC0010114): the switch has no case
+for it, and it never reaches the shim anyway. svm_set_msr()/svm_get_msr()
+handle VM_CR directly (svm_set_vm_cr(); nested.vm_cr_msr) and return before
+the kvm_{set,get}_msr_common dispatch that invokes this shim, so the shim's
+write path and its three RAPL-only read cases are never consulted for VM_CR.
+Earlier docs that read the range comment as "the corpus handles VM_CR" were
+wrong. VM_CR guest-read fidelity (consistency with CPUID SVM exposure) is
+provided separately by patches/kvm/svm-msr-fidelity.patch, which shapes the
+svm_get_msr() VM_CR case itself.
+
+R12.1 G6 (B8 fix) -- stealthvm_amd_persona storage + EXPORT_SYMBOL_FOR_KVM_INTERNAL
++ stealthvm_amd_persona_enabled() are NOT defined here. They live in
+arch/x86/kvm/stealthvm_params.c (unified single storage per R11.1 C1 +
+R12.1 D1). svm.c reads the symbol via the extern declaration in
+<linux/stealthvm-params.h>.
+
+R13.1 A2 (msr-corpus sibling cleanup) -- stealthvm_amd_patch_level storage +
+EXPORT_SYMBOL_FOR_KVM_INTERNAL also removed from this corpus. It is now defined
+unconditionally (with module_param_named(amd_patch_level, ...)) in G4's
+unified TU arch/x86/kvm/stealthvm_params.c via
+patches/kvm/00-stealthvm-params-def.patch; this corpus reads it via
+<linux/stealthvm-params.h> (s->patch_level = stealthvm_amd_patch_level).
+F1 follow-up: the sibling knobs this note once also named,
+stealthvm_amd_rapl_tdp_w and stealthvm_intel_msr_ignore, were dead (zero
+consumers) and have been removed from the header + 00-def entirely; AMD RAPL
+TDP is now the single microwatt knob stealthvm_amd_rapl_tdp_uw consumed by
+amd-rapl.patch. Neither was ever read by this corpus.
+
+R16 F4 regen -- hunk counts verified for -F0 against the post-amd-cppc
+tree; stealthvm_msr_gp.c and stealthvm_sysfs.c hunks were dropped because
+neither TU is created by any prior patch in this series (the sysfs knobs
+remain as module_param_named entries in stealthvm_params.c via R13.1 A2).
+----
+ arch/x86/include/asm/kvm-x86-ops.h |   1 +
+ arch/x86/include/asm/kvm_host.h    |   7 +++++++
+ arch/x86/kvm/svm/svm.h             |  17 +++++++++++++++++
+ arch/x86/kvm/svm/svm.c             | 124 ++++++++++++++++++++++++++++++
+ arch/x86/kvm/x86.c                 |  27 +++++++++++++++++++++++++++
+ 5 files changed, 176 insertions(+)
+
+diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -159,6 +159,7 @@
+ #endif
+ KVM_X86_OP_OPTIONAL_RET0(gmem_max_mapping_level)
+ #endif
++KVM_X86_OP_OPTIONAL_RET0(stealthvm_shape_msr)
+ 
+ #undef KVM_X86_OP
+ #undef KVM_X86_OP_OPTIONAL
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1834,6 +1834,14 @@
+ 	void (*gmem_invalidate_range)(struct kvm *kvm, struct kvm_gfn_range *range);
+ #endif
+ 	int (*gmem_max_mapping_level)(struct kvm *kvm, kvm_pfn_t pfn, bool is_private);
++
++
++	/* SV-012: AMD-vendor MSR shaping shim (registered by kvm-amd.ko).
++	 * OPTIONAL_RET0 => resolves to a stub returning 0 ("not handled")
++	 * when no vendor module provides it (e.g. Intel), so core needs no
++	 * link-time dependency on a vendor-module symbol. */
++	int (*stealthvm_shape_msr)(struct kvm_vcpu *vcpu, bool write,
++				   u32 index, u64 *data);
+ };
+ 
+ struct kvm_x86_nested_ops {
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -366,6 +366,23 @@
+ 	bool x2avic_msrs_intercepted;
+ 	bool lbr_msrs_intercepted;
+ 
++	/* R11 D3: per-vCPU shadow of AMD-vendor MSRs. */
++	struct stealthvm_amd_shadow {
++		u64 hwcr;
++		u64 cpuid_fn_1;
++		u64 ls_cfg;
++		u64 ic_cfg;
++		u64 de_cfg;
++		u64 bu_cfg2;
++		u64 ibs[8];
++		u64 rapl_pkg;
++		u64 rapl_core;
++		u64 rapl_pwr_unit;
++		u64 rapl_ext[3];
++		u64 patch_level;
++		bool initialized;
++	} amd_shim;
++
+ 	/* Guest GIF value, used when vGIF is not enabled */
+ 	bool guest_gif;
+ };
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -62,6 +62,8 @@
+ MODULE_DESCRIPTION("KVM support for SVM (AMD-V) extensions");
+ MODULE_LICENSE("GPL");
+ 
++#include <linux/stealthvm-params.h>	/* R12.1 G6: unified stealthvm_amd_* externs */
++
+ #ifdef MODULE
+ static const struct x86_cpu_id svm_cpu_id[] = {
+ 	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
+@@ -1917,6 +1919,124 @@
+ 	}
+ }
+ 
++#define STLV_HWCR_RESERVED        (GENMASK_ULL(63, 32) | BIT_ULL(31) | BIT_ULL(11))
++#define STLV_LS_CFG_RESERVED      (GENMASK_ULL(63, 32))
++#define STLV_DE_CFG_RESERVED      (GENMASK_ULL(63, 32))
++#define STLV_BU_CFG2_RESERVED     (GENMASK_ULL(63, 32))
++#define STLV_IC_CFG_RESERVED      (GENMASK_ULL(63, 32))
++
++/* R12.1 G6 (B8): stealthvm_amd_persona storage + EXPORT_SYMBOL_FOR_KVM_INTERNAL +     */
++/* stealthvm_amd_persona_enabled() definition unified in                  */
++/* arch/x86/kvm/stealthvm_params.c (single module param knob amd_persona).*/
++/* This TU reads via <linux/stealthvm-params.h> (included above).         */
++
++static void stealthvm_amd_shim_init(struct vcpu_svm *svm)
++{
++	struct stealthvm_amd_shadow *s = &svm->amd_shim;
++
++	if (s->initialized)
++		return;
++
++	s->hwcr          = BIT_ULL(7);
++	s->bu_cfg2       = 0x40000000ULL;
++	s->ls_cfg        = 0x400ULL;
++	s->de_cfg        = 0x200ULL;
++	s->ic_cfg        = 0x1ULL;
++	s->patch_level   = stealthvm_amd_patch_level;
++	s->rapl_pwr_unit = (0x3 << 16) | (0x10 << 8) | 0x0A;
++	memset(s->ibs, 0, sizeof(s->ibs));
++	s->initialized = true;
++}
++
++static bool stealthvm_amd_in_range(u32 index)
++{
++	if (index == MSR_IA32_UCODE_REV)
++		return true;
++	return (index >= 0xC0010000 && index <= 0xC001FFFF);
++}
++
++static int stealthvm_svm_shape_msr(struct kvm_vcpu *vcpu, bool write,
++			    u32 index, u64 *data)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	struct stealthvm_amd_shadow *s = &svm->amd_shim;
++
++	if (!stealthvm_amd_persona_enabled())
++		return 0;
++	if (!stealthvm_amd_in_range(index))
++		return 0;
++
++	stealthvm_amd_shim_init(svm);
++
++	switch (index) {
++	case MSR_IA32_UCODE_REV:
++		if (write) return -1;
++		*data = s->patch_level;
++		return 1;
++	case MSR_K7_HWCR:
++		if (write) {
++			if (*data & STLV_HWCR_RESERVED) return -1;
++			s->hwcr = (*data & ~BIT_ULL(7)) | BIT_ULL(7);
++			return 1;
++		}
++		*data = s->hwcr;
++		return 1;
++	case MSR_AMD64_CPUID_FN_1:
++		if (write) { s->cpuid_fn_1 = *data; return 1; }
++		*data = s->cpuid_fn_1;
++		return 1;
++	case MSR_AMD64_LS_CFG:
++		if (write) {
++			if (*data & STLV_LS_CFG_RESERVED) return -1;
++			s->ls_cfg = *data;
++			return 1;
++		}
++		*data = s->ls_cfg;
++		return 1;
++	case MSR_AMD64_IC_CFG:
++		if (write) { s->ic_cfg = *data; return 1; }
++		*data = s->ic_cfg;
++		return 1;
++	case MSR_AMD64_DE_CFG:
++		if (write) {
++			if (*data & STLV_DE_CFG_RESERVED) return -1;
++			s->de_cfg = *data;
++			return 1;
++		}
++		*data = s->de_cfg;
++		return 1;
++	case MSR_AMD64_BU_CFG2:
++		if (write) {
++			if (*data & STLV_BU_CFG2_RESERVED) return -1;
++			s->bu_cfg2 = *data;
++			return 1;
++		}
++		*data = s->bu_cfg2;
++		return 1;
++	case 0xC0011030 ... 0xC0011037: {
++		u32 i = index - 0xC0011030;
++		if (write) {
++			if (i == 0x3) *data &= ~BIT_ULL(17);
++			if (i == 0x0) *data &= ~BIT_ULL(48);
++			s->ibs[i] = *data;
++			return 1;
++		}
++		*data = s->ibs[i];
++		return 1;
++	}
++	case 0xC001029C:
++	case 0xC001029D:
++	case 0xC001029E: {
++		u32 i = index - 0xC001029C;
++		if (write) return -1;
++		*data = s->rapl_ext[i];
++		return 1;
++	}
++	default:
++		return -1;
++	}
++}
++
+ static void svm_sync_dirty_debug_regs(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -5481,6 +5601,11 @@
+ 	.vcpu_deliver_sipi_vector = svm_vcpu_deliver_sipi_vector,
+ 	.vcpu_get_apicv_inhibit_reasons = avic_vcpu_get_apicv_inhibit_reasons,
+ 	.alloc_apic_backing_page = svm_alloc_apic_backing_page,
++
++
++	/* SV-012: AMD-vendor MSR shaping shim, invoked by core via the
++	 * kvm_x86 static-call op instead of a direct cross-module symbol. */
++	.stealthvm_shape_msr = stealthvm_svm_shape_msr,
+ };
+ 
+ /*
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1525,6 +1525,20 @@
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
+ 
++	{
++		/* SV-012: AMD-vendor MSR shaping via the kvm_x86 op
++		 * (OPTIONAL_RET0 -> stub returns 0 on non-AMD), so core
++		 * imports no kvm-amd.ko symbol. */
++		int rc = static_call(kvm_x86_stealthvm_shape_msr)(vcpu, true,
++								  msr, &data);
++		if (rc == 1)
++			return 0;
++		if (rc < 0) {
++			kvm_inject_gp(vcpu, 0);
++			return 1;
++		}
++	}
++
+ 	/*
+ 	 * Do not allow host-initiated writes to trigger the Xen hypercall
+ 	 * page setup; it could incur locking paths which are not expected
+@@ -2292,6 +2306,19 @@
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+ 	switch (msr_info->index) {
++	case 0xC001029C:
++	case 0xC001029D:
++	case 0xC001029E: {
++		/* SV-012: see kvm_set_msr_common; op returns 0 on non-AMD. */
++		u64 d = 0;
++		int rc = static_call(kvm_x86_stealthvm_shape_msr)(vcpu, false,
++							msr_info->index, &d);
++		if (rc == 1) { msr_info->data = d; return 0; }
++		if (rc < 0)
++			return 1;
++		break;
++	}
++
+ 	case MSR_IA32_PLATFORM_ID:
+ 	case MSR_IA32_EBL_CR_POWERON:
+ 	case MSR_IA32_LASTBRANCHFROMIP:
+
+-- 
+2.44.0

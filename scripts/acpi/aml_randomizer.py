@@ -36,7 +36,9 @@ import hashlib
 import hmac
 import os
 import re
+import stat        # AR-58: re-apply a replaced target's permission bits
 import sys
+import tempfile    # AR-58: unique, exclusively-created temp file
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -323,7 +325,13 @@ _DEAD_POOL = (
     "Store (Zero, Local7)",
     "Add (Zero, Zero, Local7)",
     "If (Zero) { Return (Zero) }",
-    "Increment (Local7)\n            Decrement (Local7)",
+    # SV-066: a method may begin with any pool entry (sampling is with
+    # replacement), so every entry's FIRST Local7 op must be a write. The old
+    # "Increment (Local7)" read Local7 before any store -> if picked first the
+    # generated method triggers AE_AML_UNINITIALIZED_LOCAL at execution (a
+    # guest ACPI error in dmesg -- itself a detection signal). Initialize
+    # Local7 with Store before incrementing.
+    "Store (Zero, Local7)\n            Increment (Local7)\n            Decrement (Local7)",
     "Store (One, Local7)\n            Store (Zero, Local7)",
     "And (Ones, Zero, Local7)",
 )
@@ -421,7 +429,11 @@ def randomize(src: str, seed: bytes, strip_comments: bool = False) -> str:
 
 
 def _parse_seed(s: str) -> bytes:
-    s = s.strip().lower().removeprefix("0x")
+    # SV-066: str.removeprefix() is Python 3.9+, but this tool targets 3.6+;
+    # use a slice so a 3.6/3.7/3.8 interpreter does not AttributeError.
+    s = s.strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
     if len(s) != 8 or not all(c in "0123456789abcdef" for c in s):
         raise argparse.ArgumentTypeError(
             f"seed must be exactly 8 hex chars (got {s!r})"
@@ -457,10 +469,45 @@ def main(argv: List[str] | None = None) -> int:
         print(f"aml_randomizer: {e}", file=sys.stderr)
         return 2
 
-    tmp = args.out + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(out)
-    os.replace(tmp, args.out)
+    # AR-58: write to a UNIQUE temp file created EXCLUSIVELY (tempfile.mkstemp
+    # opens O_CREAT|O_EXCL at mode 0o600) in the SAME directory as the final
+    # target, so os.replace() is an atomic same-filesystem rename and no
+    # predictable or world-readable temp artifact is ever exposed (the old
+    # fixed "<out>.tmp" path truncate-opened an attacker-guessable name).
+    # Preserve the permissions/ownership of an existing target across the
+    # replace, and on ANY error remove ONLY the temp file this process made.
+    out_dir = os.path.dirname(args.out) or os.curdir
+    try:
+        prev_stat = os.stat(args.out)   # None if there is no target to replace
+    except OSError:
+        prev_stat = None
+    fd, tmp = tempfile.mkstemp(prefix=".aml_randomizer.", suffix=".tmp",
+                               dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(out)
+        if prev_stat is not None:
+            # Re-apply the replaced file's mode (and best-effort its owner)
+            # so the rename does not strip them down to mkstemp's 0o600.
+            os.chmod(tmp, stat.S_IMODE(prev_stat.st_mode))
+            if hasattr(os, "chown"):
+                try:
+                    os.chown(tmp, prev_stat.st_uid, prev_stat.st_gid)
+                except OSError:
+                    pass  # not privileged to restore owner; keep our perms
+        else:
+            # New target: match the umask-respecting mode the previous
+            # open(..., "w") produced instead of leaving mkstemp's 0o600.
+            cur_umask = os.umask(0)
+            os.umask(cur_umask)
+            os.chmod(tmp, 0o666 & ~cur_umask)
+        os.replace(tmp, args.out)
+    except BaseException:
+        try:
+            os.unlink(tmp)   # remove ONLY the file we created, then re-raise
+        except OSError:
+            pass
+        raise
     return 0
 
 

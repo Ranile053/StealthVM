@@ -1,0 +1,203 @@
+# From: StealthVM Contributor <stealthvm@example.com>
+# Subject: [PATCH] kvm: hyperv: TLFS v9 reference-TSC page sequence semantics
+#
+# StealthVM R10 D3 (a) -- hv-reference-tsc
+#
+# Rebased against F1-fixed base (R15). The dependency on hv-persona-full
+# (stealthvm_hv_in_reset) and the x86.c vCPU pause/resume hooks are dropped
+# from this patch and will land in a follow-up; the TLFS v9 writer helpers
+# are self-contained here so the MSR path can be trusted immediately.
+#
+# Closes the TLFS v9 reference-TSC-page detection vectors:
+#   * tsc_sequence semantics per TLFS 7.8.4 / upstream kvm_hv_setup_tsc_page:
+#     seq == 0 is the "updating / invalid" marker (guest falls back to
+#     HV_X64_MSR_TIME_REF_COUNT); any NON-ZERO value is a valid snapshot id.
+#     The reader validates by re-reading seq across the body (equal and
+#     non-zero) - there is NO even/odd rule. The R6.1 one-shot write left
+#     seq=1 forever, which a real Hyper-V root never does; this patch bumps
+#     the published sequence on every write while keeping 0 as the marker.
+#   * TSC discontinuity signaling: real Hyper-V bumps tsc_sequence
+#     on partition save/restore, pause/resume, and live migration.
+#     stealthvm_hv_ref_tsc_vm_pause/resume are exported so the pause/
+#     resume plumbing (follow-up patch) can call them.
+#
+# Module param (0444 bool, default 1 only when stealthvm_hv_enable=1):
+#   stealthvm_hv_ref_tsc_v9
+#
+# APPLY ORDER (SV-048): the struct kvm_hv additions below anchor on the
+# hv-persona-full fields (stealthvm_hv_crash_ctl / stealthvm_hv_in_reset),
+# so patches/kvm/hv-persona-full.patch MUST be applied before this patch.
+# Each patch uses a DISTINCT struct anchor (persona-full: hv_pa_pg/hv_syndbg;
+# this patch: crash_ctl/in_reset) so both apply at zero fuzz, in order.
+#
+# ----
+#
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1163,6 +1163,13 @@
+ 	u64  stealthvm_hv_crash_p[5];
+ 	u64  stealthvm_hv_crash_ctl;
+ 	bool stealthvm_hv_in_reset;
++
++	/* R10 D3 (a) reference-TSC v9 state */
++	u64  stealthvm_hv_ref_tsc_gpa;
++	u64  stealthvm_hv_ref_tsc_scale;
++	u64  stealthvm_hv_ref_tsc_offset;
++	u32  stealthvm_hv_ref_tsc_seq;
++	bool stealthvm_hv_ref_tsc_live;
+ };
+ #endif
+ 
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -324,6 +324,13 @@
+ static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
+ void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
+ 
++static bool stealthvm_hv_ref_tsc_v9 __read_mostly = true;
++module_param_named(stealthvm_hv_ref_tsc_v9, stealthvm_hv_ref_tsc_v9, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
++	"R10 D3: write TLFS v9 reference-TSC page with sequence metadata. Pause/resume integration unverified.");
++
++#define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
++
+ #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
+@@ -345,6 +352,7 @@
+ static int  stealthvm_hv_write_hypercall_page(struct kvm_vcpu *vcpu, u64 gpa);
+ static u32  stealthvm_hv_vpindex(struct kvm *kvm, u32 vcpu_idx);
+ static int  stealthvm_hv_setup_tsc_page(struct kvm *kvm, u64 tsc_ref_gpa);
++static int  stealthvm_hv_write_ref_tsc_v9(struct kvm *kvm, bool recompute_scale);
+ static void stealthvm_hv_fill_nested_tlfs5(struct kvm_cpuid_entry2 *entries,
+                                           int *nent, int maxnent);
+ 
+@@ -1916,10 +1924,16 @@
+ 		break;
+ 	}
+ 	case HV_X64_MSR_REFERENCE_TSC:
+-		if (stealthvm_hv_is_active() && stealthvm_hv_ref_tsc_recompute &&
+-		    (data & HV_X64_MSR_TSC_REFERENCE_ENABLE))
+-			(void)stealthvm_hv_setup_tsc_page(kvm,
+-							  data & PAGE_MASK);
++		if (stealthvm_hv_is_active() && (data & HV_X64_MSR_TSC_REFERENCE_ENABLE)) {
++			if (READ_ONCE(stealthvm_hv_ref_tsc_v9)) {
++				WRITE_ONCE(hv->stealthvm_hv_ref_tsc_gpa, data & PAGE_MASK);
++				WRITE_ONCE(hv->stealthvm_hv_ref_tsc_live, true);
++				(void)stealthvm_hv_write_ref_tsc_v9(kvm, true);
++			} else if (stealthvm_hv_ref_tsc_recompute) {
++				(void)stealthvm_hv_setup_tsc_page(kvm,
++								  data & PAGE_MASK);
++			}
++		}
+ 
+ 		hv->hv_tsc_page = data;
+ 		if (hv->hv_tsc_page & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
+@@ -4218,3 +4232,105 @@
+     }
+     *nent = n;
+ }
++
++/* ==== R10 D3 (a) helpers ==== */
++
++struct stealthvm_hv_ref_tsc_v9_page {
++	__u32 tsc_sequence;
++	__u32 reserved;
++	__u64 tsc_scale;
++	__u64 tsc_offset;
++} __packed;
++
++static int stealthvm_hv_recompute_ref_tsc_scale(u64 *scale_out)
++{
++	u64 t0, t1, elapsed_cycles, scale;
++	ktime_t k0, k1;
++	s64 elapsed_ns;
++
++	local_irq_disable();
++	k0 = ktime_get(); t0 = rdtsc_ordered();
++	udelay(100);
++	t1 = rdtsc_ordered(); k1 = ktime_get();
++	local_irq_enable();
++
++	elapsed_cycles = t1 - t0;
++	elapsed_ns     = ktime_to_ns(ktime_sub(k1, k0));
++	if (!elapsed_cycles || elapsed_ns <= 0) return -EIO;
++
++	scale = mul_u64_u64_div_u64(elapsed_ns, 1ULL << 63, elapsed_cycles * 100);
++	scale <<= 1;
++	*scale_out = scale;
++	return 0;
++}
++
++/*
++ * Writer sequence per TLFS 7.8.4 (mirrors upstream kvm_hv_setup_tsc_page):
++ *   1. Publish seq = 0 so any concurrent reader sees "updating / invalid"
++ *      and falls back to RDMSR(HV_X64_MSR_TIME_REF_COUNT).
++ *   2. Write the new tsc_scale / tsc_offset / reserved.
++ *   3. Publish the next NON-ZERO seq (reader validates by reading seq
++ *      twice across the body - equal AND non-zero; there is no even/odd).
++ */
++static int stealthvm_hv_write_ref_tsc_v9(struct kvm *kvm, bool recompute_scale)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	struct stealthvm_hv_ref_tsc_v9_page page = {};
++	u64 gpa = READ_ONCE(hv->stealthvm_hv_ref_tsc_gpa);
++	u64 scale = READ_ONCE(hv->stealthvm_hv_ref_tsc_scale);
++	u32 seq;
++
++	if (!gpa || !READ_ONCE(hv->stealthvm_hv_ref_tsc_live))
++		return 0;
++
++	if (recompute_scale || !scale) {
++		if (stealthvm_hv_recompute_ref_tsc_scale(&scale))
++			return -EIO;
++		WRITE_ONCE(hv->stealthvm_hv_ref_tsc_scale, scale);
++	}
++
++	/* Phase 1: publish the updating marker (seq 0 => guest falls back). */
++	page.tsc_sequence = 0u;
++	if (kvm_write_guest(kvm, gpa, &page, sizeof(page))) return -EFAULT;
++
++	/* Phase 2: write body (reserved stays 0; offset stays 0 so
++	 * guest_tsc = host_tsc * scale >> 64; a nonzero offset would
++	 * leak a QEMU-managed kvmclock bias). */
++	page.tsc_sequence = 0u;
++	page.tsc_scale    = scale;
++	page.tsc_offset   = READ_ONCE(hv->stealthvm_hv_ref_tsc_offset);
++	if (kvm_write_guest(kvm, gpa, &page, sizeof(page))) return -EFAULT;
++
++	/* Phase 3: publish the next non-zero sequence, bumped on every write
++	 * (enable / discontinuity / pause-resume); skip 0 and 0xFFFFFFFF. */
++	seq = READ_ONCE(hv->stealthvm_hv_ref_tsc_seq);
++	seq++;
++	if (seq == 0u || seq == STEALTHVM_HV_REF_TSC_SEQ_INVALID)
++		seq = 1u;
++	WRITE_ONCE(hv->stealthvm_hv_ref_tsc_seq, seq);
++	page.tsc_sequence = seq;
++	return kvm_write_guest(kvm, gpa, &page, sizeof(page));
++}
++
++/*
++ * VM pause/resume hooks. Called from kvm_arch_vcpu_blocking()
++ * aggregator (first vCPU to block) and kvm_arch_vcpu_unblocking()
++ * (last vCPU to unblock) once the pause/resume plumbing lands in a
++ * follow-up patch. The sequence bump signals guest-visible TSC
++ * discontinuity; reader will see seq change and re-read scale.
++ */
++void stealthvm_hv_ref_tsc_vm_pause(struct kvm *kvm)
++{
++	if (!stealthvm_hv_is_active() || !READ_ONCE(stealthvm_hv_ref_tsc_v9))
++		return;
++	(void)stealthvm_hv_write_ref_tsc_v9(kvm, false);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_ref_tsc_vm_pause);
++
++void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm)
++{
++	if (!stealthvm_hv_is_active() || !READ_ONCE(stealthvm_hv_ref_tsc_v9))
++		return;
++	(void)stealthvm_hv_write_ref_tsc_v9(kvm, true);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_ref_tsc_vm_resume);

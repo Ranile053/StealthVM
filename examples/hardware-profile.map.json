@@ -1,0 +1,12 @@
+{
+  "cpu.vendor": "CPUID_VENDOR",
+  "cpu.brand": "CPUID_BRAND",
+  "cpu.family": "CPUID_FAMILY",
+  "cpu.model": {"name": "CPUID_MODEL", "transform": "hex"},
+  "cpu.stepping": "CPUID_STEPPING",
+  "cpu.physical_cores": "CPU_CORES",
+  "cpu.threads_per_core": "CPU_THREADS_PER_CORE",
+  "cpu.logical_cpus": "CPU_LOGICAL",
+  "smbios.system_manufacturer": "SMBIOS_SYS_MANUFACTURER",
+  "smbios.system_product": "SMBIOS_SYS_PRODUCT"
+}

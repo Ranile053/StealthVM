@@ -1,13 +1,50 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
+# R23 rewrite -- pristine QEMU 11.0.3 + autovirt-base reality check:
+#   * autovirt-base already lands the PDRC/_UID/PNP0C02 rewrite of
+#     build_q35_dram_controller(), the Windows _OSI osys chain in
+#     build_dsdt(), the fw_cfg_pio_signature setter + buffer, the
+#     fw_cfg_dma_mem_read branch-form rewrite, and the pcihp.c
+#     get_mimic_pci_name() helper; redoing any of those here produced
+#     "Reversed (or previously applied) patch detected!" from patch(1).
+#   * pristine QEMU 11.0.3 calls build_waet() unconditionally in
+#     acpi_build() AND build_waet() already emits Flags = 1 << 1 (ACPI
+#     PM timer good) == 0x00000002 -- byte-identical to the R3 target.
+#     Re-emitting WAET here would produce a duplicate signature table
+#     the OSPM would reject, so build_waet_r3 and its call are dropped.
+#   * The patches/QEMU/*.dsl rename stanzas targeted a stealthvm-pr
+#     path, not the QEMU tree the module-09 patch loop feeds to
+#     `patch -p1 -d <qemu-src>`; dropped so patch(1) stops reporting
+#     "Cannot rename file without two valid file names".
+#
+# What remains (the anti-detection intent that v3-delta uniquely adds):
+#   (1) The DMA-path twin of v2's PIO signature setter: a runtime-
+#       overridable fw_cfg_dma_signature storage + fw_cfg_set_dma_signature()
+#       setter, plus a fw_cfg_dma_mem_read() rewrite that snapshots the
+#       64-bit value once per call so a torn upper/lower u32 pair can
+#       never be observed.
+#   (2) Five R3-D2 ACPI table emitters (TPM2 stub, SRAT single-node,
+#       SLIT single-node, BGRT, FPDT) added before acpi_build() and
+#       wired in between the pristine build_waet() call and the
+#       user-table loop.  Every referenced symbol (misc.tpm_version,
+#       TPM_VERSION_UNSPEC, machine->numa_state->num_nodes, machine->
+#       ram_size, ms->smp.cpus, acpi_table_begin/_end,
+#       build_append_int_noprefix, AcpiTable, BIOSLinker, GArray,
+#       MachineState) exists in pristine QEMU 11.0.3 untouched.
+#
 diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 --- a/include/hw/nvram/fw_cfg.h
 +++ b/include/hw/nvram/fw_cfg.h
-@@ -40,6 +40,27 @@ struct FWCfgDataGeneratorClass {
-      * stays "QEMU" (BIOS contract preserved, AutoVirt blends with the
-      * tens of millions of stock-QEMU guests) and spoof_acpi can call this
-      * hook with the first 4 bytes of the host firmware OEMID BEFORE the
-      * first guest read.  Passing NULL zeroes the buffer, leaving the port
-      * responsive but with no vendor magic to fingerprint on.
-      */
+@@ -113,5 +113,27 @@
  void fw_cfg_set_pio_signature(const uint8_t sig[4]);
  
 +/*
@@ -38,9 +75,10 @@ diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
 diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 --- a/hw/nvram/fw_cfg.c
 +++ b/hw/nvram/fw_cfg.c
-@@ -82,6 +82,56 @@ void fw_cfg_set_pio_signature(const uint8_t sig[4])
-     memcpy(fw_cfg_pio_signature, sig, sizeof(fw_cfg_pio_signature));
+@@ -86,5 +86,53 @@
  }
+ 
+ #define FW_CFG_DMA_SIGNATURE 0x51454d5520434647ULL /* "QEMU CFG" */
  
 +/*
 + * R3-D3: DMA-path 64-bit vendor magic.  Compile-time default aliases
@@ -90,10 +128,8 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 +    memcpy(&fw_cfg_dma_signature, &sig, sizeof(fw_cfg_dma_signature));
 +}
 +
- #define TYPE_FW_CFG     "fw_cfg"
- #define TYPE_FW_CFG_IO  "fw_cfg_io"
- #define TYPE_FW_CFG_MEM "fw_cfg_mem"
-@@ -414,20 +464,32 @@ static void fw_cfg_dma_mem_write(void *opaque, hwaddr addr,
+ struct FWCfgEntry {
+@@ -470,16 +470,29 @@
  static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
                                      unsigned size)
  {
@@ -109,6 +145,7 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 -    }
 -
 -    return 0;
+-}
 +    /*
 +     * R3-D3: FW_CFG_DMA_SIGNATURE -- runtime-overridable via
 +     * fw_cfg_set_dma_signature().  Default is the upstream "QEMU CFG"
@@ -134,73 +171,13 @@ diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
 +    }
 +
 +    return 0;
- }
++}
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -795,20 +795,50 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
-     Aml *dev;
-     Aml *resource_template;
- 
--    /*
--     * DRAM / PCIe ECAM controller.  The AutoVirt Intel patch renamed
--     * this from "DRAC" to "MCFG", but "MCFG" is also the signature of
--     * the PCI Express ACPI table (\_SB.PCI0.MCFG shadows a table name
--     * OSPMs look up by RSDT entry).  Use "PCIE" instead -- not an ACPI
--     * table signature, and consistent with real Intel reference DSDTs.
--     * (R3 candidate: emit MCHC owning PCI0 ECAM + sibling device with
--     * no _HID to match Z390 reference exactly.)
--     */
--    dev = aml_device("PCIE");
--    aml_append(dev, aml_name_decl("_HID", aml_string("PNP0C01")));
-+    /*
-+     * R3-D5: this function emits the ECAM MMIO *reservation*, not the
-+     * DRAM-controller PCI device.  The PCI function shell at bus 0
-+     * device 0 function 0 is named "MCHC" by
-+     * hw/acpi/pcihp.c::get_mimic_pci_name() during the normal
-+     * \_SB.PCI0 bus walk -- that walk gives MCHC an _ADR of
-+     * 0x00000000 with no _HID, exactly matching Intel Z370/Z390/Z490
-+     * reference DSDTs where MCHC is just the PCI device stub.
-+     *
-+     * To avoid the R1/R2 name-collision history (R1 called this
-+     * device "MCFG", which shadowed the PCI Express ACPI *table*
-+     * signature; R2 renamed it to "PCIE", which still overlapped
-+     * semantically with the PCI0 bridge itself and left two devices
-+     * fighting for the role of "the MCH"), the resource reservation
-+     * now lives on a dedicated "PDRC" node -- short for "PCI Device
-+     * Resource Consumption", the standard name Intel reference
-+     * DSDTs use for exactly this role:
-+     *
-+     *   - "PDRC" is not any ACPI-table signature (RSDP/RSDT/XSDT/
-+     *     FACP/DSDT/SSDT/APIC/MCFG/HPET/SRAT/PCCT/PPTT/TPM2/IORT/
-+     *     IVRS/NFIT/... -- PDRC is absent from ACPI 6.5 table 5-29),
-+     *     so no RSDT/XSDT lookup can mis-resolve to a DSDT name.
-+     *   - PNP0C02 (motherboard resources) is the spec-correct _HID
-+     *     for a device that only reserves fixed MMIO/IO ranges; the
-+     *     v2 PNP0C01 (system board) is a generic bucket that trips
-+     *     OSPM-specific heuristics on some Windows SKUs.
-+     *   - _UID 1 matches typical Intel reference DSDTs, which keep
-+     *     _UID 0 reserved for a legacy ISA-shell PNP0C02 instance
-+     *     when present.
-+     *   - aml_eisaid() emits the compressed 32-bit EISA-ID encoding
-+     *     real firmware uses; v2's aml_string("PNP0C01") worked but
-+     *     emitted an ASCII string literal, a minor serialization
-+     *     tell in a decompiled DSDT.
-+     *
-+     * Two devices, two jobs, one source of truth per job: MCHC
-+     * (pcihp.c) is the PCI function shell; PDRC (this function)
-+     * owns ECAM/PCH/SPI/PM window reservations so OSPM cannot hand
-+     * those regions out to a hot-plugged PCI device.  See the
-+     * matching comment update in hw/acpi/pcihp.c.
-+     */
-+    dev = aml_device("PDRC");
-+    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C02")));
-+    aml_append(dev, aml_name_decl("_UID", aml_int(0x01)));
- 
-     resource_template = aml_resource_template();
-@@ -888,6 +918,46 @@ build_acpi_laptop_device(Aml *sb_scope)
+@@ -1988,5 +1988,196 @@
+     return true;
  }
- #endif
  
 +/*
 + * R3-D2: TPM2 (ACPI 6.3 Rev 4, length 76) emitted even when no vTPM
@@ -222,6 +199,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 + * misc.tpm_version == TPM_VERSION_UNSPEC; a real -tpmdev + -device
 + * tpm-crb keeps QEMU's own build_tpm2() path, so no double-emit.
 + */
++#ifdef CONFIG_TPM /* SV-068: build_tpm2_stub + its caller reference misc.tpm_version, a CONFIG_TPM-only field */
 +static void build_tpm2_stub(GArray *table_data, BIOSLinker *linker,
 +                            const char *oem_id, const char *oem_table_id)
 +{
@@ -241,14 +219,8 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    build_append_int_noprefix(table_data, 0, 8);          /* Log Area Start Address */
 +    acpi_table_end(linker, &table);
 +}
++#endif /* CONFIG_TPM (SV-068) */
 +
- /*
-  * Emit a 1-entry _CST package ({C1, Halt}).
-  *
-@@ -920,6 +990,37 @@ static Aml *build_cpu_cst_c1_pkg(void)
-     return outer;
- }
- 
 +/*
 + * R3-D2: BGRT (ACPI 6.1 section 5.2.22, length 56, revision 1).
 + *
@@ -283,13 +255,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
- /*
-  * Emit \_PR.CPUn objects with a _CST each.
-  *
-@@ -967,6 +1068,61 @@ static void build_cpu_scopes_with_cst(Aml *dsdt, unsigned ncpus)
-     aml_append(dsdt, pr);
- }
- 
 +/*
 + * R3-D2: single-node SRAT (ACPI 6.1 section 5.2.16, revision 3).
 + *
@@ -320,7 +285,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    build_append_int_noprefix(table_data, 1, 4);          /* Reserved1: must be 1 */
 +    build_append_int_noprefix(table_data, 0, 8);          /* Reserved2 */
 +
-+    ncpus = ms->smp.cpus;
++    ncpus = ms->smp.max_cpus;
 +    if (ncpus > 256) {
 +        ncpus = 256;
 +    }
@@ -350,13 +315,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
- /*
-  * Emit the Windows-version _OSI if-chain.
-  *
-@@ -1040,6 +1196,27 @@ static void build_osi_osys(Aml *dsdt)
-     }
- }
- 
 +/*
 + * R3-D2: single-locality SLIT (ACPI 6.1 section 5.2.17, revision 1).
 + *
@@ -380,30 +338,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_begin(&table, table_data);
 +    build_append_int_noprefix(table_data, 1, 8);          /* Number of Localities */
 +    build_append_int_noprefix(table_data, 10, 1);         /* Matrix[0][0] */
-+    acpi_table_end(linker, &table);
-+}
-+
-+/*
-+ * R3-D2: WAET (Microsoft Windows ACPI Emulated Devices Table).
-+ *
-+ * AutoVirt v2 removed WAET entirely; the R2 validator correctly
-+ * noted that its ABSENCE on a nominally-Windows-logo-ed board is
-+ * itself a tell (every Intel Z390 / AMD X570 reference firmware
-+ * ships WAET with a non-zero Flags word).  This restores it with
-+ * Flags = 0x00000002 -- the "ACPI PM timer value is accurate"
-+ * bit per MS-WAET.  Total length = 36 header + 4 flags = 40 bytes.
-+ */
-+static void build_waet_r3(GArray *table_data, BIOSLinker *linker,
-+                          const char *oem_id, const char *oem_table_id)
-+{
-+    AcpiTable table = { .sig = "WAET", .rev = 1,
-+                        .oem_id = oem_id, .oem_table_id = oem_table_id };
-+
-+    acpi_table_begin(&table, table_data);
-+    /* Bit 1: PM Timer value accurate.  Bit 0 (RTC good) intentionally
-+     * left clear -- QEMU's RTC still drifts under vmport/kvmclock races,
-+     * and setting bit 0 would invite OSPMs to skip their RTC probe. */
-+    build_append_int_noprefix(table_data, 0x00000002, 4); /* Emulated Device Flags */
 +    acpi_table_end(linker, &table);
 +}
 +
@@ -436,37 +370,33 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
- static void
- build_dsdt(GArray *table_data, BIOSLinker *linker,
-            AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -2650,6 +2850,55 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-     if (acpi_get_mcfg(&mcfg)) {
-         acpi_add_table(table_offsets, tables_blob);
-         build_mcfg(tables_blob, tables->linker, &mcfg, x86ms->oem_id,
-                    x86ms->oem_table_id);
-     }
+ static
+ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+@@ -2148,5 +2148,56 @@
+     acpi_add_table(table_offsets, tables_blob);
+     build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
  
 +    /*
-+     * R3-D2: emit the six "always-present on OEM boards" tables.  Order
-+     * follows the sort real OEM firmware uses (TPM2 just after MCFG,
-+     * then WAET, SRAT, SLIT, BGRT, FPDT).  Each acpi_add_table() /
-+     * build_*() pair is self-contained; a conditional guard wraps the
-+     * two that can collide with upstream QEMU builders.
++     * R3-D2: emit the "always-present on OEM boards" tables.  Order
++     * follows the sort real OEM firmware uses (TPM2, SRAT, SLIT,
++     * BGRT, FPDT).  Each acpi_add_table() / build_*() pair is
++     * self-contained; a conditional guard wraps the two that can
++     * collide with upstream QEMU builders.  WAET is not re-emitted
++     * here -- the pristine build_waet() call above already ships a
++     * WAET table with Flags=0x00000002 (ACPI PM timer good), which
++     * matches the R3 target.
 +     */
 +
 +    /* TPM2: only if QEMU has no vTPM backend of its own -- otherwise
 +     * QEMU's build_tpm2() already ran further up and emitted a real
 +     * TPM2 table.  No double-emit. */
++#ifdef CONFIG_TPM /* SV-068: misc.tpm_version exists only under CONFIG_TPM */
 +    if (misc.tpm_version == TPM_VERSION_UNSPEC) {
 +        acpi_add_table(table_offsets, tables_blob);
 +        build_tpm2_stub(tables_blob, tables->linker,
 +                        x86ms->oem_id, x86ms->oem_table_id);
 +    }
-+
-+    /* WAET: unconditional (R2 removed it; R3 restores it). */
-+    acpi_add_table(table_offsets, tables_blob);
-+    build_waet_r3(tables_blob, tables->linker,
-+                  x86ms->oem_id, x86ms->oem_table_id);
++#endif
 +
 +    /* SRAT + SLIT: single-node fallback ONLY when the user did not
 +     * configure -numa.  QEMU's real build_srat()/build_slit() path is
@@ -499,30 +429,3 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
      /* Add tables supplied by user (if any) */
      for (u = acpi_table_first(); u; u = acpi_table_next(u)) {
-diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
---- a/hw/acpi/pcihp.c
-+++ b/hw/acpi/pcihp.c
-@@ -713,9 +713,13 @@
-  * build_ich9_isa_aml() emits aml_field("PCI0.LPCB.PIRQ", ...) so
-  * whichever slot the LPC bridge lands on MUST map func 0 -> "LPCB"
-  * or _PRT fails to parse.  MCFG is owned by build_q35_dram_controller
-- * (renamed to "PCIE" in hw/i386/acpi-build.c) so this helper never
-- * emits that literal.
-+ * (R3-D5: renamed to "PDRC" with _HID PNP0C02 in hw/i386/acpi-build.c -
-+ * that device is now the motherboard-resource reservation, not a PCI
-+ * function shell) so this helper never emits any MCFG/PCIE/PDRC
-+ * literal.  Slot 0 func 0 continues to map to "MCHC" here; MCHC is
-+ * the PCI 00:00.0 function shell (ADR-only, no _HID), the sibling of
-+ * PDRC in \_SB.PCI0.
-  *
-  * DUPLICATE-NAME SAFETY: unenumerated functions use a devfn-indexed
-  * "D%02X" fallback rather than a slot-specific prefix that could
-  * repeat.  ACPI requires names to be unique within a scope;
-diff --git a/patches/QEMU/fake_battery.dsl b/patches/QEMU/fake_battery.dsl.tmpl
-similarity index 100%
-rename from patches/QEMU/fake_battery.dsl
-rename to patches/QEMU/fake_battery.dsl.tmpl
-diff --git a/patches/QEMU/spoofed_devices.dsl b/patches/QEMU/spoofed_devices.dsl.tmpl
-similarity index 100%
-rename from patches/QEMU/spoofed_devices.dsl
-rename to patches/QEMU/spoofed_devices.dsl.tmpl

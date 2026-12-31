@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000015 Mon Sep 17 00:00:00 2001
+From: StealthVM R12 D1d <stealthvm@local>
+Date: Tue, 23 Dec 2026 00:00:00 +0000
+Subject: [PATCH] KVM: x86: vmx: hyperv: enlighten_vmentry mirror + ioctl
+ readback (gated by CONFIG_KVM_HYPERV_STEALTH)
+
+R12 D1d - observe the L1 guest's VP_ASSIST_PAGE.enlighten_vmentry byte
+(hv_vp_assist_page offset 40 per arch/x86/include/asm/hyperv-tlfs.h:413)
+on the nested eVMCS pointer-load path WITHOUT changing upstream
+semantics.  The byte is read today by nested_get_evmptr() in
+arch/x86/kvm/vmx/hyperv.c:429; the cached VP_ASSIST_PAGE is refreshed
+there via kvm_hv_get_assist_page() at arch/x86/kvm/hyperv.c:922.
+
+R13 G5 Kconfig gate: every new userspace-visible surface this patch
+adds (the observation hook, its ioctl readback, the kvm_host.h shadow
+struct, the hyperv.h declarations, the kvm_hv_enlighten_vmentry
+tracepoint, the x86.c vcpu-ioctl case, the UAPI struct/ioctl) is
+wrapped under `#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)`; when the
+Kconfig option is off the files are byte-for-byte upstream.
+
+A 2-state knob controls the hook (R13 G4-owned storage, gated
+module_param_named):
+
+  hv_enlighten_vmentry_mode = 0  strict v6.6 upstream path (default)
+                            = 1  mirror: per-vCPU shadow records
+                                 observations + transitions; the new
+                                 trace_kvm_hv_enlighten_vmentry fires
+                                 on every read
+
+Readout is a vcpu-fd ioctl (gated by CONFIG_KVM_HYPERV_STEALTH):
+
+  KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE
+    _IOR(KVMIO, 0xF9, struct kvm_hv_enlighten_vmentry_state)
+
+Mode 2 ("force Windows Server 2022 Hyper-V persona") is deliberately
+OMITTED from this revision.  Two reasons make it unsafe as a hook on
+nested_get_evmptr():
+
+  (a) returning EVMPTR_INVALID when the guest already set
+      enlighten_vmentry = 1 silently breaks every L2 entry that
+      actually has a valid eVMCS, because the caller
+      (nested_vmx_enter_non_root_mode) will then skip the
+      copy_enlightened_to_vmcs12 path and feed an unmapped vmcs12 to
+      the merged vmcs02; and
+
+  (b) injecting hv_clean_fields = 0 into copy_enlightened_to_vmcs12()
+      to force a full copy is a VMX-nested concern that belongs in a
+      separate patch anchored at arch/x86/kvm/vmx/nested.c:3588, not
+      in a Hyper-V observation hook anchored in vmx/hyperv.c.
+
+The UAPI struct reserves bytes (reserved0 / reserved1) so a future
+shaping-mode revision can extend it without a new ioctl number.
+
+Storage for stealthvm_hv_enlighten_vmentry_mode is NOT defined here:
+R13 G4 owns arch/x86/kvm/stealthvm_params.c (unconditional storage
+plus gated module_param_named).  The extern reaches hyperv.c via
+<linux/stealthvm-params.h> included by R12 D1a under the same
+CONFIG_KVM_HYPERV_STEALTH gate.
+
+Facts (v6.6 upstream, verified against scratchpad/r12-upstream/):
+  * struct hv_vp_assist_page @ asm/hyperv-tlfs.h:405-422 (packed).
+    enlighten_vmentry at offset 40, after 8-byte nested_control @ 32.
+  * nested_get_evmptr @ arch/x86/kvm/vmx/hyperv.c:429.
+  * kvm_hv_get_assist_page @ arch/x86/kvm/hyperv.c:922.
+  * struct kvm_vcpu_hv @ arch/x86/include/asm/kvm_host.h:642-675.
+
+_Static_assert pins the enlighten_vmentry offset (40), size (1), and
+its two neighbouring field offsets (nested_control @ 32,
+current_nested_vmcs @ 48) at build time, so any upstream TLFS
+reshuffle of hv_vp_assist_page fails loudly rather than silently
+corrupting the wrong byte.  No new HVCALL_* code, no new
+HV_VMX_ENLIGHTENED_CLEAN_FIELD_* bit, no change to any u64
+HV_STATUS_* hypercall return path.
+
+Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
+----
+ arch/x86/include/asm/kvm_host.h  |  12 ++++
+ arch/x86/kvm/hyperv.c            | 107 +++++++++++++++++++++++++++++++
+ arch/x86/kvm/hyperv.h            |   7 ++
+ arch/x86/kvm/trace.h             |  27 ++++++++
+ arch/x86/kvm/vmx/hyperv.c        |  10 +++
+ arch/x86/kvm/x86.c               |   5 ++
+ include/uapi/linux/kvm.h         |  35 ++++++++++
+ 7 files changed, 203 insertions(+)
+
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -46,6 +46,32 @@
+ #include <linux/stealthvm-params.h>
+ #endif
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * R12 D1d + R13 G5: VP_ASSIST_PAGE.enlighten_vmentry (byte @ offset
++ * 40) observation hook. Hyper-V TLFS v9 section 7.11 Table 11-11
++ * defines the one-byte "EnlightenedVMEntry" between nested_control
++ * (offset 32) and current_nested_vmcs (offset 48). KVM's VMX
++ * nested entry refuses to treat an L2 VMCS as enlightened when
++ * this byte is zero (arch/x86/kvm/vmx/hyperv.c:436); the hook
++ * attaches to the eVMCS pointer-load path AHEAD of that gate so
++ * zero and non-zero reads are both observed. Every path is purely
++ * observational.
++ *
++ * Storage for stealthvm_hv_enlighten_vmentry_mode is NOT defined
++ * here: R13 G4 owns arch/x86/kvm/stealthvm_params.c. The extern
++ * reaches this TU via <linux/stealthvm-params.h> included by R12 D1a
++ * under the same CONFIG_KVM_HYPERV_STEALTH gate.
++ */
++_Static_assert(sizeof(((struct hv_vp_assist_page *)0)->enlighten_vmentry) == 1,
++	       "TLFS v9: EnlightenedVMEntry is a single byte");
++_Static_assert(offsetof(struct hv_vp_assist_page, current_nested_vmcs) == 48,
++	       "TLFS v9: hv_vp_assist_page.current_nested_vmcs at offset 48");
++
++#define HV_ENLIGHTEN_VMENTRY_MODE_OFF		0u
++#define HV_ENLIGHTEN_VMENTRY_MODE_MIRROR	1u
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
+ 
+ /*
+@@ -1069,6 +1095,42 @@
+ }
+ #endif /* CONFIG_KVM_HYPERV_STEALTH */
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * R12 D1d: observation hook called from arch/x86/kvm/vmx/hyperv.c
++ * nested_get_evmptr() AFTER kvm_hv_get_assist_page() has refreshed
++ * the cached VP_ASSIST_PAGE and BEFORE the enlighten_vmentry != 0
++ * gate, so both zero and non-zero reads are counted.  No-op when
++ * hv_enlighten_vmentry_mode == 0; otherwise updates the per-vCPU
++ * shadow and fires the kvm_hv_enlighten_vmentry tracepoint.
++ *
++ * Exported for kvm_intel.ko (arch/x86/kvm/vmx/hyperv.c lives in that
++ * module).  Return type is void: the hook must never influence the
++ * caller's EVMPTR_INVALID / valid-pointer decision.
++ */
++void kvm_hv_observe_enlighten_vmentry(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	u8 cur, last;
++
++	if (!hv_vcpu)
++		return;
++	if (!READ_ONCE(stealthvm_hv_enlighten_vmentry_mode))
++		return;
++
++	cur  = hv_vcpu->vp_assist_page.enlighten_vmentry;
++	last = hv_vcpu->hv_enlighten_vmentry.last_val;
++
++	if (cur != last)
++		hv_vcpu->hv_enlighten_vmentry.transitions++;
++	hv_vcpu->hv_enlighten_vmentry.observations++;
++	hv_vcpu->hv_enlighten_vmentry.last_val = cur;
++
++	trace_kvm_hv_enlighten_vmentry(vcpu->vcpu_id, cur, last);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_observe_enlighten_vmentry);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ static void stimer_prepare_msg(struct kvm_vcpu_hv_stimer *stimer)
+ {
+ 	struct hv_message *msg = &stimer->msg;
+@@ -3019,6 +3081,43 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE (vcpu-fd ioctl, read-only).
++ *
++ *   _IOR(KVMIO, 0xF9, struct kvm_hv_enlighten_vmentry_state)
++ *
++ * Reports the per-vCPU shadow of VP_ASSIST_PAGE.enlighten_vmentry
++ * observations captured by kvm_hv_observe_enlighten_vmentry() plus
++ * the current global module-parameter mode.  Dispatched from
++ * kvm_arch_vcpu_ioctl() in arch/x86/kvm/x86.c.
++ */
++int kvm_hv_vcpu_ioctl_get_enlighten_vmentry_state(struct kvm_vcpu *vcpu,
++						  void __user *argp)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	struct kvm_hv_enlighten_vmentry_state state = { 0 };
++
++	/* Match KVM_GET_HV_EVMCS_STATS (sibling ioctl): "feature not
++	 * present" is reported as -ENOTTY, not -ENOENT, so userspace
++	 * can cleanly detect absence across both HV readout ioctls. */
++	if (!hv_vcpu)
++		return -ENOTTY;
++
++	state.transitions  = READ_ONCE(hv_vcpu->hv_enlighten_vmentry.transitions);
++	state.observations = READ_ONCE(hv_vcpu->hv_enlighten_vmentry.observations);
++	state.last_val     = READ_ONCE(hv_vcpu->hv_enlighten_vmentry.last_val);
++	state.mode         = READ_ONCE(stealthvm_hv_enlighten_vmentry_mode);
++	if (kvm_hv_assist_page_enabled(vcpu))
++		state.flags |= KVM_HV_ENLIGHTEN_VMENTRY_FLAG_PAGE_REGISTERED;
++
++	if (copy_to_user(argp, &state, sizeof(state)))
++		return -EFAULT;
++	return 0;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_vcpu_ioctl_get_enlighten_vmentry_state);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ int kvm_vm_ioctl_hv_eventfd(struct kvm *kvm, struct kvm_hyperv_eventfd *args)
+ {
+ 	if ((args->flags & ~KVM_HYPERV_EVENTFD_DEASSIGN) ||
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -117,6 +117,18 @@
+ 	} nested;
+ 
+ 	/*
++	 * R12 D1d: per-vCPU shadow of VP_ASSIST_PAGE.enlighten_vmentry
++	 * (TLFS v9 section 7.11, byte @ offset 40) observations.
++	 * Written only when hv_enlighten_vmentry_mode is non-zero.
++	 * Readable via KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE.
++	 */
++	struct {
++		u64 transitions;
++		u64 observations;
++		u8  last_val;
++	} hv_enlighten_vmentry;
++
++	/*
+ 	 * Hyper-V eVMCS ENLIGHTENMENTSCONTROL (bit 15) and the 0xFFFF
+ 	 * all-clean (VMware-Tools-in-nested) trace counters. Updated
+ 	 * at arch/x86/kvm/vmx/nested.c nested_vmx_run() when L1 uses
+@@ -243,6 +255,13 @@
+ bool kvm_hv_assist_page_enabled(struct kvm_vcpu *vcpu);
+ int kvm_hv_get_assist_page(struct kvm_vcpu *vcpu);
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/* R12 D1d: VP_ASSIST_PAGE.enlighten_vmentry observation hook. */
++void kvm_hv_observe_enlighten_vmentry(struct kvm_vcpu *vcpu);
++int  kvm_hv_vcpu_ioctl_get_enlighten_vmentry_state(struct kvm_vcpu *vcpu,
++						   void __user *argp);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ static inline struct kvm_vcpu_hv_stimer *to_hv_stimer(struct kvm_vcpu *vcpu,
+ 						      int timer_index)
+ {
+diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
+--- a/arch/x86/kvm/trace.h
++++ b/arch/x86/kvm/trace.h
+@@ -2072,6 +2072,33 @@
+ 		  __entry->error_code, __entry->rmp_level, __entry->psmash_ret)
+ );
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * R12 D1d: VP_ASSIST_PAGE.enlighten_vmentry observation tracepoint.
++ *
++ * Fired from kvm_hv_observe_enlighten_vmentry() in
++ * arch/x86/kvm/hyperv.c when hv_enlighten_vmentry_mode >= 1.
++ * Carries vcpu_id, the byte value just read from VP_ASSIST_PAGE
++ * offset 40, and the previously-seen value for transition detection.
++ */
++TRACE_EVENT(kvm_hv_enlighten_vmentry,
++	TP_PROTO(__u32 vcpu_id, __u8 val, __u8 last_val),
++	TP_ARGS(vcpu_id, val, last_val),
++	TP_STRUCT__entry(
++		__field(__u32, vcpu_id)
++		__field(__u8,  val)
++		__field(__u8,  last_val)
++	),
++	TP_fast_assign(
++		__entry->vcpu_id  = vcpu_id;
++		__entry->val      = val;
++		__entry->last_val = last_val;
++	),
++	TP_printk("vcpu %u val %u last %u",
++		  __entry->vcpu_id, __entry->val, __entry->last_val)
++);
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ #endif /* _TRACE_KVM_H */
+ 
+ #undef TRACE_INCLUDE_PATH
+diff --git a/arch/x86/kvm/vmx/hyperv.c b/arch/x86/kvm/vmx/hyperv.c
+--- a/arch/x86/kvm/vmx/hyperv.c
++++ b/arch/x86/kvm/vmx/hyperv.c
+@@ -21,6 +21,16 @@
+ 	if (unlikely(kvm_hv_get_assist_page(vcpu)))
+ 		return EVMPTR_INVALID;
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++	/*
++	 * R12 D1d: observation hook - fires AFTER the cached page
++	 * refresh above and BEFORE the enlighten_vmentry non-zero
++	 * gate below so zero and non-zero reads are both captured.
++	 * No-op when hv_enlighten_vmentry_mode == 0.
++	 */
++	kvm_hv_observe_enlighten_vmentry(vcpu);
++#endif
++
+ 	if (unlikely(!hv_vcpu->vp_assist_page.enlighten_vmentry))
+ 		return EVMPTR_INVALID;
+ 
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -3884,6 +3884,9 @@
+ 	case KVM_GET_HV_EVMCS_STATS:
+ 		r = stealthvm_hv_evmcs_get_stats_ioctl(vcpu, argp);
+ 		break;
++	case KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE:
++		r = kvm_hv_vcpu_ioctl_get_enlighten_vmentry_state(vcpu, argp);
++		break;
+ #endif
+ 	case KVM_MEMORY_ENCRYPT_OP:
+ 		r = -ENOTTY;
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1691,4 +1691,39 @@
+ 	_IOR(KVMIO, 0xFA, struct kvm_hv_evmcs_stats)
+ #endif /* CONFIG_KVM_HYPERV_STEALTH */
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++/*
++ * R12 D1d: VP_ASSIST_PAGE.enlighten_vmentry (TLFS v9 section 7.11
++ * Table 11-11, byte @ offset 40) per-vCPU observation readout.
++ *
++ *   transitions:  count of observed value flips between successive
++ *                 reads of VP_ASSIST_PAGE.enlighten_vmentry at the
++ *                 nested_get_evmptr() hook site.
++ *   observations: total reads (zero and non-zero both counted).
++ *   last_val:     the last byte we captured.
++ *   mode:         snapshot of the hv_enlighten_vmentry_mode module
++ *                 parameter (0=off, 1=mirror).
++ *   flags:        bit 0 = PAGE_REGISTERED (L1 has registered its
++ *                 VP_ASSIST_PAGE via MSR 0x40000073; otherwise
++ *                 shadow is zero/stale).
++ *   reserved0/1:  must be zero on return; reserved for a future
++ *                 shaping-mode revision so this ioctl number can
++ *                 be reused unchanged.
++ */
++#define KVM_HV_ENLIGHTEN_VMENTRY_FLAG_PAGE_REGISTERED  (1u << 0)
++
++struct kvm_hv_enlighten_vmentry_state {
++	__u64 transitions;
++	__u64 observations;
++	__u8  last_val;
++	__u8  mode;
++	__u8  flags;
++	__u8  reserved0;
++	__u32 reserved1;
++};
++
++#define KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE \
++	_IOR(KVMIO, 0xF9, struct kvm_hv_enlighten_vmentry_state)
++#endif /* CONFIG_KVM_HYPERV_STEALTH */
++
+ #endif /* __LINUX_KVM_H */

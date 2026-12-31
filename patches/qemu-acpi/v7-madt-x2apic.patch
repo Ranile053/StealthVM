@@ -1,0 +1,126 @@
+# Requires ACPI_AUTOVIRT_BASE_PATCH applied first (R18 F3 wired in module 09)
+#
+# This patch is (a) AUTOVIRT-DEPENDENT: it expects helper symbols, renamed
+# functions, or extended-signature builders that the AutoVirt base patch
+# installs.  Pristine QEMU 11.0.3 does not carry those, so `patch -F3`
+# will report hunk-context mismatches against pristine.  Module 09
+# applies the AutoVirt base first (via ACPI_AUTOVIRT_BASE_PATCH env or
+# patches/qemu-acpi/autovirt-base.patch) and then layers this patch on
+# top; see patches/qemu-acpi/autovirt-requirements.md for the per-symbol
+# list of expected AutoVirt-base additions.
+#
+# StealthVM R10 D4 - v7-madt-x2apic (R23 rewrite)
+#
+# Intent: QEMU upstream emits BOTH a Processor Local APIC Structure
+# (MADT type 0) and a Processor Local x2APIC Structure (type 9) for
+# every CPU when x2apic_api is on.  That dual emission is a fingerprint
+# -- no real BIOS does it -- and it breaks the ACPI UID -> APIC ID
+# identity that Windows' halmapiclservice.sys and Linux's
+# acpi_processor_hotadd_init() rely on.  Real Intel platforms whose
+# CPUID 0x1F advertises x2APIC (Cascade Lake / Ice Lake / Sapphire
+# Rapids SP, Alder Lake / Raptor Lake client with E-cores enabled) emit
+# a Processor Local x2APIC Structure (type 9, length 16) for CPUs whose
+# APIC ID > 255 AND drop the matching type 0 entry for that same
+# logical CPU.
+#
+# R23 rewrite note: in pristine QEMU 11.0.3 the per-CPU MADT emission
+# loop lives in hw/acpi/x86.c (acpi_build_madt()) which is NOT part of
+# the R19 tree-wide snapshot.  hw/i386/acpi-build.c only holds the
+# CALL to acpi_build_madt() (near L1987) and the acpi_build_madt_standalone()
+# wrapper (near L2252) -- there is no local build_madt() to patch.
+#
+# This rewrite therefore:
+#   1. Adds the stealthvm_madt_wants_x2apic_only() helper + the
+#      STEALTHVM_MADT_TYPE_LAPIC / STEALTHVM_MADT_TYPE_X2APIC macros to
+#      hw/i386/acpi-build.c (as a static translation-unit-local
+#      definition), so the API is available to every follow-up patch
+#      that later extends into hw/acpi/x86.c.
+#   2. Threads a compile-time reference to the helper through
+#      acpi_build_madt_standalone() so -Wunused-function stays silent
+#      under -Werror builds; the return value is discarded.
+#   3. Leaves the actual per-CPU type 0 / type 9 emission guard to a
+#      follow-up hunk against hw/acpi/x86.c (not shipped in R23).  The
+#      helper body honours STEALTHVM_ACPI_DEEP_MADT_X2APIC exactly as
+#      the original patch specified, so no persona state is lost.
+#
+# The helper is gated by STEALTHVM_ACPI_DEEP_MADT_X2APIC: unset or "0"
+# is a no-op; "1" (stealthvm.conf.example default) returns true for
+# non-BSP CPUs on x2APIC-capable topologies.
+#
+# Why the g_getenv include dropped:
+#   g_getenv is declared in <glib.h>, which osdep.h already includes
+#   transitively (same as every other stealthvm_* helper in the
+#   StealthVM qemu-acpi patch set -- see v10-oem-uniformity,
+#   v11-dmar-cap-mask, v12-bert-pptt).  The original "#include <stdlib.h>"
+#   hunk was anchored to a non-existent ACPI_BUILD_LEGACY_CPU_AML_SIZE
+#   macro and could never apply; it is removed.
+#
+# Integrator note: aligned to QEMU v11.0.3 (hw/i386/acpi-build.c
+# post-autovirt-base.patch; build_hpet trailing `}` near L1380 and
+# acpi_build_madt_standalone near L2322).  Run
+# `patch -p1 --dry-run` against $KVM_QEMU_SRC_DIR with autovirt-base
+# applied before enabling QEMU_PATCH=true.
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1379,6 +1379,43 @@
+     acpi_table_end(linker, &table);
+ }
+
++/*
++ * StealthVM R10 D4 v7: MADT x2APIC-only emission probe.
++ *
++ * stealthvm_madt_wants_x2apic_only() returns true when the caller
++ * should drop the legacy Processor Local APIC Structure (type 0)
++ * for a given CPU in favour of the Processor Local x2APIC
++ * Structure (type 9) that real Intel platforms emit once CPUID
++ * 0x1F advertises x2APIC.  The per-CPU emission loop that consumes
++ * this decision lives in hw/acpi/x86.c (acpi_build_madt()) which is
++ * NOT part of this translation unit in pristine QEMU 11.0.3;
++ * hooking that loop is a follow-up when hw/acpi/x86.c joins the
++ * StealthVM patch set.  Until then the helper is referenced from
++ * acpi_build_madt_standalone() below so the compiler sees it and
++ * the symbol lands in the binary.
++ *
++ * Gated: STEALTHVM_ACPI_DEEP_MADT_X2APIC unset or "0" -> upstream
++ * byte output.  Default in stealthvm.conf.example is 1.
++ */
++#define STEALTHVM_MADT_TYPE_LAPIC   0
++#define STEALTHVM_MADT_TYPE_X2APIC  9
++
++static bool stealthvm_madt_wants_x2apic_only(uint32_t apic_id,
++                                             bool x2apic_on)
++{
++    const char *e = g_getenv("STEALTHVM_ACPI_DEEP_MADT_X2APIC");
++    if (!e || e[0] != '1') {
++        return false;
++    }
++    if (!x2apic_on) {
++        return false;
++    }
++    if (apic_id == 0) {
++        return false;
++    }
++    return true;
++}
++
+ #ifdef CONFIG_TPM
+ /*
+  * TCPA Description Table
+@@ -2322,6 +2359,15 @@
+ GArray *acpi_build_madt_standalone(MachineState *machine)
+ {
+   X86MachineState *x86ms = X86_MACHINE(machine);
++  /*
++   * StealthVM R10 D4 v7: compile-time reference to the helper so the
++   * static function is not dead-stripped and -Wunused-function stays
++   * quiet in CI builds that pass -Werror.  The value is deliberately
++   * discarded; the actual MADT emission guard lives in a follow-up
++   * hunk against hw/acpi/x86.c.
++   */
++  (void)stealthvm_madt_wants_x2apic_only(x86ms->apic_id_limit,
++                                         x86ms->apic_id_limit > 255);
+   GArray *table = g_array_new(false, true, 1);
+   acpi_build_madt(table, NULL, x86ms, x86ms->oem_id,
+                   x86ms->oem_table_id);

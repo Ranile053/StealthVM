@@ -1,10 +1,18 @@
-# modules/qemu.sh -- AutoVirt R3 spoof_acpi() function.
+# scripts/acpi/spoof_acpi.sh -- ACPI OEM/battery spoof (AutoVirt R3 origin,
+#                               StealthVM-native since R24 M9).
 #
-# This file contains the full replacement for the v2 spoof_acpi()
-# function.  Surrounding helpers (fmtr::info / fmtr::warn / fmtr::error),
-# global variables (ROOT_DIR, ROOT_ESC, OUT_DIR, LOG_FILE,
-# CPU_VIRTUALIZATION, SUDO_USER, USER) and other functions in
-# modules/qemu.sh are unchanged by R3 and not reproduced here.
+# This file defines spoof_acpi(); module 09 sources it. It was inherited from
+# AutoVirt's modules/qemu.sh, which set ROOT_DIR / ROOT_ESC / OUT_DIR /
+# LOG_FILE / CPU_VIRTUALIZATION / SUDO_USER / USER / QEMU_SRC as globals.
+#
+# R24 M9: the function is now SELF-CONTAINED -- it defaults every one of those
+# previously-global inputs from StealthVM conventions at the top of its subshell
+# (see the "StealthVM native integration" block below), so it runs under `set -u`
+# without "unbound variable" aborts whether module 09 provides the globals or it
+# is invoked standalone. The fmtr::* logging shims map to lib/common.sh log_*.
+# The OEM-identity seed is deterministic (STEALTHVM_SEED model), not the old
+# month-rotating seed. Cross-module OEM identity contract: see
+# docs/research/AUTOVIRT-ACPI-ANALYSIS.md (single-authority note).
 #
 # Users upgrading from v2: replace the v2 spoof_acpi() block in
 # modules/qemu.sh with the function below.  A sed-safe way to do this
@@ -27,10 +35,56 @@
 #   - DSL file layout: .dsl.tmpl is the committed source; .dsl is a
 #         build artifact.  gitignore flipped to patches/QEMU/*.dsl.
 
+# ── fmtr::* logging shims (R24 integration fix) ─────────────────────────────
+# AutoVirt's spoof_acpi() calls fmtr::info / fmtr::warn / fmtr::error, which do
+# not exist anywhere in the StealthVM tree.  Map them to lib/common.sh's log_*
+# (the diagnostics sink module 09 sources BEFORE this file).  Guarded with
+# `declare -F` so a real fmtr:: namespace, if ever provided upstream, is not
+# overridden; falls back to a plain stderr printer when log_* is unavailable
+# (e.g. this file sourced standalone, without lib/common.sh).
+if ! declare -F 'fmtr::info' >/dev/null 2>&1; then
+  if declare -F log_info >/dev/null 2>&1; then
+    fmtr::info()  { log_info  "$@"; }
+    fmtr::warn()  { log_warn  "$@"; }
+    fmtr::error() { log_err   "$@"; }
+  else
+    fmtr::info()  { printf '[INFO]  %s\n' "$*" >&2; }
+    fmtr::warn()  { printf '[WARN]  %s\n' "$*" >&2; }
+    fmtr::error() { printf '[ERROR] %s\n' "$*" >&2; }
+  fi
+fi
+
 spoof_acpi() {
   # AutoVirt R3 ACPI spoof.  See file header for the delta over v2.
   (
     set -euo pipefail
+
+    # ── StealthVM native integration (R24 M9) ────────────────────────────────
+    # spoof_acpi() was inherited verbatim from AutoVirt's modules/qemu.sh and
+    # relied on globals that the AutoVirt caller (module 09) set: ROOT_DIR,
+    # OUT_DIR, QEMU_SRC, LOG_FILE, ROOT_ESC, SUDO_USER, USER, CPU_VIRTUALIZATION.
+    # In the StealthVM tree those may be unset, and this subshell runs under
+    # `set -u`, so a bare ${ROOT_DIR}/${OUT_DIR}/${LOG_FILE}/${ROOT_ESC}/${USER}
+    # reference would abort with "unbound variable". Establish every previously
+    # global input here from StealthVM conventions (explicit + overridable), so
+    # the function is self-contained whether sourced by module 09 or run
+    # standalone. A caller that already exports these wins (:= only fills gaps).
+    : "${STEALTHVM_ROOT:=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." 2>/dev/null && pwd || printf '.')}"
+    : "${ROOT_DIR:=${STEALTHVM_ROOT}}"       # repo root (scripts/acpi/, model_oem_pool.txt)
+    : "${STEALTHVM_PREFIX:=/opt/stealthvm}"
+    : "${OUT_DIR:=${SPOOF_ACPI_OUT_DIR:-${STEALTHVM_PREFIX}/acpi-spoof}}"
+    : "${QEMU_SRC:=.}"                       # QEMU source tree (module 09 exports it)
+    : "${LOG_FILE:=/dev/stderr}"            # diagnostics sink (bare $LOG_FILE used below)
+    : "${ROOT_ESC:=}"                        # privilege prefix (e.g. "sudo"); empty = none
+    : "${SUDO_USER:=${USER:-root}}"
+    : "${USER:=${SUDO_USER:-root}}"
+    # CPU virtualization vendor (svm=AMD / vmx=Intel): selects the OEM pool and
+    # Creator ID. Derive from the host when the caller did not set it.
+    if [[ -z "${CPU_VIRTUALIZATION:-}" ]]; then
+        if   grep -qw svm /proc/cpuinfo 2>/dev/null; then CPU_VIRTUALIZATION=svm
+        elif grep -qw vmx /proc/cpuinfo 2>/dev/null; then CPU_VIRTUALIZATION=vmx
+        else CPU_VIRTUALIZATION=""; fi
+    fi
 
     # ---------------- arg parsing ----------------
     local DRY_RUN=${SPOOF_ACPI_DRY_RUN:-0}
@@ -66,11 +120,11 @@ spoof_acpi() {
       exit 1
     fi
     command -v iasl >/dev/null 2>&1 || {
-      fmtr::error "spoof_acpi: 'iasl' (acpica-tools) not found"
+      fmtr::error "spoof_acpi: 'iasl' (acpica-tools; Arch: acpica) not found"
       exit 1
     }
     command -v xxd  >/dev/null 2>&1 || {
-      fmtr::error "spoof_acpi: 'xxd' (vim-common) not found -- NUL-safe FACP read needs it"
+      fmtr::error "spoof_acpi: 'xxd' (xxd/vim-common; Arch: tinyxxd or vim) not found -- NUL-safe FACP read needs it"
       exit 1
     }
     # R3-D4: python3 required for banner strip (and D1 randomizer,
@@ -96,8 +150,13 @@ spoof_acpi() {
     local fwcfg_c=hw/nvram/fw_cfg.c
     # R3: these are the GENERATED .dsl paths; the committed sources
     # live at ${batt_dsl}.tmpl and ${dev_dsl}.tmpl.
-    local batt_dsl="${ROOT_DIR}/patches/QEMU/fake_battery.dsl"
-    local dev_dsl="${ROOT_DIR}/patches/QEMU/spoofed_devices.dsl"
+    # R24 integration fix: the DSL templates are staged by module 09
+    # (apply_stealthvm_acpi) into the QEMU working source tree at
+    # "$qemu_src/patches/QEMU/", NOT under the repo root.  Key them off
+    # QEMU_SRC (same base the state dir below already uses), which module 09
+    # exports as the QEMU source tree; falls back to cwd (".") when unset.
+    local batt_dsl="${QEMU_SRC:-.}/patches/QEMU/fake_battery.dsl"
+    local dev_dsl="${QEMU_SRC:-.}/patches/QEMU/spoofed_devices.dsl"
     local state_dir="${QEMU_SRC:-.}/.spoof_acpi.state"
     local stamp="${state_dir}/stamp"
     local pool_file="${ROOT_DIR}/model_oem_pool.txt"
@@ -164,7 +223,7 @@ spoof_acpi() {
       [[ -f "$aml" ]] || {
         fmtr::error "strip_iasl_banner: '$aml' missing"; return 1;
       }
-      local helper="${ROOT_DIR}/acpi-fixes-v3/strip_iasl_banner.py"
+      local helper="${ROOT_DIR}/scripts/acpi/strip_iasl_banner.py"
       [[ -f "$helper" ]] || {
         fmtr::error "strip_iasl_banner: helper '$helper' missing"; return 1;
       }
@@ -225,9 +284,21 @@ spoof_acpi() {
       dma_sig_hex=$(printf '%s' "$dma_sig_hex" | LC_ALL=C tr 'a-f' 'A-F')
     fi
 
-    # ---------------- monthly-rotation seed ----------------
+    # ---------------- deterministic OEM-identity seed (R24 M9) ----------------
+    # The pre-fix seed mixed in `date -u +%Y%m`, so the ACPI OEM identity
+    # silently ROTATED at every UTC month boundary -- nondeterministic, and at
+    # odds with acpi-native-diff.py (which keys off a stable signature) and with
+    # the rest of the project's STEALTHVM_SEED model. Unify on STEALTHVM_SEED when
+    # present; otherwise fall back to a host-stable (machine-id + hostname) seed
+    # with NO time component, so repeated builds on the same host (or with the
+    # same STEALTHVM_SEED) are byte-identical. Rotate deliberately by changing
+    # STEALTHVM_SEED, not by waiting for a calendar month to tick over.
     local seed_src seed_hex
-    seed_src="$(cat /etc/machine-id 2>/dev/null || echo unknown)$(date -u +%Y%m)$(hostname 2>/dev/null)"
+    if [[ -n "${STEALTHVM_SEED:-}" ]]; then
+        seed_src="stealthvm-acpi-oem:${STEALTHVM_SEED}"
+    else
+        seed_src="stealthvm-acpi-oem:$(cat /etc/machine-id 2>/dev/null || echo unknown):$(hostname 2>/dev/null || echo host)"
+    fi
     seed_hex=$(printf '%s' "$seed_src" | sha256sum | awk '{print $1}')
     _next_rand() {
       local s="$seed_hex"
@@ -301,7 +372,13 @@ spoof_acpi() {
     # Per-build seed persisted in .spoof_acpi.state/aml_seed so rebuilds
     # with the same seed are byte-identical.  Rotate by deleting that
     # file or exporting SPOOF_ACPI_AML_SEED=<8 hex>.
-    mkdir -p "$state_dir"
+    # AR-59: the state dir is a PERMANENT artifact, so create it only on the
+    # real path -- a dry-run must make zero permanent changes.  It is needed
+    # just before the seed is persisted below (itself dry-run-gated); reads
+    # of $aml_seed_file tolerate a missing dir (the -r test simply fails).
+    if (( ! DRY_RUN )); then
+      mkdir -p "$state_dir"
+    fi
     local aml_seed_file="${state_dir}/aml_seed"
     local aml_seed=''
     if [[ -n "${SPOOF_ACPI_AML_SEED:-}" ]]; then
@@ -481,17 +558,35 @@ spoof_acpi() {
       local f=$1 ssdt_rev=$2
       local tmpl="${f}.tmpl"
 
+      # AR-59: SEPARATE plan-computation from execution so a dry-run makes
+      # ZERO permanent changes.  The legacy/older-input migration (a v2 tree
+      # that has .dsl but no .dsl.tmpl) promotes the .dsl to .dsl.tmpl once;
+      # that promotion is a permanent write, so in dry-run we only DESCRIBE
+      # it -- no cp is performed on the plan path.
+      local promote=0
       if [[ ! -f "$tmpl" && -f "$f" ]]; then
+        promote=1
+      fi
+
+      if (( DRY_RUN )); then
+        if (( promote )); then
+          fmtr::info "[dry-run] promote legacy '$f' -> '$tmpl' (one-time), then apply sentinels (ssdt_rev=${ssdt_rev}) to $f"
+        elif [[ -f "$tmpl" ]]; then
+          fmtr::info "[dry-run] apply sentinels (ssdt_rev=${ssdt_rev}) to $f from $tmpl"
+        else
+          fmtr::warn "spoof_acpi: DSL template '${tmpl}' missing -- would skip"
+        fi
+        return 0
+      fi
+
+      # ---- execution (real path only below this point) ----
+      if (( promote )); then
         cp "$f" "$tmpl"
       fi
       [[ -f "$tmpl" ]] || {
         fmtr::warn "spoof_acpi: DSL template '${tmpl}' missing -- skipping"
         return 0
       }
-      if (( DRY_RUN )); then
-        fmtr::info "[dry-run] apply sentinels (ssdt_rev=${ssdt_rev}) to $f from $tmpl"
-        return 0
-      fi
       cp "$tmpl" "$f"
 
       local E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 E11 E12 E13 E14 E15 E16
@@ -532,7 +627,7 @@ spoof_acpi() {
     # source each build.  Local7 is reserved as scratch -- templates
     # must not use it; the randomizer fails closed with a clear
     # message if it finds a live Local7 use.
-    local aml_rand="${ROOT_DIR}/acpi-fixes-v3/aml_randomizer.py"
+    local aml_rand="${ROOT_DIR}/scripts/acpi/aml_randomizer.py"
     if [[ ! -r "$aml_rand" ]]; then
       fmtr::warn "spoof_acpi: aml_randomizer.py missing at '$aml_rand' -- skipping R3-D1 randomization"
     else

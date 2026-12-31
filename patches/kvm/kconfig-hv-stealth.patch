@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000017 Mon Sep 17 00:00:00 2001
+From: StealthVM R12.1 C1 <stealthvm@local>
+Subject: [PATCH] KVM: x86: Kconfig+Makefile: gate StealthVM Hyper-V
+ nested shaping + wire up stealthvm_params.o
+
+R12.1 C1 + R13 G4 -- add CONFIG_KVM_HYPERV_STEALTH to
+arch/x86/kvm/Kconfig AND wire arch/x86/kvm/stealthvm_params.o into
+kvm.ko via arch/x86/kvm/Makefile.
+
+The symbol gates:
+
+  (1) the registration of the four new tracepoints introduced in
+      R12 D1a..D1d (kvm_hv_hypercall_fast_decision, kvm_hv_evmcs_dirty,
+      kvm_hv_directhypercall, kvm_hv_enlighten_vmentry). These are
+      diagnostic-only and, without this gate, their TRACE_EVENT
+      registrations are visible under /sys/kernel/tracing/events/kvm/
+      even on a vanilla build where the operator never flipped a knob
+      -- that's a passive fingerprint. Gating removes them from the
+      tracefs namespace when CONFIG_KVM_HYPERV_STEALTH=n.
+
+  (2) the five new module_param_named (hv_fastpath_xmm,
+      hv_evmcs_trace, hv_directhypercall, hv_enlighten_vmentry_mode,
+      hv_amd_nested_tlb) exported under /sys/module/kvm/parameters/.
+      Same motivation: a probe that lists the module params on the L1
+      host can tell StealthVM apart from stock KVM.
+
+  (3) the two new UAPI ioctls (KVM_GET_HV_EVMCS_STATS 0xFA,
+      KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE 0xF9). When the gate is off
+      these return -ENOTTY from kvm_arch_vcpu_ioctl's default case,
+      matching upstream behavior for an unknown ioctl.
+
+The symbol defaults to n so a stock defconfig build is unaffected.
+Must be explicitly enabled to compile in the five R12 D1 patches'
+observable surface.
+
+Kconfig placement is after KVM_HYPERV (the parent switch that gates
+arch/x86/kvm/hyperv.c itself) so KVM_HYPERV_STEALTH is unreachable
+when the base Hyper-V emulation is off.
+
+R13 G4: the Makefile change below adds stealthvm_params.o to kvm-y.
+The new TU owns storage for every StealthVM module parameter listed
+extern in <linux/stealthvm-params.h>; placing it in kvm-y (vs
+kvm-$(CONFIG_KVM_HYPERV_STEALTH)) means the storage symbols exist
+unconditionally, so cross-TU readers link cleanly even in a
+=n build.  The module_param_named() entries inside the TU remain
+gated by CONFIG_KVM_HYPERV_STEALTH so the sysfs surface is still
+byte-for-byte upstream when the option is off (per B5).
+
+----
+ arch/x86/kvm/Kconfig  | 22 ++++++++++++++++++++++
+ arch/x86/kvm/Makefile |  1 +
+ 2 files changed, 23 insertions(+)
+
+diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
+--- a/arch/x86/kvm/Kconfig
++++ b/arch/x86/kvm/Kconfig
+@@ -241,4 +241,27 @@
+ 	  the memory footprint of each KVM guest, regardless of how many vCPUs are
+ 	  created for a given VM.
+ 
++config KVM_HYPERV_STEALTH
++	bool "StealthVM Hyper-V nested enlightenment shaping (diagnostic)"
++	depends on KVM_HYPERV && (KVM_INTEL || KVM_AMD)
++	default n
++	help
++	  Compile in the StealthVM R12 D1 Hyper-V nested enlightenment
++	  shaping surface:
++	    * five module_param_named knobs under
++	      /sys/module/kvm/parameters/ (hv_fastpath_xmm,
++	      hv_evmcs_trace, hv_directhypercall,
++	      hv_enlighten_vmentry_mode, hv_amd_nested_tlb);
++	    * four diagnostic tracepoints under
++	      /sys/kernel/tracing/events/kvm/ (kvm_hv_hypercall_fast_decision,
++	      kvm_hv_evmcs_dirty, kvm_hv_directhypercall,
++	      kvm_hv_enlighten_vmentry);
++	    * two read-only UAPI ioctls (KVM_GET_HV_EVMCS_STATS 0xFA,
++	      KVM_GET_HV_ENLIGHTEN_VMENTRY_STATE 0xF9).
++
++	  All five module params default to 0 so an enabled build with
++	  no operator intervention matches upstream behavior.
++
++	  If unsure, say N.
++
+ endif # VIRTUALIZATION
+diff --git a/arch/x86/kvm/Makefile b/arch/x86/kvm/Makefile
+--- a/arch/x86/kvm/Makefile
++++ b/arch/x86/kvm/Makefile
+@@ -12,6 +12,7 @@
+ kvm-$(CONFIG_KVM_IOAPIC) += i8259.o i8254.o ioapic.o
+ kvm-$(CONFIG_KVM_HYPERV) += hyperv.o
+ kvm-$(CONFIG_KVM_XEN)	+= xen.o
++kvm-y			+= stealthvm_params.o
+ kvm-$(CONFIG_KVM_SMM)	+= smm.o
+ 
+ kvm-intel-y		+= vmx/vmx.o vmx/vmenter.o vmx/pmu_intel.o vmx/vmcs12.o \

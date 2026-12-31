@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000043 Mon Sep 17 00:00:00 2001
+From: StealthVM R23 CPUID-TSC <stealthvm@local>
+Subject: [PATCH] KVM: x86: real, host-safe INVD/WBINVD cache fidelity
+ (gated) + RDTSC exit-class
+
+R23 CPUID-TSC -- make a guest INVD/WBINVD actually invalidate the cache
+(and cost realistic time) instead of being a NOP, without ever putting
+the host's own cache at risk.
+
+Root cause (verified against Linux v6.6 reference sources):
+  * arch/x86/kvm/x86.c:2107 kvm_emulate_invd() is kvm_emulate_as_nop():
+    a guest INVD never touches the cache.
+  * arch/x86/kvm/x86.c:7965 kvm_emulate_wbinvd_noskip() early-returns
+    X86EMUL_CONTINUE when !need_emulate_wbinvd(vcpu), and
+    need_emulate_wbinvd() (:4799) is kvm_arch_has_noncoherent_dma().
+    So on an ORDINARY VM (no noncoherent DMA passthrough) a guest WBINVD
+    also completes without any flush. Only with noncoherent DMA does the
+    code run wbinvd on vcpu->arch.wbinvd_dirty_mask (:7970-7977).
+  * Both vendors route to these common helpers: VMX
+    arch/x86/kvm/vmx/vmx.c:6092 (EXIT_REASON_INVD=kvm_emulate_invd),
+    :6109 (EXIT_REASON_WBINVD=kvm_emulate_wbinvd); SVM
+    arch/x86/kvm/svm/svm.c:3294 (SVM_EXIT_INVD), :3311 (SVM_EXIT_WBINVD).
+    Patching the two common functions covers VMX and SVM.
+
+Fix (gated by the new kvm.ko param stealthvm_cache_fidelity, default 0,
+so a stock/off build is byte-for-byte upstream):
+
+  1. Real cache effect on an ordinary VM. kvm_emulate_wbinvd_noskip()
+     and kvm_emulate_invd() call stealthvm_cache_flush() BEFORE the
+     upstream noncoherent early-return, so flush happens on every
+     WBINVD/INVD regardless of need_emulate_wbinvd().
+
+  2. Host safety. stealthvm_cache_flush() NEVER issues raw invd()
+     (which would discard the host's dirty lines -> machine-wide
+     corruption). The host-safe surrogate is wbinvd_on_all_cpus()
+     (arch/x86/lib/cache-smp.c, EXPORT_SYMBOL; declared via
+     <linux/smp.h> -> <asm/smp.h>), i.e. writeback + invalidate.
+
+  3. INVD vs WBINVD. The two are distinguished by the @writeback flag
+     (logged via pr_debug_ratelimited and recorded in the call sites).
+     Both genuinely INVALIDATE (so cache-miss timing is observable), but
+     because a true no-writeback invalidate is unsafe on the host, an
+     INVD is approximated as writeback+invalidate. RESIDUAL DIFFERENCE,
+     documented honestly: a guest INVD that intended to DROP modified
+     lines will instead have them written back first. There is no
+     host-safe way to selectively discard only the guest's modified
+     lines, so this approximation is deliberate.
+
+  4. Flush scope. wbinvd_on_all_cpus() flushes every online host CPU.
+     A guest vCPU migrates across physical CPUs and other vCPUs populate
+     other physical CPUs, so an all-CPU writeback+invalidate is the scope
+     that matches the guest's coherent-domain expectation without having
+     common code track every vCPU's residency. It is heavier than the
+     upstream per-vCPU wbinvd_dirty_mask path; see the performance note
+     and the STEALTHVM_CACHE_FIDELITY knob in stealthvm.conf.example.
+
+  5. No double flush. Both the VMX/SVM exit tables and the x86 emulator
+     (emulator_wbinvd -> kvm_emulate_wbinvd_noskip) reach the flush
+     through kvm_emulate_wbinvd_noskip(), which runs stealthvm_cache_flush
+     exactly once per guest WBINVD.
+
+  6. Context. kvm_emulate_invd()/kvm_emulate_wbinvd_noskip() run in the
+     vCPU thread's process context after VMEXIT, with preemption and IRQs
+     enabled -- the only context where on_each_cpu()/IPI broadcast is
+     legal. No new locking is taken.
+
+  7. Timing model (exit-class). A real all-CPU flush is expensive; the
+     RDTSC/VMEXIT compensation would otherwise fold its host gap down to
+     the ~32-cycle vmexit budget and make WBINVD look instantaneous (a
+     tell). stealthvm_cache_flush() sets the per-vCPU
+     vcpu->arch.stealthvm_rdtsc_special_exit flag added by
+     patches/kvm/rdtsc-flatten.patch; stealthvm_rdtsc_pre_enter() consumes
+     it and SKIPS compensation for that entry, leaving the real flush+exit
+     cost in the guest TSC. Guest TSC still only moves forward, so
+     monotonicity holds and the WBINVD RDTSC delta is a realistic,
+     cache-miss-dominated value, never negative and never a fixed 32.
+
+Not silently NOP: when the knob is on, the flush always runs; the
+INVD/WBINVD distinction is logged (pr_debug_ratelimited). When the knob
+is off the behaviour is strict upstream (documented in
+stealthvm.conf.example / docs/DETECTION-VECTORS.md), not a hidden
+fallback.
+
+Parameter placement: stealthvm_cache_fidelity is consumed ONLY within
+arch/x86/kvm/x86.c (the INVD/WBINVD emulation lives there), so it is a
+file-static module_param here, following the sibling rdtsc-flatten.patch
+convention for x86.c-local timing knobs. Cross-TU persona knobs (read by
+kvm-intel.ko / kvm-amd.ko) continue to live in
+arch/x86/kvm/stealthvm_params.c as the single source of truth.
+
+Apply order (modules/08-kvm-patch.sh priority array, patches/kvm/README.md):
+  rdtsc-flatten.patch  ->  ...  ->  invd-wbinvd-fidelity.patch
+rdtsc-flatten.patch must be applied first: it adds the
+stealthvm_rdtsc_special_exit field and the <linux/moduleparam.h> include
+this patch relies on.
+----
+ arch/x86/kvm/x86.c | 73 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -893,8 +893,62 @@
+ 	return kvm_skip_emulated_instruction(vcpu);
+ }
+ 
++/* ───── StealthVM R23 CPUID-TSC: real INVD/WBINVD cache fidelity ───── */
++
++static bool stealthvm_cache_fidelity __read_mostly;
++module_param_named(stealthvm_cache_fidelity, stealthvm_cache_fidelity, bool, 0644);
++MODULE_PARM_DESC(stealthvm_cache_fidelity,
++	"R23: make a guest INVD/WBINVD perform a real host-safe cache "
++	"writeback+invalidate (wbinvd_on_all_cpus) instead of upstream's NOP / "
++	"noncoherent-DMA-only flush, so the guest's cache is actually "
++	"invalidated (0=off, strict upstream).");
++
++/*
++ * stealthvm_cache_flush - host-safe cache flush surrogate for a guest
++ * INVD/WBINVD.  See patches/kvm/invd-wbinvd-fidelity.patch header for the full
++ * rationale.  Summary:
++ *   - NEVER issues raw invd(): that would discard the HOST's dirty cache lines.
++ *     Both INVD and WBINVD are approximated with wbinvd_on_all_cpus()
++ *     (writeback + invalidate); @writeback records the guest intent so an INVD
++ *     (writeback=false) is logged distinctly, and the residual difference (an
++ *     INVD's modified lines are written back rather than dropped) is documented.
++ *   - Flush scope is every ONLINE host CPU: a guest vCPU migrates across pCPUs
++ *     and other vCPUs populate other pCPUs, so all-CPU writeback+invalidate is
++ *     the scope that matches the guest's coherent-domain expectation without
++ *     tracking per-vCPU residency from common code.
++ *   - Context: the VMEXIT handler runs in process context with preemption and
++ *     IRQs enabled, the only context where on_each_cpu()/IPI broadcast is legal.
++ *   - Runs exactly once per guest WBINVD: both the VMX/SVM exit tables and the
++ *     x86 emulator reach WBINVD through kvm_emulate_wbinvd_noskip(), so there is
++ *     no double flush.
++ */
++static void stealthvm_cache_flush(struct kvm_vcpu *vcpu, bool writeback)
++{
++	wbinvd_on_all_cpus();
++
++	pr_debug_ratelimited("stealthvm: cache-fidelity flush (%s) vcpu=%d\n",
++			     writeback ? "WBINVD" : "INVD", vcpu->vcpu_id);
++
++	/*
++	 * Exit-class: flag this as an expensive cache-flush exit so the RDTSC
++	 * compensation (stealthvm_rdtsc_pre_enter, rdtsc-flatten.patch) leaves
++	 * the real flush+exit cost in the guest TSC instead of folding it to the
++	 * ~32-cycle vmexit budget.  The field is consumed (cleared) at the next
++	 * pre_enter whether or not RDTSC compensation is enabled.
++	 */
++	vcpu->arch.stealthvm_rdtsc_special_exit = true;
++}
++
++
+ int kvm_emulate_invd(struct kvm_vcpu *vcpu)
+ {
++	/*
++	 * StealthVM R23: perform a real, host-safe cache invalidation so a guest
++	 * INVD actually changes cache state (observable cache-miss timing)
++	 * instead of being a pure NOP.  Gated off by default (strict upstream).
++	 */
++	if (READ_ONCE(stealthvm_cache_fidelity))
++		stealthvm_cache_flush(vcpu, false);
+ 	/* Treat an INVD instruction as a NOP and just skip it. */
+ 	return kvm_emulate_as_nop(vcpu);
+ }
+@@ -6028,6 +6082,19 @@
+ 
+ static int kvm_emulate_wbinvd_noskip(struct kvm_vcpu *vcpu)
+ {
++	/*
++	 * StealthVM R23: upstream returns here WITHOUT flushing on an ordinary VM
++	 * (need_emulate_wbinvd() is false unless noncoherent DMA is passed
++	 * through).  When cache fidelity is on, perform a real host-safe
++	 * writeback+invalidate for EVERY guest WBINVD and skip the upstream
++	 * dirty-mask path below, so the cache is actually flushed and we never
++	 * double-flush.
++	 */
++	if (READ_ONCE(stealthvm_cache_fidelity)) {
++		stealthvm_cache_flush(vcpu, true);
++		return X86EMUL_CONTINUE;
++	}
++
+ 	if (!need_emulate_wbinvd(vcpu))
+ 		return X86EMUL_CONTINUE;
+ 
+
+-- 
+2.44.0

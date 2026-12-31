@@ -1,0 +1,180 @@
+{
+    "schema":  "stealthvm.qa-finalize",
+    "schema_version":  "1.0",
+    "generated_utc":  "2026-12-30T03:48:42Z",
+    "tool":  "StealthVM guest finalize-qa-image",
+    "tool_version":  "R23",
+    "host":  {
+                 "hostname":  "WIN-QA-GOLD",
+                 "os_caption":  "Windows 11 Enterprise",
+                 "os_version":  "10.0.22631",
+                 "os_build":  "22631",
+                 "os_arch":  "64-bit",
+                 "ps_version":  "5.1.19041.6456"
+             },
+    "image_identity":  {
+                           "vm_name":  "win11-qa",
+                           "vm_uuid":  "12345678-90ab-cdef-1234-567890abcdef",
+                           "image_id":  "win11-qa-gold-2026Q4",
+                           "identity_source":  "caller-supplied"
+                       },
+    "mode":  {
+                 "cleanup_applied":  true,
+                 "strict_verify":  true,
+                 "allowlist_used":  false,
+                 "allowlist_entries":  [
+
+                                       ],
+                 "detection_uncertain":  false
+             },
+    "checks":  [
+                   {
+                       "id":  "residue.product",
+                       "category":  "product",
+                       "name":  "product residue",
+                       "result":  "clean",
+                       "present_count":  0,
+                       "residue_count":  0,
+                       "protected_count":  0,
+                       "evidence":  ""
+                   },
+                   {
+                       "id":  "residue.service",
+                       "category":  "service",
+                       "name":  "service residue",
+                       "result":  "clean",
+                       "present_count":  2,
+                       "residue_count":  0,
+                       "protected_count":  2,
+                       "evidence":  ""
+                   },
+                   {
+                       "id":  "residue.driver",
+                       "category":  "driver",
+                       "name":  "driver residue",
+                       "result":  "clean",
+                       "present_count":  0,
+                       "residue_count":  0,
+                       "protected_count":  0,
+                       "evidence":  ""
+                   },
+                   {
+                       "id":  "residue.registry",
+                       "category":  "registry",
+                       "name":  "registry residue",
+                       "result":  "clean",
+                       "present_count":  0,
+                       "residue_count":  0,
+                       "protected_count":  0,
+                       "evidence":  ""
+                   },
+                   {
+                       "id":  "residue.driverstore",
+                       "category":  "driverstore",
+                       "name":  "driverstore residue",
+                       "result":  "clean",
+                       "present_count":  0,
+                       "residue_count":  0,
+                       "protected_count":  0,
+                       "evidence":  ""
+                   },
+                   {
+                       "id":  "residue.ghost",
+                       "category":  "ghost",
+                       "name":  "ghost residue",
+                       "result":  "clean",
+                       "present_count":  0,
+                       "residue_count":  0,
+                       "protected_count":  0,
+                       "evidence":  ""
+                   }
+               ],
+    "incomplete_observations":  [
+
+                                ],
+    "residue_items":  [
+
+                      ],
+    "protected_items":  [
+                            {
+                                "category":  "service",
+                                "vendor":  "virtio",
+                                "name":  "viostor",
+                                "target":  "viostor",
+                                "reason":  "boot-start storage service (Start=0/1)"
+                            },
+                            {
+                                "category":  "service",
+                                "vendor":  "virtio",
+                                "name":  "netkvm",
+                                "target":  "netkvm",
+                                "reason":  "driver backing active NIC"
+                            }
+                        ],
+    "cleanup_actions":  [
+                            {
+                                "category":  "product",
+                                "target":  "{90F8-VMwareTools}",
+                                "action":  "removed",
+                                "detail":  "QuietUninstallString"
+                            },
+                            {
+                                "category":  "service",
+                                "target":  "vmci",
+                                "action":  "removed",
+                                "detail":  "sc delete"
+                            },
+                            {
+                                "category":  "registry",
+                                "target":  "HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_15AD...",
+                                "action":  "removed",
+                                "detail":  "registry key deleted"
+                            },
+                            {
+                                "category":  "service",
+                                "target":  "viostor",
+                                "action":  "kept-protected",
+                                "detail":  "boot-start storage service (Start=0/1)"
+                            }
+                        ],
+    "cleanup_summary":  {
+                            "removed":  3,
+                            "failed":  0,
+                            "would_remove":  0,
+                            "kept_protected":  1,
+                            "kept_allowlisted":  0,
+                            "kept_undeterminable":  0
+                        },
+    "protected_devices":  {
+                              "boot_storage_services":  [
+                                                            "viostor"
+                                                        ],
+                              "active_nic_services":  [
+                                                          "netkvm"
+                                                      ],
+                              "detection_uncertain":  false
+                          },
+    "host_controlled_devices":  [
+                                    {
+                                        "name":  "Red Hat VirtIO Ethernet Adapter",
+                                        "instance_id":  "PCI\\VEN_1AF4\u0026DEV_1000\u0026SUBSYS_00011AF4\u0026REV_00\\3\u0026...",
+                                        "note":  "host/hypervisor-controlled PCI/ACPI identity; hardware IDs not changeable from inside the guest"
+                                    }
+                                ],
+    "host_controlled_notes":  [
+                                  "VM/PCI/ACPI device identities (names, hardware IDs) are set by the host/hypervisor and cannot be changed from inside the guest.",
+                                  "Excluded from this report by policy: Windows product key, account passwords, Windows MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), and other secrets.",
+                                  "image_identity.vm_uuid is the caller-supplied VM/libvirt domain UUID used only for host-gate binding; it is NOT the Windows MachineGuid and is not harvested from inside the guest."
+                              ],
+    "summary":  {
+                    "categories_total":  6,
+                    "categories_clean":  6,
+                    "categories_residue":  0,
+                    "residue_items":  0,
+                    "protected_items":  2,
+                    "unknown":  0
+                },
+    "overall_pass":  true,
+    "canonicalization":  "evidence_sha256 = sha256(UTF8) of newline-joined records: \u0027identity\u0027US vm_name US vm_uuid US image_id; per check \u0027check\u0027US id US category US result US residue_count US protected_count; \u0027summary\u0027US categories_total US categories_clean US categories_residue US residue_items US protected_items US unknown. US=U+001F.",
+    "evidence_sha256":  "c55b1a709087f8b08ce0b42192c2a0b19e86be8e42f1b34772270a349a3f4e29"
+}

@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000005 Mon Sep 17 00:00:00 2001
+From: StealthVM R11 D2 <stealthvm@local>
+Subject: [PATCH] KVM: x86: AMD EPYC persona CPUID synthesis
+
+Add stealthvm_amd_persona module param consumer.  When set, rewrites
+CPUID 0x0 vendor string, 0x1 FMS, and AMD extended leaves
+0x80000008/0x8000001D/0x8000001E/0x8000001F from persona parameters.
+
+R15 F4 regen (R14 V1 fuzz fix) -- hunk 2 at cpuid.c:24 failed in R14
+because the author's baseline pre-image was derived from a cpuid.c
+snapshot predating the upstream "xen.h" include and the modern
+__do_cpuid_func() entry generator.  This revision re-anchors the
+AMD-persona override intent on the current translation unit:
+
+  * Externs for stealthvm_amd_persona and the 9 persona_* geometry
+    knobs are declared inline in cpuid.c right after the include
+    block.  (F1: the former 10th extern stealthvm_persona_ccds had no
+    consumer anywhere -- this synthesis reads cores_per_ccd/cores/
+    threads, never a CCD count -- so it was removed from the header +
+    the R13 G4 TU.)  Storage for every symbol lives in
+    arch/x86/kvm/stealthvm_params.c per R11.1 C1 + R12.1 D1 + R13 G4
+    single-source-of-truth rule.
+
+  * stealthvm_amd_override_entry() rewrites a single
+    kvm_cpuid_entry2 in place for the six persona-sensitive leaves
+    (0x0, 0x1, 0x80000008, 0x8000001D sub-3, 0x8000001E, 0x8000001F)
+    using READ_ONCE() so cross-TU observers see a stable snapshot
+    of each 0444 param.
+
+  * __do_cpuid_func() grows a post-switch walk over
+    array->entries[] gated by READ_ONCE(stealthvm_amd_persona).
+    One walk covers both the primary leaf and any subleaves added
+    by the 0x8000001D cache-topology iterator.  The walk is a
+    no-op when amd_persona=0, keeping the upstream-byte-for-byte
+    baseline that the R12.1 B9-N validator audits.
+----
+ arch/x86/kvm/cpuid.c | 110 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -36,6 +36,103 @@
+ #include "x86.h"
+ 
+ /*
++ * R11 D2 AMD persona CPUID synthesis.  Storage for stealthvm_amd_persona
++ * lives in arch/x86/kvm/stealthvm_params.c (R13 G4 single source of
++ * truth); cpuid.c is the sole in-tree consumer of the persona_*
++ * geometry knobs, which are defined in the same translation unit.
++ */
++extern bool stealthvm_amd_persona;
++extern unsigned int stealthvm_persona_family;
++extern unsigned int stealthvm_persona_model;
++extern unsigned int stealthvm_persona_stepping;
++extern unsigned int stealthvm_persona_cores;
++extern unsigned int stealthvm_persona_threads;
++extern unsigned int stealthvm_persona_cores_per_ccd;
++extern unsigned int stealthvm_persona_l3_per_ccd_mb;
++extern unsigned int stealthvm_persona_cbit;
++extern unsigned int stealthvm_persona_pa_reduction;
++
++static void stealthvm_amd_override_entry(struct kvm_cpuid_entry2 *e)
++{
++	u32 fam, mdl, stp, threads, cores;
++	u32 base_fam, ext_fam, base_mdl, ext_mdl;
++	u32 nc, apic_sz, pa_red, l3_mb, cores_per_ccd;
++	u32 line, assoc, shared, sets, t_per_c, cbit;
++	u64 size_b;
++
++	if (!READ_ONCE(stealthvm_amd_persona))
++		return;
++
++	switch (e->function) {
++	case 0x00000000:
++		e->ebx = 0x68747541;	/* "Auth" */
++		e->edx = 0x69746e65;	/* "enti" */
++		e->ecx = 0x444d4163;	/* "cAMD" */
++		break;
++	case 0x00000001:
++		fam = READ_ONCE(stealthvm_persona_family);
++		mdl = READ_ONCE(stealthvm_persona_model);
++		stp = READ_ONCE(stealthvm_persona_stepping);
++		base_fam = min(fam, 0xFu);
++		ext_fam  = fam > 0xF ? fam - 0xF : 0;
++		base_mdl = mdl & 0xF;
++		ext_mdl  = (mdl >> 4) & 0xF;
++		e->eax = (ext_fam  << 20) | (ext_mdl << 16) |
++			 (base_fam <<  8) | (base_mdl << 4)  |
++			 (stp & 0xF);
++		break;
++	case 0x80000008:
++		threads = READ_ONCE(stealthvm_persona_threads);
++		nc = threads ? threads - 1 : 0;
++		apic_sz = ilog2(roundup_pow_of_two(threads ?: 1));
++		pa_red = READ_ONCE(stealthvm_persona_pa_reduction);
++		e->ecx = (e->ecx & ~0xF0FFu) | (nc & 0xFF) |
++			 ((apic_sz & 0xF) << 12);
++		e->eax = (e->eax & ~0xFFu) | ((48 - pa_red) & 0xFF);
++		break;
++	case 0x8000001D:
++		l3_mb = READ_ONCE(stealthvm_persona_l3_per_ccd_mb);
++		cores_per_ccd = READ_ONCE(stealthvm_persona_cores_per_ccd);
++		if (e->index == 3 && l3_mb) {
++			line = 64;
++			assoc = 16;
++			size_b = (u64)l3_mb << 20;
++			sets = (u32)(size_b / ((u64)line * assoc));
++			shared = cores_per_ccd ? cores_per_ccd : 1;
++			e->eax = (e->eax & ~0xFC003FFFu) |
++				 0x3u             |
++				 (3u    <<  5)    |
++				 (1u    <<  8)    |
++				 (((shared - 1) & 0xFFF) << 14);
++			e->ebx = ((line  - 1) & 0xFFF) |
++				 (((assoc - 1) & 0x3FF) << 22);
++			e->ecx = sets - 1;
++			e->edx &= ~0x3u;
++		}
++		break;
++	case 0x8000001E:
++		threads = READ_ONCE(stealthvm_persona_threads);
++		cores = READ_ONCE(stealthvm_persona_cores);
++		t_per_c = threads && cores ? threads / cores : 1;
++		e->eax = 0;
++		e->ebx = (e->ebx & ~0xFFFFu) | ((t_per_c - 1) << 8);
++		e->ecx &= ~0x0700u;
++		e->edx = 0;
++		break;
++	case 0x8000001F:
++		cbit = READ_ONCE(stealthvm_persona_cbit);
++		pa_red = READ_ONCE(stealthvm_persona_pa_reduction);
++		e->ebx = (cbit & 0x3F) | ((pa_red & 0x3F) << 6);
++		e->eax &= 0x1u;
++		e->ecx = 0;
++		e->edx = 0;
++		break;
++	default:
++		break;
++	}
++}
++
++/*
+  * Unlike "struct cpuinfo_x86.x86_capability", kvm_cpu_caps doesn't need to be
+  * aligned to sizeof(unsigned long) because it's not accessed via bitops.
+  */
+@@ -1974,6 +2071,19 @@
+ 
+ 	r = 0;
+ 
++	/*
++	 * R11 D2: honor AMD persona overrides for every entry this
++	 * invocation populated.  A single walk covers both the primary
++	 * leaf and any subleaves added by 0x8000001d (L3 cache).  No-op
++	 * unless amd_persona=1.
++	 */
++	if (READ_ONCE(stealthvm_amd_persona)) {
++		int j;
++
++		for (j = 0; j < array->nent; j++)
++			stealthvm_amd_override_entry(&array->entries[j]);
++	}
++
+ out:
+ 	put_cpu();
+ 
+
+-- 
+2.44.0

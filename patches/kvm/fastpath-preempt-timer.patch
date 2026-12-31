@@ -1,0 +1,115 @@
+# StealthVM R9 D1 - fastpath-preempt-timer
+#
+# Closes R9 audit vector "fastpath bypass": vmx_exit_handlers_fastpath
+# routes EXIT_REASON_PREEMPTION_TIMER and EXIT_REASON_MSR_WRITE through
+# handle_fastpath_preemption_timer / handle_fastpath_set_msr_irqoff
+# BEFORE the slow-path handlers that R7.1 (tsc-deadline-latency.patch)
+# and R8.1 (preempt-timer-latency.patch) shape. Short-deadline arms
+# and tight-loop WRMSR(0x6E0) therefore bypass every latency shim.
+#
+# Fix: gate both fastpath entries on stealthvm_fastpath_shape_enabled
+# (default 0, strict NO-OP). When the gate is on, short-circuit to
+# EXIT_FASTPATH_NONE so the exits fall to the slow-path handlers that
+# already apply shaping. We do NOT inline ndelay() in fastpath context
+# (IRQs off, preempt off) - would be unsafe and would reprint host-
+# pacing jitter onto every guest-visible delta.
+#
+# Cost when gate is on: one extra VMEXIT per short-deadline arm.
+# Target: Linux v6.6..v6.12. Applied by modules/24-fastpath-nested.sh.
+#
+# R9 D1-fix (kallsyms hygiene): handle_fastpath_preemption_timer stays
+# `static` (upstream signature) - no caller outside vmx.c exists, so
+# promoting it to a global `T` symbol in /proc/kallsyms would publish a
+# stealth-probe fingerprint readable from debug tooling and crash dumps.
+# The gate is implemented via __always_inline helpers that the compiler
+# folds directly into their callers at -O2, so no new named function
+# enters the symbol table either.
+
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -170,6 +170,37 @@
+ 
+ module_param(enable_mediated_pmu, bool, 0444);
+ 
++/*
++ * StealthVM R9 D1: force VMX fastpath exits (preempt-timer, WRMSR
++ * IA32_TSC_DEADLINE) through the slow path so R7.1 arm-side ndelay()
++ * and R8.1 fire-side stealthvm_tsc_deadline_fire_delay() stay in the
++ * critical path. Default 0 (= strict NO-OP, upstream fastpath behavior).
++ *
++ * Setting this to 1 adds one extra VMEXIT per short-deadline arm; the
++ * trade is that the guest-visible WRMSR(0x6E0) arm latency and the
++ * preempt-timer fire latency distributions become indistinguishable
++ * from the slow-path shaped ones (histogram bimodality disappears).
++ */
++static bool stealthvm_fastpath_shape_enabled __read_mostly;
++module_param_named(stealthvm_fastpath_shape_enabled,
++		   stealthvm_fastpath_shape_enabled, bool, 0644);
++MODULE_PARM_DESC(stealthvm_fastpath_shape_enabled,
++	"R9 D1: punt EXIT_REASON_PREEMPTION_TIMER and EXIT_REASON_MSR_WRITE(IA32_TSC_DEADLINE) to slow path. Default 0.");
++
++/*
++ * __always_inline helpers so the gate folds directly into its callers
++ * at -O2; no new named function enters kallsyms. Keep them file-local.
++ */
++static __always_inline bool stealthvm_fastpath_shape_active(void)
++{
++	return READ_ONCE(stealthvm_fastpath_shape_enabled);
++}
++
++static __always_inline bool stealthvm_fastpath_shape_msr(struct kvm_vcpu *vcpu)
++{
++	return stealthvm_fastpath_shape_active() &&
++	       kvm_ecx_read(vcpu) == MSR_IA32_TSC_DEADLINE;
++}
+ #define KVM_VM_CR0_ALWAYS_OFF (X86_CR0_NW | X86_CR0_CD)
+ #define KVM_VM_CR0_ALWAYS_ON_UNRESTRICTED_GUEST X86_CR0_NE
+ #define KVM_VM_CR0_ALWAYS_ON				\
+@@ -6205,6 +6236,17 @@
+ 						   bool force_immediate_exit)
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	/*
++	 * R9 D1: punt to slow path so R8.1 fire-side shim runs
++	 * (stealthvm_tsc_deadline_fire_delay in handle_preemption_timer).
++	 * Helper is __always_inline - no new symbol in kallsyms.
++	 * SV-047: inserted AFTER the vmx declaration (not before it) so no
++	 * statement precedes a declaration -- kernel builds with
++	 * -Werror=declaration-after-statement. to_vmx() is a side-effect-free
++	 * container_of, so evaluating it before the early return is harmless.
++	 */
++	if (stealthvm_fastpath_shape_active())
++		return EXIT_FASTPATH_NONE;
+ 
+ 	/*
+ 	 * In the *extremely* unlikely scenario that this is a spurious VM-Exit
+@@ -7414,11 +7456,28 @@
+ 
+ 	switch (vmx_get_exit_reason(vcpu).basic) {
+ 	case EXIT_REASON_MSR_WRITE:
++	case EXIT_REASON_MSR_WRITE:
++		/*
++		 * R9 D1: WRMSR fastpath bypasses R7.1 arm-side ndelay()
++		 * in kvm_set_lapic_tscdeadline_msr(). Punt IA32_TSC_DEADLINE
++		 * writes to the slow path. Other WRMSR targets (x2APIC ICR)
++		 * keep the fastpath. Helper is __always_inline.
++		 */
++		if (stealthvm_fastpath_shape_msr(vcpu))
++			return EXIT_FASTPATH_NONE;
+ 		return handle_fastpath_wrmsr(vcpu);
+ 	case EXIT_REASON_MSR_WRITE_IMM:
++		/*
++		 * 7.3.11 added immediate-WRMSR exits; TSC_DEADLINE there must
++		 * also reach kvm_set_lapic_tscdeadline_msr() on the slow path.
++		 */
++		if (stealthvm_fastpath_shape_active() &&
++		    vmx_get_exit_qual(vcpu) == MSR_IA32_TSC_DEADLINE)
++			return EXIT_FASTPATH_NONE;
+ 		return handle_fastpath_wrmsr_imm(vcpu, vmx_get_exit_qual(vcpu),
+ 						 vmx_get_msr_imm_reg(vcpu));
+ 	case EXIT_REASON_PREEMPTION_TIMER:
++		/* Gate applied inside handle_fastpath_preemption_timer(). */
+ 		return handle_fastpath_preemption_timer(vcpu, force_immediate_exit);
+ 	case EXIT_REASON_HLT:
+ 		return handle_fastpath_hlt(vcpu);

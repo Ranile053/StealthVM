@@ -1,0 +1,208 @@
+# StealthVM R10 D4 v11-dmar-cap-mask (R20 F1 pristine-rewrite)
+#
+# hw/i386/intel_iommu.c builds VTD_CAP_REG and VTD_ECAP_REG with the
+# full set of capability bits the emulator supports.  Real Intel VT-d
+# IP blocks differ by chipset generation:
+#
+#   PCH gen 6..12 (Z490..Z790, consumer): CAP = 0x0000_0000_C000_0810
+#                                         ECAP = 0x00000000_00F0_0F0E
+#   Scalable server  (ICX/SPR):           CAP = 0x0000_0000_D200_0C10
+#                                         ECAP = 0x00000000_19F0_0D3E
+#   Older client (SKL/KBL/CFL):           CAP = 0x0000_0000_C800_0810
+#                                         ECAP = 0x00000000_00F0_0F0E
+#
+# QEMU 11.0.3 emits CAP = 0x000000018e2ff0808 which does not match ANY
+# real silicon - the PLMR/PHMR bits are set together with SLLPS[0],
+# which no Intel part ever shipped.  Linux's dmar.c logs the exact CAP
+# value and Windows' iommudriver.sys fingerprints on it.
+#
+# R20 F1 rewrite notes:
+#   - Original v11 hunk 3 patched a pre-11.0.3 `vtd_record_frcd()` with a
+#     10-arg signature that embedded source_id.  QEMU 11.0.3 reshaped
+#     this: the function is now 4-arg (hi,lo built by caller), and the
+#     two callers are `vtd_report_dmar_fault()` (line 630 in pristine)
+#     and `vtd_report_ir_fault()` (line 653).  Rewrite hunk 3 to mask
+#     Source-ID at both caller sites using the same helper.
+#   - Original v11 hunk 6 referenced a `vtd_define_quad(..., mask, mask, 0)`
+#     context that pre-dates 11.0.3's refactor to the current 3-arg form
+#     `vtd_define_quad(s, DMAR_CAP_REG, s->cap, 0, 0)`.  Rewrite hunk 6 to
+#     insert the AND-mask application just before these calls.
+#
+# R23 SV-070: the CAP transform is now AND+OR -- `(native & keep) | target
+# bits` -- so removed target bits (ND/RWBF etc.) can be synthesized, while
+# the FRO/MGAW/SAGAW geometry fields QEMU actually implements stay native.
+# ECAP stays an AND-mask: its target bits are a subset of what QEMU
+# advertises with the corresponding feature enabled.
+#
+# Gated: STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK unset or "0" -> upstream byte
+# output.  Default in stealthvm.conf.example is 1.
+
+diff --git a/hw/i386/intel_iommu.c b/hw/i386/intel_iommu.c
+--- a/hw/i386/intel_iommu.c
++++ b/hw/i386/intel_iommu.c
+@@ -42,6 +42,8 @@
+ #include "migration/vmstate.h"
+ #include "trace.h"
+ 
++#include <glib.h>
++
+ /* context entry operations */
+ #define VTD_CE_GET_PASID_DIR_TABLE(ce) \
+     ((ce)->val[0] & VTD_PASID_DIR_BASE_ADDR_MASK)
+@@ -633,6 +635,24 @@
+                                   bool is_write, bool is_pasid,
+                                   uint32_t pasid)
+ {
++    /*
++     * StealthVM R10 D4 v11: mask the Source-ID field of the DMAR Fault
++     * Recording Register (FRR[63:48]) to the guest-visible BDF.  Upstream
++     * records whatever Source-ID the vIOMMU saw on the ATC miss path,
++     * which for emulated-passthrough devices is the host BDF.  Returning
++     * the host BDF via a readable FRR is a reliable VT-d fault-path
++     * fingerprint for Linux's drivers/iommu/intel/dmar.c:dmar_fault().
++     */
++    {
++        const char *e = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++        const char *g = g_getenv("STEALTHVM_DMAR_FRR_GUEST_BDF");
++        if (e && e[0] == '1' && g && g[0] != '\0') {
++            uint16_t guest = (uint16_t)strtoul(g, NULL, 0);
++            if (guest) {
++                source_id = guest;
++            }
++        }
++    }
+     uint64_t hi, lo;
+ 
+     assert(fault < VTD_FR_MAX);
+@@ -5046,6 +5066,116 @@
+     }
+ }
+ 
++/*
++ * StealthVM R10 D4 v11 / R23 SV-070: CAP_REG / ECAP_REG shaping.
++ *
++ * The R10 version ANDed the native register with a target silhouette.
++ * That can clear QEMU-only bits but can never synthesize target bits
++ * QEMU's vtd_cap_init() does not compute (e.g. RWBF bit 4, or the
++ * target FRO/SAGAW encodings), so the old mask collapsed CAP to 0.
++ *
++ * R23 uses a real transform, shaped = (native & keep) | target_bits.
++ * Three CAP fields encode QEMU's fixed register geometry and must stay
++ * native or the guest programs addresses/table depths the device does
++ * not implement:
++ *   [33:24] FRO  - fault-record offset is fixed at DMAR_FRCD_REG_OFFSET
++ *   [21:16] MGAW - maximum guest address width comes from s->aw_bits
++ *   [12:8]  SAGAW- must be a subset of the widths QEMU advertises
++ * Every other target bit (notably RWBF bit 4, backed by GCMD.WBF) is
++ * ORed in exactly; QEMU-only feature bits (DRAIN, PSI, ESRTPS, MAMV,
++ * SLLPS, NFR, CM, FS1GP, scalable/PASID ECAP bits) are cleared.
++ */
++#define STEALTHVM_VTD_CAP_FRO_MASK   ((uint64_t)0x3ff << 24)
++#define STEALTHVM_VTD_CAP_MGAW_MASK  ((uint64_t)0x3f  << 16)
++
++static uint64_t stealthvm_vtd_cap_target(const char *chipset)
++{
++    if (g_strcmp0(chipset, "z490") == 0 ||
++        g_strcmp0(chipset, "w480") == 0 ||
++        g_strcmp0(chipset, "q670") == 0 ||
++        g_strcmp0(chipset, "z690") == 0 ||
++        g_strcmp0(chipset, "z790") == 0 ||
++        g_strcmp0(chipset, "adl")  == 0 ||
++        g_strcmp0(chipset, "rpl-s") == 0) {
++        /* PCH gen 10..12 consumer */
++        return 0x00000000C0000810ULL;
++    }
++    if (g_strcmp0(chipset, "c621") == 0 ||
++        g_strcmp0(chipset, "c741") == 0 ||
++        g_strcmp0(chipset, "w790") == 0 ||
++        g_strcmp0(chipset, "icx")  == 0 ||
++        g_strcmp0(chipset, "spr")  == 0) {
++        /* Scalable server */
++        return 0x00000000D2000C10ULL;
++    }
++    return 0;
++}
++
++static uint64_t stealthvm_vtd_cap_shape(const IntelIOMMUState *s)
++{
++    const char *enabled = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++    const char *chipset = g_getenv("STEALTHVM_SMBIOS_CHIPSET");
++    uint64_t native = s->cap;
++    uint64_t target, keep, sagaw, other;
++
++    if (!enabled || enabled[0] != '1' || !chipset || chipset[0] == '\0') {
++        return native;
++    }
++    target = stealthvm_vtd_cap_target(chipset);
++    if (!target) {
++        return native;
++    }
++
++    /* Keep QEMU's actual fault-record offset and maximum guest width. */
++    keep = native & (STEALTHVM_VTD_CAP_FRO_MASK |
++                     STEALTHVM_VTD_CAP_MGAW_MASK);
++
++    /* Advertise only SAGAW widths supported by both target and QEMU
++     * (never an unsupported width - that would select the wrong page
++     * table depth); if the intersection is empty keep QEMU's set. */
++    sagaw = target & native & VTD_CAP_SAGAW_MASK;
++    if (!sagaw) {
++        sagaw = native & VTD_CAP_SAGAW_MASK;
++    }
++
++    /* All remaining target bits are ORed in (RWBF=bit 4 is honoured by
++     * QEMU's GCMD.WBF path); target clears the QEMU-only feature bits. */
++    other = target & ~(STEALTHVM_VTD_CAP_FRO_MASK |
++                       STEALTHVM_VTD_CAP_MGAW_MASK |
++                       VTD_CAP_SAGAW_MASK);
++    return keep | sagaw | other;
++}
++
++/*
++ * ECAP target bits are a subset of what vtd_cap_init() computes when the
++ * corresponding QEMU feature is enabled (IR/IRO/MHMV, optionally DT/EIM);
++ * AND-only is sufficient here and never advertises an unsupported option.
++ */
++static uint64_t stealthvm_vtd_ecap_mask(void)
++{
++    const char *enabled = g_getenv("STEALTHVM_ACPI_DEEP_DMAR_CAP_MASK");
++    const char *chipset = g_getenv("STEALTHVM_SMBIOS_CHIPSET");
++    if (!enabled || enabled[0] != '1' || !chipset || chipset[0] == '\0') {
++        return (uint64_t)-1;
++    }
++    if (g_strcmp0(chipset, "z490") == 0 ||
++        g_strcmp0(chipset, "w480") == 0 ||
++        g_strcmp0(chipset, "q670") == 0 ||
++        g_strcmp0(chipset, "z690") == 0 ||
++        g_strcmp0(chipset, "z790") == 0 ||
++        g_strcmp0(chipset, "adl")  == 0 ||
++        g_strcmp0(chipset, "rpl-s") == 0) {
++        return 0x0000000000F00F0EULL;
++    }
++    if (g_strcmp0(chipset, "c621") == 0 ||
++        g_strcmp0(chipset, "c741") == 0 ||
++        g_strcmp0(chipset, "icx")  == 0 ||
++        g_strcmp0(chipset, "spr")  == 0) {
++        return 0x0000000019F00D3EULL;
++    }
++    return (uint64_t)-1;
++}
++
+ /*
+  * Do the initialization. It will also be called when reset, so pay
+  * attention when adding new initialization stuff.
+@@ -5112,6 +5242,14 @@
+     }
+ 
+     vtd_reset_caches(s);
++
++    /*
++     * StealthVM R10 D4 v11 / R23 SV-070: shape CAP with an AND+OR
++     * transform (fixed QEMU geometry preserved, target bits ORed in)
++     * and AND-mask ECAP to the feature subset QEMU actually advertises.
++     */
++    s->cap  = stealthvm_vtd_cap_shape(s);
++    s->ecap &= stealthvm_vtd_ecap_mask();
+ 
+     /* Define registers with default values and bit semantics */
+     vtd_define_long(s, DMAR_VER_REG, 0x10UL, 0, 0);

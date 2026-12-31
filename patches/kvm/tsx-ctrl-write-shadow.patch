@@ -1,0 +1,199 @@
+From: StealthVM R10 D2
+Subject: [PATCH] KVM: x86: per-vCPU write-shadow for IA32_TSX_CTRL (MSR 0x122)
+
+The R9 D4 sidechan corpus made RDMSR(IA32_TSX_CTRL) always return a
+profile-global constant (module param `stealthvm_profile_tsx_ctrl`),
+and silently dropped guest WRMSRs to the same MSR. This creates a
+fingerprint absent on bare metal:
+
+    guest: wrmsr 0x122, 0x3
+    guest: rdmsr 0x122      -> 0x0        (ADL profile corpus)
+    bare:  rdmsr 0x122      -> 0x3        (what we just wrote)
+
+Microsoft's TAA_SE / CET-SS detection path, and KVM-unit-tests'
+msr_switch test, both probe this exact write/read-back loop. The
+divergence is a hard KVM giveaway.
+
+Fix: add a 32-bit per-vCPU shadow `stealthvm_tsx_ctrl_shadow` to
+`struct kvm_vcpu_arch`, initialized at vcpu_reset() from the profile
+corpus, and route BOTH read and write through it. The module param
+STEALTHVM_PROFILE_TSX_CTRL now acts only as the reset value, not as
+a live read override.
+
+Behavior matrix:
+
+  profile=OFF (0)            : upstream (#GP on 0x122 unless host has the MSR)
+  profile=ADL/RPL/SKX/.../SPR: per-vCPU shadow;
+                               reset value = STEALTHVM_PROFILE_TSX_CTRL;
+                               WRMSR stores (value & 0x3);
+                               RDMSR returns shadow;
+                               persists across guest kexec only via the
+                                 normal vcpu_reset() path.
+
+Mask is 0x3 == (IA32_TSX_CTRL_RTM_DISABLE | IA32_TSX_CTRL_TSX_CPUID_CLEAR).
+Bits [63:2] are architecturally reserved and silently dropped on write,
+mirroring real SKL/ADL/SPR silicon (SDM Vol 4, Table 2-2, Oct 2024).
+
+Stacks on R9 D4 (patches/kvm/sidechan-msrs.patch). R9 added a read-only
+`case MSR_IA32_TSX_CTRL:` shim adjacent to MSR_IA32_ARCH_CAPABILITIES
+inside kvm_get_msr_common that the R10 shadow supersedes. This patch
+REMOVES that shim (its hunk is a pure deletion) and ADDS the new
+shadow-backed case near MSR_MISC_FEATURES_ENABLES. kvm_set_msr_common
+is untouched by R9 so its hunk is a plain insertion.
+
+Companion: patches/kvm/mcu-opt-ctrl-shadow.patch applies the same
+shadow pattern to IA32_MCU_OPT_CTRL (MSR 0x123), feature-gated on
+ARCH_CAP bit 9 (RNGDS_MITG_DIS supported), mask = (BIT(0) | BIT(4))
+== (RNGDS_MITG_DIS | FB_CLEAR_DIS). That patch MUST be applied
+after this one so both shadows share the same reset hook ordering.
+
+StealthVM wiring: modules/28-sidechan-msrs.sh (sc_resolve_tsx) derives the
+reset seed `stealthvm_profile_tsx_ctrl` from the effective
+STEALTHVM_PROFILE_TSX_CTRL (leave STEALTHVM_TSX_CTRL_RESET_VALUE empty to
+derive), so this shadow's reset value, the R9 D4 sidechan constant
+stealthvm_sidechan_tsx_ctrl(), and the guest CPUID RTM/HLE policy
+(modules/06 via lib/tsx-policy.sh) are all the SAME value and cannot
+drift. Both params here are 0444 (load-time only), so the derived value
+is recorded in /opt/stealthvm/sidechan-env for modprobe wiring, never
+pushed to sysfs. The R9 D4 read shim removed by Hunk #2 below means
+stealthvm_sidechan_tsx_ctrl_apply() is dead on the R10 read path; the
+sidechan constant stays authoritative as the shadow's reset seed, so the
+two never disagree.
+
+Signed-off-by: StealthVM <stealthvm@invalid>
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1030,6 +1030,14 @@
+ 
+ 	u64 msr_kvm_poll_control;
+ 
++	/*
++	 * StealthVM R10 D2: per-vCPU write-shadow for IA32_TSX_CTRL (0x122).
++	 * Mask: bits [1:0] == (RTM_DISABLE | TSX_CPUID_CLEAR); upper bits are
++	 * architecturally reserved and silently dropped on write.
++	 * Reset value is seeded from the profile module param
++	 * `stealthvm_profile_tsx_ctrl` in vcpu_reset().
++	 */
++	u32 stealthvm_tsx_ctrl_shadow;
+ 	/* pv related host specific info */
+ 	struct {
+ 		bool pv_unhalted;
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -10139,6 +10139,8 @@
+ 		kvm_load_guest_fpu(vcpu);
+ }
+ 
++extern void stealthvm_tsx_ctrl_reset_shadow(struct kvm_vcpu *vcpu);
++
+ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+ {
+ 	struct kvm_cpuid_entry2 *cpuid_0x1;
+@@ -10207,6 +10209,9 @@
+ 		vcpu->arch.ia32_misc_enable_msr = MSR_IA32_MISC_ENABLE_PEBS_UNAVAIL |
+ 						  MSR_IA32_MISC_ENABLE_BTS_UNAVAIL;
+ 
++		/* R10 D2: (re)seed per-vCPU TSX_CTRL shadow from profile corpus. */
++		stealthvm_tsx_ctrl_reset_shadow(vcpu);
++
+ 		__kvm_set_xcr(vcpu, 0, XFEATURE_MASK_FP);
+ 		kvm_msr_write(vcpu, MSR_IA32_XSS, 0);
+ 	}
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -97,6 +97,38 @@
+ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
+ 	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
+ 
++/*
++ * StealthVM R10 D2: IA32_TSX_CTRL (MSR 0x122) per-vCPU shadow.
++ *
++ * `stealthvm_profile_tsx_ctrl` is the vcpu_reset() seed value, written
++ * by modules/11-cpuid-hardening.sh into /opt/stealthvm/profile-env and
++ * pushed to this module param on boot. It is NOT consulted on RDMSR
++ * from guest context -- the shadow is authoritative there.
++ *
++ * Writes from the guest are masked to bits [1:0]; the SDM reserves the
++ * remaining bits and real silicon drops them silently. We do the same.
++ */
++#define STEALTHVM_TSX_CTRL_WRITE_MASK  0x3ULL
++
++static unsigned int __read_mostly stealthvm_profile_tsx_ctrl;
++module_param(stealthvm_profile_tsx_ctrl, uint, 0444);
++MODULE_PARM_DESC(stealthvm_profile_tsx_ctrl,
++	"R10 D2 reset value for per-vCPU IA32_TSX_CTRL shadow (mask 0x3). "
++	"0 = strict upstream (NO-OP; guest sees #GP on hosts without the MSR). "
++	"Seeded from /opt/stealthvm/profile-env STEALTHVM_PROFILE_TSX_CTRL.");
++
++static bool __read_mostly stealthvm_tsx_ctrl_shadow_enable;
++module_param(stealthvm_tsx_ctrl_shadow_enable, bool, 0444);
++MODULE_PARM_DESC(stealthvm_tsx_ctrl_shadow_enable,
++	"R10 D2: route IA32_TSX_CTRL (0x122) read+write through per-vCPU shadow. Default 0 = upstream.");
++
++void stealthvm_tsx_ctrl_reset_shadow(struct kvm_vcpu *vcpu)
++{
++	vcpu->arch.stealthvm_tsx_ctrl_shadow =
++		(u32)(stealthvm_profile_tsx_ctrl & STEALTHVM_TSX_CTRL_WRITE_MASK);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_tsx_ctrl_reset_shadow);
++
+ 
+ 
+ 
+@@ -1946,6 +1978,21 @@
+ 			return 1;
+ 		vcpu->arch.msr_misc_features_enables = data;
+ 		break;
++	case MSR_IA32_TSX_CTRL:
++		/*
++		 * R10 D2: per-vCPU write-shadow. Mask to architectural bits
++		 * [1:0] and store. Host-side MSR is NOT touched -- this is a
++		 * pure virtual shadow so WRMSR+RDMSR round-trip matches bare
++		 * metal regardless of host TSX_CTRL state.
++		 */
++		if (!stealthvm_tsx_ctrl_shadow_enable)
++			return KVM_MSR_RET_UNSUPPORTED;
++		if (!msr_info->host_initiated &&
++		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
++			return 1;			/* #GP: guest without TSX_CTRL CPUID */
++		vcpu->arch.stealthvm_tsx_ctrl_shadow =
++			(u32)(data & STEALTHVM_TSX_CTRL_WRITE_MASK);
++		break;
+ #ifdef CONFIG_X86_64
+ 	case MSR_IA32_XFD:
+ 		if (!msr_info->host_initiated &&
+@@ -2591,14 +2638,6 @@
+ 			return 0;
+ 		msr_info->data = vcpu->arch.arch_capabilities;
+ 		break;
+-	case MSR_IA32_TSX_CTRL:
+-		if (!msr_info->host_initiated &&
+-		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
+-			return 1;
+-		if (stealthvm_sidechan_tsx_ctrl_apply(vcpu, msr_info))
+-			return 0;
+-		msr_info->data = vcpu->arch.ia32_tsx_ctrl;
+-		break;
+ 	case MSR_IA32_PERF_CAPABILITIES:
+ 		if (!guest_cpu_cap_has(vcpu, X86_FEATURE_PDCM))
+ 			return KVM_MSR_RET_UNSUPPORTED;
+@@ -2843,6 +2882,15 @@
+ 	case MSR_MISC_FEATURES_ENABLES:
+ 		msr_info->data = vcpu->arch.msr_misc_features_enables;
+ 		break;
++	case MSR_IA32_TSX_CTRL:
++		if (!stealthvm_tsx_ctrl_shadow_enable)
++			return KVM_MSR_RET_UNSUPPORTED;
++		if (!msr_info->host_initiated &&
++		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
++			return 1;			/* #GP: no TSX_CTRL CPUID */
++		/* Per-vCPU coherence: read == last-written (masked). */
++		msr_info->data = (u64)vcpu->arch.stealthvm_tsx_ctrl_shadow;
++		break;
+ 	case MSR_K7_HWCR:
+ 		msr_info->data = vcpu->arch.msr_hwcr;
+ 		break;

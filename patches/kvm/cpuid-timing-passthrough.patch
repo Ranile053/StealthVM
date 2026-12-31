@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000042 Mon Sep 17 00:00:00 2001
+From: StealthVM R23 CPUID16 <stealthvm@local>
+Subject: [PATCH] KVM: x86: forward host CPUID timing-info leaves 0x15/0x16
+ to host-passthrough guests (gated, bounded)
+
+R23 CPUID16 -- make a KVM host-passthrough guest observe the host's real
+CPUID basic timing-info leaves 0x15 (TSC / core-crystal clock ratio) and
+0x16 (processor base/max/bus frequency MHz) instead of all-zero.
+
+Root cause (verified against QEMU 11.0.3 + Linux 6.6 reference sources):
+  * QEMU target/i386/cpu.c cpu_x86_cpuid() has no case for 0x15/0x16, so
+    those leaves fall through to default: and are emitted as all-zero.
+    x86_cpuid_set_tsc_freq() only sets env->tsc_khz / env->user_tsc_khz
+    (cpu.c:7574); it does NOT populate basic leaf 0x15/0x16.
+  * kvm_x86_build_cpuid() drops any leaf whose four registers are all
+    zero (reference/qemu/target/i386/kvm/kvm.c:1976-1987), so QEMU hands
+    KVM no 0x16 entry at all for -cpu host.
+  * In KVM, kvm_cpuid() therefore finds no explicit guest entry for
+    0x16; for an in-range Intel leaf with no entry it returns all-zero
+    (arch/x86/kvm/cpuid.c else-branch).  tsc-frequency= drives
+    KVM_SET_TSC_KHZ, the hypervisor leaf 0x40000010 and invtsc, NOT the
+    basic 0x15/0x16 leaves.
+
+Fix is placed at the final CPUID emulation boundary -- kvm_cpuid() --
+rather than in QEMU, because that is where the guest-visible value is
+ultimately resolved and where the max-basic-leaf and explicit-entry
+precedence rules already live:
+
+  * An explicit guest CPUID entry still wins: kvm_cpuid() matches it
+    first (kvm_find_cpuid_entry_index), so this code runs only when no
+    entry exists for the leaf.  QEMU-provided 0x15/0x16 (if any) is
+    untouched.
+  * The guest max basic leaf (CPUID.0:EAX) is respected: if the guest's
+    leaf-0 EAX is below the requested function the leaf is NOT exposed
+    (Intel out-of-range redirect is left to the existing path; the
+    helper additionally re-checks function <= best->eax).
+  * Host support is respected: if the host's max basic leaf is below the
+    function, or the host leaf reads back all-zero, nothing is
+    fabricated -- the upstream zero is preserved.
+
+Gating: the whole behaviour is behind the new kvm.ko module parameter
+cpuid_timing_passthrough (storage + module_param in
+arch/x86/kvm/stealthvm_params.c, R13 G4 single source of truth).  It
+defaults to 0, so a stock build (or one with the knob off) is
+byte-for-byte upstream.  modules/08-kvm-patch.sh sets it to 1 through
+/etc/modprobe.d/, written only after a STEALTHVM_KVM_BUILD=1 build + install
+succeeded and CPUID_TIMING_PASSTHROUGH=true (default).
+
+No new sub-leaves: 0x15 and 0x16 are single-index leaves; the guest ECX
+index is forwarded verbatim to the host cpuid_count().
+----
+ arch/x86/kvm/cpuid.c           | 61 ++++++++++++++++++++++++++++++++++++++++++
+ arch/x86/kvm/stealthvm_params.c | 21 +++++++++++++++
+ 2 files changed, 82 insertions(+)
+
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -2264,6 +2264,54 @@
+ 	return kvm_find_cpuid_entry_index(vcpu, basic->eax, index);
+ }
+ 
++/*
++ * R23 (CPUID16): forward host CPUID timing-info leaves 0x15/0x16.
++ *
++ * Storage for the gate lives in arch/x86/kvm/stealthvm_params.c (R13 G4
++ * single source of truth); cpuid.c is the sole in-tree consumer, so it
++ * declares the extern inline (same pattern as the R11 D2 persona knobs).
++ */
++extern bool stealthvm_cpuid_timing_passthrough;
++
++/*
++ * Forward the host's CPUID basic leaf @function (0x15 or 0x16) into
++ * *eax..*edx for a host-passthrough guest, subject to three guards:
++ *
++ *   1. the guest's max basic leaf (CPUID.0:EAX) must cover @function --
++ *      never expose a leaf past the guest's advertised boundary;
++ *   2. the host must actually implement @function (host CPUID.0:EAX);
++ *   3. the host leaf must be non-zero -- if the host reports the leaf
++ *      empty we keep the upstream zero rather than fabricate a value.
++ *
++ * Callers invoke this only when NO explicit guest CPUID entry exists for
++ * @function; an explicit entry always wins, as it is matched earlier in
++ * kvm_cpuid().  No-op unless stealthvm_cpuid_timing_passthrough is set.
++ */
++static void stealthvm_cpuid_forward_timing_leaf(struct kvm_vcpu *vcpu,
++					       u32 function, u32 index,
++					       u32 *eax, u32 *ebx,
++					       u32 *ecx, u32 *edx)
++{
++	struct kvm_cpuid_entry2 *best;
++	u32 h_eax = 0, h_ebx = 0, h_ecx = 0, h_edx = 0;
++
++	best = kvm_find_cpuid_entry(vcpu, 0);
++	if (!best || function > best->eax)
++		return;
++
++	if (cpuid_eax(0) < function)
++		return;
++
++	cpuid_count(function, index, &h_eax, &h_ebx, &h_ecx, &h_edx);
++	if (!(h_eax | h_ebx | h_ecx | h_edx))
++		return;
++
++	*eax = h_eax;
++	*ebx = h_ebx;
++	*ecx = h_ecx;
++	*edx = h_edx;
++}
++
+ bool kvm_cpuid(struct kvm_vcpu *vcpu, u32 *eax, u32 *ebx,
+ 	       u32 *ecx, u32 *edx, bool exact_only)
+ {
+@@ -2313,6 +2361,19 @@
+ 				*edx = entry->edx;
+ 			}
+ 		}
++		/*
++		 * R23 (CPUID16): with no explicit entry, forward the host's
++		 * timing-info leaves 0x15/0x16 for a host-passthrough guest
++		 * (bounded by the guest max basic leaf and host support).
++		 * Gated off by default, so this is a strict upstream no-op
++		 * unless stealthvm_cpuid_timing_passthrough is set.
++		 */
++		else if (!exact_only &&
++			 READ_ONCE(stealthvm_cpuid_timing_passthrough) &&
++			 (function == 0x15 || function == 0x16)) {
++			stealthvm_cpuid_forward_timing_leaf(vcpu, function, index,
++							   eax, ebx, ecx, edx);
++		}
+ 	}
+ 	trace_kvm_cpuid(orig_function, index, *eax, *ebx, *ecx, *edx, exact,
+ 			used_max_basic);
+diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
+--- a/arch/x86/kvm/stealthvm_params.c
++++ b/arch/x86/kvm/stealthvm_params.c
+@@ -255,3 +255,24 @@
+ module_param_named(amd_cppc_highest, stealthvm_amd_cppc_highest, uint, 0644);
+ MODULE_PARM_DESC(amd_cppc_highest,
+ 	"R11 D5: AMD CPPC highest-performance capability value (0=passthrough).");
++
++/* -----------------------------------------------------------------
++ * R23 (CPUID16): host CPUID timing-info leaf passthrough.
++ *
++ * Gates stealthvm_cpuid_forward_timing_leaf() in arch/x86/kvm/cpuid.c,
++ * which forwards host CPUID basic leaves 0x15 (TSC / core-crystal clock)
++ * and 0x16 (processor frequency) to a KVM host-passthrough guest when,
++ * and only when, (a) this knob is on, (b) the guest's max basic leaf
++ * (CPUID.0:EAX) covers the leaf, and (c) the host actually implements it.
++ * Default 0 == strict upstream behaviour (the leaf reads as 0 / Intel
++ * out-of-range redirect), so a =0 kvm.ko is byte-for-byte upstream.
++ * sysfs: /sys/module/kvm/parameters/cpuid_timing_passthrough
++ * ----------------------------------------------------------------- */
++bool stealthvm_cpuid_timing_passthrough __read_mostly;
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_cpuid_timing_passthrough);
++module_param_named(cpuid_timing_passthrough, stealthvm_cpuid_timing_passthrough,
++		   bool, 0644);
++MODULE_PARM_DESC(cpuid_timing_passthrough,
++	"R23: forward host CPUID basic leaves 0x15/0x16 to host-passthrough "
++	"guests, bounded by the guest max basic leaf and host support "
++	"(0=off, strict upstream).");
+
+-- 
+2.44.0

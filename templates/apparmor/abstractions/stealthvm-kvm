@@ -1,0 +1,64 @@
+# StealthVM R9 D3 - KVM access abstraction (AppArmor)
+#
+# Included into the libvirt-qemu AppArmor profile so that:
+#   1. QEMU and its libvirt-qemu hook helpers can open /dev/kvm r/w.
+#   2. StealthVM-added ioctls succeed (KVM_QUEUE_STEALTHVM_VM_UUID,
+#      KVM_GET/SET_STEALTHVM_ANCHOR_STATE, future rounds).
+#   3. StealthVM state trees under /opt, /var/lib, /run, /var/log are
+#      readable/writable as appropriate.
+#
+# Ownership: StealthVM modules/26-apparmor.sh. Do not edit directly.
+# Marker line below is matched by the installer.
+# STEALTHVM_APPARMOR_ABSTRACTION_MARKER_V1
+
+  # ---------------------------------------------------------------
+  # /dev/kvm access
+  # ---------------------------------------------------------------
+  /dev/kvm rwk,
+  # ioctl /dev/kvm,  (enable once apparmor_parser >= 3.0 is confirmed)
+
+  /sys/module/kvm/parameters/* r,
+  /sys/module/kvm_intel/parameters/* r,
+  /sys/module/kvm_amd/parameters/* r,
+
+  # ---------------------------------------------------------------
+  # StealthVM state trees. If STEALTHVM_PREFIX is another directory, module 26
+  # repeats the two /opt/stealthvm rules for it.
+  # ---------------------------------------------------------------
+  /opt/stealthvm/ r,
+  /opt/stealthvm/** r,
+
+  /var/lib/stealthvm/ rw,
+  /var/lib/stealthvm/** rwk,
+
+  /run/stealthvm/ rw,
+  /run/stealthvm/** rwk,
+
+  /var/log/stealthvm/ w,
+  /var/log/stealthvm/** w,
+
+  # ---------------------------------------------------------------
+  # Capabilities
+  # ---------------------------------------------------------------
+  # SV-040 (least privilege): no added capability is required here.
+  #
+  # The StealthVM ioctls (KVM_QUEUE_STEALTHVM_VM_UUID,
+  # KVM_GET/SET_STEALTHVM_ANCHOR_STATE) are ordinary KVM dev/VM-fd ioctls
+  # dispatched through kvm_dev_ioctl / kvm_arch_vm_ioctl. KVM gates them on
+  # ownership of the already-open /dev/kvm fd (granted by `/dev/kvm rwk,`
+  # above), NOT on a process capability: none of the StealthVM handlers call
+  # capable()/ns_capable(CAP_SYS_ADMIN|CAP_SYS_PTRACE) (verified across
+  # patches/kvm/{stealthvm-uuid-ioctl,anchor-migration,hv-persona-full}.patch).
+  #
+  # The previous revision granted `capability sys_admin,` and
+  # `capability sys_ptrace,` to EVERY QEMU domain that includes this shared
+  # abstraction. sys_admin is near-root-equivalent and sys_ptrace permits
+  # cross-process inspection, so both materially weakened the QEMU sandbox for
+  # all guests while buying nothing the ioctls actually need. They are removed.
+  #
+  # If a FUTURE ioctl genuinely requires a capability, grant the single
+  # narrowest capability in only the specific profile/domain that needs it
+  # (e.g. a per-guest `#include <abstractions/...>` or an inline rule in that
+  # one profile) — never re-add a broad grant to this shared abstraction.
+
+# end STEALTHVM_APPARMOR_ABSTRACTION_MARKER_V1

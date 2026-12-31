@@ -1,0 +1,109 @@
+# StealthVM R11 D4 v13-amd-srat-ccd (R20 F1 pristine-rewrite, scaffolding-only)
+#
+# Adds AMD multi-CCD proximity-domain shaping scaffolding to acpi-build.c:
+# includes, forward decl for v14's HMAT/SLIT helper, and the five
+# stealthvm_amd_* helper functions (profile check, CCD counts,
+# per-apic CCD assignment, parity guard, DIMM parser).
+#
+# R20 F1 trim: the original v13 shipped three additional "wire-up"
+# hunks that modified build_srat()'s loop body to call these helpers.
+# Those hunks assumed v8-srat-x2apic-affinity had already extended
+# build_srat with stealthvm_srat_parity_guard() / stealthvm_srat_x2apic_forced()
+# call sites and a prox_dom local.  Pristine QEMU 11.0.3 has neither,
+# so those three hunks moved behind the AutoVirt base patch (see
+# autovirt-requirements.md).  The scaffolding hunks retained here
+# compile cleanly against pristine (dead-code helpers, no call sites);
+# the AutoVirt base adds the call sites that wire them up.
+#
+# Env-var surface (unchanged):
+#   STEALTHVM_AMD_PROFILE          - genoa-9654|genoa-9354|bergamo-9754|
+#                                     siena-8534pn|turin-9755
+#   STEALTHVM_AMD_CCD_COUNT        - default 1
+#   STEALTHVM_AMD_CORES_PER_CCD    - default 1
+#   STEALTHVM_AMD_DIMM_MAP         - "ch:base_hex:len_hex;ch:..."
+#   STEALTHVM_AMD_DIMM_CHANNELS    - default 12 (SP5) / 6 (SP6)
+#   STEALTHVM_SRAT_X2APIC_FORCE    - must be 1 when STEALTHVM_AMD_PROFILE set
+#   STEALTHVM_PROFILE_NAME         - must NOT be an Intel profile
+#
+# Order dependency: v12a-env-helpers.patch must apply first so
+# stealthvm_env_u32() / stealthvm_srat_x2apic_forced() are declared.
+# (Pre-R24 F1 the helper was spelled v12.5-env-helpers.patch.)
+
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -40,1 +40,5 @@
+ #include "hw/acpi/aml-build.h"
++#include "hw/acpi/stealthvm.h"
++
++/* R13 v13: forward decl; v14 defines it as 'static void' later in this TU. */
++static void stealthvm_build_amd_hmat_slit(GArray *, BIOSLinker *, MachineState *);
+@@ -195,1 +199,68 @@
++/* R11 D4: AMD CCD helpers -- read from m35-written env. */
++static bool stealthvm_amd_profile_set(void)
++{
++    const char *env = g_getenv("STEALTHVM_AMD_PROFILE");
++    return env && *env;
++}
++
++static uint32_t stealthvm_amd_ccd_count(void)
++{
++    return stealthvm_env_u32("STEALTHVM_AMD_CCD_COUNT", 1);
++}
++
++static uint32_t stealthvm_amd_cores_per_ccd(void)
++{
++    return stealthvm_env_u32("STEALTHVM_AMD_CORES_PER_CCD", 1);
++}
++
++static uint32_t stealthvm_amd_ccd_for_apic(uint32_t apic_id,
++                                             uint32_t threads_per_core)
++{
++    uint32_t cores_per_ccd  = stealthvm_amd_cores_per_ccd();
++    uint32_t threads_per_ccd = cores_per_ccd * MAX(1u, threads_per_core);
++    uint32_t ccd_count      = stealthvm_amd_ccd_count();
++    if (!threads_per_ccd) return 0;
++    return (apic_id / threads_per_ccd) % ccd_count;
++}
++
++static void stealthvm_amd_parity_guard(void)
++{
++    if (!stealthvm_amd_profile_set()) return;
++    if (!stealthvm_srat_x2apic_forced()) {
++        error_report("R11 D4: STEALTHVM_AMD_PROFILE set but "
++                     "STEALTHVM_SRAT_X2APIC_FORCE unset -- Zen4 SRAT is "
++                     "x2APIC-only (every CPU must be Type 2).");
++        exit(1);
++    }
++    {
++        const char *p = g_getenv("STEALTHVM_PROFILE_NAME");
++        if (p && (!strcmp(p, "adl") || !strcmp(p, "rpl") || !strcmp(p, "skx") ||
++                   !strcmp(p, "icx") || !strcmp(p, "spr"))) {
++            error_report("R11 D4: AMD and Intel profiles are mutually exclusive "
++                         "(STEALTHVM_PROFILE_NAME='%s', STEALTHVM_AMD_PROFILE='%s').",
++                         p, g_getenv("STEALTHVM_AMD_PROFILE"));
++            exit(1);
++        }
++    }
++}
++
++static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
++                                   uint64_t *len_out)
++{
++    const char *env = g_getenv("STEALTHVM_AMD_DIMM_MAP");
++    char *copy, *saveptr = NULL, *tok;
++    bool found = false;
++    if (!env || !*env) return false;
++    copy = g_strdup(env);
++    for (tok = strtok_r(copy, ";", &saveptr); tok; tok = strtok_r(NULL, ";", &saveptr)) {
++        uint32_t ch; uint64_t base, len;
++        if (sscanf(tok, "%u:%llx:%llx", &ch, (unsigned long long *)&base,
++                   (unsigned long long *)&len) == 3 && ch == which) {
++            *base_out = base; *len_out = len; found = true; break;
++        }
++    }
++    g_free(copy);
++    return found;
++}
++
+ static void acpi_align_size(GArray *blob, unsigned align)

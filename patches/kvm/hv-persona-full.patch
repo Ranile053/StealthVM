@@ -1,0 +1,620 @@
+# StealthVM R7.1 D3 - hv-persona-full (R7 + BLOCKER-7 + BLOCKER-8 + cross-group)
+#  + R23 follow-up C (WP1/WP2/WP4): wire the two previously-reserved knobs and
+#    correct the HvGetVpIndexFromApicId dispatch. No kvm_host.h change in R23.
+#
+# Adds (all gated on stealthvm_hv_enable=1 AND per-feature knob):
+#  - HvCallGetVpIndexFromApicId (0x0074) - VpIndex routed through
+#    stealthvm_hv_vpindex() (R6.1 symbol, hv-msr-shape) when the crc knob is set.
+#    R23 WP4: it is a TLFS *rep* hypercall - the rep input (HV_APIC_ID[]) begins
+#    after the 16-byte fixed header (STEALTHVM_HV_GET_VP_INDEX_HDR_LEN), the u64
+#    result encodes reps-completed in bits [43:32] (HV_HYPERCALL_REP_COMP_OFFSET),
+#    result_gpa is passed by value, and the APIC-id accessor is the in-tree
+#    kvm_xapic_id() (the R7.1 draft called kvm_apic_id(), which does not exist in
+#    v6.6, so the handler never actually compiled).
+#  - HvCallSendSyntheticClusterIpi(Ex) latency + recipient unshape
+#  - HV_X64_MSR_VP_ASSIST_PAGE (TLFS v9 struct hv_vp_assist_page). R23 WP1: on
+#    enable, stealthvm_hv_fill_vp_assist_page() resets ONLY the KVM-owned status
+#    fields (apic_assist @0x00, vtl_entry_reason @0x08, synthetic timer @0x38)
+#    through kvm_vcpu_map(), and PRESERVES the guest-owned nested-virt fields
+#    (nested_control @0x20, enlighten_vmentry @0x28, current_nested_vmcs @0x30)
+#    that the DirectHypercall / enlighten-vmentry features read back. The R7.1
+#    draft's "VpIndex @0x08 / SNCX @0x20" writes are removed: those offsets are
+#    vtl_entry_reason and nested_control, so stamping them corrupted nested VBS
+#    state - which is why the helper was never wired. Knob 0 = exact upstream
+#    apic_assist-only clear.
+#  - HV_X64_MSR_TIME_REF_COUNT rebased on sha256(seed|uuid|boot_id) anchor
+#  - HV_X64_MSR_GUEST_OS_ID cross-check against CPUID 0x40000000. R23 WP2:
+#    stealthvm_hv_guest_os_id_vendor_match() is wired into the write path - a
+#    non-zero identity write requires the partition to advertise "Microsoft Hv";
+#    composes with (independent of) stealthvm_hv_guest_os_id_strict.
+#  - CPUID 0x40000080..0x40000085 REPLACE-IN-PLACE (default off; R6.1 wins)
+#  - HV_X64_MSR_CRASH_P0..P4 + CRASH_CTL partition-reset simulation
+#
+# Apply AFTER patches/kvm/hv-msr-shape.patch.
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1156,6 +1156,13 @@
+ 	struct kvm_hv_syndbg hv_syndbg;
+ 
+ 	bool xsaves_xsavec_checked;
++
++	/* R7.1 D3 persona state */
++	u64  stealthvm_hv_partition_start_ns;
++	u32  stealthvm_hv_partition_generation;
++	u64  stealthvm_hv_crash_p[5];
++	u64  stealthvm_hv_crash_ctl;
++	bool stealthvm_hv_in_reset;
+ };
+ #endif
+ 
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -35,6 +35,10 @@
+ #include <linux/crc32c.h>
+ #include <linux/stealthvm-params.h>
+ #include <linux/eventfd.h>
++#include <linux/delay.h>
++#include <linux/uuid.h>
++#include <linux/jhash.h>
++#include <asm/unaligned.h>
+ #include <crypto/hash.h>
+ 
+ #include <asm/apicdef.h>
+@@ -234,6 +238,92 @@
+ MODULE_PARM_DESC(stealthvm_hv_tlfs5,
+ 	"R6.1 D2: synthesize Hyper-V TLFS v5 nested CPUID leaves 0x40000080..0x4000008A.");
+ 
++/* R7.1 D3: TLFS layout pins - canonical home (deduplicated from sister patches).
++ * R23 WP1 also pins current_nested_vmcs: stealthvm_hv_fill_vp_assist_page()
++ * preserves exactly {nested_control, enlighten_vmentry, current_nested_vmcs} as
++ * guest/L1-owned, so a TLFS reshuffle of any of the three is a build error. */
++static_assert(offsetof(struct hv_vp_assist_page, nested_control) == 32);
++static_assert(offsetof(struct hv_vp_assist_page, enlighten_vmentry) == 40);
++static_assert(offsetof(struct hv_vp_assist_page, current_nested_vmcs) == 48);
++
++/* ---- R7.1 D3 persona knobs ---- */
++static bool stealthvm_hv_get_vp_idx __read_mostly = true;
++module_param_named(stealthvm_hv_get_vp_idx, stealthvm_hv_get_vp_idx, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_get_vp_idx,
++	"R7.1 D3: handle HvCallGetVpIndexFromApicId (0x0074) hypercall.");
++
++static bool stealthvm_hv_ipi_latency __read_mostly = true;
++module_param_named(stealthvm_hv_ipi_latency, stealthvm_hv_ipi_latency, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_latency,
++	"R7.1 D3: add Windows-shaped ndelay to HvCallSendSyntheticClusterIpi(Ex).");
++
++static unsigned int stealthvm_hv_ipi_lat_ns_min __read_mostly = 500;
++module_param_named(stealthvm_hv_ipi_lat_ns_min, stealthvm_hv_ipi_lat_ns_min, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_lat_ns_min,
++	"R7.1 D3: minimum IPI latency in ns (default 500; floor clamped to 100).");
++
++static unsigned int stealthvm_hv_ipi_lat_ns_max __read_mostly = 2000;
++module_param_named(stealthvm_hv_ipi_lat_ns_max, stealthvm_hv_ipi_lat_ns_max, uint, 0444);
++MODULE_PARM_DESC(stealthvm_hv_ipi_lat_ns_max,
++	"R7.1 D3: maximum IPI latency in ns (default 2000; ceiling clamped to 10000).");
++
++static bool stealthvm_hv_vp_assist_full __read_mostly = true;
++module_param_named(stealthvm_hv_vp_assist_full, stealthvm_hv_vp_assist_full, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_vp_assist_full,
++	"R23 WP1: on HV_X64_MSR_VP_ASSIST_PAGE enable, (re)init only the KVM-owned TLFS v9 struct hv_vp_assist_page fields (apic_assist, vtl_entry_reason, synthetic_time_unhalted_timer_expired) via kvm_vcpu_map, preserving guest-owned nested_control/enlighten_vmentry/current_nested_vmcs. 0 = exact upstream apic_assist-only clear.");
++
++static bool stealthvm_hv_time_ref_partition __read_mostly = true;
++module_param_named(stealthvm_hv_time_ref_partition, stealthvm_hv_time_ref_partition, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_time_ref_partition,
++	"R7.1 D3: rebase HV_X64_MSR_TIME_REF_COUNT on sha256(seed|uuid|boot_id) partition anchor.");
++
++static bool stealthvm_hv_guest_os_id_vendor_check __read_mostly = true;
++module_param_named(stealthvm_hv_guest_os_id_vendor_check, stealthvm_hv_guest_os_id_vendor_check, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_guest_os_id_vendor_check,
++	"R23 WP2: on a non-zero HV_X64_MSR_GUEST_OS_ID write, require the partition to advertise \"Microsoft Hv\" in CPUID 0x40000000 (stealthvm_hv_guest_os_id_vendor_match); reject incoherent configs with #GP. Composes with (independent of) stealthvm_hv_guest_os_id_strict; 0 = preserve strict-only behaviour.");
++
++/* CROSS-GROUP FIX: default FALSE so R6.1 TLFS v5 wins unless module 17
++ * explicitly flips this to 1. When set, fill_tlfs_v8 REPLACES v5 entries. */
++static bool stealthvm_hv_tlfs_v8 __read_mostly;
++module_param_named(stealthvm_hv_tlfs_v8, stealthvm_hv_tlfs_v8, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_tlfs_v8,
++	"R7.1: replace R6.1 TLFS v5 bits at 0x40000080..0x40000085 in place.");
++
++static bool stealthvm_hv_crash_reset __read_mostly = true;
++module_param_named(stealthvm_hv_crash_reset, stealthvm_hv_crash_reset, bool, 0444);
++MODULE_PARM_DESC(stealthvm_hv_crash_reset,
++	"R7.1 D3: HV_X64_MSR_CRASH_CTL notify triggers simulated partition reset (clears P0..P4, re-seeds anchor).");
++
++#define STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID 0x0074
++/*
++ * R23 WP4: TLFS HvGetVpIndexFromApicId (0x0074) fixed input header that
++ * precedes the rep input array: HV_PARTITION_ID PartitionId (8) +
++ * HV_VTL TargetVtl (1) + 7 reserved = 16 bytes. The rep input
++ * (HV_APIC_ID[], 4B each) begins at ingpa + this length; the rep output
++ * (HV_VP_INDEX[], 4B each) has no fixed header and begins at outgpa.
++ */
++#define STEALTHVM_HV_GET_VP_INDEX_HDR_LEN             16
++#define STEALTHVM_HV_CRASH_CTL_NOTIFY                 0x8000000000000000ULL
++
++/*
++ * R18 F6: both stealthvm_hv_vpindex() and stealthvm_hv_seed[] are defined
++ * file-static in this same TU (arch/x86/kvm/hyperv.c) by R6.1 hv-msr-shape;
++ * the earlier extern decls both got the name/type wrong (the function is
++ * stealthvm_hv_vpindex, not stealthvm_hv_shape_vp_index, and the seed is a
++ * char[128], not a u8[]).  No extern is needed inside a TU that already
++ * owns the definition.
++ */
++#define STEALTHVM_HV_SEED_LEN 32
++
++static int  stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa);
++static bool stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu);
++static void stealthvm_hv_fill_tlfs_v8(struct kvm_cpuid_entry2 *entries, int *nent, int maxnent);
++static void stealthvm_hv_shape_ipi_latency(void);
++static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm);
++static u64  stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu, u64 param_gpa, u64 result_gpa, u16 rep_cnt);
++static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
++void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
++
+ #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN10     0x8600270000000000ULL
+ #define STEALTHVM_HV_GUEST_OS_ID_WIN_SRV   0x8200270000000000ULL
+@@ -1758,6 +1848,23 @@
+ 			kvm_inject_gp(vcpu, 0);
+ 			return 1;
+ 		}
++		/*
++		 * R23 WP2: partition vendor coherence. A guest that writes a
++		 * non-zero OS identity must be running on a partition that
++		 * advertises "Microsoft Hv" in CPUID 0x40000000; otherwise the
++		 * GUEST_OS_ID write and the CPUID vendor signature contradict
++		 * each other. Reject fail-closed with #GP, the same shape the
++		 * strict check uses. This is independent of (and composes with)
++		 * stealthvm_hv_guest_os_id_strict: a zero write always clears the
++		 * identity and is never vendor-checked.
++		 */
++		if (!host && data && stealthvm_hv_is_active() &&
++		    stealthvm_hv_guest_os_id_vendor_check &&
++		    !stealthvm_hv_guest_os_id_vendor_match(vcpu)) {
++			trace_kvm_hv_guest_os_id_reject(vcpu->vcpu_id, data);
++			kvm_inject_gp(vcpu, 0);
++			return 1;
++		}
+ 		hv->hv_guest_os_id = data;
+ 		/* setting guest os id to zero disables hypercall page */
+ 		if (!hv->hv_guest_os_id)
+@@ -1826,10 +1933,20 @@
+ 		}
+ 		break;
+ 	case HV_X64_MSR_CRASH_P0 ... HV_X64_MSR_CRASH_P4:
++		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
++			hv->stealthvm_hv_crash_p[msr - HV_X64_MSR_CRASH_P0] = data;
++			return 0;
++		}
+ 		return kvm_hv_msr_set_crash_data(kvm,
+ 						 msr - HV_X64_MSR_CRASH_P0,
+ 						 data);
+ 	case HV_X64_MSR_CRASH_CTL:
++		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
++			hv->stealthvm_hv_crash_ctl = data;
++			if (data & STEALTHVM_HV_CRASH_CTL_NOTIFY)
++				stealthvm_hv_crash_simulate_reset(vcpu->kvm);
++			break;
++		}
+ 		if (host)
+ 			return kvm_hv_msr_set_crash_ctl(kvm, data);
+ 
+@@ -1950,9 +2067,23 @@
+ 		 * Clear apic_assist portion of struct hv_vp_assist_page
+ 		 * only, there can be valuable data in the rest which needs
+ 		 * to be preserved e.g. on migration.
++		 *
++		 * R23 WP1: when stealthvm_hv_vp_assist_full is set, route the
++		 * clear through a full-TLFS-v9-layout-aware helper that resets
++		 * only the KVM-owned status fields and preserves every
++		 * guest-owned field (nested_control / enlighten_vmentry /
++		 * current_nested_vmcs, consumed by the DirectHypercall and
++		 * enlighten-vmentry features) plus the migration-preserved
++		 * remainder. stealthvm_hv_vp_assist_full=0 regresses to the
++		 * exact upstream apic_assist-only __put_user() below.
+ 		 */
+-		if (put_user(0, (u32 __user *)addr))
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_vp_assist_full)) {
++			if (stealthvm_hv_fill_vp_assist_page(vcpu, gfn_to_gpa(gfn)))
++				return 1;
++		} else if (put_user(0, (u32 __user *)addr)) {
+ 			return 1;
++		}
+ 		hv_vcpu->hv_vapic = data;
+ 		kvm_vcpu_mark_page_dirty(vcpu, gfn);
+ 		if (kvm_lapic_set_pv_eoi(vcpu,
+@@ -2030,6 +2161,22 @@
+ 		break;
+ 	case HV_X64_MSR_TIME_REF_COUNT:
+ 		data = get_time_ref_counter(kvm);
++		/* BLOCKER-7: use SHA-256(seed|uuid|boot_id) anchor. */
++		if (stealthvm_hv_is_active() && stealthvm_hv_time_ref_partition) {
++			u64 start = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
++			u64 now   = ktime_get_boottime_ns();
++			if (unlikely(!start)) {
++				stealthvm_hv_init_partition_anchor(kvm);
++				start = READ_ONCE(hv->stealthvm_hv_partition_start_ns);
++			}
++			/*
++			 * SV-044: when no VM UUID has been populated yet the anchor
++			 * stays unset (init is a no-op); keep stock time-ref counting
++			 * instead of formatting uptime/100 and retry on the next read.
++			 */
++			if (start)
++				data = (now > start) ? (now - start) / 100ULL : 0ULL;
++		}
+ 		break;
+ 	case HV_X64_MSR_REFERENCE_TSC:
+ 		data = hv->hv_tsc_page;
+@@ -3164,8 +3311,27 @@
+ 			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			break;
+ 		}
++		/* CROSS-GROUP FIX: un-shape recipient VpIndex array (shaped
++		 * -> raw) before stock kvm_hv_send_ipi() matches it against
++		 * target->vcpu_idx.  Also add Windows-shaped ndelay. */
++		if (stealthvm_hv_is_active()) {
++			stealthvm_hv_shape_ipi_latency();
++			if (stealthvm_hv_unshape_ipi_recipients(vcpu, &hc)) {
++				ret = HV_STATUS_INVALID_PARAMETER;
++				break;
++			}
++		}
+ 		ret = kvm_hv_send_ipi(vcpu, &hc);
+ 		break;
++
++	case STEALTHVM_HV_HCALL_GET_VP_INDEX_FROM_APIC_ID:
++		if (stealthvm_hv_is_active() && stealthvm_hv_get_vp_idx) {
++			ret = stealthvm_hv_handle_get_vp_index(vcpu,
++				hc.ingpa, hc.outgpa, hc.rep_cnt);
++			break;
++		}
++		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
++		break;
+ 	case HVCALL_POST_DEBUG_DATA:
+ 	case HVCALL_RETRIEVE_DEBUG_DATA:
+ 		if (unlikely(hc.fast)) {
+@@ -3500,6 +3666,10 @@
+ 		stealthvm_hv_fill_nested_tlfs5(cpuid_entries, &nent,
+ 					       ARRAY_SIZE(cpuid_entries));
+ 
++	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
++	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
++		stealthvm_hv_fill_tlfs_v8(cpuid_entries, &nent, ARRAY_SIZE(cpuid_entries));
++
+ 	if (copy_to_user(entries, cpuid_entries,
+ 			 nent * sizeof(struct kvm_cpuid_entry2)))
+ 		return -EFAULT;
+@@ -3507,6 +3677,329 @@
+ 	return 0;
+ }
+ 
++/* ==== R7.1 D3 helpers ==== */
++
++/*
++ * BLOCKER-8 + CROSS-GROUP: route VpIndex output through R6.1 shape helper.
++ *
++ * R23 WP4: HvGetVpIndexFromApicId (0x0074) is a TLFS *rep* hypercall. Two
++ * fidelity fixes over the R7.1 draft:
++ *   1. The rep input array of HV_APIC_ID begins AFTER the 16-byte fixed
++ *      input header (PartitionId + TargetVtl + reserved), not at ingpa+0
++ *      (which read PartitionId as the first APIC id). See
++ *      STEALTHVM_HV_GET_VP_INDEX_HDR_LEN.
++ *   2. The u64 result must encode "reps completed" in bits [43:32]
++ *      (HV_HYPERCALL_REP_COMP_OFFSET); a plain 0 told the guest that zero
++ *      reps completed. On a mid-array failure the count completed so far
++ *      is returned alongside the error status, as real Hyper-V does.
++ * The return type widens to u64 so the rep-completion field is not lost to
++ * an int truncation.
++ */
++static u64 stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu,
++					    u64 param_gpa, u64 result_gpa,
++					    u16 rep_cnt)
++{
++	struct kvm *kvm = vcpu->kvm;
++	struct kvm_vcpu *target;
++	u32 apic_id, found_idx;
++	unsigned long i;
++	u16 rep;
++
++	if (!rep_cnt) rep_cnt = 1;
++
++	for (rep = 0; rep < rep_cnt; rep++) {
++		if (kvm_read_guest(kvm,
++				   param_gpa + STEALTHVM_HV_GET_VP_INDEX_HDR_LEN +
++				   (u64)rep * sizeof(u32),
++				   &apic_id, sizeof(apic_id)))
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
++
++		found_idx = (u32)-1;
++		kvm_for_each_vcpu(i, target, kvm) {
++			/*
++			 * R23 WP4: the R7.1 draft called kvm_apic_id(), which
++			 * does not exist in v6.6 (the handler was never compiled
++			 * because the knob was effectively dormant). The in-tree
++			 * accessor reachable from hyperv.c via "lapic.h" is
++			 * kvm_xapic_id() (8-bit xAPIC id). x2APIC ids > 0xFF are
++			 * out of scope here; VBS Windows guests in this profile
++			 * use xAPIC ids that track the VP index.
++			 */
++			if (kvm_xapic_id(target->arch.apic) == apic_id) {
++				if (READ_ONCE(stealthvm_hv_vp_index_crc))
++					found_idx = stealthvm_hv_vpindex(kvm, (u32)target->vcpu_idx);
++				else
++					found_idx = (u32)target->vcpu_idx;
++				break;
++			}
++		}
++
++		if (found_idx == (u32)-1)
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
++
++		if (kvm_write_guest(kvm, result_gpa + (u64)rep * sizeof(u32),
++				    &found_idx, sizeof(found_idx)))
++			return HV_STATUS_INVALID_PARAMETER |
++			       ((u64)rep << HV_HYPERCALL_REP_COMP_OFFSET);
++	}
++	return HV_STATUS_SUCCESS |
++	       ((u64)rep_cnt << HV_HYPERCALL_REP_COMP_OFFSET);
++}
++
++static void stealthvm_hv_shape_ipi_latency(void)
++{
++	unsigned int lo = READ_ONCE(stealthvm_hv_ipi_lat_ns_min);
++	unsigned int hi = READ_ONCE(stealthvm_hv_ipi_lat_ns_max);
++
++	if (!READ_ONCE(stealthvm_hv_ipi_latency)) return;
++	if (lo < 100)   lo = 100;
++	if (hi > 10000) hi = 10000;
++	if (lo >= hi)   return;
++	ndelay(lo + (get_random_u32() % (hi - lo)));
++}
++
++/*
++ * R23 WP1: full-TLFS-v9-layout-aware (re)initialisation of the guest
++ * VP_ASSIST_PAGE on HV_X64_MSR_VP_ASSIST_PAGE enable, gated by
++ * stealthvm_hv_vp_assist_full. Wired from kvm_hv_set_msr().
++ *
++ * The R7.1 draft wrote a "shaped VpIndex" at offset 0x08 and the ASCII
++ * magic "SNCX" at 0x20. Against the real struct hv_vp_assist_page
++ * (arch/x86/include/asm/hyperv-tlfs.h:405) offset 0x08 is vtl_entry_reason
++ * and 0x20 is nested_control -- a GUEST-owned field whose
++ * features.directhypercall / enlighten_vmentry bits are read back by the
++ * DirectHypercall and enlighten-vmentry features. Zero-filling the whole
++ * page and stamping those offsets would corrupt nested VBS state, which is
++ * exactly why the draft was never wired. This rewrite respects the layout:
++ *
++ *   KVM-owned fields reset to the TLFS v9 clean state on (re)enable:
++ *     apic_assist (0x00)                            -> PV-EOI disarmed
++ *                                                      (upstream parity)
++ *     vtl_entry_reason / vtl_reserved (0x08/0x0C)   -> no pending VTL entry
++ *     synthetic_time_unhalted_timer_expired (0x38)  -> no pending expiry
++ *
++ *   Guest-owned / migration-preserved fields left byte-for-byte intact:
++ *     nested_control (0x20), enlighten_vmentry (0x28),
++ *     current_nested_vmcs (0x30), vtl_ret_x64rax/rcx (0x10/0x18),
++ *     virtualization_fault_information (0x40), intercept_message (0x70),
++ *     vtl_ret_actions (0x170).
++ *
++ * The page is accessed through one coherent kvm_vcpu_map() mapping and
++ * marked dirty on release. Layout offsets are pinned by static_asserts: the
++ * KVM-owned write targets below, and the preserved guest-owned trio at the
++ * TLFS layout-pin block above, so a TLFS reshuffle is a build error, not
++ * silent corruption.
++ */
++static_assert(offsetof(struct hv_vp_assist_page, apic_assist) == 0x00);
++static_assert(offsetof(struct hv_vp_assist_page, vtl_entry_reason) == 0x08);
++static_assert(offsetof(struct hv_vp_assist_page,
++		       synthetic_time_unhalted_timer_expired) == 0x38);
++static int stealthvm_hv_fill_vp_assist_page(struct kvm_vcpu *vcpu, u64 gpa)
++{
++	struct kvm_host_map map;
++	struct hv_vp_assist_page *vp;
++
++	if (kvm_vcpu_map(vcpu, gpa_to_gfn(gpa), &map))
++		return -EFAULT;
++	vp = map.hva;
++
++	/* KVM-owned status fields -> TLFS v9 clean reset. */
++	vp->apic_assist = 0;
++	vp->vtl_entry_reason = 0;
++	vp->vtl_reserved = 0;
++	vp->synthetic_time_unhalted_timer_expired = 0;
++
++	/* Guest-owned nested-virt fields (nested_control / enlighten_vmentry /
++	 * current_nested_vmcs) and the migration-preserved blobs are
++	 * deliberately NOT touched here. */
++
++	kvm_vcpu_unmap(vcpu, &map, true);
++	return 0;
++}
++
++/*
++ * R23 WP2: wired from the HV_X64_MSR_GUEST_OS_ID write path. True iff the
++ * partition advertises the Hyper-V vendor signature "Microsoft Hv" in
++ * CPUID 0x40000000 EBX/ECX/EDX ("Micr"/"osof"/"t Hv" as little-endian
++ * u32s). A guest that writes a Windows GUEST_OS_ID while the partition
++ * does NOT present this signature is an incoherent configuration.
++ */
++static bool stealthvm_hv_guest_os_id_vendor_match(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0x40000000);
++	if (!e) return false;
++	return e->ebx == 0x7263694D && e->ecx == 0x666F736F && e->edx == 0x76482074;
++}
++
++/* CROSS-GROUP FIX: replace-in-place at 0x40000080..0x40000085. */
++static void stealthvm_hv_fill_tlfs_v8(struct kvm_cpuid_entry2 *entries,
++				      int *nent, int maxnent)
++{
++	struct kvm_cpuid_entry2 *e;
++	int n = *nent, i;
++	u32 leaf;
++	bool replaced;
++
++	for (leaf = 0x40000080; leaf <= 0x40000085; ++leaf) {
++		replaced = false; e = NULL;
++		for (i = 0; i < n; i++) {
++			if (entries[i].function == leaf && entries[i].index == 0) {
++				e = &entries[i];
++				replaced = true;
++				break;
++			}
++		}
++		if (!replaced) {
++			if (n >= maxnent) return;
++			e = &entries[n++];
++			memset(e, 0, sizeof(*e));
++			e->function = leaf; e->index = 0;
++		} else {
++			u32 fn = e->function, idx = e->index, flags = e->flags;
++			memset(e, 0, sizeof(*e));
++			e->function = fn; e->index = idx; e->flags = flags;
++		}
++		switch (leaf) {
++		case 0x40000080: e->eax = 0xFU; break;
++		case 0x40000081: e->eax = 0x1U; break;
++		case 0x40000082: e->eax = 0x3U; break;
++		case 0x40000083: e->eax = 0x1U; break;
++		case 0x40000084: break;
++		case 0x40000085: break;
++		}
++	}
++	*nent = n;
++}
++
++/* CROSS-GROUP FIX: un-shape IPI recipient array (shaped -> raw vcpu_idx). */
++static int stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu,
++					       struct kvm_hv_hcall *hc)
++{
++	struct kvm *kvm = vcpu->kvm;
++	struct kvm_vcpu *tv;
++	unsigned long i;
++	u32 shaped_vp, raw_vp;
++	u64 gpa;
++	u16 j;
++
++	if (!READ_ONCE(stealthvm_hv_vp_index_crc) || !hc->rep_cnt)
++		return 0;
++
++	for (j = 0; j < hc->rep_cnt; j++) {
++		if (hc->fast) {
++			shaped_vp = (u32)(hc->xmm[j >> 1] >> ((j & 1) ? 32 : 0));
++		} else {
++			gpa = hc->ingpa +
++			      offsetof(struct hv_send_ipi_ex, vp_set) +
++			      sizeof(u64) + ((u64)j * sizeof(u32));
++			if (kvm_read_guest(kvm, gpa, &shaped_vp, sizeof(shaped_vp)))
++				return -EFAULT;
++		}
++
++		raw_vp = (u32)-1;
++		kvm_for_each_vcpu(i, tv, kvm) {
++			if (stealthvm_hv_vpindex(kvm, (u32)tv->vcpu_idx) == shaped_vp) {
++				raw_vp = (u32)tv->vcpu_idx;
++				break;
++			}
++		}
++		if (raw_vp == (u32)-1) return -ENOENT;
++		if (raw_vp == shaped_vp) continue;
++
++		if (hc->fast) {
++			u64 mask = 0xFFFFFFFFULL << ((j & 1) ? 32 : 0);
++			hc->xmm[j >> 1] &= ~mask;
++			hc->xmm[j >> 1] |= ((u64)raw_vp) << ((j & 1) ? 32 : 0);
++		} else {
++			if (kvm_write_guest(kvm, gpa, &raw_vp, sizeof(raw_vp)))
++				return -EFAULT;
++		}
++	}
++	return 0;
++}
++
++/* BLOCKER-7 FIX: partition-start anchor = boottime - sha256(seed|uuid|boot_id) mod 1yr. */
++void stealthvm_hv_init_partition_anchor(struct kvm *kvm)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	u8  input[STEALTHVM_HV_SEED_LEN + sizeof(uuid_t) + sizeof(uuid_t)];
++	u64 seed_offset, year_ns, now_ns;
++	size_t off = 0;
++
++	if (!stealthvm_hv_is_active() || !READ_ONCE(stealthvm_hv_time_ref_partition))
++		return;
++	if (READ_ONCE(hv->stealthvm_hv_partition_start_ns))
++		return;
++	/*
++	 * R8.2 C1 / SV-044: never derive from the all-zero placeholder UUID.
++	 * Pending-apply at kvm_create_vm() or KVM_SET_STEALTHVM_VM_UUID
++	 * populates the UUID before the first vCPU runs; if neither has run
++	 * yet, leave the anchor unset and let the caller retry.
++	 */
++	if (!READ_ONCE(kvm->arch.stealthvm_vm_uuid_set))
++		return;
++
++	year_ns = 365ULL * 24ULL * 60ULL * 60ULL * NSEC_PER_SEC;
++
++	/* SV-044: domain-separated per-VM salt (shared KDF, includes the
++	 * shared boot seed + boot id; entropy ensured inside the helper). */
++	seed_offset = stealthvm_derive_salt(kvm, "partition-anchor-v1");
++	if (!seed_offset) {
++		/* Allocation/crypto failure fallback: keep the anchor
++		 * deterministic for this boot/VM instead of collapsing to
++		 * the bare host uptime. */
++		stealthvm_boot_entropy_ensure();
++		memcpy(input + off, stealthvm_hv_seed, STEALTHVM_HV_SEED_LEN);
++		off += STEALTHVM_HV_SEED_LEN;
++		memcpy(input + off, kvm->arch.stealthvm_vm_uuid.b, sizeof(uuid_t));
++		off += sizeof(uuid_t);
++		memcpy(input + off, stealthvm_boot_id.b, sizeof(uuid_t));
++		off += sizeof(uuid_t);
++		seed_offset = ((u64)jhash2((const u32 *)input, off/4, 0x5A17BEEFU) << 32) |
++			      jhash2((const u32 *)input, off/4, 0xDEADC0DEU);
++		if (!seed_offset) seed_offset = 1;
++	}
++
++	seed_offset %= year_ns;
++	if (!seed_offset) seed_offset = 1;
++
++	now_ns = ktime_get_boottime_ns();
++	if (unlikely(now_ns <= seed_offset))
++		WRITE_ONCE(hv->stealthvm_hv_partition_start_ns, 1ULL);
++	else
++		WRITE_ONCE(hv->stealthvm_hv_partition_start_ns, now_ns - seed_offset);
++
++	hv->stealthvm_hv_partition_generation++;
++
++	memzero_explicit(input,  sizeof(input));
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_init_partition_anchor);
++
++static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	int i;
++
++	if (READ_ONCE(hv->stealthvm_hv_in_reset)) return;
++	WRITE_ONCE(hv->stealthvm_hv_in_reset, true);
++
++	pr_info("stealthvm_hv: CRASH_CTL notify P0=%llx P1=%llx P2=%llx P3=%llx P4=%llx\n",
++		hv->stealthvm_hv_crash_p[0], hv->stealthvm_hv_crash_p[1],
++		hv->stealthvm_hv_crash_p[2], hv->stealthvm_hv_crash_p[3],
++		hv->stealthvm_hv_crash_p[4]);
++
++	/* Clear anchor to 0 and re-seed via sha256 helper (not raw ktime). */
++	WRITE_ONCE(hv->stealthvm_hv_partition_start_ns, 0);
++	stealthvm_hv_init_partition_anchor(kvm);
++
++	for (i = 0; i < 5; i++) hv->stealthvm_hv_crash_p[i] = 0;
++	hv->stealthvm_hv_crash_ctl = 0;
++
++	WRITE_ONCE(hv->stealthvm_hv_in_reset, false);
++}
++
+ /* ===== StealthVM R6.1 D2 helpers ========================================== */
+ 
+ static bool stealthvm_hv_guest_os_id_valid(u64 data)

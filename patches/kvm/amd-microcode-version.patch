@@ -1,0 +1,60 @@
+# StealthVM R11 D5 (a) -- amd-microcode-version
+#
+# Apply AFTER patches/kvm/hv-persona-full.patch has established the
+# stealthvm_* module-param convention; this patch follows the same
+# pattern for the AMD side.
+#
+# PROBLEM. On an AMD Zen4 host, `cat /proc/cpuinfo | grep microcode`
+# reads MSR_AMD64_PATCH_LEVEL (0x8B -- shared MSR number with Intel's
+# IA32_UCODE_REV). On a KVM guest the MSR is passed through to the
+# host value unless we intercept it. A guest advertising an AMD
+# persona but reading an Intel-shaped MSR 0x8B is a one-RDMSR detect.
+#
+# FIX. On any guest where stealthvm_amd_microcode=1, intercept
+# RDMSR 0x8B and return the configured revision. Host-initiated reads
+# bypass (live-migration safe).
+#
+# AUDIT CONFLICT. Task-text default 0x0A605112F diverges from real-
+# silicon Zen4 2024-2025 Genoa production range 0x0A101148..0x0A10115E.
+# An operator can override via module param without recompiling.
+#
+# R13.1 A5 (D5 sibling cleanup) -- stealthvm_amd_microcode_revision
+# storage + its module_param_named(amd_microcode_revision, ..., uint,
+# 0644) now live in arch/x86/kvm/stealthvm_params.c (R13 G4 single
+# source of truth). This TU reads the extern via
+# <linux/stealthvm-params.h> included at the top of x86.c. G4
+# initializes the revision to 0 (not the historical 0x0A605112F
+# default this sibling patch baked in), so operators who want a Zen4-
+# shaped value must pass kvm.amd_microcode_revision=<value> at insmod
+# or boot -- the AUDIT CONFLICT value is no longer baked into the
+# kernel text, the operator picks it.
+#
+# F1 (name-drift fix, was deferred as "M5 R14"): this TU no longer defines a
+# file-static stealthvm_amd_microcode_enable. The enable gate is the header
+# knob stealthvm_amd_microcode (sysfs amd_microcode), consumed here via
+# READ_ONCE -- so the formerly dead header knob now has exactly one consumer
+# and there is one name for the feature, not two.
+#
+# Module params (both owned by the R13 G4 TU arch/x86/kvm/stealthvm_params.c):
+#   amd_microcode            (bool, default false)  enable gate
+#   amd_microcode_revision   (uint, default 0)      revision value (0=passthrough)
+
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -2332,6 +2332,15 @@
+ 		msr_info->data = 0;
+ 		break;
+ 	case MSR_IA32_UCODE_REV:
++		/* R11 D5 (a): MSR 0x8B is MSR_AMD64_PATCH_LEVEL on AMD;
++		 * shared number with Intel's IA32_UCODE_REV. Host-initiated
++		 * reads bypass. */
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_microcode)) {
++			unsigned int rev = READ_ONCE(stealthvm_amd_microcode_revision);
++			msr_info->data = (u64)rev;
++			break;
++		}
+ 		msr_info->data = vcpu->arch.microcode_version;
+ 		break;
+ 	case MSR_IA32_ARCH_CAPABILITIES:

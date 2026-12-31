@@ -1,0 +1,136 @@
+# StealthVM R11 D5 (e) -- amd-cppc
+#
+# Apply AFTER patches/kvm/amd-rapl.patch.
+#
+# PROBLEM. AMD Zen2+ exposes CPPC (Collaborative Processor Performance
+# Control) via MSRs 0xC00102B0..0xC00102B4. Linux amd_pstate.ko and
+# Windows CPPC scheduler read these to learn lowest/nominal/highest
+# supported performance levels and to request a target. An AMD-persona
+# guest returning #GP on these is an immediate anti-VM fingerprint.
+#
+# This patch implements MSR-mode CPPC (per ACPI 6.4 Sec 8.4.7.1 Table
+# 8-308); PCC shared-memory mode is ACPI surface deferred to R11 D6.
+#
+# MSRs implemented:
+#   0xC00102B0 CPPC_CAP1 (RO)
+#     [7:0]  Lowest Performance   [15:8] Lowest Nonlinear Perf
+#     [23:16] Nominal Performance [31:24] Highest Performance
+#   0xC00102B1 CPPC_ENABLE (guest writes accepted and discarded, reads return 1)
+#   0xC00102B2 CPPC_CAP2 (RO) Guaranteed/Lowest freq MHz
+#   0xC00102B3 CPPC_REQ (RW; per-vCPU shadow)
+#   0xC00102B4 CPPC_STATUS (RO) echoes CPPC_REQ.Desired as delivered.
+#
+# Default persona (Genoa 9654 2.4 GHz base / 3.7 GHz boost):
+#   lowest=0x18 (24, ~1.0 GHz) lowest_nonlin=0x40 (64) nominal=0x5A (90)
+#   highest=0xA0 (160, 3.7 GHz boost)
+#
+# R15 F5 (R14 F6 M23): STEALTHVM_CPPC_REQ_SHADOW uses dedicated
+# stealthvm_amd_cppc_req_shadow field in kvm_vcpu_arch (was aliased to
+# msr_misc_features_enables, crosstalking with MSR 0x140 PLATFORM_INFO).
+# Patch regenerated against snapshot+00-stealthvm-params-def+amd-cpuid-persona
+# baseline so hunk 4 (set_msr CPPC_REQ/ENABLE) applies with -F0.
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -993,6 +993,13 @@
+ #ifdef CONFIG_KVM_XEN
+ 	struct kvm_vcpu_xen xen;
+ #endif
++
++	/*
++	 * R13.1 G10 M23: per-vCPU shadow for AMD CPPC_REQ (0xC00102B3).
++	 * R11 D5 (e) aliased this to msr_misc_features_enables, causing
++	 * crosstalk with MSR 0x140 (platform info). Split into its own field.
++	 */
++	u64 stealthvm_amd_cppc_req_shadow;
+ 	cpumask_var_t wbinvd_dirty_mask;
+ 
+ 	unsigned long last_retry_eip;
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -20,6 +20,9 @@
+ extern bool stealthvm_lock_perf_msrs;
+ extern void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu);
+ 
++/* Per-vCPU CPPC_REQ shadow (RW MSR). */
++#define STEALTHVM_CPPC_REQ_SHADOW(v) ((v)->arch.stealthvm_amd_cppc_req_shadow)
++
+ static bool stealthvm_msr_gp_shaping __read_mostly;
+ module_param_named(stealthvm_msr_gp_shaping, stealthvm_msr_gp_shaping, bool, 0644);
+ MODULE_PARM_DESC(stealthvm_msr_gp_shaping,
+@@ -1933,6 +1936,22 @@
+ 	case MSR_IA32_PL0_SSP ... MSR_IA32_PL3_SSP:
+ 		kvm_set_xstate_msr(vcpu, msr_info);
+ 		break;
++
++	/* R11 D5 (e): CPPC RW MSRs. */
++	case MSR_AMD_CPPC_REQ:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			STEALTHVM_CPPC_REQ_SHADOW(vcpu) = data;
++			return 0;
++		}
++		return 1;
++	case MSR_AMD_CPPC_ENABLE:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			/* Write accepted, no side effect in stub. */
++			return 0;
++		}
++		return 1;
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
+@@ -2587,6 +2606,50 @@
+ 	case MSR_IA32_PL0_SSP ... MSR_IA32_PL3_SSP:
+ 		kvm_get_xstate_msr(vcpu, msr_info);
+ 		break;
++
++	/* R11 D5 (e): CPPC MSRs. */
++	case MSR_AMD_CPPC_CAP1:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			u64 v;
++			v  = (u64)(READ_ONCE(stealthvm_amd_cppc_lowest)  & 0xFF);
++			v |= (u64)(0x40U                                 & 0xFF) << 8;
++			v |= (u64)(READ_ONCE(stealthvm_amd_cppc_nominal) & 0xFF) << 16;
++			v |= (u64)(READ_ONCE(stealthvm_amd_cppc_highest) & 0xFF) << 24;
++			msr_info->data = v;
++			break;
++		}
++		return 1;
++	case MSR_AMD_CPPC_ENABLE:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			msr_info->data = 1;
++			break;
++		}
++		return 1;
++	case MSR_AMD_CPPC_CAP2:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			/* Guaranteed freq MHz (lo 32) / Lowest freq MHz (hi 32). */
++			msr_info->data = ((u64)1000ULL << 32) | 2400ULL;
++			break;
++		}
++		return 1;
++	case MSR_AMD_CPPC_REQ:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			msr_info->data = STEALTHVM_CPPC_REQ_SHADOW(vcpu);
++			break;
++		}
++		return 1;
++	case MSR_AMD_CPPC_STATUS:
++		if (!msr_info->host_initiated &&
++		    READ_ONCE(stealthvm_amd_cppc)) {
++			u64 req = STEALTHVM_CPPC_REQ_SHADOW(vcpu);
++			msr_info->data = (req >> 16) & 0xFF;  /* desired_perf */
++			break;
++		}
++		return 1;
+ 	default:
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);

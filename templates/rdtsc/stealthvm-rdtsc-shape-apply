@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/stealthvm-rdtsc-shape-apply
+# Boot-time injector for per-seed RDTSC + TSC_DEADLINE knobs.
+# Invoked by stealthvm-rdtsc-shape.service.
+set -Eeuo pipefail
+
+RDTSC_ENV_FILE="${RDTSC_ENV_FILE:-/opt/stealthvm/rdtsc-env}"
+
+log()  { printf '[rdtsc-apply] %s\n' "$*"; }
+warn() { printf '[rdtsc-apply] WARN %s\n' "$*" >&2; }
+die()  { printf '[rdtsc-apply] FATAL %s\n' "$*" >&2; exit 1; }
+
+[[ -r "${RDTSC_ENV_FILE}" ]] || die "cannot read ${RDTSC_ENV_FILE}"
+
+mode=$(stat -c '%a' "${RDTSC_ENV_FILE}")
+if [[ "${mode}" != "600" ]]; then
+    warn "${RDTSC_ENV_FILE} is mode ${mode}, forcing 0600"
+    chmod 0600 "${RDTSC_ENV_FILE}" || die "chmod 0600 ${RDTSC_ENV_FILE} failed"
+fi
+owner=$(stat -c '%U:%G' "${RDTSC_ENV_FILE}")
+if [[ "${owner}" != "root:root" ]]; then
+    warn "${RDTSC_ENV_FILE} owner ${owner}, forcing root:root"
+    chown root:root "${RDTSC_ENV_FILE}" || die "chown root:root ${RDTSC_ENV_FILE} failed"
+fi
+
+# shellcheck disable=SC1090
+source "${RDTSC_ENV_FILE}"
+
+: "${RDTSC_JITTER_SIGMA:?}"
+: "${RDTSC_VMEXIT_BUDGET_CYCLES:?}"
+: "${RDTSC_MAX_SUBTRACT_CYCLES:?}"
+: "${TSC_DEADLINE_ARM_CYCLES:?}"
+: "${TSC_DEADLINE_FIRE_NS:?}"
+
+[[ -d /sys/module/kvm ]] || modprobe kvm || die "modprobe kvm failed"
+
+declare -A params=(
+    [stealthvm_rdtsc_hide_vmexit]="1"
+    [stealthvm_rdtsc_vmexit_budget_cycles]="${RDTSC_VMEXIT_BUDGET_CYCLES}"
+    [stealthvm_rdtsc_sigma]="${RDTSC_JITTER_SIGMA}"
+    [stealthvm_rdtsc_max_subtract_cycles]="${RDTSC_MAX_SUBTRACT_CYCLES}"
+    [stealthvm_tsc_deadline_arm_cycles]="${TSC_DEADLINE_ARM_CYCLES}"
+    [stealthvm_tsc_deadline_fire_ns]="${TSC_DEADLINE_FIRE_NS}"
+)
+
+failed=0
+for p in "${!params[@]}"; do
+    path="/sys/module/kvm/parameters/${p}"
+    if [[ -w "${path}" ]] && printf '%s' "${params[$p]}" > "${path}" 2>/dev/null; then
+        log "set ${p} (sysfs)"
+    else
+        warn "write failed or sysfs param missing: ${p}"
+        failed=$(( failed + 1 ))
+    fi
+done
+
+unset RDTSC_JITTER_SIGMA RDTSC_VMEXIT_BUDGET_CYCLES RDTSC_MAX_SUBTRACT_CYCLES \
+      TSC_DEADLINE_ARM_CYCLES TSC_DEADLINE_FIRE_NS
+
+(( failed == 0 )) || warn "${failed} parameter(s) did not apply"
+exit 0
