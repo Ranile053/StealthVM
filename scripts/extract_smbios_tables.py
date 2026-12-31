@@ -22,7 +22,7 @@ import struct
 import sys
 from pathlib import Path
 
-DEFAULT_TYPES = (4, 7, 16, 17, 19, 20)
+DEFAULT_TYPES = (4, 7, 16, 17, 19, 20, 22)
 MIB = 1024 * 1024
 GIB = 1024 * MIB
 
@@ -425,7 +425,8 @@ def main(argv=None):
     parser.add_argument("dmi", help="raw /sys/firmware/dmi/tables/DMI file")
     parser.add_argument("output", help="directory for the extracted blobs")
     parser.add_argument("types", nargs="*", type=_parse_type,
-                        help="SMBIOS types to extract (default: 4 7 16 17 19 20)")
+                        help="SMBIOS types to extract "
+                             "(default: 4 7 16 17 19 20 22)")
     parser.add_argument("--ram-gib", type=int, metavar="N",
                         help="fit the memory tables to an N GiB VM")
     args = parser.parse_args(argv)
