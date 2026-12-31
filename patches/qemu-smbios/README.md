@@ -6,7 +6,7 @@ version-sorted order; the per-patch gate is declared in its `gate_for` map.
 
 | Patch | Gate | Purpose |
 | --- | --- | --- |
-| `v1-amd-genoa.patch` | `profile-env` | AMD EPYC Genoa/Bergamo/Siena/Turin Type 4 persona |
+| `v1-amd-genoa.patch` | `profile-env` | AMD EPYC Genoa/Bergamo/Siena/Turin Type 4 persona (processor family `0x6B`, AMD Zen) |
 | `v2-type4-fidelity.patch` | `-` (always) | Optional exact Type 4 fields |
 | `v3-smbios-36.patch` | `-` (always) | 64-bit SMBIOS anchor by default, anchor version 3.6 |
 

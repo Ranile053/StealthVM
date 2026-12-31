@@ -21,8 +21,9 @@
 #     hw/acpi/stealthvm.c, we
 #     extend stealthvm_mcfg_base() in that TU to accept a chipset
 #     override before the range-validation step.  No changes to
-#     build_mcfg() are needed; the extended stealthvm_mcfg_base()
-#     continues to serve the same callers.
+#     build_mcfg() are needed.  Nothing in the shipped series calls
+#     stealthvm_mcfg_base() yet, so the override does not change the
+#     guest's MCFG table.
 #   - Original v9 hunk 2 patched build_mcfg(), which in 11.0.3 lives in
 #     a different TU (hw/pci-host) with a different member name
 #     (info->base_address vs info->base).  That wire-up now sits behind
@@ -37,9 +38,10 @@
 # collation-robust rather than relying on glob order alone.)
 
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
+index 895c4ba41..45ccc5850 100644
 --- a/hw/acpi/stealthvm.c
 +++ b/hw/acpi/stealthvm.c
-@@ -158,7 +158,44 @@ uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
+@@ -98,6 +98,43 @@ uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
  {
      uint64_t base = stealthvm_env_u64("STEALTHVM_MCFG_BASE", upstream_default);
  
@@ -83,4 +85,3 @@ diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
      if (base != upstream_default) {
          if (base < 0x40000000ULL || base > 0xFC000000ULL ||
              (base & 0xFFFFFULL)) {
- 

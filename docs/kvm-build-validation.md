@@ -7,8 +7,8 @@ outcomes. None compiles or links the Linux 7.3.11 kernel modules or QEMU
 11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
 in the Windows review environment.
 
-The current inventory covers 43 KVM patches and 25 QEMU patches (20 ACPI,
-two AMD PCI, two memory, one SMBIOS) with 92 QEMU hunks. The host-MMIO
+The current inventory covers 43 KVM patches and 27 QEMU patches (20 ACPI,
+two AMD PCI, two memory, three SMBIOS) with 106 QEMU hunks. The host-MMIO
 patch is separate. Earlier audit counts below are historical.
 
 ## How self-check reports coverage

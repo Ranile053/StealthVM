@@ -19,12 +19,14 @@
 #
 # Depends on autovirt-base.patch (applied first by modules/09 and the QEMU
 # apply harness).  Gated: STEALTHVM_ACPI_DEEP_OEM_UNIFORMITY unset/"0"
-# reproduces the base ACPI_BUILD_APPNAME* output byte-for-byte.
+# reproduces the base ACPI_BUILD_APPNAME* output byte-for-byte.  Values longer
+# than the ACPI field (OEM ID 6, OEM table ID 8) are ignored.
 
 diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+index 47b901f40..7623252a2 100644
 --- a/hw/acpi/aml-build.c
 +++ b/hw/acpi/aml-build.c
-@@ -1706,6 +1706,46 @@
+@@ -1706,6 +1706,47 @@ Aml *aml_object_type(Aml *object)
      return var;
  }
  
@@ -50,7 +52,8 @@ diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 +    if (!stealthvm_acpi_oem_uniformity_enabled()) {
 +        return fallback;
 +    }
-+    if (!s || s[0] == '\0') {
++    /* longer values would trip build_append_padded_str()'s assertion */
++    if (!s || s[0] == '\0' || strlen(s) > 6) {
 +        return fallback;
 +    }
 +    return s;
@@ -62,7 +65,7 @@ diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
 +    if (!stealthvm_acpi_oem_uniformity_enabled()) {
 +        return fallback;
 +    }
-+    if (!s || s[0] == '\0') {
++    if (!s || s[0] == '\0' || strlen(s) > 8) {
 +        return fallback;
 +    }
 +    return s;
@@ -71,7 +74,7 @@ diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
  void acpi_table_begin(AcpiTable *desc, GArray *array)
  {
  
-@@ -1725,8 +1765,18 @@
+@@ -1725,8 +1766,18 @@ void acpi_table_begin(AcpiTable *desc, GArray *array)
      build_append_int_noprefix(array, 0, 4);                       /* Length */
      build_append_int_noprefix(array, desc->rev, 1);               /* Revision */
      build_append_int_noprefix(array, 0, 1);                       /* Checksum */

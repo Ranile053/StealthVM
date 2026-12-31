@@ -35,147 +35,18 @@
 #   (2) Five R3-D2 ACPI table emitters (TPM2 stub, SRAT single-node,
 #       SLIT single-node, BGRT, FPDT) added before acpi_build() and
 #       wired in between the pristine build_waet() call and the
-#       user-table loop.  Every referenced symbol (misc.tpm_version,
-#       TPM_VERSION_UNSPEC, machine->numa_state->num_nodes, machine->
-#       ram_size, ms->smp.cpus, acpi_table_begin/_end,
-#       build_append_int_noprefix, AcpiTable, BIOSLinker, GArray,
-#       MachineState) exists in pristine QEMU 11.0.3 untouched.
+#       user-table loop.  The single-node SRAT follows build_srat(): one
+#       affinity entry per possible CPU with its real APIC ID, and memory
+#       ranges split around the 640K-1M and below-4G PCI holes.
 #
-diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
---- a/include/hw/nvram/fw_cfg.h
-+++ b/include/hw/nvram/fw_cfg.h
-@@ -113,5 +113,27 @@
- void fw_cfg_set_pio_signature(const uint8_t sig[4]);
- 
-+/*
-+ * R3-D3: install the 8-byte magic returned by reads from the FW_CFG
-+ * DMA address register at offset 0x0 of the MMIO FW_CFG device (read
-+ * as a single big-endian u64 or as two u32s at offsets 0 and 4).
-+ *
-+ * Compile-time default is "QEMU CFG" (FW_CFG_DMA_SIGNATURE ==
-+ * 0x51454D5520434647ULL) so BIOS firmware (SeaBIOS/OVMF) still probes
-+ * the device as DMA-capable on a stock build.  spoof_acpi may call
-+ * this hook with 8 bytes derived from the host OEMID[0..3] plus
-+ * OEMTableID[0..3] BEFORE the first guest read, in lockstep with
-+ * fw_cfg_set_pio_signature(), so an AutoVirt guest's PIO and DMA
-+ * signatures tell one consistent vendor story -- neither path can
-+ * silently diverge from the other.
-+ *
-+ * Passing sig == 0 zeros the signature, leaving the DMA address
-+ * register responsive but with no "QEMU"-shaped magic to fingerprint
-+ * on; the BIOS DMA probe then fails and firmware falls back to PIO
-+ * (functional but slower).  Callers that want the stock BIOS fast
-+ * path simply never call this setter.
-+ */
-+void fw_cfg_set_dma_signature(uint64_t sig);
-+
- /**
-  * fw_cfg_add_bytes:
-  * @s: fw_cfg device being modified
-diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
---- a/hw/nvram/fw_cfg.c
-+++ b/hw/nvram/fw_cfg.c
-@@ -86,5 +86,53 @@
- }
- 
- #define FW_CFG_DMA_SIGNATURE 0x51454d5520434647ULL /* "QEMU CFG" */
- 
-+/*
-+ * R3-D3: DMA-path 64-bit vendor magic.  Compile-time default aliases
-+ * the upstream FW_CFG_DMA_SIGNATURE macro ("QEMU CFG",
-+ * 0x51454D5520434647) so a build whose host FACP was unreadable
-+ * blends with the pool of ordinary QEMU guests and keeps the
-+ * SeaBIOS/OVMF DMA probe contract intact -- firmware uses the DMA
-+ * fast path when the default is in place, falls back to PIO
-+ * (functional, slower) when spoof_acpi has replaced the magic with
-+ * host-OEMID-derived bytes.
-+ *
-+ * Symmetric with v2's fw_cfg_pio_signature: spoof_acpi sed-patches
-+ * BOTH initializers in lockstep when the host FACP read succeeded,
-+ * swapping in bytes derived from the host OEMID (PIO) / host
-+ * OEMID[0..3] + OEMTableID[0..3] (DMA).  The two sed patches are
-+ * gated on the same FACP-readable branch of spoof_acpi so either
-+ * both paths get host bytes or both stay at the stock QEMU value;
-+ * the previously-possible divergence (PIO renamed to host-OEMID,
-+ * DMA still reporting "QEMU CFG") is defeated by construction.
-+ *
-+ * The idempotent sed pattern matches both the initial macro-name
-+ * initializer form and any prior hex-patched form, so re-running
-+ * spoof_acpi after a host FACP change picks up fresh bytes without
-+ * needing a pristine tree.  See fw_cfg_set_dma_signature().
-+ */
-+#define FW_CFG_DMA_SIGNATURE_DEFAULT FW_CFG_DMA_SIGNATURE
-+static uint64_t fw_cfg_dma_signature = FW_CFG_DMA_SIGNATURE_DEFAULT;
-+
-+void fw_cfg_set_dma_signature(uint64_t sig)
-+{
-+    if (sig == 0) {
-+        /*
-+         * Caller wants a "blank" register: still responds, no vendor
-+         * magic to fingerprint.  BIOS DMA probe will then fail and
-+         * fall back to PIO; callers that need DMA must pass a
-+         * non-zero 8-byte value.
-+         */
-+        fw_cfg_dma_signature = 0;
-+        return;
-+    }
-+    /*
-+     * memcpy() (rather than a plain assignment) mirrors v2's PIO
-+     * setter and makes byte-exact copy semantics explicit, so a
-+     * future layout or endianness refactor cannot silently change
-+     * what the guest sees at the DMA address register.
-+     */
-+    memcpy(&fw_cfg_dma_signature, &sig, sizeof(fw_cfg_dma_signature));
-+}
-+
- struct FWCfgEntry {
-@@ -470,16 +470,29 @@
- static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
-                                     unsigned size)
- {
--    /* FW_CFG_DMA_SIGNATURE */
--    if (size == 4) {
--        if (addr == 0) {
--            return FW_CFG_DMA_SIGNATURE >> 32;
--        } else if (addr == 4) {
--            return FW_CFG_DMA_SIGNATURE;
--        }
--    } else if (size == 8 && !addr) {
--        return FW_CFG_DMA_SIGNATURE;
--    }
--
--    return 0;
--}
-+    /*
-+     * R3-D3: FW_CFG_DMA_SIGNATURE -- runtime-overridable via
-+     * fw_cfg_set_dma_signature().  Default is the upstream "QEMU CFG"
-+     * value so BIOS firmware DMA probes still match on a stock build.
-+     *
-+     * Snapshot the full 64-bit value ONCE per call so a 4-byte read
-+     * at offset 0 followed by a 4-byte read at offset 4 can never
-+     * straddle two generations of the signature -- a late override
-+     * (vmstate load, test hook) would otherwise be able to produce
-+     * a torn upper/lower pair that no real DMA register would ever
-+     * expose.
-+     */
-+    const uint64_t sig = fw_cfg_dma_signature;
-+
-+    if (size == 4) {
-+        if (addr == 0) {
-+            return sig >> 32;
-+        } else if (addr == 4) {
-+            return sig;
-+        }
-+    } else if (size == 8 && !addr) {
-+        return sig;
-+    }
-+
-+    return 0;
-+}
+# The acpi_build() hunk keeps only a blank line of leading context, so it also
+# applies after v18-waet-mode (plain `sort` order applies v1x before v3).
+#
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 60cd95849..68921de65 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1988,5 +1988,196 @@
+@@ -1988,6 +1988,201 @@ static bool acpi_get_mcfg(AcpiMcfgInfo *mcfg)
      return true;
  }
  
@@ -264,54 +135,58 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 + * guest is a tell.  This fallback is guarded at the call site so it
 + * only fires when the real NUMA builder sat out.
 + *
-+ * Each boot CPU gets a Type-0 Processor Local APIC Affinity entry
-+ * (16 bytes, enabled flag set, proximity domain 0).  A single
-+ * Type-1 Memory Affinity entry (40 bytes) covers the whole RAM
-+ * range starting at address 0.  Capped at 256 CPUs because the
-+ * APIC-ID field in a Type-0 record is only one byte; a larger guest
-+ * would fall through the guard and use QEMU's real build_srat().
++ * Like build_srat(), but for one node: every possible CPU gets an affinity
++ * entry with its real APIC ID (type 0, or type 2 above 254), and the memory
++ * ranges follow the 640K-1M and below-4G PCI holes.
 + */
 +static void build_srat_single_node(GArray *table_data, BIOSLinker *linker,
 +                                   MachineState *ms,
 +                                   const char *oem_id,
 +                                   const char *oem_table_id)
 +{
++    X86MachineState *x86ms = X86_MACHINE(ms);
++    MachineClass *mc = MACHINE_GET_CLASS(ms);
++    const CPUArchIdList *apic_ids = mc->possible_cpu_arch_ids(ms);
 +    AcpiTable table = { .sig = "SRAT", .rev = 3,
 +                        .oem_id = oem_id, .oem_table_id = oem_table_id };
-+    uint64_t ram_size;
-+    unsigned i, ncpus;
++    int i;
 +
 +    acpi_table_begin(&table, table_data);
 +    build_append_int_noprefix(table_data, 1, 4);          /* Reserved1: must be 1 */
 +    build_append_int_noprefix(table_data, 0, 8);          /* Reserved2 */
 +
-+    ncpus = ms->smp.max_cpus;
-+    if (ncpus > 256) {
-+        ncpus = 256;
-+    }
-+    for (i = 0; i < ncpus; i++) {
-+        build_append_int_noprefix(table_data, 0,  1);     /* Type 0 LAPIC Affinity */
-+        build_append_int_noprefix(table_data, 16, 1);     /* Length */
-+        build_append_int_noprefix(table_data, 0,  1);     /* Proximity Domain [7:0] */
-+        build_append_int_noprefix(table_data, i,  1);     /* APIC ID */
-+        build_append_int_noprefix(table_data, 1,  4);     /* Flags: Enabled */
-+        build_append_int_noprefix(table_data, 0,  1);     /* Local SAPIC EID */
-+        build_append_int_noprefix(table_data, 0,  3);     /* Proximity Domain [31:8] */
-+        build_append_int_noprefix(table_data, 0,  4);     /* Clock Domain */
++    for (i = 0; i < apic_ids->len; i++) {
++        uint32_t apic_id = apic_ids->cpus[i].arch_id;
++
++        if (apic_id < 255) {
++            build_append_int_noprefix(table_data, 0,  1); /* Type 0 LAPIC */
++            build_append_int_noprefix(table_data, 16, 1); /* Length */
++            build_append_int_noprefix(table_data, 0,  1); /* Proximity [7:0] */
++            build_append_int_noprefix(table_data, apic_id, 1);
++            build_append_int_noprefix(table_data, 1,  4); /* Flags: Enabled */
++            build_append_int_noprefix(table_data, 0,  1); /* SAPIC EID */
++            build_append_int_noprefix(table_data, 0,  3); /* Proximity [31:8] */
++            build_append_int_noprefix(table_data, 0,  4); /* Clock Domain */
++        } else {
++            build_append_int_noprefix(table_data, 2,  1); /* Type 2 x2APIC */
++            build_append_int_noprefix(table_data, 24, 1); /* Length */
++            build_append_int_noprefix(table_data, 0,  2); /* Reserved */
++            build_append_int_noprefix(table_data, 0,  4); /* Proximity */
++            build_append_int_noprefix(table_data, apic_id, 4);
++            build_append_int_noprefix(table_data, 1,  4); /* Flags: Enabled */
++            build_append_int_noprefix(table_data, 0,  4); /* Clock Domain */
++            build_append_int_noprefix(table_data, 0,  4); /* Reserved */
++        }
 +    }
 +
-+    ram_size = ms->ram_size;
-+    build_append_int_noprefix(table_data, 1,  1);                    /* Type 1 */
-+    build_append_int_noprefix(table_data, 40, 1);                    /* Length */
-+    build_append_int_noprefix(table_data, 0,  4);                    /* Proximity Domain */
-+    build_append_int_noprefix(table_data, 0,  2);                    /* Reserved */
-+    build_append_int_noprefix(table_data, 0,  4);                    /* Base Addr Lo */
-+    build_append_int_noprefix(table_data, 0,  4);                    /* Base Addr Hi */
-+    build_append_int_noprefix(table_data, ram_size & 0xFFFFFFFFULL, 4); /* Length Lo */
-+    build_append_int_noprefix(table_data, ram_size >> 32, 4);        /* Length Hi */
-+    build_append_int_noprefix(table_data, 0,  4);                    /* Reserved */
-+    build_append_int_noprefix(table_data, 1,  4);                    /* Flags: Enabled */
-+    build_append_int_noprefix(table_data, 0,  8);                    /* Reserved */
++    build_srat_memory(table_data, 0, HOLE_640K_START, 0, MEM_AFFINITY_ENABLED);
++    build_srat_memory(table_data, HOLE_640K_END,
++                      x86ms->below_4g_mem_size - HOLE_640K_END, 0,
++                      MEM_AFFINITY_ENABLED);
++    if (x86ms->above_4g_mem_size) {
++        build_srat_memory(table_data, x86ms->above_4g_mem_start,
++                          x86ms->above_4g_mem_size, 0, MEM_AFFINITY_ENABLED);
++    }
 +    acpi_table_end(linker, &table);
 +}
 +
@@ -372,9 +247,8 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
  static
  void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-@@ -2148,5 +2148,56 @@
-     acpi_add_table(table_offsets, tables_blob);
-     build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
+ {
+@@ -2150,4 +2345,55 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
  
 +    /*
 +     * R3-D2: emit the "always-present on OEM boards" tables.  Order
@@ -429,3 +303,129 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +
      /* Add tables supplied by user (if any) */
      for (u = acpi_table_first(); u; u = acpi_table_next(u)) {
+         unsigned len = acpi_table_len(u);
+diff --git a/hw/nvram/fw_cfg.c b/hw/nvram/fw_cfg.c
+index bef0c41a9..c6f39264c 100644
+--- a/hw/nvram/fw_cfg.c
++++ b/hw/nvram/fw_cfg.c
+@@ -87,6 +87,54 @@ void fw_cfg_set_pio_signature(const uint8_t sig[4])
+ 
+ #define FW_CFG_DMA_SIGNATURE 0x51454d5520434647ULL /* "QEMU CFG" */
+ 
++/*
++ * R3-D3: DMA-path 64-bit vendor magic.  Compile-time default aliases
++ * the upstream FW_CFG_DMA_SIGNATURE macro ("QEMU CFG",
++ * 0x51454D5520434647) so a build whose host FACP was unreadable
++ * blends with the pool of ordinary QEMU guests and keeps the
++ * SeaBIOS/OVMF DMA probe contract intact -- firmware uses the DMA
++ * fast path when the default is in place, falls back to PIO
++ * (functional, slower) when spoof_acpi has replaced the magic with
++ * host-OEMID-derived bytes.
++ *
++ * Symmetric with v2's fw_cfg_pio_signature: spoof_acpi sed-patches
++ * BOTH initializers in lockstep when the host FACP read succeeded,
++ * swapping in bytes derived from the host OEMID (PIO) / host
++ * OEMID[0..3] + OEMTableID[0..3] (DMA).  The two sed patches are
++ * gated on the same FACP-readable branch of spoof_acpi so either
++ * both paths get host bytes or both stay at the stock QEMU value;
++ * the previously-possible divergence (PIO renamed to host-OEMID,
++ * DMA still reporting "QEMU CFG") is defeated by construction.
++ *
++ * The idempotent sed pattern matches both the initial macro-name
++ * initializer form and any prior hex-patched form, so re-running
++ * spoof_acpi after a host FACP change picks up fresh bytes without
++ * needing a pristine tree.  See fw_cfg_set_dma_signature().
++ */
++#define FW_CFG_DMA_SIGNATURE_DEFAULT FW_CFG_DMA_SIGNATURE
++static uint64_t fw_cfg_dma_signature = FW_CFG_DMA_SIGNATURE_DEFAULT;
++
++void fw_cfg_set_dma_signature(uint64_t sig)
++{
++    if (sig == 0) {
++        /*
++         * Caller wants a "blank" register: still responds, no vendor
++         * magic to fingerprint.  BIOS DMA probe will then fail and
++         * fall back to PIO; callers that need DMA must pass a
++         * non-zero 8-byte value.
++         */
++        fw_cfg_dma_signature = 0;
++        return;
++    }
++    /*
++     * memcpy() (rather than a plain assignment) mirrors v2's PIO
++     * setter and makes byte-exact copy semantics explicit, so a
++     * future layout or endianness refactor cannot silently change
++     * what the guest sees at the DMA address register.
++     */
++    memcpy(&fw_cfg_dma_signature, &sig, sizeof(fw_cfg_dma_signature));
++}
++
+ struct FWCfgEntry {
+     uint32_t len;
+     bool allow_write;
+@@ -470,15 +518,28 @@ static void fw_cfg_dma_transfer(FWCfgState *s)
+ static uint64_t fw_cfg_dma_mem_read(void *opaque, hwaddr addr,
+                                     unsigned size)
+ {
+-    /* FW_CFG_DMA_SIGNATURE */
++    /*
++     * R3-D3: FW_CFG_DMA_SIGNATURE -- runtime-overridable via
++     * fw_cfg_set_dma_signature().  Default is the upstream "QEMU CFG"
++     * value so BIOS firmware DMA probes still match on a stock build.
++     *
++     * Snapshot the full 64-bit value ONCE per call so a 4-byte read
++     * at offset 0 followed by a 4-byte read at offset 4 can never
++     * straddle two generations of the signature -- a late override
++     * (vmstate load, test hook) would otherwise be able to produce
++     * a torn upper/lower pair that no real DMA register would ever
++     * expose.
++     */
++    const uint64_t sig = fw_cfg_dma_signature;
++
+     if (size == 4) {
+         if (addr == 0) {
+-            return FW_CFG_DMA_SIGNATURE >> 32;
++            return sig >> 32;
+         } else if (addr == 4) {
+-            return FW_CFG_DMA_SIGNATURE;
++            return sig;
+         }
+     } else if (size == 8 && !addr) {
+-        return FW_CFG_DMA_SIGNATURE;
++        return sig;
+     }
+ 
+     return 0;
+diff --git a/include/hw/nvram/fw_cfg.h b/include/hw/nvram/fw_cfg.h
+index 833a06cbc..d6489ec73 100644
+--- a/include/hw/nvram/fw_cfg.h
++++ b/include/hw/nvram/fw_cfg.h
+@@ -112,6 +112,28 @@ struct FWCfgMemState {
+  */
+ void fw_cfg_set_pio_signature(const uint8_t sig[4]);
+ 
++/*
++ * R3-D3: install the 8-byte magic returned by reads from the FW_CFG
++ * DMA address register at offset 0x0 of the MMIO FW_CFG device (read
++ * as a single big-endian u64 or as two u32s at offsets 0 and 4).
++ *
++ * Compile-time default is "QEMU CFG" (FW_CFG_DMA_SIGNATURE ==
++ * 0x51454D5520434647ULL) so BIOS firmware (SeaBIOS/OVMF) still probes
++ * the device as DMA-capable on a stock build.  spoof_acpi may call
++ * this hook with 8 bytes derived from the host OEMID[0..3] plus
++ * OEMTableID[0..3] BEFORE the first guest read, in lockstep with
++ * fw_cfg_set_pio_signature(), so an AutoVirt guest's PIO and DMA
++ * signatures tell one consistent vendor story -- neither path can
++ * silently diverge from the other.
++ *
++ * Passing sig == 0 zeros the signature, leaving the DMA address
++ * register responsive but with no "QEMU"-shaped magic to fingerprint
++ * on; the BIOS DMA probe then fails and firmware falls back to PIO
++ * (functional but slower).  Callers that want the stock BIOS fast
++ * path simply never call this setter.
++ */
++void fw_cfg_set_dma_signature(uint64_t sig);
++
+ /**
+  * fw_cfg_add_bytes:
+  * @s: fw_cfg device being modified

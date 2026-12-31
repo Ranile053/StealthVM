@@ -46,6 +46,7 @@
 #   (cd qemu && git apply --check ../patches/qemu-acpi/v12a-env-helpers.patch)
 
 diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
+index 1c5251909..f435e3b51 100644
 --- a/hw/acpi/meson.build
 +++ b/hw/acpi/meson.build
 @@ -1,6 +1,7 @@
@@ -58,10 +59,10 @@ diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
    'utils.c',
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
 new file mode 100644
-index 0000000..b7e4a5c
+index 000000000..895c4ba41
 --- /dev/null
 +++ b/hw/acpi/stealthvm.c
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,153 @@
 +/*
 + * StealthVM R13 v12.5: shared env + minimal ACPI helpers.
 + *
@@ -74,6 +75,7 @@ index 0000000..b7e4a5c
 +
 +#include "qemu/osdep.h"
 +#include "qemu/units.h"
++#include "qemu/error-report.h"
 +#include "qapi/error.h"
 +#include "hw/acpi/acpi-defs.h"
 +#include "hw/acpi/aml-build.h"
@@ -216,7 +218,7 @@ index 0000000..b7e4a5c
 +}
 diff --git a/include/hw/acpi/stealthvm.h b/include/hw/acpi/stealthvm.h
 new file mode 100644
-index 0000000..a1b2c3d
+index 000000000..f506b2620
 --- /dev/null
 +++ b/include/hw/acpi/stealthvm.h
 @@ -0,0 +1,53 @@

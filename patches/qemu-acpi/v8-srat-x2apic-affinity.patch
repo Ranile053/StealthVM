@@ -40,8 +40,9 @@
 #      node.
 #
 # Gated: STEALTHVM_ACPI_DEEP_SRAT_X2APIC + STEALTHVM_ACPI_DEEP_HMAT_SYNTH.
-# Both unset -> upstream byte output.  Defaults in stealthvm.conf.example
-# are 1 for the x2APIC entries and 1 for HMAT synth on multi-die guests.
+# Both unset -> upstream byte output.  stealthvm.conf.example sets the x2APIC
+# entries to 1; HMAT synth stays off unless STEALTHVM_ACPI_DEEP_HMAT_SYNTH=1
+# and is skipped when -numa hmat=on already emits a HMAT.
 #
 # Integrator note: aligned to pristine QEMU v11.0.3 (build_srat at
 # L1356-L1492, acpi_build SRAT/SLIT/HMAT block at L2034-L2047).  The
@@ -52,12 +53,14 @@
 # x86ms->smp.* remain.  Dry-run before enabling QEMU_PATCH=true.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index e9adeb626..e38b27216 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1350,6 +1350,83 @@
+@@ -1707,6 +1707,84 @@ build_tpm_tcpa(GArray *table_data, BIOSLinker *linker, GArray *tcpalog,
+ #define HOLE_640K_START  (640 * KiB)
  #define HOLE_640K_END   (1 * MiB)
  
- /*
++/*
 + * StealthVM R10 D4 v8: SRAT x2APIC affinity + synthetic HMAT helpers.
 + *
 + * For every CPU with APIC ID > 255 (and optionally for every CPU on a
@@ -120,7 +123,8 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    /* System Locality Latency and Bandwidth Info structure, type 1. */
 +    build_append_int_noprefix(table_data, 1, 2);          /* type */
 +    build_append_int_noprefix(table_data, 0, 2);          /* reserved */
-+    build_append_int_noprefix(table_data, 32, 4);         /* length */
++    /* length: 32 + 4 * initiators + 4 * targets + 2 * entries */
++    build_append_int_noprefix(table_data, 42, 4);
 +    build_append_int_noprefix(table_data, 0, 1);          /* flags */
 +    build_append_int_noprefix(table_data, 0, 1);          /* data type: access latency */
 +    build_append_int_noprefix(table_data, 0, 2);          /* reserved */
@@ -134,23 +138,21 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
-+/*
+ /*
   * ACPI spec, Revision 3.0
   * 5.2.15 System Resource Affinity Table (SRAT)
-  */
-@@ -1488,6 +1565,32 @@
+@@ -1846,6 +1924,29 @@ build_srat(GArray *table_data, BIOSLinker *linker, MachineState *machine)
                            MEM_AFFINITY_HOTPLUGGABLE | MEM_AFFINITY_ENABLED);
      }
  
 +    /*
-+     * StealthVM R10 D4 v8: append x2APIC Affinity entries (type 2) for
-+     * every CPU whose APIC ID or topology requires x2APIC advertisement.
-+     * Proximity domain = die index when die_bits > 0 (ADL-P big+little,
-+     * SKX/CLX/ICX multi-tile), else socket index.
++     * StealthVM R10 D4 v8: on a multi-die single-socket layout, append an
++     * x2APIC Affinity entry (type 2) per CPU with proximity domain = die
++     * index.  Other layouts keep QEMU's entries only.
 +     */
-+    if (stealthvm_srat_x2apic_enabled()) {
-+        uint8_t die_bits = machine->smp.dies > 1 ?
-+            32 - __builtin_clz(machine->smp.dies - 1) : 0;
++    if (stealthvm_srat_x2apic_enabled() &&
++        machine->smp.sockets == 1 && machine->smp.dies > 1) {
++        uint8_t die_bits = 32 - __builtin_clz(machine->smp.dies - 1);
 +        uint8_t thread_bits = machine->smp.threads > 1 ?
 +            32 - __builtin_clz(machine->smp.threads - 1) : 0;
 +        uint8_t core_bits = machine->smp.cores > 1 ?
@@ -159,9 +161,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +        for (i = 0; i < apic_ids->len; i++) {
 +            uint32_t apic_id = apic_ids->cpus[i].arch_id;
 +            uint32_t prox;
-+            if (apic_id < 255 && die_bits == 0) {
-+                continue;
-+            }
++
 +            prox = stealthvm_srat_die_proximity(apic_id, die_bits,
 +                                                thread_bits, core_bits);
 +            stealthvm_srat_emit_x2apic_affinity(table_data, apic_id, prox);
@@ -171,7 +171,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
      acpi_table_end(linker, &table);
  }
  
-@@ -2044,6 +2147,15 @@
+@@ -2628,6 +2729,16 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
              build_hmat(tables_blob, tables->linker, machine->numa_state,
                         x86ms->oem_id, x86ms->oem_table_id);
          }
@@ -179,7 +179,8 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +         * StealthVM R10 D4 v8: emit a synthetic HMAT when the deep-NUMA
 +         * knob is on; piggy-backs on the outer num_nodes guard above.
 +         */
-+        if (stealthvm_srat_hmat_synth_enabled()) {
++        if (stealthvm_srat_hmat_synth_enabled() &&
++            !machine->numa_state->hmat_enabled) {
 +            acpi_add_table(table_offsets, tables_blob);
 +            stealthvm_build_hmat_stub(tables_blob, tables->linker,
 +                                      x86ms->oem_id, x86ms->oem_table_id);

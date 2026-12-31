@@ -9,6 +9,10 @@
 #   STEALTHVM_AMD_PPTT_ENABLE=1
 #   STEALTHVM_AMD_PROFILE=<any non-empty value, e.g. "genoa">
 #
+# Core leaves carry "processor ID valid | leaf", numbered like the MADT UIDs,
+# and all parent/next-level/resource references are offsets from the start of
+# the PPTT.
+#
 # Additional topology dials (all read inline, UINT32 default-fallback):
 #
 #   STEALTHVM_AMD_CCD_COUNT           per-socket die count   (default 1)
@@ -44,19 +48,19 @@
 # acpi_add_table + stealthvm_build_amd_pptt() call, with the gating env
 # check inlined via getenv() rather than a helper wrapper.
 #
-# Anchors are pristine 11.0.3 line numbers:
-#   hunk 1: just before `static void acpi_build(...)` at line 1921.
-#   hunk 2: late-chain acpi_add_table + build_waet at lines 2078-2079
-#            (right before the WAET emission).  All stealthvm_v15_* and
-#            stealthvm_build_amd_pptt symbols introduced here are TU-
-#            local (static) so they cannot collide with anything landed
-#            by other patches ordered later in the install.sh chain.
+# Anchors:
+#   hunk 1: before `typedef struct AcpiBuildState` (both apply orders).
+#   hunk 2: right before the WAET emission in acpi_build().  All
+#            stealthvm_v15_* and stealthvm_build_amd_pptt symbols introduced
+#            here are TU-local (static) so they cannot collide with anything
+#            landed by other patches.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 2dbc4a399..71210e6bd 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -2233,6 +2233,150 @@
-     return true;
+@@ -2724,6 +2724,154 @@ build_amd_iommu(GArray *table_data, BIOSLinker *linker, const char *oem_id,
+     acpi_table_end(linker, &table);
  }
  
 +static uint32_t stealthvm_v15_env_u32(const char *name, uint32_t def)
@@ -75,10 +79,12 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    return (uint32_t)v;
 +}
 +
-+static uint32_t stealthvm_v15_pptt_cache(GArray *table_data, uint32_t size,
-+                                          uint8_t level, uint32_t next_offset)
++/* PPTT references are offsets from the start of the table (table_start) */
++static uint32_t stealthvm_v15_pptt_cache(GArray *table_data,
++                                         uint32_t table_start, uint32_t size,
++                                         uint8_t level, uint32_t next_offset)
 +{
-+    uint32_t off = table_data->len;
++    uint32_t off = table_data->len - table_start;
 +    uint8_t  associativity = (level >= 3) ? 16 : 8;
 +    uint16_t line_size = 64;
 +    uint32_t sets = size / ((uint32_t)associativity * line_size);
@@ -127,7 +133,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +        stealthvm_v15_env_u32("STEALTHVM_AMD_L3_PER_CCX",
 +                              32u * 1024 * 1024);
 +    uint32_t s, d, x, c;
-+    uint32_t pkg_off, ccd_off, ccx_off;
++    uint32_t start, pkg_off, ccd_off, ccx_off;
 +    uint32_t l1d_off, l1i_off, l2_off, l3_off;
 +
 +    if (ccds == 0) {
@@ -141,9 +147,10 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    }
 +
 +    acpi_table_begin(&table, table_data);
++    start = table.table_offset;
 +
 +    for (s = 0; s < sockets; s++) {
-+        pkg_off = table_data->len;
++        pkg_off = table_data->len - start;
 +        build_append_int_noprefix(table_data, 0, 1);
 +        build_append_int_noprefix(table_data, 20, 1);
 +        build_append_int_noprefix(table_data, 0, 2);
@@ -153,7 +160,7 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +        build_append_int_noprefix(table_data, 0, 4);
 +
 +        for (d = 0; d < ccds; d++) {
-+            ccd_off = table_data->len;
++            ccd_off = table_data->len - start;
 +            build_append_int_noprefix(table_data, 0, 1);
 +            build_append_int_noprefix(table_data, 20, 1);
 +            build_append_int_noprefix(table_data, 0, 2);
@@ -163,9 +170,9 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +            build_append_int_noprefix(table_data, 0, 4);
 +
 +            for (x = 0; x < ccx_per_ccd; x++) {
-+                l3_off = stealthvm_v15_pptt_cache(table_data, l3_per_ccx,
-+                                                   3, 0);
-+                ccx_off = table_data->len;
++                l3_off = stealthvm_v15_pptt_cache(table_data, start,
++                                                  l3_per_ccx, 3, 0);
++                ccx_off = table_data->len - start;
 +                build_append_int_noprefix(table_data, 0, 1);
 +                build_append_int_noprefix(table_data, 24, 1);
 +                build_append_int_noprefix(table_data, 0, 2);
@@ -177,16 +184,17 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +                build_append_int_noprefix(table_data, l3_off, 4);
 +
 +                for (c = 0; c < cores_per_ccx; c++) {
-+                    l2_off  = stealthvm_v15_pptt_cache(table_data, l2,
-+                                                        2, 0);
-+                    l1d_off = stealthvm_v15_pptt_cache(table_data, l1d,
-+                                                        1, l2_off);
-+                    l1i_off = stealthvm_v15_pptt_cache(table_data, l1i,
-+                                                        1, l2_off);
++                    l2_off  = stealthvm_v15_pptt_cache(table_data, start, l2,
++                                                       2, 0);
++                    l1d_off = stealthvm_v15_pptt_cache(table_data, start, l1d,
++                                                       1, l2_off);
++                    l1i_off = stealthvm_v15_pptt_cache(table_data, start, l1i,
++                                                       1, l2_off);
 +                    build_append_int_noprefix(table_data, 0, 1);
 +                    build_append_int_noprefix(table_data, 28, 1);
 +                    build_append_int_noprefix(table_data, 0, 2);
-+                    build_append_int_noprefix(table_data, 0x02, 4);
++                    /* flags: ACPI Processor ID valid | leaf node */
++                    build_append_int_noprefix(table_data, 0x0A, 4);
 +                    build_append_int_noprefix(table_data, ccx_off, 4);
 +                    build_append_int_noprefix(table_data,
 +                                              (s << 24) | (d << 16) |
@@ -203,20 +211,20 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &table);
 +}
 +
- static
- void acpi_build(AcpiBuildTables *tables, MachineState *machine)
- {
-@@ -2403,6 +2547,13 @@
-     if (pcms->cxl_devices_state.is_enabled) {
-         cxl_build_cedt(table_offsets, tables_blob, tables->linker,
+ typedef
+ struct AcpiBuildState {
+     /* Copy of table in RAM (for patching). */
+@@ -3140,6 +3288,13 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
                         x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
-+    }
-+
-+    if (getenv("STEALTHVM_AMD_PPTT_ENABLE") != NULL &&
+     }
+ 
++    if (stealthvm_v15_env_u32("STEALTHVM_AMD_PPTT_ENABLE", 0) != 0 &&
 +        getenv("STEALTHVM_AMD_PROFILE") != NULL) {
 +        acpi_add_table(table_offsets, tables_blob);
 +        stealthvm_build_amd_pptt(tables_blob, tables->linker, machine,
 +                                  x86ms->oem_id, x86ms->oem_table_id);
-     }
- 
++    }
++
      acpi_add_table(table_offsets, tables_blob);
+     build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
+ 
