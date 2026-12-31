@@ -17,7 +17,7 @@
 #      file and the model's fill() for assorted offsets.
 #   D) the code that the shipped patch adds (comments do not count) names the
 #      real symbols it adds/anchors on.
-#   E) (if a pristine Linux 6.6 tree + git are reachable) the anchor symbols
+#   E) (if a pristine Linux 7.3.11 tree + git are reachable) the anchor symbols
 #      the patch relies on exist in pristine AND the patch applies cleanly
 #      with `git apply --check -p1`. Point at a tree with STEALTHVM_PRISTINE_LINUX
 #      (or drop one at reference/linux); otherwise this portion self-skips. A tree
@@ -201,7 +201,7 @@ for cand in "${STEALTHVM_PRISTINE_LINUX:-}" "${REPO_ROOT}/reference/linux"; do
     info "not used, $cand is no pristine v6.6 tree: $why"
 done
 if [[ -z "$LINUX" ]]; then
-    info "no pristine Linux 6.6 tree (set STEALTHVM_PRISTINE_LINUX=<path> or drop one at reference/linux)"
+    info "no pristine Linux 7.3.11 tree (set STEALTHVM_PRISTINE_LINUX=<path> or drop one at reference/linux)"
     anchor_skipped=1
 elif ! command -v git >/dev/null 2>&1; then
     info "git not found -- cannot verify patch apply against pristine"

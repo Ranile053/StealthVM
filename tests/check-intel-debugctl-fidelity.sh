@@ -17,7 +17,7 @@
 #               distinct file -> cannot perturb another fragment's merge order.
 #   O. ORDER    module 08 prunes pre-gate, invalidates before the build, and
 #               writes only after build && install succeed; writer fail-closed.
-#   A. APPLY    against a PRISTINE linux-6.6 tree the patch applies with the
+#   A. APPLY    against a PRISTINE Linux 7.3.11 tree the patch applies with the
 #               project's tool/flags (patch -p1 -F3 -N).
 #   L. LOGIC    the applied vmx.c/vmx.h/nested.c/pmu_intel.c encode: the per-vCPU
 #               shadow, the gated read/write helpers (gate-off == upstream
@@ -36,7 +36,7 @@
 #       compiler or python, so a tier did not run).
 #
 # Tree resolution (first match wins):
-#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
+#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-7.3.11  reference/linux
 
 set -Eeuo pipefail
 
@@ -163,7 +163,7 @@ grep -q "grep -q '\^debugctl_fidelity:'" <<<"$probe_body" \
 # =====================================================================
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${VMX_C}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -171,7 +171,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${VMX_C}" ]]; then
     cat >&2 <<EOF
 SKIP: apply/logic sections could NOT verify -- no pristine Linux tree with
       ${VMX_C}. Provide \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
+      .cache/linux-7.3.11 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
 EOF
     # still run the models below before exiting on prerequisite
     PY=""
@@ -218,28 +218,28 @@ if (( applied == 1 )); then
     # shadow field + knob + helpers present
     grep -q 'u64 stealthvm_debugctl_shadow;' "$vh" \
         || err "applied vmx.h lacks the per-vCPU stealthvm_debugctl_shadow field"
-    grep -q 'void vmx_guest_debugctl_write(struct kvm_vcpu \*vcpu, u64 val);' "$vh" \
-        || err "applied vmx.h lacks the vmx_guest_debugctl_write prototype"
-    grep -q 'u64 vmx_guest_debugctl_read(struct kvm_vcpu \*vcpu);' "$vh" \
-        || err "applied vmx.h lacks the vmx_guest_debugctl_read prototype"
+    grep -q 'void stealthvm_vmx_debugctl_write(struct kvm_vcpu \*vcpu, u64 val);' "$vh" \
+        || err "applied vmx.h lacks the stealthvm_vmx_debugctl_write prototype"
+    grep -q 'u64 stealthvm_vmx_debugctl_read(struct kvm_vcpu \*vcpu);' "$vh" \
+        || err "applied vmx.h lacks the stealthvm_vmx_debugctl_read prototype"
     grep -q 'static bool stealthvm_vmx_debugctl_fidelity;' "$vc" \
         || err "applied vmx.c lacks file-static stealthvm_vmx_debugctl_fidelity"
     grep -q 'static u64 vmx_debugctl_shadow_only_bits(struct kvm_vcpu \*vcpu)' "$vc" \
         || err "applied vmx.c lacks vmx_debugctl_shadow_only_bits()"
 
     # write helper: gate-off byte-for-byte upstream; gate-on shadow + hw subset
-    wr="$(awk '/^void vmx_guest_debugctl_write\(/{g=1} g{print} g&&/^}/{exit}' "$vc")"
-    [[ "$wr" == *"if (!stealthvm_vmx_debugctl_fidelity) {"*"vmcs_write64(GUEST_IA32_DEBUGCTL, val);"* ]] \
-        || err "write helper gate-off path is not the upstream vmcs_write64(GUEST_IA32_DEBUGCTL, val)"
+    wr="$(awk '/^void stealthvm_vmx_debugctl_write\(/{g=1} g{print} g&&/^}/{exit}' "$vc")"
+    [[ "$wr" == *"if (!READ_ONCE(stealthvm_vmx_debugctl_fidelity)) {"*"vmx_guest_debugctl_write(vcpu, val);"* ]] \
+        || err "write helper gate-off path is not the upstream vmx_guest_debugctl_write()"
     [[ "$wr" == *"to_vmx(vcpu)->stealthvm_debugctl_shadow = val;"* ]] \
         || err "write helper does not store the guest-visible shadow"
     [[ "$wr" == *"val & ~vmx_debugctl_shadow_only_bits(vcpu)"* ]] \
         || err "write helper does not mask the VMCS to the hw-supported subset"
 
     # read helper: gate-off upstream vmcs_read64; gate-on shadow
-    rd="$(awk '/^u64 vmx_guest_debugctl_read\(/{g=1} g{print} g&&/^}/{exit}' "$vc")"
-    [[ "$rd" == *"if (!stealthvm_vmx_debugctl_fidelity)"*"return vmcs_read64(GUEST_IA32_DEBUGCTL);"* ]] \
-        || err "read helper gate-off path is not the upstream vmcs_read64(GUEST_IA32_DEBUGCTL)"
+    rd="$(awk '/^u64 stealthvm_vmx_debugctl_read\(/{g=1} g{print} g&&/^}/{exit}' "$vc")"
+    [[ "$rd" == *"if (!READ_ONCE(stealthvm_vmx_debugctl_fidelity))"*"return vmx_guest_debugctl_read();"* ]] \
+        || err "read helper gate-off path is not the upstream vmx_guest_debugctl_read()"
     [[ "$rd" == *"return to_vmx(vcpu)->stealthvm_debugctl_shadow;"* ]] \
         || err "read helper gate-on path does not return the shadow"
 
@@ -247,46 +247,39 @@ if (( applied == 1 )); then
     so="$(awk '/^static u64 vmx_debugctl_shadow_only_bits\(/{g=1} g{print} g&&/^}/{exit}' "$vc")"
     [[ "$so" == *"u64 bits = DEBUGCTLMSR_BTF;"* ]] \
         || err "shadow_only_bits does not always exclude BTF from hardware"
-    [[ "$so" == *"PMU_CAP_LBR_FMT"*"intel_pmu_lbr_is_enabled(vcpu)"*"DEBUGCTLMSR_LBR | DEBUGCTLMSR_FREEZE_LBRS_ON_PMI"* ]] \
+    [[ "$so" == *"PERF_CAP_LBR_FMT"*"intel_pmu_lbr_is_enabled(vcpu)"*"DEBUGCTLMSR_LBR | DEBUGCTLMSR_FREEZE_LBRS_ON_PMI"* ]] \
         || err "shadow_only_bits does not gate LBR-to-hardware on genuine LBR support"
 
     # get_msr returns the guest-visible value
-    grep -q 'msr_info->data = vmx_guest_debugctl_read(vcpu);' "$vc" \
-        || err "applied vmx_get_msr does not return vmx_guest_debugctl_read(vcpu)"
+    grep -q 'msr_info->data = stealthvm_vmx_debugctl_read(vcpu);' "$vc" \
+        || err "applied vmx_get_msr does not return stealthvm_vmx_debugctl_read(vcpu)"
 
-    # set_msr fidelity branch
-    sm="$(awk '/case MSR_IA32_DEBUGCTLMSR: \{/{g=1} g{print} g&&/^\tcase MSR_IA32_BNDCFGS:/{exit}' "$vc")"
-    [[ "$sm" == *"if (stealthvm_vmx_debugctl_fidelity) {"* ]] \
-        || err "applied vmx_set_msr lacks the gated fidelity branch"
-    [[ "$sm" == *"if (invalid & ~(DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR))"*"return 1;"* ]] \
-        || err "fidelity write does not #GP on reserved bits OTHER than BTF|LBR"
-    [[ "$sm" == *"vmx_guest_debugctl_write(vcpu, data);"* ]] \
-        || err "fidelity write does not go through vmx_guest_debugctl_write()"
-    [[ "$sm" == *"kvm_pr_unimpl_wrmsr(vcpu, msr_index, data);"* ]] \
-        || err "applied vmx_set_msr lost the upstream (gate-off) DEBUGCTL tail"
-    # the fidelity branch must NOT itself clear BTF|LBR from the guest value (that
-    # would defeat the shadow round-trip); the coarse clear stays in the OFF tail.
-    fidbranch="$(awk '/if \(stealthvm_vmx_debugctl_fidelity\) \{/{g=1} g{print} g&&/return 0;/{exit}' <<<"$sm")"
-    if grep -q 'data &= ~(DEBUGCTLMSR_BTF' <<<"$fidbranch"; then
-        err "fidelity branch clears BTF|LBR from the guest-visible value (breaks read-back)"
-    fi
+    # set_msr fidelity branch: upstream validation is kept; the guest-visible
+    # BTF/LBR bits are preserved when the fidelity knob is on.
+    sm="$(awk '/case MSR_IA32_DEBUGCTLMSR:/{g=1} g{print} g&&/^\tcase MSR_IA32_BNDCFGS:/{exit}' "$vc")"
+    [[ "$sm" == *"if (!vmx_is_valid_debugctl(vcpu, data, msr_info->host_initiated))"* ]] \
+        || err "applied vmx_set_msr no longer uses vmx_is_valid_debugctl()"
+    [[ "$sm" == *"if (stealthvm_vmx_debugctl_fidelity)"*"DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR"* ]] \
+        || err "fidelity write does not preserve BTF|LBR in the guest-visible data"
+    [[ "$sm" == *"stealthvm_vmx_debugctl_write(vcpu, data);"* ]] \
+        || err "fidelity write does not go through stealthvm_vmx_debugctl_write()"
 
     # reset seed through the helper
-    grep -q 'vmx_guest_debugctl_write(&vmx->vcpu, 0);' "$vc" \
-        || err "applied init_vmcs does not seed the shadow via vmx_guest_debugctl_write(&vmx->vcpu, 0)"
+    grep -q 'stealthvm_vmx_debugctl_write(&vmx->vcpu, 0);' "$vc" \
+        || err "applied init_vmcs does not seed the shadow via stealthvm_vmx_debugctl_write(&vmx->vcpu, 0)"
 
     # nested routing (4 helper call sites) + pmu freeze routing (2)
-    n_nested="$(grep -c 'vmx_guest_debugctl_\(write\|read\)(vcpu' "$nc" || true)"
+    n_nested="$(grep -c 'stealthvm_vmx_debugctl_\(write\|read\)(vcpu' "$nc" || true)"
     (( n_nested == 4 )) || err "applied nested.c should route 4 DEBUGCTL sites through the helpers (got $n_nested)"
-    grep -q 'vmx->nested.pre_vmenter_debugctl = vmx_guest_debugctl_read(vcpu);' "$nc" \
+    grep -q 'vmx->nested.pre_vmenter_debugctl = stealthvm_vmx_debugctl_read(vcpu);' "$nc" \
         || err "applied nested.c pre_vmenter save does not use the read helper"
-    grep -q 'u64 data = vmx_guest_debugctl_read(vcpu);' "$pc" \
+    grep -q 'u64 data = stealthvm_vmx_debugctl_read(vcpu);' "$pc" \
         || err "applied pmu_intel.c legacy LBR-freeze does not read via the helper"
-    grep -q 'vmx_guest_debugctl_write(vcpu, data);' "$pc" \
+    grep -q 'stealthvm_vmx_debugctl_write(vcpu, data);' "$pc" \
         || err "applied pmu_intel.c legacy LBR-freeze does not write via the helper"
     # LBR passthrough management must keep reading the REAL VMCS (not the shadow)
-    grep -q 'if (vmcs_read64(GUEST_IA32_DEBUGCTL) & DEBUGCTLMSR_LBR)' "$pc" \
-        || err "applied pmu_intel.c LBR passthrough no longer reads the real VMCS DEBUGCTL"
+    grep -q 'if (vmx_guest_debugctl_read() & DEBUGCTLMSR_LBR)' "$pc" \
+        || err "applied pmu_intel.c LBR passthrough no longer reads the real VMCS DEBUGCTL via vmx_guest_debugctl_read()"
 
     (( fail == l0 )) && ok "applied vmx.c/vmx.h/nested.c/pmu_intel.c encode shadow + gated helpers + set_msr + reset + nested/pmu routing (gate-off == upstream)"
 fi

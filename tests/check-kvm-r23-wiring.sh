@@ -3,7 +3,7 @@
 #
 # The UUID queue / salt helpers in patches/kvm/stealthvm-uuid-ioctl.patch
 # were dead code.  This gate pins the call sites that make them live:
-#   kvm_create_vm(): stealthvm_pending_apply(kvm) AFTER arch post-init
+#   kvm_create_vm(): stealthvm_pending_apply(kvm) before VM publication
 #   stealthvm_hv_vpindex(): stealthvm_get_vp_index_salt(kvm)
 #   stealthvm_hv_init_partition_anchor(): stealthvm_derive_salt(...,"partition-anchor-v1")
 # and verifies the helpers are defined exactly once.
@@ -25,15 +25,17 @@ for f in "${UUIDP}" "${HVMSR}" "${HVPERSONA}" "${HDR}"; do
     [[ -r "${f}" ]] || { echo "FAIL: missing ${f}" >&2; exit 2; }
 done
 
-# 1. pending apply call exists in kvm_create_vm, after kvm_arch_post_init_vm.
+# 1. pending apply call exists in kvm_create_vm, before the VM is published.
+#    Linux 7.3.11 removed kvm_arch_post_init_vm(); the call now directly
+#    precedes the vm_list publication under kvm_lock.
 if ! awk '
     /^diff --git a\/virt\/kvm\/kvm_main\.c / { in_file = 1 }
     in_file && /^diff --git / && $0 !~ /virt\/kvm\/kvm_main\.c/ { in_file = 0 }
-    in_file && /kvm_arch_post_init_vm\(kvm\)/ { seen_post = NR }
     in_file && /^\+[[:space:]]*stealthvm_pending_apply\(kvm\);/ { seen_call = NR }
-    END { exit !(seen_post && seen_call && seen_call > seen_post) }
+    in_file && seen_call && /mutex_lock\(&kvm_lock\);/ { seen_lock = NR; seen_call = 0 }
+    END { exit !seen_lock }
 ' "${UUIDP}"; then
-    err "kvm_create_vm() does not call stealthvm_pending_apply(kvm) after kvm_arch_post_init_vm()"
+    err "kvm_create_vm() does not call stealthvm_pending_apply(kvm) before publishing the VM"
 fi
 grep -q '^+void stealthvm_pending_apply(struct kvm \*kvm);' "${UUIDP}" \
     || err "kvm_main.c lacks the forward declaration for stealthvm_pending_apply()"

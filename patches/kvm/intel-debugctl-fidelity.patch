@@ -63,72 +63,75 @@ other patch in the series.
  4 files changed, 106 insertions(+), 8 deletions(-)
 
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
-index c5ec0ef..f87c7cc 100644
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -2549,10 +2549,10 @@ static int prepare_vmcs02(struct kvm_vcpu *vcpu, struct vmcs12 *vmcs12,
- 	if (vmx->nested.nested_run_pending &&
+@@ -3009,11 +3009,15 @@
+ 	if (vcpu->arch.nested_run_pending &&
  	    (vmcs12->vm_entry_controls & VM_ENTRY_LOAD_DEBUG_CONTROLS)) {
  		kvm_set_dr(vcpu, 7, vmcs12->guest_dr7);
--		vmcs_write64(GUEST_IA32_DEBUGCTL, vmcs12->guest_ia32_debugctl);
-+		vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl);
+-		vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl &
+-					       vmx_get_supported_debugctl(vcpu, false));
++		if (stealthvm_vmx_debugctl_enabled())
++			stealthvm_vmx_debugctl_write(vcpu,
++						     vmcs12->guest_ia32_debugctl);
++		else
++			vmx_guest_debugctl_write(vcpu, vmcs12->guest_ia32_debugctl &
++						       vmx_get_supported_debugctl(vcpu, false));
  	} else {
  		kvm_set_dr(vcpu, 7, vcpu->arch.dr7);
--		vmcs_write64(GUEST_IA32_DEBUGCTL, vmx->nested.pre_vmenter_debugctl);
-+		vmx_guest_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
+-		vmx_guest_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
++		stealthvm_vmx_debugctl_write(vcpu, vmx->nested.pre_vmenter_debugctl);
  	}
- 	if (kvm_mpx_supported() && (!vmx->nested.nested_run_pending ||
- 	    !(vmcs12->vm_entry_controls & VM_ENTRY_LOAD_BNDCFGS)))
-@@ -3416,7 +3416,7 @@ enum nvmx_vmentry_status nested_vmx_enter_non_root_mode(struct kvm_vcpu *vcpu,
  
- 	if (!vmx->nested.nested_run_pending ||
+ 	if (!vcpu->arch.nested_run_pending ||
+@@ -3876,7 +3880,7 @@
+ 
+ 	if (!vcpu->arch.nested_run_pending ||
  	    !(vmcs12->vm_entry_controls & VM_ENTRY_LOAD_DEBUG_CONTROLS))
--		vmx->nested.pre_vmenter_debugctl = vmcs_read64(GUEST_IA32_DEBUGCTL);
-+		vmx->nested.pre_vmenter_debugctl = vmx_guest_debugctl_read(vcpu);
+-		vmx->nested.pre_vmenter_debugctl = vmx_guest_debugctl_read();
++		vmx->nested.pre_vmenter_debugctl = stealthvm_vmx_debugctl_read(vcpu);
  	if (kvm_mpx_supported() &&
- 	    (!vmx->nested.nested_run_pending ||
+ 	    (!vcpu->arch.nested_run_pending ||
  	     !(vmcs12->vm_entry_controls & VM_ENTRY_LOAD_BNDCFGS)))
-@@ -4578,7 +4578,7 @@ static void load_vmcs12_host_state(struct kvm_vcpu *vcpu,
+@@ -5198,7 +5202,7 @@
  	__vmx_set_segment(vcpu, &seg, VCPU_SREG_LDTR);
  
  	kvm_set_dr(vcpu, 7, 0x400);
--	vmcs_write64(GUEST_IA32_DEBUGCTL, 0);
-+	vmx_guest_debugctl_write(vcpu, 0);
+-	vmx_guest_debugctl_write(vcpu, 0);
++	stealthvm_vmx_debugctl_write(vcpu, 0);
  
  	if (nested_vmx_load_msr(vcpu, vmcs12->vm_exit_msr_load_addr,
  				vmcs12->vm_exit_msr_load_count))
 diff --git a/arch/x86/kvm/vmx/pmu_intel.c b/arch/x86/kvm/vmx/pmu_intel.c
-index 820d3e1..7a73b53 100644
 --- a/arch/x86/kvm/vmx/pmu_intel.c
 +++ b/arch/x86/kvm/vmx/pmu_intel.c
-@@ -665,11 +665,11 @@ static void intel_pmu_reset(struct kvm_vcpu *vcpu)
+@@ -687,11 +687,11 @@
   */
  static void intel_pmu_legacy_freezing_lbrs_on_pmi(struct kvm_vcpu *vcpu)
  {
--	u64 data = vmcs_read64(GUEST_IA32_DEBUGCTL);
-+	u64 data = vmx_guest_debugctl_read(vcpu);
+-	u64 data = vmx_guest_debugctl_read();
++	u64 data = stealthvm_vmx_debugctl_read(vcpu);
  
  	if (data & DEBUGCTLMSR_FREEZE_LBRS_ON_PMI) {
  		data &= ~DEBUGCTLMSR_LBR;
--		vmcs_write64(GUEST_IA32_DEBUGCTL, data);
-+		vmx_guest_debugctl_write(vcpu, data);
+-		vmx_guest_debugctl_write(vcpu, data);
++		stealthvm_vmx_debugctl_write(vcpu, data);
  	}
  }
  
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index 72e3943..fd6f168 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -2112,7 +2112,7 @@ static int vmx_get_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 			msr_info->data = vmx->pt_desc.guest.addr_a[index / 2];
+@@ -2375,7 +2375,7 @@
+ 		msr_info->data = vmcs_readl(GUEST_INTR_SSP_TABLE);
  		break;
  	case MSR_IA32_DEBUGCTLMSR:
--		msr_info->data = vmcs_read64(GUEST_IA32_DEBUGCTL);
-+		msr_info->data = vmx_guest_debugctl_read(vcpu);
+-		msr_info->data = vmx_guest_debugctl_read();
++		msr_info->data = stealthvm_vmx_debugctl_read(vcpu);
  		break;
  	default:
  	find_uret_msr:
-@@ -2152,6 +2152,59 @@ static u64 vmx_get_supported_debugctl(struct kvm_vcpu *vcpu, bool host_initiated
+@@ -2419,6 +2419,65 @@
  	return debugctl;
  }
  
@@ -150,107 +153,100 @@ index 72e3943..fd6f168 100644
 +{
 +	u64 bits = DEBUGCTLMSR_BTF;
 +
-+	if (!((kvm_caps.supported_perf_cap & PMU_CAP_LBR_FMT) &&
++	if (!((kvm_caps.supported_perf_cap & PERF_CAP_LBR_FMT) &&
 +	      intel_pmu_lbr_is_enabled(vcpu)))
 +		bits |= DEBUGCTLMSR_LBR | DEBUGCTLMSR_FREEZE_LBRS_ON_PMI;
 +
 +	return bits;
 +}
 +
++bool stealthvm_vmx_debugctl_enabled(void)
++{
++	return READ_ONCE(stealthvm_vmx_debugctl_fidelity);
++}
++
 +/*
 + * Program the guest's IA32_DEBUGCTL. With the knob off this is exactly the
-+ * upstream vmcs_write64(GUEST_IA32_DEBUGCTL, val). With it on, the full
-+ * guest-visible value is kept in a per-vCPU shadow and only the hw-supported
-+ * subset reaches the VMCS, so BTF / unsupported-LBR never touch real hardware
-+ * (and no LBR perf event is armed merely to satisfy read-back).
++ * upstream vmx_guest_debugctl_write(). With it on, the full guest-visible
++ * value is kept in a per-VCPU shadow and only the hw-supported subset reaches
++ * the VMCS, so BTF / unsupported-LBR never touch real hardware (and no LBR
++ * perf event is armed merely to satisfy read-back).
 + */
-+void vmx_guest_debugctl_write(struct kvm_vcpu *vcpu, u64 val)
++void stealthvm_vmx_debugctl_write(struct kvm_vcpu *vcpu, u64 val)
 +{
-+	if (!stealthvm_vmx_debugctl_fidelity) {
-+		vmcs_write64(GUEST_IA32_DEBUGCTL, val);
++	if (!READ_ONCE(stealthvm_vmx_debugctl_fidelity)) {
++		vmx_guest_debugctl_write(vcpu, val);
 +		return;
 +	}
 +
 +	to_vmx(vcpu)->stealthvm_debugctl_shadow = val;
-+	vmcs_write64(GUEST_IA32_DEBUGCTL,
-+		     val & ~vmx_debugctl_shadow_only_bits(vcpu));
++	vmx_guest_debugctl_write(vcpu,
++		(val & ~vmx_debugctl_shadow_only_bits(vcpu)) &
++		~VMX_HOST_OWNED_DEBUGCTL_BITS);
 +}
 +
 +/* Guest-visible IA32_DEBUGCTL: the shadow when fidelity is on, else the VMCS. */
-+u64 vmx_guest_debugctl_read(struct kvm_vcpu *vcpu)
++u64 stealthvm_vmx_debugctl_read(struct kvm_vcpu *vcpu)
 +{
-+	if (!stealthvm_vmx_debugctl_fidelity)
-+		return vmcs_read64(GUEST_IA32_DEBUGCTL);
++	if (!READ_ONCE(stealthvm_vmx_debugctl_fidelity))
++		return vmx_guest_debugctl_read();
 +
 +	return to_vmx(vcpu)->stealthvm_debugctl_shadow;
 +}
 +
- /*
-  * Writes msr value into the appropriate "register".
-  * Returns 0 on success, non-0 otherwise.
-@@ -2224,6 +2277,31 @@ static int vmx_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
- 		u64 invalid;
+ bool vmx_is_valid_debugctl(struct kvm_vcpu *vcpu, u64 data, bool host_initiated)
+ {
+ 	u64 invalid;
+@@ -2503,13 +2562,17 @@
+ 		if (!vmx_is_valid_debugctl(vcpu, data, msr_info->host_initiated))
+ 			return 1;
  
- 		invalid = data & ~vmx_get_supported_debugctl(vcpu, msr_info->host_initiated);
-+
-+		if (stealthvm_vmx_debugctl_fidelity) {
-+			/*
-+			 * R23 fidelity: accept BTF and/or an unsupported LBR without
-+			 * #GP and keep them in the guest-visible shadow so RDMSR
-+			 * round-trips, while only the hw-supported subset reaches the
-+			 * VMCS. Any OTHER unsupported/reserved bit keeps the upstream
-+			 * #GP. The intel_pmu_lbr_is_enabled() guard means the LBR perf
-+			 * event is armed only when LBR genuinely reaches hardware
-+			 * (never for a BTF-only or unsupported-LBR write).
-+			 */
-+			if (invalid & ~(DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR))
-+				return 1;
-+
-+			if (is_guest_mode(vcpu) && get_vmcs12(vcpu)->vm_exit_controls &
-+							VM_EXIT_SAVE_DEBUG_CONTROLS)
-+				get_vmcs12(vcpu)->guest_ia32_debugctl = data;
-+
-+			vmx_guest_debugctl_write(vcpu, data);
-+			if (intel_pmu_lbr_is_enabled(vcpu) && !to_vmx(vcpu)->lbr_desc.event &&
-+			    (data & DEBUGCTLMSR_LBR))
-+				intel_pmu_create_guest_lbr_event(vcpu);
-+			return 0;
-+		}
-+
- 		if (invalid & (DEBUGCTLMSR_BTF|DEBUGCTLMSR_LBR)) {
- 			kvm_pr_unimpl_wrmsr(vcpu, msr_index, data);
- 			data &= ~(DEBUGCTLMSR_BTF|DEBUGCTLMSR_LBR);
-@@ -4806,7 +4884,7 @@ static void init_vmcs(struct vcpu_vmx *vmx)
- 	vmcs_write32(GUEST_SYSENTER_CS, 0);
+-		data &= vmx_get_supported_debugctl(vcpu, msr_info->host_initiated);
++		if (stealthvm_vmx_debugctl_fidelity)
++			data &= vmx_get_supported_debugctl(vcpu, msr_info->host_initiated) |
++				DEBUGCTLMSR_BTF | DEBUGCTLMSR_LBR;
++		else
++			data &= vmx_get_supported_debugctl(vcpu, msr_info->host_initiated);
+ 
+ 		if (is_guest_mode(vcpu) && get_vmcs12(vcpu)->vm_exit_controls &
+ 						VM_EXIT_SAVE_DEBUG_CONTROLS)
+ 			get_vmcs12(vcpu)->guest_ia32_debugctl = data;
+ 
+-		vmx_guest_debugctl_write(vcpu, data);
++		stealthvm_vmx_debugctl_write(vcpu, data);
+ 
+ 		if (intel_pmu_lbr_is_enabled(vcpu) && !vmx->lbr_desc.event &&
+ 		    (data & DEBUGCTLMSR_LBR))
+@@ -5107,7 +5170,7 @@
  	vmcs_writel(GUEST_SYSENTER_ESP, 0);
  	vmcs_writel(GUEST_SYSENTER_EIP, 0);
--	vmcs_write64(GUEST_IA32_DEBUGCTL, 0);
-+	vmx_guest_debugctl_write(&vmx->vcpu, 0);
+ 
+-	vmx_guest_debugctl_write(&vmx->vcpu, 0);
++	stealthvm_vmx_debugctl_write(&vmx->vcpu, 0);
  
  	if (cpu_has_vmx_tpr_shadow()) {
  		vmcs_write64(VIRTUAL_APIC_PAGE_ADDR, 0);
 diff --git a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
-index c2130d2..d1d985f 100644
 --- a/arch/x86/kvm/vmx/vmx.h
 +++ b/arch/x86/kvm/vmx/vmx.h
-@@ -356,6 +356,16 @@ struct vcpu_vmx {
- 	struct pt_desc pt_desc;
- 	struct lbr_desc lbr_desc;
+@@ -297,6 +297,16 @@
+ 	 */
+ 	struct kvm_pmc fixed_counters[KVM_MAX_NR_INTEL_FIXED_COUNTERS];
  
 +	/*
 +	 * R23 Intel DEBUGCTL (0x1D9) read-back fidelity (gated, kvm_intel
 +	 * debugctl_fidelity, default off): guest-visible IA32_DEBUGCTL.
-+	 * vmx_guest_debugctl_write() stores the full guest-written value here
-+	 * and programs only the hw-supported subset into GUEST_IA32_DEBUGCTL
-+	 * (never BTF; LBR only when genuinely enabled); vmx_guest_debugctl_read()
-+	 * returns it so RDMSR round-trips. Init 0. See intel-debugctl-fidelity.patch.
++	 * stealthvm_vmx_debugctl_write() stores the full guest-written value
++	 * here and programs only the hw-supported subset into
++	 * GUEST_IA32_DEBUGCTL (never BTF; LBR only when genuinely enabled);
++	 * stealthvm_vmx_debugctl_read() returns it so RDMSR round-trips.
 +	 */
 +	u64 stealthvm_debugctl_shadow;
 +
- 	/* Save desired MSR intercept (read: pass-through) state */
- #define MAX_POSSIBLE_PASSTHROUGH_MSRS	16
- 	struct {
-@@ -674,6 +684,16 @@ void intel_pmu_cross_mapped_check(struct kvm_pmu *pmu);
+ 	/* ve_info must be page aligned. */
+ 	struct vmx_ve_information *ve_info;
+ };
+@@ -675,6 +685,16 @@
  int intel_pmu_create_guest_lbr_event(struct kvm_vcpu *vcpu);
  void vmx_passthrough_lbr_msrs(struct kvm_vcpu *vcpu);
  
@@ -258,14 +254,15 @@ index c2130d2..d1d985f 100644
 + * R23 Intel DEBUGCTL fidelity helpers (defined in vmx.c, shared with
 + * nested.c / pmu_intel.c). The write helper keeps the guest-visible shadow
 + * and masks the VMCS to the hw-supported subset; the read helper returns the
-+ * guest-visible value. With the debugctl_fidelity knob off both are
-+ * byte-for-byte upstream (vmcs_write64/vmcs_read64 of GUEST_IA32_DEBUGCTL).
++ * guest-visible value. With the debugctl_fidelity knob off both delegate to
++ * the upstream vmx_guest_debugctl_{read,write} helpers above.
 + */
-+void vmx_guest_debugctl_write(struct kvm_vcpu *vcpu, u64 val);
-+u64 vmx_guest_debugctl_read(struct kvm_vcpu *vcpu);
-+
- static __always_inline unsigned long vmx_get_exit_qual(struct kvm_vcpu *vcpu)
- {
- 	struct vcpu_vmx *vmx = to_vmx(vcpu);
++bool stealthvm_vmx_debugctl_enabled(void);
++void stealthvm_vmx_debugctl_write(struct kvm_vcpu *vcpu, u64 val);
++u64 stealthvm_vmx_debugctl_read(struct kvm_vcpu *vcpu);
+ struct vmcs *alloc_vmcs_cpu(bool shadow, int cpu, gfp_t flags);
+ void free_vmcs(struct vmcs *vmcs);
+ int alloc_loaded_vmcs(struct loaded_vmcs *loaded_vmcs);
+
 -- 
 2.44.0

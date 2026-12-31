@@ -57,11 +57,12 @@
 #
 # Target: Linux v6.6..v6.12. Applied by modules/28-sidechan-msrs.sh.
 
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 7b9eff2..3dea9f1 100644
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -210,4 +210,17 @@ MODULE_PARM_DESC(stealthvm_msr_energy_rate_mj_s,
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -84,6 +84,20 @@
+ static int stealthvm_amd_rapl_set_msr(struct kvm_vcpu *vcpu, u32 index,
+ 				      u64 data);
  
 +/* ---- StealthVM R9 D4: side-channel MSR shaping ---- */
 +static bool stealthvm_sidechan_msrs_enable __read_mostly;
@@ -76,12 +77,13 @@ index 7b9eff2..3dea9f1 100644
 +MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
 +	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
 +
- bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
++
  
-@@ -1944,6 +1957,195 @@ static int kvm_get_msr_feature(struct kvm_msr_entry *msr)
- 	return r;
+ 
+ static bool stealthvm_is_intel_guest(struct kvm_vcpu *vcpu)
+@@ -2311,6 +2325,195 @@
  }
+ 
  
 +/*
 + * ------------------------------------------------------------------
@@ -248,7 +250,7 @@ index 7b9eff2..3dea9f1 100644
 +	msr_info->data = shaped;
 +	return true;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_sidechan_arch_caps_apply);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_sidechan_arch_caps_apply);
 +
 +bool stealthvm_sidechan_tsx_ctrl_apply(struct kvm_vcpu *vcpu,
 +				       struct msr_data *msr_info)
@@ -270,16 +272,15 @@ index 7b9eff2..3dea9f1 100644
 +	msr_info->data = stealthvm_sidechan_tsx_ctrl();
 +	return true;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_sidechan_tsx_ctrl_apply);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_sidechan_tsx_ctrl_apply);
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
- 	switch (msr_info->index) {
-@@ -2130,7 +2342,17 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	if (stealthvm_perf_msr_read_gp(vcpu, msr_info->index))
+@@ -2384,8 +2587,18 @@
  	case MSR_IA32_ARCH_CAPABILITIES:
- 		if (!msr_info->host_initiated &&
- 		    !guest_cpuid_has(vcpu, X86_FEATURE_ARCH_CAPABILITIES))
- 			return 1;
+ 		if (!guest_cpu_cap_has(vcpu, X86_FEATURE_ARCH_CAPABILITIES))
+ 			return KVM_MSR_RET_UNSUPPORTED;
 +		if (stealthvm_sidechan_arch_caps_apply(vcpu, msr_info))
 +			return 0;
  		msr_info->data = vcpu->arch.arch_capabilities;
@@ -293,3 +294,5 @@ index 7b9eff2..3dea9f1 100644
 +		msr_info->data = vcpu->arch.ia32_tsx_ctrl;
 +		break;
  	case MSR_IA32_PERF_CAPABILITIES:
+ 		if (!guest_cpu_cap_has(vcpu, X86_FEATURE_PDCM))
+ 			return KVM_MSR_RET_UNSUPPORTED;

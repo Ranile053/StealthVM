@@ -3,11 +3,11 @@
 ## What the results establish
 
 The checks below measure patch text, selected identifiers and application
-outcomes. None compiles or links the Linux 6.6 kernel modules or QEMU
+outcomes. None compiles or links the Linux 7.3.11 kernel modules or QEMU
 11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
 in the Windows review environment.
 
-The current inventory covers 42 KVM patches and 25 QEMU patches (20 ACPI,
+The current inventory covers 43 KVM patches and 25 QEMU patches (20 ACPI,
 two AMD PCI, two memory, one SMBIOS) with 92 QEMU hunks. The host-MMIO
 patch is separate. Earlier audit counts below are historical.
 
@@ -418,7 +418,7 @@ pre-build CI tier.
 - The separate `tests/check-kvm-struct-anchor-apply.sh` check (SV-048)
   examines only two patches' `kvm_host.h` hunks and field markers.
   It returns 77 without a usable Linux header. Lookup order is `$1`,
-  `STEALTHVM_PRISTINE_LINUX`, `KVM_TREE`, then `.cache/linux-6.6`.
+  `STEALTHVM_PRISTINE_LINUX`, `KVM_TREE`, then `.cache/linux-7.3.11`.
   It does not exercise the UUID patch or the full current KVM patch series.
 
 ## Changelog

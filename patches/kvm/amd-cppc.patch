@@ -33,55 +33,37 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -931,6 +931,13 @@
- 	struct kvm_vcpu_hv *hyperv;
+@@ -993,6 +993,13 @@
+ #ifdef CONFIG_KVM_XEN
  	struct kvm_vcpu_xen xen;
- 
+ #endif
++
 +	/*
 +	 * R13.1 G10 M23: per-vCPU shadow for AMD CPPC_REQ (0xC00102B3).
 +	 * R11 D5 (e) aliased this to msr_misc_features_enables, causing
 +	 * crosstalk with MSR 0x140 (platform info). Split into its own field.
 +	 */
 +	u64 stealthvm_amd_cppc_req_shadow;
-+
  	cpumask_var_t wbinvd_dirty_mask;
  
  	unsigned long last_retry_eip;
-
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -41,6 +41,7 @@
- #include <linux/vmalloc.h>
- #include <linux/export.h>
- #include <linux/moduleparam.h>
-+#include <linux/stealthvm-params.h>	/* R13.1 A3-cppc: stealthvm_amd_cppc* externs defined in 00-stealthvm-params-def TU */
- #include <linux/mman.h>
- #include <linux/highmem.h>
- #include <linux/iommu.h>
-@@ -147,6 +148,18 @@
- static bool __read_mostly ignore_msrs = 0;
- module_param(ignore_msrs, bool, S_IRUGO | S_IWUSR);
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -20,6 +20,9 @@
+ extern bool stealthvm_lock_perf_msrs;
+ extern void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu);
  
-+
-+#define MSR_AMD_CPPC_CAP1   0xC00102B0U
-+#define MSR_AMD_CPPC_ENABLE 0xC00102B1U
-+#define MSR_AMD_CPPC_CAP2   0xC00102B2U
-+#define MSR_AMD_CPPC_REQ    0xC00102B3U
-+#define MSR_AMD_CPPC_STATUS 0xC00102B4U
-+
-+/* Per-vCPU CPPC_REQ shadow (RW MSR). R13.1 G10 M23: dedicated field in
-+ * struct kvm_vcpu_arch (was alias to msr_misc_features_enables in R11
-+ * D5(e), which crosstalked with MSR 0x140 / PLATFORM_INFO). */
++/* Per-vCPU CPPC_REQ shadow (RW MSR). */
 +#define STEALTHVM_CPPC_REQ_SHADOW(v) ((v)->arch.stealthvm_amd_cppc_req_shadow)
 +
- bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
- EXPORT_SYMBOL_GPL(report_ignored_msrs);
-@@ -3978,6 +3991,22 @@
- 		vcpu->arch.guest_fpu.xfd_err = data;
+ static bool stealthvm_msr_gp_shaping __read_mostly;
+ module_param_named(stealthvm_msr_gp_shaping, stealthvm_msr_gp_shaping, bool, 0644);
+ MODULE_PARM_DESC(stealthvm_msr_gp_shaping,
+@@ -1933,6 +1936,22 @@
+ 	case MSR_IA32_PL0_SSP ... MSR_IA32_PL3_SSP:
+ 		kvm_set_xstate_msr(vcpu, msr_info);
  		break;
- #endif
 +
 +	/* R11 D5 (e): CPPC RW MSRs. */
 +	case MSR_AMD_CPPC_REQ:
@@ -101,10 +83,10 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr))
  			return kvm_pmu_set_msr(vcpu, msr_info);
-@@ -4334,6 +4363,50 @@
- 		msr_info->data = vcpu->arch.guest_fpu.xfd_err;
+@@ -2587,6 +2606,50 @@
+ 	case MSR_IA32_PL0_SSP ... MSR_IA32_PL3_SSP:
+ 		kvm_get_xstate_msr(vcpu, msr_info);
  		break;
- #endif
 +
 +	/* R11 D5 (e): CPPC MSRs. */
 +	case MSR_AMD_CPPC_CAP1:

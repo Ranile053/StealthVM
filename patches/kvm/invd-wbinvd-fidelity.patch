@@ -100,7 +100,7 @@ this patch relies on.
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -2104,8 +2104,61 @@
+@@ -893,8 +893,62 @@
  	return kvm_skip_emulated_instruction(vcpu);
  }
  
@@ -150,6 +150,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	vcpu->arch.stealthvm_rdtsc_special_exit = true;
 +}
 +
++
  int kvm_emulate_invd(struct kvm_vcpu *vcpu)
  {
 +	/*
@@ -162,7 +163,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	/* Treat an INVD instruction as a NOP and just skip it. */
  	return kvm_emulate_as_nop(vcpu);
  }
-@@ -7964,6 +8017,19 @@
+@@ -6028,6 +6082,19 @@
  
  static int kvm_emulate_wbinvd_noskip(struct kvm_vcpu *vcpu)
  {
@@ -182,5 +183,6 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	if (!need_emulate_wbinvd(vcpu))
  		return X86EMUL_CONTINUE;
  
+
 -- 
 2.44.0

@@ -318,7 +318,7 @@ _kvm_applied_patches() {
 #        patch's own "Apply AFTER"/"Depends on" header. R23 tree-repair
 #        replaced the pre-R23 bare alphabetical shell-glob here, which
 #        violated those headers and hard-failed hv-crash-ctl.patch and
-#        nested-vmx-msr-mask-spr.patch against a pristine linux-6.6 tree
+#        nested-vmx-msr-mask-spr.patch against a pristine Linux 7.3.11 tree
 #        (see the long comment on the `priority` array below). The full
 #        order lives in that array; this list is applied first, then a
 #        trailing glob pass catches any future unlisted patch best-effort.
@@ -330,7 +330,7 @@ _kvm_applied_patches() {
 #   (rolling the tree back to its exact pre-apply state) and dies — rather
 #   than the pre-R23 fail-OPEN behaviour that logged+skipped and left a
 #   silently half-patched tree reported as success. This mirrors module
-#   09's hard-fail contract. (If a v6.6 point-release legitimately drifts,
+#   09's hard-fail contract. (If a Linux 7.3.11 point-release legitimately drifts,
 #   that is a real integration break to resolve, not something to paper
 #   over with a partial kvm.ko.)
 #
@@ -371,7 +371,7 @@ apply_r1_r12_patches() {
     # shell-glob best-effort pass. That alphabetical order violated several of
     # the patches' own documented "Apply AFTER" headers (and patches/kvm/
     # README.md's "Apply order" section) and HARD-FAILED two patches against a
-    # pristine linux-6.6 tree:
+    # pristine Linux 7.3.11 tree:
     #   * hv-crash-ctl.patch  -- sorts before hv-persona-full.patch ('c'<'p'),
     #     but hunk #2 rewrites the HV_X64_MSR_CRASH_CTL block that
     #     hv-persona-full.patch *adds*; with persona-full not yet applied the
@@ -381,7 +381,7 @@ apply_r1_r12_patches() {
     #     because '-' < '.'), so the SPR table extension landed before the
     #     base table it extends existed -> reject.
     # Both were verified reproduced/fixed by applying `patch -p1 -F3` against
-    # reduced copies of pristine linux-6.6 arch/x86/kvm.
+    # reduced copies of pristine Linux 7.3.11 arch/x86/kvm.
     #
     # The full series below is the dependency-respecting order derived from the
     # README "Apply order" line plus every patch's "Apply AFTER"/"Depends on"
@@ -435,6 +435,7 @@ apply_r1_r12_patches() {
         patches/kvm/vmcall-fallback-ud.patch
         patches/kvm/svm-msr-fidelity.patch
         patches/kvm/intel-debugctl-fidelity.patch
+        patches/kvm/7.3.11-kvm-port-fixes.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -660,8 +661,23 @@ build_kvm_module() {
     # A signal need not wait for a long make: the rollback of the host files leaves
     # this tree alone. install_and_reload arms the signals again.
     trap - HUP INT TERM
-    log_info "빌드: make -C $kernel_src M=arch/x86/kvm modules -j$(nproc)"
-    if ( cd "$kernel_src" && make M=arch/x86/kvm modules -j"$(nproc)" ); then
+
+    # Arch (and other distro) source trees carry the upstream release in
+    # EXTRAVERSION (e.g. 7.3.11-arch1) while the running package adds its own
+    # build suffix (e.g. -2).  Build with that suffix in LOCALVERSION so the
+    # module vermagic matches `uname -r` exactly; without it the patched
+    # tree's dirty state appends an unrelated scm suffix and installation is
+    # rejected by verify_kvm_set().
+    local src_release="" localversion=""
+    src_release="$(cd "$kernel_src" && make -s LOCALVERSION= kernelrelease 2>/dev/null || true)"
+    if [[ -n "$src_release" && "$KERNEL_VERSION" == "$src_release"* ]]; then
+        localversion="${KERNEL_VERSION#"$src_release"}"
+    elif [[ -n "$src_release" ]]; then
+        log_warn "  소스 릴리스($src_release)가 실행 커널($KERNEL_VERSION)과 일치하지 않음 — vermagic 검증에서 거부될 수 있음"
+    fi
+
+    log_info "빌드: make -C $kernel_src -j$(nproc) LOCALVERSION=$localversion M=arch/x86/kvm modules"
+    if ( cd "$kernel_src" && make -j"$(nproc)" LOCALVERSION="$localversion" M=arch/x86/kvm modules ); then
         log_ok "KVM 모듈 빌드 성공"
     else
         log_warn "KVM 모듈 빌드 실패 — .config 확인 (CONFIG_KVM / CONFIG_KVM_HYPERV_STEALTH / CONFIG_KVM_INTEL / CONFIG_KVM_AMD)"

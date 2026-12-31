@@ -81,7 +81,7 @@ sudo ./install.sh --full
 Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 중단하고 2에서는 경고 후 계속한다.
 개별 도구의 선택적 하위 검사도 로그에서 확인한다. [빌드 증빙 규약](docs/kvm-build-validation.md)을 참조한다.
 
-`patches/kvm`에는 42개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
+`patches/kvm`에는 43개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
 fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 25개(ACPI 20, AMD PCI 2,
 memory 2, SMBIOS 1)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
 적용 성공 횟수를 뜻하지 않는다.
@@ -113,7 +113,7 @@ python3 -B probe/x86-state/tests/run_tests.py Sources Runner Validator -v
 
 ### 소프트웨어
 - **OS**: 모듈 02의 initramfs 처리 대상은 Arch Linux(Manjaro·EndeavourOS·Garuda·Artix 포함 — mkinitcpio, 또는 EndeavourOS 기본인 dracut + `dracut-rebuild`), Debian 계열, Fedora
-- **커널**: 패치 대상 Linux 6.6. 배포 전 Python 3, libvirt의 `virt-xml-validate`와 대상 버전 스키마가 필요하다.
+- **커널**: 패치 대상 Linux 7.3.11 (Arch `7.3.11-arch1-2`). 배포 전 Python 3, libvirt의 `virt-xml-validate`와 대상 버전 스키마가 필요하다.
 
 ## Project Structure
 
@@ -141,7 +141,7 @@ StealthVM/
 │   ├── 33..38                 # AMD SMBIOS/MSR/ACPI/platform/IBS/RAPL persona (R11–R20)
 │   └── 39..40                 # host MMIO 판독 에뮬(opt-in, QA) / VM별 HDMI 더미 EDID (R23)
 ├── patches/
-│   ├── kvm/                   # linux 6.6 커널 패치 (apply-order = patches/kvm/README.md)
+│   ├── kvm/                   # Linux 7.3.11 커널 패치 (apply-order = patches/kvm/README.md)
 │   ├── qemu-acpi/             # autovirt-base + v3..v20 ACPI 패치 (QEMU 11.0.3)
 │   ├── host-mmio/             # VFIO MMIO read-emulation 커널 패치 (CONFIG_KVM_VFIO_MMIO_EMU)
 │   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
@@ -923,7 +923,7 @@ Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFI
 
 ### Apply order
 
-- **KVM patches:** 모듈 08 `apply_r1_r12_patches()` 의 고정 `priority` 배열 순서로 fail-closed 적용(총 42개). 앞머리는 `kconfig-hv-stealth` → `00-stealthvm-params-def`(Kconfig 게이트 + 단일 정의 extern TU)이고, 이어 HV nested/evmcs/enlighten → mtrr/smm/pmu-lbr/rdtsc/tsc-deadline → hv-persona-full → hv-reference-tsc … AMD corpus → anchor-migration → nested-vmx/sidechan/tsx/mcu → cpuid-timing-passthrough/feature-control-init 순으로 이어지며, 꼬리는 `… → svm-msr-fidelity → intel-debugctl-fidelity`(Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow)로 끝난다. 번호가 매겨진 1..42 전체 순서는 [patches/kvm/README.md](patches/kvm/README.md) 참고.
+- **KVM patches:** 모듈 08 `apply_r1_r12_patches()` 의 고정 `priority` 배열 순서로 fail-closed 적용(총 43개). 앞머리는 `kconfig-hv-stealth` → `00-stealthvm-params-def`(Kconfig 게이트 + 단일 정의 extern TU)이고, 이어 HV nested/evmcs/enlighten → mtrr/smm/pmu-lbr/rdtsc/tsc-deadline → hv-persona-full → hv-reference-tsc … AMD corpus → anchor-migration → nested-vmx/sidechan/tsx/mcu → cpuid-timing-passthrough/feature-control-init 순으로 이어지며, 꼬리는 `… → svm-msr-fidelity → intel-debugctl-fidelity → 7.3.11-kvm-port-fixes`(Linux 7.3.11 컴파일·적용 보정)로 끝난다. 번호가 매겨진 1..43 전체 순서는 [patches/kvm/README.md](patches/kvm/README.md) 참고.
 - **QEMU ACPI patches** (모듈 09 적용 순서 = `sort -V`, `autovirt-base` 는 루프 이전에 선적용): autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12a-env-helpers → v12b-mcfg-base → v12-bert-pptt → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs → v18-waet-mode → v19-dmar-mode → v20-ich9-profile. 마지막 세 개(v18/v19/v20)는 게이트 `-`(항상 적용)이며, env 미설정 시 상류와 바이트 동일하다.
 
 ## R11 — AMD Zen4/Zen5 persona corpus
@@ -1005,7 +1005,7 @@ R12 is the Hyper-V surface enlargement pass: five new patches extend `patches/kv
 
 ### Kconfig gate
 
-A new master gate `CONFIG_KVM_HYPERV_STEALTHVM=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
+A new master gate `CONFIG_KVM_HYPERV_STEALTH=y` wraps every R12 patch. When =n all five R12 sysfs nodes disappear and all five ioctls return `-ENOTTY`; when =y the behaviour still defaults to OFF so the enlightenments are strictly opt-in.
 
 ### R12.1 — sysfs names
 
@@ -1034,7 +1034,7 @@ R13 is a build-pass and cross-stack coherence sweep across R11 + R12 + the R10 h
 
 ### Kconfig build pass
 
-Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTHVM={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
+Every new `=y` combination links; every new `=n` combination still builds and exposes zero sysfs nodes. R13 adds CI matrix entries for `CONFIG_KVM_HYPERV_STEALTH={y,n}` × `CONFIG_STEALTHVM_AMD_PERSONA={y,n}` × `CONFIG_STEALTHVM_INTEL_PERSONA={y,n}`.
 
 ### KVM linkage: central `stealthvm_params.c`
 

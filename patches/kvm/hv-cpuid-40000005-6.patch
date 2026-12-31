@@ -49,8 +49,9 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -166,3 +166,21 @@ MODULE_PARM_DESC(stealthvm_hv_synic_simp_v9,
- 	"R10 D3: zero-fill SIMP/SIEFP backing page on ENABLE and lay out 16x256B slots per TLFS v9.");
+@@ -329,6 +329,24 @@
+ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
+ 	"R10 D3: write TLFS v9 reference-TSC page with sequence metadata. Pause/resume integration unverified.");
  
 +static bool stealthvm_hv_cpuid_40000005 __read_mostly = true;
 +module_param_named(stealthvm_hv_cpuid_40000005, stealthvm_hv_cpuid_40000005, bool, 0444);
@@ -71,8 +72,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +		int *nent, int maxnent);
 +
  #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
-@@ -2459,5 +2478,13 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
- 		stealthvm_hv_fill_nested_tlfs5(entries, &cpuid->nent, cpuid->nent + 11);
+ 
+ #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
+@@ -3680,6 +3698,14 @@
+ 		stealthvm_hv_fill_nested_tlfs5(cpuid_entries, &nent,
+ 					       ARRAY_SIZE(cpuid_entries));
  
 +	/* R10 D3 (d): canonicalize 0x40000005 / 0x40000006. */
 +	if (stealthvm_hv_is_active() && READ_ONCE(stealthvm_hv_cpuid_40000005))
@@ -85,10 +89,10 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  	/* CROSS-GROUP FIX: v8 REPLACES v5 entries in place (default off). */
  	if (stealthvm_hv_is_active() && stealthvm_hv_tlfs_v8)
  		stealthvm_hv_fill_tlfs_v8(cpuid_entries, &nent, ARRAY_SIZE(cpuid_entries));
-@@ -2820,3 +2846,64 @@ static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data)
- 	}
- 	return 0;
- }
+@@ -4042,6 +4068,67 @@
+     u64 z = (*state += 0x9E3779B97F4A7C15ULL);
+     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
 +
 +/* ==== R10 D3 (d) helpers ==== */
 +
@@ -150,3 +154,6 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	e->ecx = 0;
 +	e->edx = 0;
 +}
+     *state = z;
+     return z ^ (z >> 31);
+ }

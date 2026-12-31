@@ -34,7 +34,7 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1244,6 +1244,16 @@
+@@ -1230,6 +1230,16 @@
  };
  
  struct kvm_arch {
@@ -48,13 +48,21 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 +	u64 stealthvm_vp_index_salt;
 +	bool stealthvm_vp_index_salt_set;
 +
- 	unsigned long n_used_mmu_pages;
  	unsigned long n_requested_mmu_pages;
  	unsigned long n_max_mmu_pages;
+ 	unsigned int indirect_shadow_pages;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -5640,6 +5640,90 @@
+@@ -42,6 +42,7 @@
+ #include <linux/export.h>
+ #include <linux/moduleparam.h>
+ #include <linux/random.h>
++#include <crypto/hash.h>
+ #include <linux/mman.h>
+ #include <linux/highmem.h>
+ #include <linux/iommu.h>
+@@ -3732,6 +3733,90 @@
  	}
  }
  
@@ -123,7 +131,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	crypto_free_shash(tfm);
 +	return salt;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_derive_salt);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_derive_salt);
 +
 +/*
 + * Convenience wrappers called by R6.1 hv-msr-shape and R7.1 hv-persona-full.
@@ -140,13 +148,13 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	}
 +	return kvm->arch.stealthvm_vp_index_salt;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_get_vp_index_salt);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_get_vp_index_salt);
 +
  long kvm_arch_vcpu_ioctl(struct file *filp,
  			 unsigned int ioctl, unsigned long arg)
  {
-@@ -6781,6 +6865,27 @@
- 	} u;
+@@ -4718,6 +4803,27 @@
+ #endif
  
  	switch (ioctl) {
 +	case KVM_SET_STEALTHVM_VM_UUID: {
@@ -176,20 +184,22 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -1147,6 +1147,9 @@
- 	return 0;
- }
+@@ -1120,6 +1120,8 @@
+ static int kvm_enable_virtualization(void);
+ static void kvm_disable_virtualization(void);
  
 +/* StealthVM R8.1 D3: defined below; applied after kvm_arch_post_init_vm(). */
 +void stealthvm_pending_apply(struct kvm *kvm);
-+
  static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
  {
  	struct kvm *kvm = kvm_arch_alloc_vm();
-@@ -1246,6 +1249,14 @@
- 	r = kvm_arch_post_init_vm(kvm);
+@@ -1222,6 +1224,17 @@
  	if (r)
- 		goto out_err;
+ 		goto out_err_no_debugfs;
+ 
++	r = kvm_arch_post_init_vm(kvm);
++	if (r)
++		goto out_err;
 +
 +	/*
 +	 * StealthVM R8.1 D3 / SV-044: consume a pending per-credentials VM
@@ -198,12 +208,12 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +	 * the UUID is in place before the first KVM_CREATE_VCPU/RUN.
 +	 */
 +	stealthvm_pending_apply(kvm);
- 
  	mutex_lock(&kvm_lock);
  	list_add(&kvm->vm_list, &vm_list);
-@@ -4788,6 +4799,85 @@
- 	return fd;
- }
+ 	mutex_unlock(&kvm_lock);
+@@ -5220,6 +5233,84 @@
+ 		     sizeof_field(struct kvm_userspace_memory_region2, field));	\
+ } while (0)
  
 +/*
 + * R8.1 D3: /dev/kvm-level pending-UUID queue. The libvirt prepare/begin
@@ -283,24 +293,23 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +	memzero_explicit(&u, sizeof(u));
 +	return 0;
 +}
-+
  static long kvm_vm_ioctl(struct file *filp,
  			   unsigned int ioctl, unsigned long arg)
  {
-@@ -4973,6 +5063,9 @@
+@@ -5440,6 +5531,9 @@
  	case KVM_GET_STATS_FD:
  		r = kvm_vm_ioctl_get_stats_fd(kvm);
  		break;
 +	case KVM_QUEUE_STEALTHVM_VM_UUID:
 +		r = stealthvm_ioctl_queue((void __user *)arg);
 +		break;
- 	default:
- 		r = kvm_arch_vm_ioctl(filp, ioctl, arg);
- 	}
+ #ifdef CONFIG_KVM_GUEST_MEMFD
+ 	case KVM_CREATE_GUEST_MEMFD: {
+ 		struct kvm_create_guest_memfd guest_memfd;
 diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
-@@ -1575,6 +1575,13 @@
+@@ -1358,6 +1358,13 @@
   * ioctls for vcpu fds
   */
  #define KVM_RUN                   _IO(KVMIO,   0x80)

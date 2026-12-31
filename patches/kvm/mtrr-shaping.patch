@@ -22,21 +22,26 @@ storage is static to this TU, not yet mirrored in stealthvm_params.c).
  1 file changed, 78 insertions(+), 5 deletions(-)
 
 diff --git a/arch/x86/kvm/mtrr.c b/arch/x86/kvm/mtrr.c
-index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 --- a/arch/x86/kvm/mtrr.c
 +++ b/arch/x86/kvm/mtrr.c
-@@ -16,6 +16,7 @@
+@@ -16,11 +16,58 @@
  #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
  
  #include <linux/kvm_host.h>
 +#include <linux/moduleparam.h>
  #include <asm/mtrr.h>
  
++#include "kvm_emulate.h"
  #include "cpuid.h"
-@@ -25,6 +26,44 @@
- #define IA32_MTRR_DEF_TYPE_FE		(1ULL << 10)
- #define IA32_MTRR_DEF_TYPE_TYPE_MASK	(0xff)
+ #include "msrs.h"
  
++static bool stealthvm_mtrr_guest_is_intel(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpuid_entry2 *best = kvm_find_cpuid_entry(vcpu, 0);
++
++	return best && is_guest_vendor_intel(best->ebx, best->ecx, best->edx);
++}
++
 +#ifndef MSR_IA32_SMRR_PHYSBASE
 +#define MSR_IA32_SMRR_PHYSBASE		0x000001f2
 +#endif
@@ -75,19 +80,10 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 +MODULE_PARM_DESC(stealthvm_smrr_mask,
 +	"R5.1 D2: MSR_IA32_SMRR_PHYSMASK (0x1F3) value (V=1 forced; default 0xFF800000).");
 +
- static bool is_mtrr_base_msr(unsigned int msr)
+ static u64 *find_mtrr(struct kvm_vcpu *vcpu, unsigned int msr)
  {
- 	/* MTRR base MSRs use even numbers, masks use odd numbers. */
-@@ -55,6 +94,8 @@
- 	case MSR_MTRRfix4K_F0000:
- 	case MSR_MTRRfix4K_F8000:
- 	case MSR_MTRRdefType:
-+	case MSR_IA32_SMRR_PHYSBASE:
-+	case MSR_IA32_SMRR_PHYSMASK:
- 		return true;
- 	}
- 	return false;
-@@ -401,18 +442,57 @@
+ 	int index;
+@@ -115,12 +162,51 @@
  	/* MSR_MTRRcap is a readonly MSR. */
  	if (msr == MSR_MTRRcap) {
  		/*
@@ -111,7 +107,7 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 +			v = (v & ~0xFFULL) | (stealthvm_mtrr_vcnt & 0xFF);
 +
 +		if (stealthvm_mtrr_smrr == 1 ||
-+		    (stealthvm_mtrr_smrr == -1 && guest_cpuid_is_intel(vcpu)))
++		    (stealthvm_mtrr_smrr == -1 && stealthvm_mtrr_guest_is_intel(vcpu)))
 +			v |= (1ULL << 11);
 +		else if (stealthvm_mtrr_smrr == 0)
 +			v &= ~(1ULL << 11);
@@ -123,32 +119,27 @@ index 3eb4a0d5d9c8..5a7d2d2a2c01 100644
 +			v |= (1ULL << 10);
 +
 +		*pdata = v;
- 		return 0;
- 	}
- 
- 	if (!msr_mtrr_valid(msr))
- 		return 1;
- 
++		return 0;
++	}
++
 +	/*
 +	 * StealthVM R5.1 D2: SMRR_PHYSBASE/MASK are Intel-only. Gate the
 +	 * shaped return on guest CPUID so an AMD persona sees #GP (via the
 +	 * caller's return-1 path) rather than a bogus Intel SMRR window.
 +	 */
 +	if (msr == MSR_IA32_SMRR_PHYSBASE) {
-+		if (!guest_cpuid_is_intel(vcpu))
++		if (!stealthvm_mtrr_guest_is_intel(vcpu))
 +			return 1;
 +		*pdata = (stealthvm_smrr_base & 0xfffff000ULL);
 +		return 0;
 +	}
 +	if (msr == MSR_IA32_SMRR_PHYSMASK) {
-+		if (!guest_cpuid_is_intel(vcpu))
++		if (!stealthvm_mtrr_guest_is_intel(vcpu))
 +			return 1;
 +		*pdata = (stealthvm_smrr_mask & 0xfffff000ULL) | (1ULL << 11);
-+		return 0;
-+	}
-+
- 	index = fixed_msr_to_range_index(msr);
- 	if (index >= 0) {
- 		*pdata = *(u64 *)&vcpu->arch.mtrr_state.fixed_ranges[index];
+ 		return 0;
+ 	}
+ 
+
 -- 
 2.44.0

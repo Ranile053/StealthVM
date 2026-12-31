@@ -2,6 +2,9 @@
 
 Kernel-side patches StealthVM stages into the module 08 KVM source tree.
 
+Target kernel: Linux 7.3.11 (Arch `7.3.11-arch1-2`). The series is 7.3.11-only;
+older Linux 6.6 trees are no longer a supported apply target.
+
 ## R5.1
 - `mtrr-shaping.patch`     - MTRR / PAT / SMRR shaping.
 - `smm-latency.patch`      - SMM entry/exit latency mixture.
@@ -249,7 +252,7 @@ dependency order (the `priority` array in `apply_r1_r12_patches()`). It is
 NOT filename/alphabetical order: R23 tree-repair corrected an alpha-glob
 pass that hard-failed `hv-crash-ctl` (sorts before its base
 `hv-persona-full`) and `nested-vmx-msr-mask-spr` (the `-spr` suffix sorts
-before its base `-mask.patch`) against pristine linux-6.6.
+before its base `-mask.patch`) against pristine Linux 7.3.11.
 
 1.  kconfig-hv-stealth            (Kconfig gate + Makefile wiring)
 2.  00-stealthvm-params-def       (single-source-of-truth extern TU + header)
@@ -294,6 +297,7 @@ before its base `-mask.patch`) against pristine linux-6.6.
 40. vmcall-fallback-ud            (R23; independent — pristine kvm_emulate_hypercall() region, no dep)
 41. svm-msr-fidelity              (R23; AMD VM_CR 0xC0010114 + IA32_DEBUGCTL 0x1D9 svm.c fidelity, pristine regions)
 42. intel-debugctl-fidelity     (R23; Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow, pristine vmx/* regions; independent of svm-msr-fidelity)
+43. 7.3.11-kvm-port-fixes       (Linux 7.3.11 compile/API fixes: msrs.c/perf/tracepoint exports, HV call-block placement, initcall wiring, KVM helper renames, exported-helper prototypes)
 
 ## Module parameters: single source of truth, naming policy, static gates (F1/F2)
 
@@ -334,7 +338,7 @@ the list may only shrink (INV-C). Deliberately-unconsumed knobs (none today)
 go in `tests/kvm-unconsumed-param-allowlist.txt`.
 
 ## Fixed counter 3 (pmu-lbr.patch)
-Stock v6.6 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
+Stock 7.3.11 KVM backs three fixed counters. When `stealthvm_pmu_fixed_counters` is
 above 3 (`STEALTHVM_PMU_FIXED_COUNTERS`, or the icx-sp / spr-sp profile), the
 patched KVM also backs counter 3, TOPDOWN.SLOTS: MSR 0x30C, RDPMC 0x40000003, its
 control, global and overflow bits, and its PMI. The host must be an Intel CPU with

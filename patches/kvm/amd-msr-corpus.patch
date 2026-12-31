@@ -22,14 +22,14 @@ wrong. VM_CR guest-read fidelity (consistency with CPUID SVM exposure) is
 provided separately by patches/kvm/svm-msr-fidelity.patch, which shapes the
 svm_get_msr() VM_CR case itself.
 
-R12.1 G6 (B8 fix) -- stealthvm_amd_persona storage + EXPORT_SYMBOL_GPL
+R12.1 G6 (B8 fix) -- stealthvm_amd_persona storage + EXPORT_SYMBOL_FOR_KVM_INTERNAL
 + stealthvm_amd_persona_enabled() are NOT defined here. They live in
 arch/x86/kvm/stealthvm_params.c (unified single storage per R11.1 C1 +
 R12.1 D1). svm.c reads the symbol via the extern declaration in
 <linux/stealthvm-params.h>.
 
 R13.1 A2 (msr-corpus sibling cleanup) -- stealthvm_amd_patch_level storage +
-EXPORT_SYMBOL_GPL also removed from this corpus. It is now defined
+EXPORT_SYMBOL_FOR_KVM_INTERNAL also removed from this corpus. It is now defined
 unconditionally (with module_param_named(amd_patch_level, ...)) in G4's
 unified TU arch/x86/kvm/stealthvm_params.c via
 patches/kvm/00-stealthvm-params-def.patch; this corpus reads it via
@@ -55,10 +55,10 @@ remain as module_param_named entries in stealthvm_params.c via R13.1 A2).
 diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
 --- a/arch/x86/include/asm/kvm-x86-ops.h
 +++ b/arch/x86/include/asm/kvm-x86-ops.h
-@@ -134,6 +134,7 @@
- KVM_X86_OP(complete_emulated_msr)
- KVM_X86_OP(vcpu_deliver_sipi_vector)
- KVM_X86_OP_OPTIONAL_RET0(vcpu_get_apicv_inhibit_reasons);
+@@ -159,6 +159,7 @@
+ #endif
+ KVM_X86_OP_OPTIONAL_RET0(gmem_max_mapping_level)
+ #endif
 +KVM_X86_OP_OPTIONAL_RET0(stealthvm_shape_msr)
  
  #undef KVM_X86_OP
@@ -66,10 +66,11 @@ diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-o
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1749,6 +1749,13 @@
- 	 * Returns vCPU specific APICv inhibit reasons
- 	 */
- 	unsigned long (*vcpu_get_apicv_inhibit_reasons)(struct kvm_vcpu *vcpu);
+@@ -1834,6 +1834,14 @@
+ 	void (*gmem_invalidate_range)(struct kvm *kvm, struct kvm_gfn_range *range);
+ #endif
+ 	int (*gmem_max_mapping_level)(struct kvm *kvm, kvm_pfn_t pfn, bool is_private);
++
 +
 +	/* SV-012: AMD-vendor MSR shaping shim (registered by kvm-amd.ko).
 +	 * OPTIONAL_RET0 => resolves to a stub returning 0 ("not handled")
@@ -83,9 +84,9 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 --- a/arch/x86/kvm/svm/svm.h
 +++ b/arch/x86/kvm/svm/svm.h
-@@ -288,6 +288,23 @@
- 
+@@ -366,6 +366,23 @@
  	bool x2avic_msrs_intercepted;
+ 	bool lbr_msrs_intercepted;
  
 +	/* R11 D3: per-vCPU shadow of AMD-vendor MSRs. */
 +	struct stealthvm_amd_shadow {
@@ -110,8 +111,8 @@ diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 --- a/arch/x86/kvm/svm/svm.c
 +++ b/arch/x86/kvm/svm/svm.c
-@@ -55,6 +55,8 @@
- MODULE_AUTHOR("Qumranet");
+@@ -62,6 +62,8 @@
+ MODULE_DESCRIPTION("KVM support for SVM (AMD-V) extensions");
  MODULE_LICENSE("GPL");
  
 +#include <linux/stealthvm-params.h>	/* R12.1 G6: unified stealthvm_amd_* externs */
@@ -119,7 +120,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  #ifdef MODULE
  static const struct x86_cpu_id svm_cpu_id[] = {
  	X86_MATCH_FEATURE(X86_FEATURE_SVM, NULL),
-@@ -2018,6 +2020,124 @@
+@@ -1917,6 +1919,124 @@
  	}
  }
  
@@ -129,7 +130,7 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +#define STLV_BU_CFG2_RESERVED     (GENMASK_ULL(63, 32))
 +#define STLV_IC_CFG_RESERVED      (GENMASK_ULL(63, 32))
 +
-+/* R12.1 G6 (B8): stealthvm_amd_persona storage + EXPORT_SYMBOL_GPL +     */
++/* R12.1 G6 (B8): stealthvm_amd_persona storage + EXPORT_SYMBOL_FOR_KVM_INTERNAL +     */
 +/* stealthvm_amd_persona_enabled() definition unified in                  */
 +/* arch/x86/kvm/stealthvm_params.c (single module param knob amd_persona).*/
 +/* This TU reads via <linux/stealthvm-params.h> (included above).         */
@@ -244,11 +245,11 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  static void svm_sync_dirty_debug_regs(struct kvm_vcpu *vcpu)
  {
  	struct vcpu_svm *svm = to_svm(vcpu);
-@@ -5036,7 +5156,11 @@
- 	.complete_emulated_msr = svm_complete_emulated_msr,
- 
+@@ -5481,6 +5601,11 @@
  	.vcpu_deliver_sipi_vector = svm_vcpu_deliver_sipi_vector,
  	.vcpu_get_apicv_inhibit_reasons = avic_vcpu_get_apicv_inhibit_reasons,
+ 	.alloc_apic_backing_page = svm_alloc_apic_backing_page,
++
 +
 +	/* SV-012: AMD-vendor MSR shaping shim, invoked by core via the
 +	 * kvm_x86 static-call op instead of a direct cross-module symbol. */
@@ -256,12 +257,12 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
  };
  
  /*
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -4144,6 +4144,20 @@
- 	if (stealthvm_perf_msr_write_gp(vcpu, msr_info))
- 		return 1;
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1525,6 +1525,20 @@
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
  
 +	{
 +		/* SV-012: AMD-vendor MSR shaping via the kvm_x86 op
@@ -277,12 +278,12 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		}
 +	}
 +
- 	if (msr && msr == vcpu->kvm->arch.xen_hvm_config.msr)
- 		return kvm_xen_write_hypercall_page(vcpu, data);
- 
-@@ -4956,6 +4970,19 @@
- 		return 1;
- 
+ 	/*
+ 	 * Do not allow host-initiated writes to trigger the Xen hypercall
+ 	 * page setup; it could incur locking paths which are not expected
+@@ -2292,6 +2306,19 @@
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
  	switch (msr_info->index) {
 +	case 0xC001029C:
 +	case 0xC001029D:
@@ -300,5 +301,6 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case MSR_IA32_PLATFORM_ID:
  	case MSR_IA32_EBL_CR_POWERON:
  	case MSR_IA32_LASTBRANCHFROMIP:
+
 -- 
 2.44.0

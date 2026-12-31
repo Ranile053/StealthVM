@@ -26,12 +26,11 @@
 # enters the symbol table either.
 
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index 2d917a3..a1b2c3d 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -140,6 +140,38 @@
- extern bool __read_mostly allow_smaller_maxphyaddr;
- module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
+@@ -170,6 +170,37 @@
+ 
+ module_param(enable_mediated_pmu, bool, 0444);
  
 +/*
 + * StealthVM R9 D1: force VMX fastpath exits (preempt-timer, WRMSR
@@ -62,15 +61,13 @@ index 2d917a3..a1b2c3d 100644
 +static __always_inline bool stealthvm_fastpath_shape_msr(struct kvm_vcpu *vcpu)
 +{
 +	return stealthvm_fastpath_shape_active() &&
-+	       kvm_rcx_read(vcpu) == MSR_IA32_TSC_DEADLINE;
++	       kvm_ecx_read(vcpu) == MSR_IA32_TSC_DEADLINE;
 +}
-+
  #define KVM_VM_CR0_ALWAYS_OFF (X86_CR0_NW | X86_CR0_CD)
  #define KVM_VM_CR0_ALWAYS_ON_UNRESTRICTED_GUEST X86_CR0_NE
  #define KVM_VM_CR0_ALWAYS_ON				\
-@@ -5994,6 +6026,17 @@
- 
- static fastpath_t handle_fastpath_preemption_timer(struct kvm_vcpu *vcpu)
+@@ -6205,6 +6236,17 @@
+ 						   bool force_immediate_exit)
  {
  	struct vcpu_vmx *vmx = to_vmx(vcpu);
 +	/*
@@ -85,9 +82,13 @@ index 2d917a3..a1b2c3d 100644
 +	if (stealthvm_fastpath_shape_active())
 +		return EXIT_FASTPATH_NONE;
  
- 	if (!vmx->req_immediate_exit &&
-@@ -7217,2 +7256,10 @@
+ 	/*
+ 	 * In the *extremely* unlikely scenario that this is a spurious VM-Exit
+@@ -7414,11 +7456,28 @@
+ 
+ 	switch (vmx_get_exit_reason(vcpu).basic) {
  	case EXIT_REASON_MSR_WRITE:
++	case EXIT_REASON_MSR_WRITE:
 +		/*
 +		 * R9 D1: WRMSR fastpath bypasses R7.1 arm-side ndelay()
 +		 * in kvm_set_lapic_tscdeadline_msr(). Punt IA32_TSC_DEADLINE
@@ -96,8 +97,19 @@ index 2d917a3..a1b2c3d 100644
 +		 */
 +		if (stealthvm_fastpath_shape_msr(vcpu))
 +			return EXIT_FASTPATH_NONE;
- 		return handle_fastpath_set_msr_irqoff(vcpu);
-@@ -7219,2 +7266,3 @@
+ 		return handle_fastpath_wrmsr(vcpu);
+ 	case EXIT_REASON_MSR_WRITE_IMM:
++		/*
++		 * 7.3.11 added immediate-WRMSR exits; TSC_DEADLINE there must
++		 * also reach kvm_set_lapic_tscdeadline_msr() on the slow path.
++		 */
++		if (stealthvm_fastpath_shape_active() &&
++		    vmx_get_exit_qual(vcpu) == MSR_IA32_TSC_DEADLINE)
++			return EXIT_FASTPATH_NONE;
+ 		return handle_fastpath_wrmsr_imm(vcpu, vmx_get_exit_qual(vcpu),
+ 						 vmx_get_msr_imm_reg(vcpu));
  	case EXIT_REASON_PREEMPTION_TIMER:
 +		/* Gate applied inside handle_fastpath_preemption_timer(). */
- 		return handle_fastpath_preemption_timer(vcpu);
+ 		return handle_fastpath_preemption_timer(vcpu, force_immediate_exit);
+ 	case EXIT_REASON_HLT:
+ 		return handle_fastpath_hlt(vcpu);

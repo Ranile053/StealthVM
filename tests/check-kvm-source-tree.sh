@@ -335,7 +335,7 @@ t_install() {
 # The build runs that must not get through, as "name|what stops it|exit status|
 # variables" ("@" is the sandbox root). Each starts from the same older generation.
 SWAPS=(
-    "make|the build fails|1|FAULT=make *"
+    "make|the build fails|1|FAULT=make modules"
     "fragment|removing the second fragment fails|1|FAULT=rm */kvm-stealthvm-vmcall.conf"
     "backup-conf|backing up a fragment fails|1|FAULT=cp */host-*/kvm-stealthvm-vmcall.conf"
     "backup-ko|backing up a module fails|1|FAULT=cp */host-*/kvm-intel.ko"
@@ -343,7 +343,7 @@ SWAPS=(
     "depmod|depmod fails|1|FAULT=depmod *"
     "writer|writing the last fragment fails|1|FAULT=tee */kvm-stealthvm-intel-debugctl.conf"
     "term-fragment|SIGTERM while a fragment is removed|143|TERM_AT=rm */kvm-stealthvm-vmcall.conf"
-    "term-make|SIGTERM during the build|143|TERM_AT=make *"
+    "term-make|SIGTERM during the build|143|TERM_AT=make modules"
     "term-copy|SIGTERM during the module install|143|TERM_AT=install */updates/kvm-intel.ko"
     "no-common|kvm.ko is not built|1|BUILT=kvm-intel.ko kvm-amd.ko"
     "no-vendor|the module of this CPU is not built|1|BUILT=kvm.ko kvm-amd.ko"

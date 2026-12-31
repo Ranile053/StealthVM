@@ -121,7 +121,7 @@ grep -q 'stealthvm_rdtsc_special_exit' "$RDTSC" \
 # --------------------------------------------------- resolve a pristine tree
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${REL}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -129,7 +129,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${REL}" ]]; then
     cat >&2 <<EOF
 SKIP: INVD/WBINVD apply/symbol gate could NOT verify -- no pristine Linux tree
       with ${REL}. Provide: \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6, or reference/linux. (exit 77 = prerequisite, NOT a pass.)
+      .cache/linux-7.3.11, or reference/linux. (exit 77 = prerequisite, NOT a pass.)
 EOF
     (( fail > 0 )) && exit 1
     exit 77

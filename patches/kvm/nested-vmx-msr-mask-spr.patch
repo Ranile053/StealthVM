@@ -55,7 +55,7 @@
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -44,13 +44,15 @@
+@@ -48,13 +48,15 @@
  #define STEALTHVM_NESTED_PROFILE_ADL  1U
  #define STEALTHVM_NESTED_PROFILE_SKX  2U
  #define STEALTHVM_NESTED_PROFILE_ICX  3U
@@ -73,7 +73,7 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  
  /* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
  #define STEALTHVM_NESTED_MISC_RATE         5ULL
-@@ -137,6 +139,21 @@
+@@ -141,6 +143,21 @@
  		 */
  		return (u32)(STEALTHVM_NESTED_PCBS2_BIT_BUS_LOCK_DETECTION |
  			     STEALTHVM_NESTED_PCBS2_BIT_NOTIFY_VM_EXITING);

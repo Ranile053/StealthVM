@@ -1,0 +1,478 @@
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -38,7 +38,7 @@
+ #include <linux/delay.h>
+ #include <linux/uuid.h>
+ #include <linux/jhash.h>
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ #include <crypto/hash.h>
+ 
+ #include <asm/apicdef.h>
+@@ -321,6 +321,7 @@
+ static void stealthvm_hv_shape_ipi_latency(void);
+ static void stealthvm_hv_crash_simulate_reset(struct kvm *kvm);
+ static u64  stealthvm_hv_handle_get_vp_index(struct kvm_vcpu *vcpu, u64 param_gpa, u64 result_gpa, u16 rep_cnt);
++struct kvm_hv_hcall;
+ static int  stealthvm_hv_unshape_ipi_recipients(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc);
+ void        stealthvm_hv_init_partition_anchor(struct kvm *kvm);
+ 
+@@ -642,6 +643,11 @@
+ 		synic->version = data;
+ 		break;
+ 	case HV_X64_MSR_SIEFP:
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
++		    (data & STEALTHVM_HV_SYNIC_SIEFP_ENABLE)) {
++			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
++		}
+ 		if ((data & HV_SYNIC_SIEFP_ENABLE) && !host &&
+ 		    !synic->dont_zero_synic_pages)
+ 			if (kvm_clear_guest(vcpu->kvm,
+@@ -654,6 +660,11 @@
+ 			synic_exit(synic, msr);
+ 		break;
+ 	case HV_X64_MSR_SIMP:
++		if (stealthvm_hv_is_active() &&
++		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
++		    (data & STEALTHVM_HV_SYNIC_SIMP_ENABLE)) {
++			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
++		}
+ 		if ((data & HV_SYNIC_SIMP_ENABLE) && !host &&
+ 		    !synic->dont_zero_synic_pages)
+ 			if (kvm_clear_guest(vcpu->kvm,
+@@ -1087,6 +1098,33 @@
+ }
+ 
+ static int stimer_set_count(struct kvm_vcpu_hv_stimer *stimer, u64 count,
++
++			    bool host)
++{
++	struct kvm_vcpu *vcpu = hv_stimer_to_vcpu(stimer);
++	struct kvm_vcpu_hv_synic *synic = to_hv_synic(vcpu);
++
++	if (!synic->active && (!host || count))
++		return 1;
++
++	trace_kvm_hv_stimer_set_count(hv_stimer_to_vcpu(stimer)->vcpu_id,
++				      stimer->index, count, host);
++
++	stimer_cleanup(stimer);
++	stimer->count = count;
++	if (!host) {
++		if (stimer->count == 0)
++			stimer->config.enable = 0;
++		else if (stimer->config.auto_enable)
++			stimer->config.enable = 1;
++	}
++
++	if (stimer->config.enable)
++		stimer_mark_pending(stimer, false);
++
++	return 0;
++}
++
+ /* R10 D3 (b): called from kvm_hv_vcpu_init() and from the partition
+  * reset simulator; clamps the guest-visible STIMERx reset state to
+  * match what a real Hyper-V root partition programs on VP init. */
+@@ -1124,32 +1162,6 @@
+ { stealthvm_hv_stimer_reset_defaults(vcpu); }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_stimer_vp_reset);
+ 
+-			    bool host)
+-{
+-	struct kvm_vcpu *vcpu = hv_stimer_to_vcpu(stimer);
+-	struct kvm_vcpu_hv_synic *synic = to_hv_synic(vcpu);
+-
+-	if (!synic->active && (!host || count))
+-		return 1;
+-
+-	trace_kvm_hv_stimer_set_count(hv_stimer_to_vcpu(stimer)->vcpu_id,
+-				      stimer->index, count, host);
+-
+-	stimer_cleanup(stimer);
+-	stimer->count = count;
+-	if (!host) {
+-		if (stimer->count == 0)
+-			stimer->config.enable = 0;
+-		else if (stimer->config.auto_enable)
+-			stimer->config.enable = 1;
+-	}
+-
+-	if (stimer->config.enable)
+-		stimer_mark_pending(stimer, false);
+-
+-	return 0;
+-}
+-
+ static int stimer_get_config(struct kvm_vcpu_hv_stimer *stimer, u64 *pconfig)
+ {
+ 	*pconfig = stimer->config.as_uint64;
+@@ -1315,11 +1327,6 @@
+  * On AMD builds return -ENOTTY so userspace cleanly detects "feature
+  * not present" instead of reading zero counters. Returns -EFAULT on
+  * copy failure.
+-		if (stealthvm_hv_is_active() &&
+-		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
+-		    (data & STEALTHVM_HV_SYNIC_SIEFP_ENABLE)) {
+-			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
+-		}
+  *
+  * Storage for stealthvm_hv_evmcs_trace is NOT defined here: R13 G4
+  * owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
+@@ -1342,11 +1349,6 @@
+ 	memset(&out, 0, sizeof(out));
+ 	out.bit15_count     = READ_ONCE(hv_vcpu->evmcs_stats.bit15_count);
+ 	out.all_ffff_count  = READ_ONCE(hv_vcpu->evmcs_stats.all_ffff_count);
+-		if (stealthvm_hv_is_active() &&
+-		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
+-		    (data & STEALTHVM_HV_SYNIC_SIMP_ENABLE)) {
+-			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
+-		}
+ 	out.total_vmentries = READ_ONCE(hv_vcpu->evmcs_stats.total_vmentries);
+ 
+ 	if (copy_to_user(argp, &out, sizeof(out)))
+@@ -3056,11 +3058,6 @@
+ 	return ret;
+ }
+ 
+-static void kvm_hv_hypercall_set_result(struct kvm_vcpu *vcpu, u64 result)
+-{
+-	bool longmode;
+-
+-
+ /* R10 D3 (e): TLFS v9 CRASH_CTL NOTIFY -> host event log (kmsg).
+  * Real Hyper-V never resets the partition clock on this path; we
+  * only log, and only once per stealthvm_hv_crash_log_ratelimit_sec
+@@ -3102,6 +3099,12 @@
+ 	hv->stealthvm_hv_crash_p[4] = 0;
+ 	hv->stealthvm_hv_crash_ctl   = 0;
+ }
++
++static void kvm_hv_hypercall_set_result(struct kvm_vcpu *vcpu, u64 result)
++{
++	bool longmode;
++
++
+ 	longmode = is_64_bit_hypercall(vcpu);
+ 	if (longmode)
+ 		kvm_rax_write_raw(vcpu, result);
+@@ -4142,7 +4145,7 @@
+ 	 * current_nested_vmcs) and the migration-preserved blobs are
+ 	 * deliberately NOT touched here. */
+ 
+-	kvm_vcpu_unmap(vcpu, &map, true);
++	kvm_vcpu_unmap(vcpu, &map);
+ 	return 0;
+ }
+ 
+@@ -4216,7 +4219,7 @@
+ 
+ 	for (j = 0; j < hc->rep_cnt; j++) {
+ 		if (hc->fast) {
+-			shaped_vp = (u32)(hc->xmm[j >> 1] >> ((j & 1) ? 32 : 0));
++			shaped_vp = ((u32 *)hc->xmm)[j];
+ 		} else {
+ 			gpa = hc->ingpa +
+ 			      offsetof(struct hv_send_ipi_ex, vp_set) +
+@@ -4236,9 +4239,7 @@
+ 		if (raw_vp == shaped_vp) continue;
+ 
+ 		if (hc->fast) {
+-			u64 mask = 0xFFFFFFFFULL << ((j & 1) ? 32 : 0);
+-			hc->xmm[j >> 1] &= ~mask;
+-			hc->xmm[j >> 1] |= ((u64)raw_vp) << ((j & 1) ? 32 : 0);
++			((u32 *)hc->xmm)[j] = raw_vp;
+ 		} else {
+ 			if (kvm_write_guest(kvm, gpa, &raw_vp, sizeof(raw_vp)))
+ 				return -EFAULT;
+@@ -4356,6 +4357,10 @@
+     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+ 
++    *state = z;
++    return z ^ (z >> 31);
++}
++
+ /* ==== R10 D3 (d) helpers ==== */
+ 
+ static struct kvm_cpuid_entry2 *stealthvm_hv_find_or_append(
+@@ -4416,9 +4421,6 @@
+ 	e->ecx = 0;
+ 	e->edx = 0;
+ }
+-    *state = z;
+-    return z ^ (z >> 31);
+-}
+ 
+ static int stealthvm_hv_derive_seed_u64(const char *tag, u64 *out)
+ {
+@@ -4498,7 +4500,7 @@
+     return 0;
+ }
+ 
+-static int __init stealthvm_hv_init_hypercall_page(void)
++int __init stealthvm_hv_init_hypercall_page(void)
+ {
+     static const u8 vmcall[3]  = { 0x0F, 0x01, 0xC1 };
+     static const u8 vmmcall[3] = { 0x0F, 0x01, 0xD9 };
+@@ -4521,7 +4523,6 @@
+     stealthvm_hv_stubs_ready = true;
+     return 0;
+ }
+-late_initcall(stealthvm_hv_init_hypercall_page);
+ 
+ static int stealthvm_hv_write_hypercall_page(struct kvm_vcpu *vcpu, u64 gpa)
+ {
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -27,6 +27,8 @@
+ 
+ #ifdef CONFIG_KVM_HYPERV
+ 
++int __init stealthvm_hv_init_hypercall_page(void);
++
+ 
+ /* Hyper-V SynIC timer */
+ struct kvm_vcpu_hv_stimer {
+@@ -318,6 +320,9 @@
+ /* StealthVM R9 D3 - anchor migration ioctl entry points. */
+ int stealthvm_hv_get_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
+ int stealthvm_hv_set_anchor_state_ioctl(struct kvm *kvm, void __user *argp);
++void stealthvm_hv_stimer_vp_reset(struct kvm_vcpu *vcpu);
++void stealthvm_hv_ref_tsc_vm_pause(struct kvm *kvm);
++void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm);
+ 
+ void kvm_hv_process_stimers(struct kvm_vcpu *vcpu);
+ 
+diff --git a/arch/x86/kvm/lapic.h b/arch/x86/kvm/lapic.h
+--- a/arch/x86/kvm/lapic.h
++++ b/arch/x86/kvm/lapic.h
+@@ -293,6 +293,7 @@
+ void kvm_lapic_expired_hv_timer(struct kvm_vcpu *vcpu);
+ bool kvm_lapic_hv_timer_in_use(struct kvm_vcpu *vcpu);
+ void kvm_lapic_restart_hv_timer(struct kvm_vcpu *vcpu);
++void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu);
+ 
+ static inline enum lapic_mode kvm_apic_mode(u64 apic_base)
+ {
+diff --git a/arch/x86/kvm/pmu.c b/arch/x86/kvm/pmu.c
+--- a/arch/x86/kvm/pmu.c
++++ b/arch/x86/kvm/pmu.c
+@@ -19,6 +19,7 @@
+ #include <linux/moduleparam.h>
+ #include <asm/perf_event.h>
+ #include <asm/cpu_device_id.h>
++#include <asm/cpuid/api.h>
+ #include "x86.h"
+ #include "cpuid.h"
+ #include "lapic.h"
+@@ -112,6 +113,7 @@
+ #define KVM_X86_PMU_OP_OPTIONAL_RET0 KVM_X86_PMU_OP
+ #include <asm/kvm-x86-pmu-ops.h>
+ EXPORT_STATIC_CALL_GPL(kvm_x86_pmu_pmc_is_disabled_in_current_mode);
++EXPORT_STATIC_CALL_GPL(kvm_x86_pmu_msr_idx_to_pmc);
+ 
+ void kvm_pmu_ops_update(const struct kvm_pmu_ops *pmu_ops)
+ {
+diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
+--- a/arch/x86/kvm/stealthvm_params.c
++++ b/arch/x86/kvm/stealthvm_params.c
+@@ -19,6 +19,7 @@
+  */
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/kvm_types.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/random.h>
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -58,6 +58,10 @@
+ #include "kvm_onhyperv.h"
+ #include "svm_onhyperv.h"
+ 
++#ifndef MSR_AMD64_IC_CFG
++#define MSR_AMD64_IC_CFG 0xc0011021
++#endif
++
+ MODULE_AUTHOR("Qumranet");
+ MODULE_DESCRIPTION("KVM support for SVM (AMD-V) extensions");
+ MODULE_LICENSE("GPL");
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -22,6 +22,10 @@
+ #include "smm.h"
+ #include "x86_ops.h"
+ 
++#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
++#include <linux/stealthvm-params.h>
++#endif
++
+ static bool __read_mostly enable_shadow_vmcs = 1;
+ module_param_named(enable_shadow_vmcs, enable_shadow_vmcs, bool, S_IRUGO);
+ 
+@@ -227,6 +231,12 @@
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_nested_vmx_mask_vcpu);
+ 
+ enum {
++
++	VMX_VMREAD_BITMAP,
++	VMX_VMWRITE_BITMAP,
++	VMX_BITMAP_NR
++};
++
+ /*
+  * R10 D2 pre-Haswell auto-disable.
+  *
+@@ -245,7 +255,7 @@
+ 	u64 host_vmx_misc = 0;
+ 	unsigned int host_rate, misc_rate, profile;
+ 
+-	if (rdmsrl_safe(MSR_IA32_VMX_MISC, &host_vmx_misc))
++	if (rdmsrq_safe(MSR_IA32_VMX_MISC, &host_vmx_misc))
+ 		return 0; /* no VMX; nothing to do */
+ 
+ 	host_rate = (unsigned int)(host_vmx_misc & STEALTHVM_NESTED_MISC_RATE_MASK);
+@@ -261,12 +271,7 @@
+ 	}
+ 	return 0;
+ }
+-late_initcall(stealthvm_nested_vmx_init);
+ 
+-	VMX_VMREAD_BITMAP,
+-	VMX_VMWRITE_BITMAP,
+-	VMX_BITMAP_NR
+-};
+ static unsigned long *vmx_bitmap[VMX_BITMAP_NR];
+ 
+ #define vmx_vmread_bitmap                    (vmx_bitmap[VMX_VMREAD_BITMAP])
+@@ -7710,6 +7715,8 @@
+ {
+ 	int i;
+ 
++	stealthvm_nested_vmx_init();
++
+ 	/*
+ 	 * Note!  The set of supported vmcs12 fields is consumed by both VMX
+ 	 * MSR and shadow VMCS setup.
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -7595,7 +7595,6 @@
+ 
+ 	switch (vmx_get_exit_reason(vcpu).basic) {
+ 	case EXIT_REASON_MSR_WRITE:
+-	case EXIT_REASON_MSR_WRITE:
+ 		/*
+ 		 * R9 D1: WRMSR fastpath bypasses R7.1 arm-side ndelay()
+ 		 * in kvm_set_lapic_tscdeadline_msr(). Punt IA32_TSC_DEADLINE
+diff --git a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -388,6 +388,7 @@
+ bool vmx_get_nmi_mask(struct kvm_vcpu *vcpu);
+ void vmx_set_nmi_mask(struct kvm_vcpu *vcpu, bool masked);
+ void vmx_set_virtual_apic_mode(struct kvm_vcpu *vcpu);
++void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx);
+ struct vmx_uret_msr *vmx_find_uret_msr(struct vcpu_vmx *vmx, u32 msr);
+ void pt_update_intercept_for_msr(struct kvm_vcpu *vcpu);
+ void vmx_update_host_rsp(struct vcpu_vmx *vmx, unsigned long host_rsp);
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -43,6 +43,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/random.h>
+ #include <crypto/hash.h>
++#include <linux/stealthvm-params.h>
+ #include <linux/mman.h>
+ #include <linux/highmem.h>
+ #include <linux/iommu.h>
+@@ -8115,7 +8116,19 @@
+  */
+ static inline bool stealthvm_hypercall_backend_hidden(struct kvm_vcpu *vcpu)
+ {
+-	return vcpu->arch.kvm_cpuid.base == 0;
++	u32 base;
++
++	for (base = 0x40000000; base < 0x40010000; base += 0x100) {
++		struct kvm_cpuid_entry2 *entry = kvm_find_cpuid_entry(vcpu, base);
++
++		if (entry) {
++			u32 signature[3] = { entry->ebx, entry->ecx, entry->edx };
++
++			if (!memcmp(signature, KVM_SIGNATURE, sizeof(signature)))
++				return false;
++		}
++	}
++	return true;
+ }
+ 
+ 
+@@ -8126,7 +8139,7 @@
+ 	if (kvm_xen_hypercall_enabled(vcpu->kvm))
+ 		return kvm_xen_hypercall(vcpu);
+ 
+-	if (kvm_hv_hypercall_enabled(vcpu->kvm))
++	if (kvm_hv_hypercall_enabled(vcpu))
+ 		return kvm_hv_hypercall(vcpu);
+ 
+ 	ret = ____kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
+@@ -11751,6 +11764,7 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_avic_kick_vcpu_slowpath);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_avic_doorbell);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_apicv_accept_irq);
++EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_hv_evmcs_dirty);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_vmgexit_enter);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_vmgexit_exit);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(kvm_vmgexit_msr_protocol_enter);
+@@ -11762,6 +11776,9 @@
+ 	kvm_init_xstate_sizes();
+ 
+ 	kvm_mmu_x86_module_init();
++#ifdef CONFIG_KVM_HYPERV
++	stealthvm_hv_init_hypercall_page();
++#endif
+ 	mitigate_smt_rsb &= boot_cpu_has_bug(X86_BUG_SMT_RSB) && cpu_smt_possible();
+ 	return 0;
+ }
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -907,4 +907,17 @@
+ bool stealthvm_perf_msr_write_gp(struct kvm_vcpu *vcpu, struct msr_data *m);
+ bool stealthvm_perf_msr_read_gp(struct kvm_vcpu *vcpu, u32 index);
+ 
++/* StealthVM 7.3.11 cross-TU helpers (x86.c <-> msrs.c). */
++void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu);
++void stealthvm_tsx_ctrl_reset_shadow(struct kvm_vcpu *vcpu);
++void stealthvm_mcu_opt_ctrl_reset_shadow(struct kvm_vcpu *vcpu);
++bool stealthvm_sidechan_mcu_opt_ctrl_get(struct kvm_vcpu *vcpu,
++					 struct msr_data *msr_info);
++bool stealthvm_sidechan_mcu_opt_ctrl_set(struct kvm_vcpu *vcpu,
++					 struct msr_data *msr_info);
++bool stealthvm_sidechan_arch_caps_apply(struct kvm_vcpu *vcpu,
++					struct msr_data *msr_info);
++bool stealthvm_sidechan_tsx_ctrl_apply(struct kvm_vcpu *vcpu,
++				       struct msr_data *msr_info);
++
+ #endif
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -1224,10 +1224,6 @@
+ 	if (r)
+ 		goto out_err_no_debugfs;
+ 
+-	r = kvm_arch_post_init_vm(kvm);
+-	if (r)
+-		goto out_err;
+-
+ 	/*
+ 	 * StealthVM R8.1 D3 / SV-044: consume a pending per-credentials VM
+ 	 * UUID queued by KVM_QUEUE_STEALTHVM_VM_UUID.  The arch state is

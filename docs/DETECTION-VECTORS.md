@@ -273,7 +273,7 @@ noisy-neighbor 성능 영향이 있다(`STEALTHVM_CACHE_FIDELITY=false`가 기�
 #### 패치된 kvm.ko 빌드와 증빙
 
 `KVM_PATCH=true`와 `STEALTHVM_KVM_BUILD=1`은 별도 모듈 08의 설정이다.
-현재 KVM 우선 목록은 42개다. 이전 39개 적용 기록으로 현재의 적용·빌드·적재를 판정하지 않는다.
+현재 KVM 우선 목록은 43개다. 이전 39개 적용 기록으로 현재의 적용·빌드·적재를 판정하지 않는다.
 `--full`은 08과 19를 실행하지 않는다. 캐시 전역 변경은 기본 비활성이다.
 자세한 판정 조건은 [빌드 검증 문서](kvm-build-validation.md)를 따른다.
 

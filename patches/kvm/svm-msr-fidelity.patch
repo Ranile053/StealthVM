@@ -43,7 +43,17 @@ cluster for determinism.
 diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 --- a/arch/x86/kvm/svm/svm.h
 +++ b/arch/x86/kvm/svm/svm.h
-@@ -291,3 +291,9 @@
+@@ -27,6 +27,8 @@
+ #include "x86.h"
+ #include "pmu.h"
+ 
++#define DEBUGCTL_RESERVED_BITS (~(0x3fULL))
++
+ /*
+  * Helpers to convert to/from physical addresses for pages whose address is
+  * consumed directly by hardware.  Even though it's a physical address, SVM
+@@ -368,6 +370,12 @@
+ 
  	/* Guest GIF value, used when vGIF is not enabled */
  	bool guest_gif;
 +
@@ -53,14 +63,15 @@ diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
 +	 * being silently dropped. See svm-msr-fidelity.patch. */
 +	u64 stealthvm_dbgctl_shadow;
  };
+ 
+ struct svm_cpu_data {
 diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 --- a/arch/x86/kvm/svm/svm.c
 +++ b/arch/x86/kvm/svm/svm.c
-@@ -216,5 +216,26 @@
- /* enable/disable LBR virtualization */
- static int lbrv = true;
+@@ -164,6 +164,27 @@
+ int __ro_after_init lbrv = true;
  module_param(lbrv, int, 0444);
-+
+ 
 +/*
 + * R23 SVM MSR-fidelity knobs (file-static, sibling of lbrv). Both default 0
 + * (strict upstream). Consumed only in this translation unit, so -- per the
@@ -81,17 +92,23 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +	"R23: make IA32_DEBUGCTL (0x1D9) read/write round-trip via a per-vCPU "
 +	"shadow when LBR virtualization is unavailable (!lbrv), still raising "
 +	"#GP on reserved bits, instead of silently dropping the write (0=off).");
++
+ static int __ro_after_init tsc_scaling = true;
+ module_param(tsc_scaling, int, 0444);
  
- static int tsc_scaling = true;
-@@ -2886,3 +2907,7 @@
+@@ -3003,6 +3024,10 @@
+ 		msr_info->data = svm->tsc_aux;
+ 		break;
  	case MSR_IA32_DEBUGCTLMSR:
 +		if (stealthvm_debugctl_fidelity && !lbrv) {
 +			msr_info->data = svm->stealthvm_dbgctl_shadow;
 +			break;
 +		}
- 		msr_info->data = svm_get_lbr_vmcb(svm)->save.dbgctl;
+ 		msr_info->data = lbrv ? svm->vmcb->save.dbgctl : 0;
  		break;
-@@ -2904,3 +2929,18 @@
+ 	case MSR_IA32_LASTBRANCHFROMIP:
+@@ -3016,6 +3041,21 @@
+ 		break;
  	case MSR_VM_CR:
  		msr_info->data = svm->nested.vm_cr_msr;
 +		if (stealthvm_vm_cr_fidelity && !msr_info->host_initiated) {
@@ -103,14 +120,17 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +			 * a guest that was shown no SVM (nested=0). Host-initiated reads
 +			 * (migration) keep the raw stored value.
 +			 */
-+			if (guest_cpuid_has(vcpu, X86_FEATURE_SVM))
++			if (guest_cpu_cap_has(vcpu, X86_FEATURE_SVM))
 +				msr_info->data |= SVM_VM_CR_SVM_LOCK_MASK;
 +			else
 +				msr_info->data |= SVM_VM_CR_SVM_LOCK_MASK |
 +						  SVM_VM_CR_SVM_DIS_MASK;
 +		}
  		break;
-@@ -3133,3 +3173,9 @@
+ 	case MSR_IA32_SPEC_CTRL:
+ 		if (!msr_info->host_initiated &&
+@@ -3276,6 +3316,12 @@
+ 		break;
  	case MSR_IA32_DEBUGCTLMSR:
  		if (!lbrv) {
 +			if (stealthvm_debugctl_fidelity) {
@@ -120,5 +140,8 @@ diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 +				break;
 +			}
  			kvm_pr_unimpl_wrmsr(vcpu, ecx, data);
+ 			break;
+ 		}
+
 -- 
 2.44.0
