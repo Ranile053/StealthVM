@@ -21,6 +21,12 @@
 #   broken    a rollback that fails itself says so and keeps the saved copies
 #   module09  its failed install leaves no manifest that still looks valid, and it
 #             marks only a tree as ready that got through all of its steps
+#   pin       fetch_qemu_source() of module 09 with the shipped manifest: the
+#             default release is unpacked with the pinned SHA-256; other content,
+#             downloaded or already there, is refused, even with
+#             STEALTHVM_ALLOW_UNVERIFIED_SRC=1; a release without an entry needs
+#             a matching STEALTHVM_QEMU_SHA256 or that bypass; a refused archive
+#             is not unpacked
 #
 # Usage: check-qemu-memory-rebuild.sh [path/to/14-*.sh [path/to/09-*.sh]]
 # Exit:  0 pass | 1 fail | 2 setup error
@@ -32,7 +38,7 @@ MOD14="${1:-${REPO_ROOT}/modules/14-memory-layout-hardening.sh}"
 MOD09="${2:-${REPO_ROOT}/modules/09-qemu-acpi-hardening.sh}"
 
 setup_err() { printf 'FAIL: setup: %s\n' "$*" >&2; exit 2; }
-for c in patch diff cmp find sha256sum; do
+for c in patch diff cmp find sha256sum tar; do
     command -v "$c" >/dev/null 2>&1 || setup_err "$c not found"
 done
 for f in "$MOD14" "$MOD09"; do [[ -r "$f" ]] || setup_err "missing $f"; done
@@ -364,9 +370,11 @@ t_undo() {   # one entry of UNDO
         cmp "$S/before/${QEMU#"$S/"}" "$QEMU"
 }
 
+# Function $2 of script $1. awk reads the file itself: it exits early, which
+# under pipefail would fail a pipeline whose writer is still busy.
+fn() { awk -v start="$2() {" '{ sub(/\r$/, "") } $0 == start { p = 1 } p; p && /^}/ { exit }' "$1"; }
 # Modules 09 and 14 install to the same place, so they have to keep one record.
 t_module09() {
-    fn() { tr -d '\r' <"$1" | awk -v start="$2() {" '$0 == start { p = 1 } p; p && /^}/ { exit }'; }
     host module09 plain
     { printf '%s\n' 'set -euo pipefail' 'die() { echo "$*" >&2; exit 1; }' 'log_step() { :; }' \
           'log_ok() { :; }' 'log_info() { :; }' QEMU_VERSION=1.0 "QEMU_DIR='$SRC'" "OUTPUT_DIR='$OUT'" "BUILD_DIR='${SRC%/*}'"
@@ -402,10 +410,88 @@ t_module09() {
     expect "module09: a tree that got through is marked for the build" passed
 }
 
+# A sandbox named $1 that runs fetch_qemu_source() of module 09, with its version
+# default, the real lib/common.sh and the shipped manifest. wget delivers a small
+# stand-in archive with the digest SUM, which differs from sandbox to sandbox (tar
+# stores the time); BUILD is where it is saved and unpacked.
+pin_sandbox() {
+    local version
+    sandbox "$1"
+    BUILD="$OPT/build/qemu-acpi"
+    version=$(grep -m1 '^QEMU_VERSION=' "$MOD09" | tr -d '\r') || setup_err "no QEMU_VERSION in $MOD09"
+    tr -d '\r' <"$REPO_ROOT/patches/pinned-sources.sha256" >"$S/repo/patches/pinned-sources.sha256"
+    { printf '%s\n' "source '$S/repo/lib/common.sh'" "$version" "BUILD_DIR='$BUILD'" \
+          'QEMU_DIR="$BUILD_DIR/qemu-$QEMU_VERSION"'
+      fn "$MOD09" fetch_qemu_source
+      echo fetch_qemu_source
+    } >"$S/repo/modules/14-memory-layout-hardening.sh"
+    mkdir -p "$S/bin" "$S/upstream/qemu-11.0.3"
+    echo 11.0.3 >"$S/upstream/qemu-11.0.3/VERSION"
+    tar -cf "$S/archive.tar" -C "$S/upstream" qemu-11.0.3
+    SUM=$(sha256sum <"$S/archive.tar" | cut -d' ' -f1)
+    printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -O ] && cp "%s" "$2"; shift; done\n' \
+        "$S/archive.tar" >"$S/bin/wget"
+    printf '#!/bin/sh\nexit 0\n' >"$S/bin/chown"    # no ownership changes on the host
+    chmod +x "$S/bin/"*
+}
+# Anywhere in the sandbox, so that a staging directory counts too.
+unpacked() { [[ -n "$(find "$S" -path "$S/upstream" -prune -o -name VERSION -print)" ]]; }
+t_pin() {
+    local pin=da5fcffc32762820568b828ed430a728864d34d50b6d2f30358597760cbb0523   # signed qemu.org release
+    local allow
+
+    # No fixture can have the SHA-256 of the real archive; to get it accepted, a
+    # stand-in for sha256sum reports the pinned digest for that one file.
+    pin_sandbox pin
+    cat >"$S/bin/sha256sum" <<EOF
+#!/bin/sh
+for last; do :; done
+case \$last in
+    */qemu-11.0.3.tar.xz) echo "$pin  \$last" ;;
+    *) exec '$(command -v sha256sum)' "\$@" ;;
+esac
+EOF
+    chmod +x "$S/bin/sha256sum"
+    run PATH="$S/bin:$BIN:$PATH"
+    expect "pin: the pinned qemu-11.0.3.tar.xz passes" passed
+    expect "pin: the manifest entry vouched for it" grep -qF "qemu-11.0.3.tar.xz SHA-256 검증 통과 ($pin)" "$S/log"
+    expect "pin: it is unpacked" unpacked
+
+    pin_sandbox pin-bad
+    for allow in 0 1; do
+        run PATH="$S/bin:$BIN:$PATH" STEALTHVM_ALLOW_UNVERIFIED_SRC="$allow"
+        expect "pin: other content is refused (bypass=$allow)" refused
+        expect "pin: as a mismatch (bypass=$allow)" grep -qF "SHA-256 불일치 — expected $pin, got $SUM" "$S/log"
+    done
+    expect "pin: the refused archive is not unpacked" eval '! unpacked'
+
+    # An archive left by an earlier run is checked like a new download.
+    pin_sandbox pin-cached
+    mkdir -p "$BUILD"
+    cp "$S/archive.tar" "$BUILD/qemu-11.0.3.tar.xz"
+    run PATH="$S/bin:$BIN:$PATH"
+    expect "pin: an archive already there is refused too" grep -qF "SHA-256 불일치 — expected $pin, got $SUM" "$S/log"
+    expect "pin: and not unpacked" eval '! unpacked'
+
+    # A version that will never have an entry in the manifest. The refusals come
+    # first: the runs that are accepted unpack the archive.
+    pin_sandbox pin-none
+    run PATH="$S/bin:$BIN:$PATH" QEMU_ACPI_VERSION=0.0.0
+    expect "pin: a release without an entry is refused" refused
+    expect "pin: as unpinned" grep -qF "qemu-0.0.0.tar.xz 에 pinned SHA-256 없음" "$S/log"
+    run PATH="$S/bin:$BIN:$PATH" QEMU_ACPI_VERSION=0.0.0 STEALTHVM_QEMU_SHA256="$pin"
+    expect "pin: a wrong explicit pin is refused" refused
+    expect "pin: the unpinned archive is not unpacked" eval '! unpacked'
+    run PATH="$S/bin:$BIN:$PATH" QEMU_ACPI_VERSION=0.0.0 STEALTHVM_QEMU_SHA256="$SUM"
+    expect "pin: a matching explicit pin is accepted" passed
+    run PATH="$S/bin:$BIN:$PATH" QEMU_ACPI_VERSION=0.0.0 STEALTHVM_ALLOW_UNVERIFIED_SRC=1
+    expect "pin: the documented bypass still works without a pin" passed
+}
+
 # Each scenario has its own sandbox, so they run side by side.
 echo "module 14 host-change gate: $MOD14"
 declare -A pid=()
-names=(fresh by09 stale nobuild first mismatch unready broken module09)
+names=(fresh by09 stale nobuild first mismatch unready broken module09 pin)
 fail=0
 for t in "${names[@]}"; do
     "t_$t" >"$WORK/$t.out" 2>&1 &
