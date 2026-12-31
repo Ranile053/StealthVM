@@ -26,7 +26,10 @@ M28="${ROOT}/modules/28-sidechan-msrs.sh"
 M29="${ROOT}/modules/29-profile-coherence.sh"
 LIBPE="${ROOT}/lib/profile-env.sh"
 CONF="${ROOT}/stealthvm.conf.example"
-for f in "$M15" "$M16" "$M17" "$M19" "$M21" "$M24" "$M25" "$M28" "$M29" "$LIBPE" "$CONF"; do
+S_TSC="${ROOT}/scripts/refresh-tsc-and-generate-xml.sh"
+S_MSR="${ROOT}/scripts/install-msr-tools-rdmsr.sh"
+DOC_HOST="${ROOT}/docs/host-timing-prerequisites.md"
+for f in "$M15" "$M16" "$M17" "$M19" "$M21" "$M24" "$M25" "$M28" "$M29" "$LIBPE" "$CONF" "$S_TSC" "$S_MSR" "$DOC_HOST"; do
     [[ -r "$f" ]] || { echo "FAIL: missing input $f" >&2; exit 2; }
 done
 
@@ -147,6 +150,21 @@ if grep -rEl 'sidechan/profile-corpus\.sh' "${ROOT}/modules" "${ROOT}/lib" >/dev
 else
     ok "no module/lib references the old sidechan/profile-corpus.sh path"
 fi
+
+# ---------------------------------------------------------------------------
+sec "Host timing prerequisites (cpuid/msr-tools, TSC freshness)"
+presentF "$M16" 'AUR cpuid' "mod16 missing-cpuid hint names the AUR package"
+[[ -x "$S_TSC" ]] && ok "TSC refresh helper is executable" || no "TSC refresh helper is not executable"
+[[ -x "$S_MSR" ]] && ok "msr-tools helper is executable" || no "msr-tools helper is not executable"
+presentF "$S_TSC" 'modules/16-timing-hardening.sh' "TSC helper refreshes module 16 first"
+presentF "$S_TSC" 'modules/06-xml-generate.sh' "TSC helper runs module 06 after 16"
+presentF "$S_MSR" 'pacman -Sw' "msr helper downloads msr-tools without installing it"
+absentF  "$S_MSR" 'pacman -S msr-tools' "msr helper does not install the conflicting msr-tools package"
+presentF "$S_MSR" '/usr/local/bin' "msr helper installs rdmsr/wrmsr under /usr/local/bin"
+presentF "$S_MSR" 'stealthvm-msr.conf' "msr helper loads the msr module on boot"
+presentF "$DOC_HOST" '86400' "host timing doc covers the 24-hour TSC freshness limit"
+presentF "$DOC_HOST" 'msr-tools' "host timing doc covers msr-tools coexistence"
+presentF "${ROOT}/README.md" 'host-timing-prerequisites.md' "README links the host timing prerequisite doc"
 
 # ---------------------------------------------------------------------------
 echo ""

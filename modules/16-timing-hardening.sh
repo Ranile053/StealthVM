@@ -66,6 +66,11 @@ fi
 
 log_module_start "16-timing-hardening" "TSC / LAPIC / HPET coherence"
 
+if ! command -v cpuid >/dev/null 2>&1; then
+    log_err "cpuid 명령이 없습니다 — Arch AUR의 cpuid 패키지를 설치하세요 (yay -S cpuid)."
+    log_err "공식 msr-tools의 cpuid는 CPUID 0x15를 읽지 못하며 AUR cpuid와 함께 설치할 수도 없습니다. docs/host-timing-prerequisites.md 참고."
+    exit 127
+fi
 require_cmd cpuid awk sed install mktemp sha256sum
 
 cpuid_reg() {

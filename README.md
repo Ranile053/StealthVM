@@ -177,6 +177,7 @@ KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치합니다. KVM 모듈 �
 - `bridge-utils` → `iproute2` (`ip`/`bridge`; `bridge-utils` 는 공식 저장소에서 제거됨)
 - `iptables-nft` → `iptables` (nft 백엔드)
 - 모듈 09 의 `xxd` 는 이미 설치돼 있으면 그대로 두고, 없을 때만 `tinyxxd` 를 추가
+- `cpuid` → AUR `cpuid` (모듈 16; 공식 저장소에는 없음). 공식 `msr-tools`의 `/usr/bin/cpuid`는 CPUID 0x15를 읽지 못하고 AUR 패키지와 파일이 충돌하므로 대체할 수 없습니다. 모듈 21용 `rdmsr`/`wrmsr`는 `scripts/install-msr-tools-rdmsr.sh`로 분리 설치합니다. 자세한 절차는 [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md).
 
 설치가 실패하면 실행한 명령 전체와 종료 코드를 출력하고, Arch 에서는 저장소에서 해석되지 않는 대상을 따로 알려 줍니다. Arch/EndeavourOS 에서는 설치 전에 `sudo pacman -Syu` 로 동기화 DB 를 갱신하십시오. 이름 목록 회귀 시험은 `bash tests/check-distro-packages.sh` 이며, Arch/EndeavourOS host 에서는 `/var/lib/pacman/sync` 의 동기화 DB 와도 대조합니다.
 
@@ -347,7 +348,7 @@ IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택�
 | 39 | R23 · `--module` | host MMIO 판독 에뮬레이션(opt-in `HOST_MMIO_EMULATION`, QA 전용; `CONFIG_KVM_VFIO_MMIO_EMU` + 규칙 스테이징). 전용 메뉴·자동 번들 없음 |
 | 40 | R23 · `n` | VM별 HDMI 더미 EDID 프로파일 재작성(opt-in `EDID_PROFILE_ENABLE`; EDID 1.4/CTA-861 유효, host 소비자용 산출물) |
 
-**TSC 대조** · 16은 CPUID.15 유도값과 `CPUID_TSC_FREQ` 차이를 올림해 기본 10 ppm을 넘으면 중단한다. 설정이 비면 비교를 건너뛴다. 06은 같은 부팅에서 24시간 이내 생성된 동일 주파수·허용치의 기록만 사용한다. 없거나 오래되면 XML에서 `frequency`를 생략하고 미검증으로 표시한다. 실제 시계 정확도는 측정하지 않는다.
+**TSC 대조** · 16은 CPUID.15 유도값과 `CPUID_TSC_FREQ` 차이를 올림해 기본 10 ppm을 넘으면 중단한다. 설정이 비면 비교를 건너뛴다. 06은 같은 부팅에서 24시간 이내 생성된 동일 주파수·허용치의 기록만 사용한다. 없거나 오래되면 XML에서 `frequency`를 생략하고 미검증으로 표시한다. 실제 시계 정확도는 측정하지 않는다. 기록 갱신 절차와 호스트 `cpuid`/`msr-tools` 준비는 [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md) 참고.
 
 ## Guest Scripts
 
@@ -628,6 +629,7 @@ OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WB
 | [docs/hardware-profile.md](docs/hardware-profile.md) | 하드웨어 신원 매니페스트 schema·dump/validate/env·프로젝트 매핑·로더 API |
 | [scripts/acpi/README-acpi-native-diff.md](scripts/acpi/README-acpi-native-diff.md) | 네이티브 vs 게스트 ACPI 덤프 비교 도구 사용법 |
 | [docs/pv-msr-enforce-checklist.md](docs/pv-msr-enforce-checklist.md) | 숨김 KVM PV `kvm-pv-enforce-cpuid=on` 유지·검증 운영 체크리스트 |
+| [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md) | 모듈 16/21 호스트 도구(`cpuid`·`rdmsr`), TSC 기록 신선도, `cpuid`/`msr-tools` 공존 |
 | [docs/sgx-passthrough.md](docs/sgx-passthrough.md) | 선택적 Intel SGX 패스스루 요구사항·EPC/XML 배선·호스트 준비·한계 |
 | [docs/r23-host-mmio-emulation.md](docs/r23-host-mmio-emulation.md) · [docs/r23-edid-profile-generator.md](docs/r23-edid-profile-generator.md) | host MMIO 판독 에뮬(모듈 39)·VM별 EDID 프로파일(모듈 40) 설계·배선·한계 |
 | [docs/r23-acpi-chipset-coverage-audit.md](docs/r23-acpi-chipset-coverage-audit.md) | DMAR/IVRS 방출 정책 + ICH9/PCH `device_id` 매핑 커버리지(R23 F8) |
