@@ -9,6 +9,10 @@
 #
 #   download  the default config works: the archive is unpacked beside the backup
 #             dir, and a rerun reuses the patched tree without changing it
+#   pin       the shipped manifest alone settles the digest: linux-7.3.11.tar.xz
+#             passes with the published SHA-256 and fails with any other, even
+#             with STEALTHVM_ALLOW_UNVERIFIED_SRC=1; a release without an entry
+#             is refused
 #   select    the tree that is patched: operator-set, then the build tree, then
 #             /usr/src; a header-only build tree does not count as sources
 #   backup    an overlapping STEALTHVM_KVM_BACKUP_DIR is refused before anything
@@ -106,7 +110,7 @@ for c in cp install tee rm sed; do
     stub "$c" <<<"exec '$(command -v "$c")' \"\$@\""
 done
 printf '#!/bin/sh\nexec "$@"\n' >"$BIN/sudo"
-printf '#!/bin/sh\necho %s\n' "$KVER" >"$BIN/uname"
+printf '#!/bin/sh\necho "${KREL:-%s}"\n' "$KVER" >"$BIN/uname"
 # Module 08 runs `sudo chown` on its sandbox build directory. The temporary
 # tree is owned by the test runner already; a no-op keeps ownership changes
 # away from the host while exercising the same code path.
@@ -230,6 +234,49 @@ t_download() {
     expect "rerun: tree and .config unchanged" same "$S/before" "$tree"
     expect "rerun: no nested kvm/kvm copy" test ! -e "$B/kvm/kvm"
     expect "rerun: archive not downloaded again" test "$(count x "$S/wget.log")" = 1
+}
+# A sandbox named $1 for a host that runs kernel $2, with the shipped manifest.
+pin_sandbox() {
+    sandbox "$1"
+    mkdir -p "$S/lib/modules/$2/build"
+    tr -d '\r' <"$REPO_ROOT/patches/pinned-sources.sha256" >"$S/repo/patches/pinned-sources.sha256"
+}
+t_pin() {
+    local pin=8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e   # kernel.org sha256sums.asc
+    local krel=7.3.11-arch1-2 other=7.3.999-arch1-1 allow
+
+    # STEALTHVM_KERNEL_SHA256= (empty) keeps run's override out of the way. No
+    # fixture can have the SHA-256 of the real archive; to get it accepted, a
+    # stand-in for sha256sum reports the published digest for that one file.
+    pin_sandbox pin "$krel"
+    mkdir "$S/bin"
+    cat >"$S/bin/sha256sum" <<EOF
+#!/bin/sh
+for last; do :; done
+case \$last in
+    */linux-7.3.11.tar.xz) echo "$pin  \$last" ;;
+    *) exec '$(command -v sha256sum)' "\$@" ;;
+esac
+EOF
+    chmod +x "$S/bin/sha256sum"
+    run KREL="$krel" STEALTHVM_KERNEL_SHA256= PATH="$S/bin:$BIN:$PATH"
+    expect "pin: the published linux-7.3.11.tar.xz is patched" patched "$B/linux-7.3.11"
+    expect "pin: the manifest entry vouched for it" grep -qF "linux-7.3.11.tar.xz SHA-256 검증 통과 ($pin)" "$S/log"
+
+    pin_sandbox pin-bad "$krel"
+    for allow in 0 1; do
+        run KREL="$krel" STEALTHVM_KERNEL_SHA256= STEALTHVM_ALLOW_UNVERIFIED_SRC="$allow"
+        expect "pin: other content is refused (bypass=$allow)" refused
+        expect "pin: as a mismatch (bypass=$allow)" grep -qF "SHA-256 불일치 — expected $pin, got $SUM" "$S/log"
+    done
+    # Searched by content: module 08 unpacks into <tree>.partial before renaming.
+    expect "pin: the refused archive is not unpacked" test -z "$(find "$B" -name x86.c)"
+
+    pin_sandbox pin-none "$other"
+    run KREL="$other" STEALTHVM_KERNEL_SHA256=
+    expect "pin: a release without an entry is refused" refused
+    expect "pin: as unpinned" grep -qF "linux-7.3.999.tar.xz 에 pinned SHA-256 없음" "$S/log"
+    expect "pin: the unpinned archive is not unpacked" test -z "$(find "$B" -name x86.c)"
 }
 t_select() {
     sandbox select
@@ -373,7 +420,7 @@ t_swap() {   # one entry of SWAPS
 # Each scenario has its own sandbox, so they run side by side.
 echo "module 08 source-tree and host gate: $MOD08"
 declare -A pid=()
-names=(download select backup rollback legacy install)
+names=(download pin select backup rollback legacy install)
 fail=0
 for t in "${names[@]}"; do
     "t_$t" >"$WORK/$t.out" 2>&1 &
