@@ -1,0 +1,48 @@
+# Arch Linux 공식 저장소에서 `pacman -S <이름>` 이 무엇으로 해석되는가 (core, extra, multilib, endeavouros).
+# 확인: 2026-12-31. https://geo.mirror.pkgbuild.com/{core,extra,multilib}/os/x86_64/<repo>.db 와 EndeavourOS
+# 미러의 endeavouros.db 를 pacman 의 해석 순서(같은 이름 → provides → 그룹)로 대조했다.
+# tests/check-distro-packages.sh 가 읽는다. 모듈의 Arch 목록에는 package 인 이름만 쓴다.
+#   package  같은 이름의 패키지가 있다
+#   virtual  다른 패키지가 provides 로만 제공한다. 쓰지 않는다: 제공자가 여럿이면 --noconfirm 이 첫 제공자를
+#            고르고, 전환용 provides 는 예고 없이 없어진다
+#   missing  어느 저장소에도 없다 (pacman: "error: target not found")
+# 이름을 더하거나 바꿀 때는 이 파일부터 고친다. Arch host 에서는 같은 시험이 /var/lib/pacman/sync 와 대조한다.
+#
+# 이름            상태     저장소/제공자                         근거
+acpica           package  extra                                 /usr/bin/iasl, acpidump (모듈 01, 03, 09)
+base-devel       package  core
+bc               package  extra
+bzip2            package  core
+cpio             package  extra
+curl             package  core
+dmidecode        package  extra
+dnsmasq          package  extra
+edk2-ovmf        package  extra
+git              package  extra
+glib2            package  core
+iproute2         package  core                                  ip, bridge. base 의 의존성. bridge-utils 의 대체
+iptables         package  core                                  nft 백엔드. iptables-nft 를 provides, replaces
+libaio           package  core
+libcap-ng        package  core
+libvirt          package  extra
+linux-headers    package  core                                  모듈 08
+meson            package  extra
+nasm             package  extra
+ninja            package  extra
+openbsd-netcat   package  extra                                 provides netcat (libvirt 원격 관리)
+patch            package  core
+pixman           package  extra
+python           package  core
+python-pip       package  extra
+qemu-full        package  extra
+swtpm            package  extra
+tinyxxd          package  extra                                 /usr/bin/xxd 를 담은 독립 패키지 (모듈 09, xxd 가 없을 때)
+virt-manager     package  extra
+wget             package  extra
+zlib             package  core
+acpica-tools     missing  -                                     Debian/Fedora 이름. Arch 는 acpica
+bridge-utils     missing  -                                     2026-01-28 공식 저장소에서 빠져 AUR 로 이동. 패키저 안내: iproute2 의 bridge
+iasl             missing  -                                     /usr/bin/iasl 은 extra/acpica 에 있다
+iptables-nft     virtual  core/iptables                         iptables 를 쓴다
+vim-common       missing  -                                     Debian/Fedora 이름
+xxd              virtual  extra/gvim,extra/tinyxxd,extra/vim    --noconfirm 이면 첫 제공자 gvim(GTK) 이 설치된다

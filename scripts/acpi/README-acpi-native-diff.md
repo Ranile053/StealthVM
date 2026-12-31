@@ -25,7 +25,7 @@ cp -r /sys/firmware/acpi/tables/* "$dst"/     # needs root for some tables
 # (the dynamic/ subdir is copied along; the tool walks it recursively)
 ```
 
-### Option B — acpidump (acpica-tools)
+### Option B — acpidump (acpica-tools; Arch: acpica)
 
 ```sh
 dst=./acpi-native

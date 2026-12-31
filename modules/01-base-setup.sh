@@ -113,18 +113,25 @@ main() {
 
     case "$DISTRO" in
         arch)
-            $PKG_INSTALL \
+            # Arch 계열(ID=arch, manjaro, endeavouros, garuda, artix — detect_distro)은 공식 저장소의 실제
+            # 패키지 이름을 쓴다. pacman 은 대상 하나라도 없으면 아무것도 설치하지 않는다.
+            #   iasl         → acpica    /usr/bin/iasl 은 extra/acpica 에 있다 (iasl 이라는 패키지·provides 없음)
+            #   bridge-utils → iproute2  2026-01 공식 저장소에서 빠져 AUR 로 갔다. brctl 대신 ip/bridge 를 쓴다
+            #                            (base 의 의존성이라 이미 설치돼 있고 --needed 가 건너뛴다)
+            #   iptables-nft → iptables  core/iptables(nft 백엔드)가 iptables-nft 를 provides·replaces 한다
+            # 이름 목록의 시험: tests/check-distro-packages.sh, tests/fixtures/arch-packages.txt
+            stealthvm_pkg_install "기본 가상화 패키지" \
                 qemu-full libvirt virt-manager \
                 dnsmasq edk2-ovmf swtpm \
-                bridge-utils openbsd-netcat \
-                iptables-nft dmidecode \
+                iproute2 openbsd-netcat \
+                iptables dmidecode \
                 python python-pip \
                 base-devel git wget curl \
-                nasm iasl
+                nasm acpica
             ;;
         debian)
             sudo apt-get update
-            $PKG_INSTALL \
+            stealthvm_pkg_install "기본 가상화 패키지" \
                 qemu-system-x86 qemu-utils \
                 libvirt-daemon-system libvirt-clients \
                 virt-manager ovmf swtpm swtpm-tools \
@@ -135,7 +142,7 @@ main() {
                 libtpms-dev
             ;;
         fedora)
-            $PKG_INSTALL \
+            stealthvm_pkg_install "기본 가상화 패키지" \
                 qemu-kvm libvirt virt-manager \
                 edk2-ovmf swtpm swtpm-tools \
                 bridge-utils dmidecode \

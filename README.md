@@ -43,8 +43,8 @@ PowerShell 스크립트가 게스트-내부 아티팩트를 다룬다. 두 계�
 ## Quick Start
 
 ```bash
-# 1. 클론
-git clone https://github.com/Ranile053/StealthVM.git
+# 1. 클론 (R23 개발 브랜치)
+git clone --branch feat/stealth-r23 https://github.com/Ranile053/StealthVM.git
 cd StealthVM
 
 # 2. 설정 파일 생성 및 편집
@@ -61,6 +61,9 @@ sudo ./install.sh --full
 # 패치 정적 불변식만 검사 (빌드/부팅 아님)
 ./install.sh --self-check
 ```
+
+> Arch/EndeavourOS에서는 설치 전에 `sudo pacman -Syu`로 동기화 DB를 갱신한다.
+> 모듈 01은 배포판별 패키지 이름을 사용하며, 설치 실패 시 실행한 명령과 저장소에서 찾지 못한 패키지를 출력한다.
 
 ## R23 후속 변경과 검증 범위
 
@@ -87,6 +90,8 @@ memory 2, SMBIOS 1)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 h
 
 ```bash
 # 저장소 루트에서 실행
+bash tests/check-sgx-passthrough.sh
+bash tests/check-distro-packages.sh
 bash tests/check-deploy-resources.sh
 bash tests/check-deploy-hook-isolation.sh
 bash tests/check-host-write-safety.sh
@@ -107,7 +112,7 @@ python3 -B probe/x86-state/tests/run_tests.py Sources Runner Validator -v
 - **저장장치**: NVMe SSD ×2 권장 (각각 호스트/게스트 전용)
 
 ### 소프트웨어
-- **OS**: 모듈 02의 initramfs 처리 대상은 Arch Linux, Debian 계열, Fedora
+- **OS**: 모듈 02의 initramfs 처리 대상은 Arch Linux(Manjaro·EndeavourOS·Garuda·Artix 포함), Debian 계열, Fedora
 - **커널**: 패치 대상 Linux 6.6. 배포 전 Python 3, libvirt의 `virt-xml-validate`와 대상 버전 스키마가 필요하다.
 
 ## Project Structure
@@ -165,6 +170,15 @@ StealthVM/
 
 ### 01 — Base Setup
 KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치합니다. KVM 모듈 옵션은 **`ignore_msrs=0`** 을 기록합니다(`modules/01-base-setup.sh:21`) — 구현되지 않은 MSR 접근이 silent-zero 가 아니라 아키텍처 기본 `#GP` 를 따르는 베이스라인. 이 `#GP` 베이스라인 위에 `patches/kvm/msr-gp-shaping.patch`(모듈 25/08)가 HW whitelist 기반 선택적 shaping 을 얹습니다. (`ignore_msrs` 는 모든 kvm.ko 가 지원하는 표준 param 이라 패치 없이 항상 안전하게 기록됩니다.)
+
+패키지 이름은 배포판마다 다릅니다. Arch 계열(`/etc/os-release` 의 `ID` 가 `arch`, `manjaro`, `endeavouros`, `garuda`, `artix`)은 공식 저장소의 실제 이름을 씁니다.
+
+- `iasl` → `acpica` (모듈 01·03·09)
+- `bridge-utils` → `iproute2` (`ip`/`bridge`; `bridge-utils` 는 공식 저장소에서 제거됨)
+- `iptables-nft` → `iptables` (nft 백엔드)
+- 모듈 09 의 `xxd` 는 이미 설치돼 있으면 그대로 두고, 없을 때만 `tinyxxd` 를 추가
+
+설치가 실패하면 실행한 명령 전체와 종료 코드를 출력하고, Arch 에서는 저장소에서 해석되지 않는 대상을 따로 알려 줍니다. Arch/EndeavourOS 에서는 설치 전에 `sudo pacman -Syu` 로 동기화 DB 를 갱신하십시오. 이름 목록 회귀 시험은 `bash tests/check-distro-packages.sh` 이며, Arch/EndeavourOS host 에서는 `/var/lib/pacman/sync` 의 동기화 DB 와도 대조합니다.
 
 ### 02 — IOMMU / VFIO
 

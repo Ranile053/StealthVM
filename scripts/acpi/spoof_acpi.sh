@@ -120,11 +120,11 @@ spoof_acpi() {
       exit 1
     fi
     command -v iasl >/dev/null 2>&1 || {
-      fmtr::error "spoof_acpi: 'iasl' (acpica-tools) not found"
+      fmtr::error "spoof_acpi: 'iasl' (acpica-tools; Arch: acpica) not found"
       exit 1
     }
     command -v xxd  >/dev/null 2>&1 || {
-      fmtr::error "spoof_acpi: 'xxd' (vim-common) not found -- NUL-safe FACP read needs it"
+      fmtr::error "spoof_acpi: 'xxd' (xxd/vim-common; Arch: tinyxxd or vim) not found -- NUL-safe FACP read needs it"
       exit 1
     }
     # R3-D4: python3 required for banner strip (and D1 randomizer,

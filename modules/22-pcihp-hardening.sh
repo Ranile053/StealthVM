@@ -72,7 +72,7 @@ pcihp_preflight() {
     have install mktemp grep || die_m "missing install/mktemp/grep"
     [[ "${QEMU_PATCH}" != "true" || -r "${PCIHP_PATCH}" ]] \
         || die_m "QEMU_PATCH=true but ${PCIHP_PATCH} is missing; nothing was changed"
-    have iasl || warn "iasl missing; verify phase will be skipped (install acpica-tools)"
+    have iasl || warn "iasl missing; verify phase will be skipped (install acpica-tools; Arch: acpica)"
     log "mode=${STEALTHVM_PCIHP_MODE} rp_count=${STEALTHVM_PCIHP_RP_COUNT} qemu_patch=${QEMU_PATCH}"
 }
 

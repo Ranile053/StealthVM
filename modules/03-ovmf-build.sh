@@ -42,15 +42,16 @@ install_build_deps() {
 
     case "$DISTRO" in
         arch)
-            $PKG_INSTALL nasm iasl python git base-devel
+            # iasl 은 extra/acpica 에 있다 (Arch 에는 iasl 이라는 패키지·provides 가 없다).
+            stealthvm_pkg_install "OVMF 빌드 의존성" nasm acpica python git base-devel
             ;;
         debian)
             # python3-distutils 는 최근 배포판에서 없어졌고 이 빌드도 쓰지 않는다.
-            $PKG_INSTALL nasm iasl python3 \
+            stealthvm_pkg_install "OVMF 빌드 의존성" nasm iasl python3 \
                          git build-essential uuid-dev
             ;;
         fedora)
-            $PKG_INSTALL nasm iasl python3 git gcc gcc-c++ make \
+            stealthvm_pkg_install "OVMF 빌드 의존성" nasm iasl python3 git gcc gcc-c++ make \
                          libuuid-devel
             ;;
         *) die "OVMF 빌드 의존성을 모르는 배포판: $DISTRO" ;;

@@ -396,17 +396,20 @@ install_build_deps() {
 
     case "$DISTRO" in
         arch)
-            $PKG_INSTALL base-devel ninja meson python iasl \
-                         glib2 pixman zlib bzip2 libaio libcap-ng \
-                         vim-common xxd
+            # iasl 은 extra/acpica 에 있고, vim-common 은 Arch 에 없다 (Debian/Fedora 이름).
+            # xxd 는 gvim·tinyxxd·vim 이 제공하는 가상 이름이라 --noconfirm 이 첫 제공자(gvim)를 고른다.
+            # 이미 있으면 그대로 쓰고, 없을 때만 독립 패키지 tinyxxd 를 넣는다 (vim 이 있으면 tinyxxd 와 충돌).
+            local -a pkgs=(base-devel ninja meson python acpica glib2 pixman zlib bzip2 libaio libcap-ng)
+            command -v xxd >/dev/null 2>&1 || pkgs+=(tinyxxd)
+            stealthvm_pkg_install "QEMU 빌드 의존성" "${pkgs[@]}"
             ;;
         debian)
-            $PKG_INSTALL build-essential ninja-build meson python3 iasl \
+            stealthvm_pkg_install "QEMU 빌드 의존성" build-essential ninja-build meson python3 iasl \
                          libglib2.0-dev libpixman-1-dev zlib1g-dev \
                          libbz2-dev libaio-dev libcap-ng-dev xxd
             ;;
         fedora)
-            $PKG_INSTALL gcc gcc-c++ make ninja-build meson python3 iasl \
+            stealthvm_pkg_install "QEMU 빌드 의존성" gcc gcc-c++ make ninja-build meson python3 iasl \
                          glib2-devel pixman-devel zlib-devel bzip2-devel \
                          libaio-devel libcap-ng-devel xxd
             ;;

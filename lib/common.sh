@@ -424,6 +424,38 @@ check_command() {
     command -v "$1" &>/dev/null || die "'$1' 미설치 — 먼저 base-setup 모듈 실행"
 }
 
+# ── 패키지 설치 ─────────────────────────────────────────────
+# detect_distro 가 정한 PKG_INSTALL 로 패키지를 한 번에 설치한다. 인자: 설명 패키지...
+# 실패하면 실행한 명령 전체와 종료 코드를 알리고 그 코드로 돌아간다 (호출자의 set -e 가 멈춘다).
+# pacman 은 대상 하나라도 해석하지 못하면 아무것도 설치하지 않으므로, Arch 계열에서는 동기화 DB 에서
+# 해석되지 않는 대상을 하나씩 찾아 알린다. pacman -Sp 는 설치하지 않고 대상만 해석한다 (root·잠금 불필요).
+# 목록에는 배포판의 실제 패키지 이름을 쓴다. 제공자가 여럿인 가상 이름(Arch 의 xxd 등)을 주면
+# --noconfirm 이 첫 제공자를 골라 원하지 않는 패키지가 설치될 수 있다.
+stealthvm_pkg_install() {
+    local what="${1:?설치 설명 필요}" rc=0 pkg
+    local -a missing=()
+    shift
+    (( $# > 0 )) || die "설치할 패키지가 없음: $what"
+    [[ -n "${PKG_INSTALL:-}" ]] || die "PKG_INSTALL 없음 — detect_distro 를 먼저 호출하세요"
+    log_info "패키지 설치 (${what}): $PKG_INSTALL $*"
+    $PKG_INSTALL "$@" || rc=$?
+    if (( rc == 0 )); then return 0; fi
+    log_err "패키지 설치 실패 (${what}) — 종료 코드 ${rc}: $PKG_INSTALL $*"
+    if [[ "${DISTRO:-}" == arch ]]; then
+        for pkg in "$@"; do
+            pacman -Sp --print-format '%n' -- "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+        done
+        if (( ${#missing[@]} == $# )); then
+            log_err "어느 대상도 pacman 동기화 DB 에서 해석되지 않음 — DB 가 없거나 오래됐을 수 있습니다 (sudo pacman -Syu 후 다시 실행)"
+        elif (( ${#missing[@]} > 0 )); then
+            log_err "pacman 저장소에 없는 대상: ${missing[*]} — 이름이 바뀌었거나 공식 저장소에서 빠진 패키지입니다 (확인: pacman -Ss <이름>, pacman -F <파일>)"
+        else
+            log_err "모든 대상은 동기화 DB 에서 해석됨 — 위 pacman 출력(충돌, 다운로드, 서명, 디스크 공간)을 확인하세요. 다운로드가 404 면 DB 가 오래된 것이니 sudo pacman -Syu 후 다시 실행"
+        fi
+    fi
+    return "$rc"
+}
+
 # /etc/default/grub 을 고치는 유일한 함수 (모듈 02·05). 인자는 이 소유자가 원하는
 # 매개변수 전체다. 한 번에 넘겨야 최초 백업을 잃지 않는다. 인자가 없으면 제거만 한다.
 #
