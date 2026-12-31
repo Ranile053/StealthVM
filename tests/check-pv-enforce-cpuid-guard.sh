@@ -269,6 +269,9 @@ EOF
     printf '#!/usr/bin/env bash\nset -o pipefail\n"%s" "$@" | tr -d "\\r"\n' "$PY" > "$SB/bin/python3"
     cat > "$SB/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
+# sudo's default env_reset drops LC_ALL/LANG. Reproduce that so a module that
+# relies on sudo preserving LC_ALL cannot pass this test.
+unset LC_ALL LANG LC_MESSAGES
 # Run the command, but never with an absolute path outside the sandbox.
 for a in "$@"; do
     [[ "$a" != /* || "$a" == "$PVG_SB"/* ]] || { echo "sudo stub: refusing $a" >&2; exit 99; }
@@ -281,7 +284,13 @@ EOF
 echo "$1" >> "$PVG_SB/virsh.log"
 case "$1" in
     dominfo) [[ -f "$PVG_SB/defined.xml" ]] || exit 1
-             if [[ -f "$PVG_SB/running" ]]; then echo "State: running"; else echo "State: shut off"; fi ;;
+             if [[ -f "$PVG_SB/running" ]]; then
+                 # A localized state line must still be usable after `sudo env
+                 # LC_ALL=C`; a bare `LC_ALL=C sudo` is not enough.
+                 if [[ "${LC_ALL:-}" == C ]]; then echo "State: running"; else echo "상태: 실행 중"; fi
+             else
+                 if [[ "${LC_ALL:-}" == C ]]; then echo "State: shut off"; else echo "상태: 종료"; fi
+             fi ;;
     domuuid) echo "11111111-2222-3333-4444-555555555555" ;;
     list)    [[ ! -f "$PVG_SB/list-fails" ]] || exit 1
              [[ ! -f "$PVG_SB/saved.xml" ]] || echo "pvguard"
