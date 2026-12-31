@@ -511,8 +511,29 @@ spoof_acpi() {
     local pick_model pick_oem pick_dvolt
     IFS='|' read -r pick_model pick_oem pick_dvolt <<< "${batt_pool[0]}"
 
+    # Operator-supplied battery profile (decimal mWh/mV/mW). An unset field
+    # keeps the pool/random value above. BATT_SERIAL is deliberately not read:
+    # the serial is always generated fresh below.
+    _batt_u32() {
+      local name="$1" val="$2" n
+      [[ "$val" =~ ^[0-9]+$ ]] \
+        || { fmtr::error "spoof_acpi: $name='$val' must be a decimal integer"; exit 2; }
+      n=$((10#$val))
+      (( n <= 4294967295 )) \
+        || { fmtr::error "spoof_acpi: $name=$val exceeds 32-bit"; exit 2; }
+      printf '%s' "$n"
+    }
+    if [[ -n "${BATT_MODEL:-}" ]]; then pick_model="$BATT_MODEL"; fi
+    if [[ -n "${BATT_OEM:-}" ]]; then pick_oem="$BATT_OEM"; fi
+    if [[ -n "${BATT_DVOLT_MV:-}" ]]; then
+      pick_dvolt=$(_batt_u32 BATT_DVOLT_MV "$BATT_DVOLT_MV")
+    fi
+
     local pick_design pick_lfc pick_cycles pick_warn pick_low
     pick_design=$(( 38000 + $(_next_rand 54001) ))
+    if [[ -n "${BATT_DESIGN_MWH:-}" ]]; then
+      pick_design=$(_batt_u32 BATT_DESIGN_MWH "$BATT_DESIGN_MWH")
+    fi
     local r1 r2 r
     r1=$(_next_rand 20); r2=$(_next_rand 20)
     r=$(( 78 + (r1 + r2) / 2 ))
@@ -529,6 +550,30 @@ spoof_acpi() {
     local pick_volt_c=$(( pick_dvolt + (pick_dvolt * (2 + $(_next_rand 3))) / 100 ))
     local pick_start_rmc=$(( (pick_lfc * (35 + $(_next_rand 51))) / 100 ))
 
+    if [[ -n "${BATT_LFC_MWH:-}" ]]; then
+      pick_lfc=$(_batt_u32 BATT_LFC_MWH "$BATT_LFC_MWH")
+    fi
+    if [[ -n "${BATT_CYCLES:-}" ]]; then
+      pick_cycles=$(_batt_u32 BATT_CYCLES "$BATT_CYCLES")
+    fi
+    if [[ -n "${BATT_RATE_D_MW:-}" ]]; then
+      pick_rate_d=$(_batt_u32 BATT_RATE_D_MW "$BATT_RATE_D_MW")
+    fi
+    if [[ -n "${BATT_VOLT_D_MV:-}" ]]; then
+      pick_volt_d=$(_batt_u32 BATT_VOLT_D_MV "$BATT_VOLT_D_MV")
+    fi
+    if [[ -n "${BATT_RATE_C_MW:-}" ]]; then
+      pick_rate_c=$(_batt_u32 BATT_RATE_C_MW "$BATT_RATE_C_MW")
+    fi
+    if [[ -n "${BATT_VOLT_C_MV:-}" ]]; then
+      pick_volt_c=$(_batt_u32 BATT_VOLT_C_MV "$BATT_VOLT_C_MV")
+    fi
+    if [[ -n "${BATT_START_RMC_MWH:-}" ]]; then
+      pick_start_rmc=$(_batt_u32 BATT_START_RMC_MWH "$BATT_START_RMC_MWH")
+    fi
+
+    # The serial is always random 8-character uppercase hex; no BATT_SERIAL
+    # override is accepted.
     local pick_serial
     if command -v openssl >/dev/null 2>&1; then
       pick_serial=$(openssl rand -hex 4 | tr 'a-f' 'A-F')
