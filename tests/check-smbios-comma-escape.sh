@@ -6,11 +6,12 @@
 # ELECTRONICS CO., LTD.") truncates the field and corrupts every pair after
 # it. modules/10-smbios-hardening.sh defines smbios_esc() to double commas and
 # promises to apply it to "all free-text -smbios field values", but pre-F4 the
-# Type 17 (DIMM) and Type 22 (battery) builders interpolated raw profile values.
+# Type 17 (DIMM) builder interpolated raw profile values.  Type 22 (battery)
+# has no QEMU field builder, so it must come from a host raw blob, not xml_arg.
 #
 # This gate is static + behavioural (no QEMU needed):
 #   C1  smbios_esc() doubles commas (behavioural: source the one-liner, test it).
-#   C2  the Type 17 and Type 22 xml_arg lines wrap every free-text field in
+#   C2  the Type 17 xml_arg line wraps every free-text field in
 #       $(smbios_esc ...).
 #   C3  no xml_arg line interpolates a free-text field RAW (key=${...}); numeric
 #       / enum / fixed-literal fields (speed, release, uuid, max-speed,
@@ -45,13 +46,10 @@ else
     fi
 fi
 
-# --- Extract the Type 17 and Type 22 xml_arg builder lines ------------
+# --- Extract the Type 17 xml_arg builder line --------------------------
 t17="$(grep -nE 'xml_arg "type=17' "$MOD10" | head -1 | cut -d: -f1)"
-t22="$(grep -nE 'xml_arg "type=22' "$MOD10" | head -1 | cut -d: -f1)"
 [[ -n "$t17" ]] || err "could not find Type 17 xml_arg line"
-[[ -n "$t22" ]] || err "could not find Type 22 xml_arg line"
 l17="$(sed -n "${t17:-0}p" "$MOD10" 2>/dev/null || true)"
-l22="$(sed -n "${t22:-0}p" "$MOD10" 2>/dev/null || true)"
 
 # --- C2: free-text fields wrapped in smbios_esc -----------------------
 check_wrapped() { # $1=line  $2=label  $3..=keys
@@ -66,7 +64,6 @@ check_wrapped() { # $1=line  $2=label  $3..=keys
     done
 }
 [[ -n "$l17" ]] && check_wrapped "$l17" "Type 17" loc_pfx bank manufacturer serial asset part
-[[ -n "$l22" ]] && check_wrapped "$l22" "Type 22" manufacturer location serial
 
 # --- C3: no RAW free-text interpolation on any xml_arg line -----------
 # Free-text keys whose values may contain a comma and therefore MUST be
@@ -82,10 +79,18 @@ else
     info "C3 no raw free-text field interpolation in any -smbios xml_arg line"
 fi
 
+# --- C4: Type 22 must not go through QEMU's non-existent field builder -
+t22="$(grep -nE 'xml_arg "type=22' "$MOD10" || true)"
+if [[ -n "$t22" ]]; then
+    err "C4 Type 22 still has a QEMU field builder: $t22"
+else
+    info "C4 Type 22 has no QEMU -smbios field builder (host raw blob only)"
+fi
+
 printf '\n'
 if [[ "$fail" -gt 0 ]]; then
     printf 'FAIL: %d SMBIOS comma-escape issue(s)\n' "$fail" >&2
     exit 1
 fi
-info "SMBIOS free-text fields (incl. Type 17/22) are comma-escaped (F4)"
+info "SMBIOS free-text fields (Type 17) are comma-escaped (F4)"
 exit 0

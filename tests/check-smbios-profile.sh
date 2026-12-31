@@ -90,6 +90,13 @@ is "the host OEM strings are emitted" \
 is "the host RAM speed and part number are emitted" \
     'grep -q "type=17,.*speed=5600" "$args" &&
      grep -q "Part Number: M425R4GA3EB0-CWMOD" "$H/opt/stealthvm/smbios-dmidecode.txt"'
+is "Type 22 is not emitted through QEMU's unsupported field builder" \
+    '! grep -q "type=22" "$args" &&
+     said "SMBIOS Type 22: QEMU -smbios 필드 빌더 미지원"'
+is "the validator ignores XML comments and uses the profile serial prefix" \
+    'said "SMBIOS 검증 통과" &&
+     ! said "placeholder 발견: QEMU" &&
+     ! said "serial prefix 불일치"'
 
 config lenovo_legion_9_18iax10 "$stock_qemu"
 run modules/10-smbios-hardening.sh
@@ -101,7 +108,7 @@ is "the skipped Type 4 options are reported" \
     'said "SMBIOS Type 4 전체 필드 옵션 생략"'
 
 # The host's original SMBIOS blobs are the preferred path for the tables
-# QEMU cannot reproduce faithfully (Type 4/7/16/17/19/20).
+# QEMU cannot reproduce faithfully (Type 4/7/16/17/19/20/22).
 dmi="$H/sys/firmware/dmi/tables/DMI"
 mkdir -p "${dmi%/*}"
 python3 - "$dmi" <<'PY'
@@ -191,6 +198,18 @@ blob = b"".join((
     )),
     mapped(0x002E, 0x002A, 1),
     mapped(0x002F, 0x002C, 2),
+    table(22, 0x0022, 0x1A, fields=(
+        (0x04, "B", 1),
+        (0x05, "B", 2),
+        (0x06, "B", 3),
+        (0x07, "B", 4),
+        (0x08, "B", 5),
+        (0x09, "B", 6),
+        (0x0A, "H", 9990),
+        (0x0C, "H", 15520),
+        (0x0F, "B", 0xFF),
+        (0x15, "B", 10),
+    ), strings=("Primary", "SMP", "Unknown", "621228", "Legion Battery")),
 ))
 pathlib.Path(sys.argv[1]).write_bytes(blob)
 PY
@@ -265,20 +284,23 @@ is "the host raw Type 4 replaces the generated Type 4" \
     '[[ $rc == 0 ]] &&
      grep -q "file=.*type4-0004.bin" "$args" &&
      ! grep -q "type=4," "$args"'
-is "the host raw Type 7 and fitted memory tables are passed through" \
+is "the host raw Type 7, memory, and Type 22 tables are passed through" \
     'grep -q "file=.*type7-000a.bin" "$args" &&
      grep -q "file=.*type16-0028.bin" "$args" &&
      grep -q "file=.*type17-002a.bin" "$args" &&
      grep -q "file=.*type19-002d.bin" "$args" &&
      grep -q "file=.*type20-002e.bin" "$args" &&
+     grep -q "file=.*type22-0022.bin" "$args" &&
      ! grep -q "type20-002f.bin" "$args" &&
+     ! grep -q "type=22," "$args" &&
      ! grep -q "type=17," "$args"'
 is "the host blobs are installed under /opt/stealthvm/smbios-host" \
     '[[ -s "$H/opt/stealthvm/smbios-host/type4-0004.bin" ]] &&
      [[ -s "$H/opt/stealthvm/smbios-host/type7-000a.bin" ]] &&
-     [[ -s "$H/opt/stealthvm/smbios-host/type16-0028.bin" ]]'
+     [[ -s "$H/opt/stealthvm/smbios-host/type16-0028.bin" ]] &&
+     [[ -s "$H/opt/stealthvm/smbios-host/type22-0022.bin" ]]'
 is "the host raw mode is recorded in the overrides environment" \
-    'grep -q "^SMBIOS_HOST_RAW_TYPES=\" 4 7 16 17 19 20\"$" "$envf"'
+    'grep -q "^SMBIOS_HOST_RAW_TYPES=\" 4 7 16 17 19 20 22\"$" "$envf"'
 is "the memory inventory is fitted to the configured 32 GiB" \
     'python3 "$H/check-memory-fit.py" "$H/opt/stealthvm/smbios-host" 32'
 

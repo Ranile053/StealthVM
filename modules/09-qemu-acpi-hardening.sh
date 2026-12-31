@@ -633,7 +633,7 @@ apply_stealthvm_acpi() {
         # always applied (the v1 AMD persona patch may land before it).
         ["v2-type4-fidelity.patch"]="-"
         # qemu-smbios: v3 selects the 64-bit SMBIOS anchor by default and
-        # reports anchor version 3.6. The host-original Type 4/7/16/17/19/20
+        # reports anchor version 3.6. The host-original Type 4/7/16/17/19/20/22
         # blobs are supplied by module 10 through QEMU's -smbios file=, so
         # this patch only changes the anchor; it is self-contained and safe
         # to apply unconditionally.

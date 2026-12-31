@@ -64,7 +64,7 @@ When the selected profile sets `PROF_HOST_SMBIOS_RAW=1` (the Lenovo
 Legion 9 profile does), modules/10:
 
 1. reads `/sys/firmware/dmi/tables/DMI` with `sudo`;
-2. extracts the host's Type 4, 7, 16, 17, 19 and 20 structures via
+2. extracts the host's Type 4, 7, 16, 17, 19, 20 and 22 structures via
    `scripts/extract_smbios_tables.py` into `/opt/stealthvm/smbios-host/`,
    fitting the Type 16/17/19/20 memory inventory to `VM_RAM`;
 3. passes each structure as `-smbios file=<path>`;
@@ -85,6 +85,10 @@ This is what makes the remaining details exact rather than approximated:
   "No Module Installed".  Type 19's mapped range, Type 19's partition
   width, and the surviving Type 20 device ranges are updated; a Type 20
   entry is dropped when its Type 17 device becomes empty.
+- the host's Type 22 portable battery is passed through as a raw blob.
+  QEMU's `-smbios type=22,...` field parser has no Type 22 builder and
+  aborts the domain with "Don't know how to build fields for SMBIOS
+  type 22", so module 10 never emits Type 22 fields.
 
 For the 64 GiB host used here with `VM_RAM=32`, the first populated
 32 GiB device stays populated, the second becomes "No Module Installed",
@@ -94,7 +98,9 @@ device mapping remains.
 QEMU's built-in Type 4/16/17/19 builders skip those types when the
 corresponding blob is present.  The static profile values and the v2
 Type 4 options remain the fallback when the host DMI table cannot be
-read (for example a non-root run or a non-x86 host).
+read (for example a non-root run or a non-x86 host).  Type 22 has no
+QEMU field-builder fallback; without a host raw Type 22 blob, the type
+is omitted.
 
 ## Limits
 
@@ -113,3 +119,6 @@ read (for example a non-root run or a non-x86 host).
 - `VM_RAM` larger than the host's installed memory cannot be represented
   with host-original Type 17 entries.  In that case the memory tables stay
   host-original and the guest's configured RAM remains larger.
+- Type 22 is host-raw only.  If the host DMI table has no Type 22
+  structure, no battery structure is supplied to the guest, because QEMU
+  cannot build the fields itself.

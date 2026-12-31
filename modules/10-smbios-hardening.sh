@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
 #  모듈 10: SMBIOS 완전 하드닝 (R4 D1-smbios-full)
-#  Types 0/1/2/3/4/11/17/22 전부 — 월별 노트북 프로필 로테이션
+#  Types 0/1/2/3/4/11/17 + host raw 4/7/16/17/19/20/22
 #
 #  산출물:
 #    /opt/stealthvm/smbios-overrides.env   (bash source — 모듈 06 가 로드)
@@ -122,7 +122,7 @@ apply_profile() {
         # system UUID come from SMBIOS_* (or the identity store). Type 4
         # speed/family/ID and the OEM string are the host's reported values;
         # current-speed is a snapshot and moves with the host clock.
-        # The host's own Type 4/7/16/17/19/20 blobs are preferred when
+        # The host's own Type 4/7/16/17/19/20/22 blobs are preferred when
         # readable; the static fields above remain the fallback.
         PROF_HOST_SMBIOS_RAW="1"
         PROF_OEM="LENOVO"
@@ -420,11 +420,11 @@ qemu_type4_fidelity_supported() {
 # Read the host's own SMBIOS tables through QEMU's existing -smbios file=
 # interface.  This is used for the tables where QEMU's generated version
 # cannot represent the host faithfully: Type 4 (51-byte layout, Thread
-# Enabled, exact handles), Type 7 cache information, and the Type 16/17/19/20
-# memory inventory.  The memory inventory is fitted to VM_RAM when possible,
-# because the guest cannot use more RAM than the VM actually has; Type 16's
-# maximum capacity and slot count stay host-exact.  The static profile values
-# remain the fallback.
+# Enabled, exact handles), Type 7 cache information, the Type 16/17/19/20
+# memory inventory, and Type 22 portable battery.  The memory inventory is
+# fitted to VM_RAM when possible, because the guest cannot use more RAM than
+# the VM actually has; Type 16's maximum capacity and slot count stay
+# host-exact.  The static profile values remain the fallback.
 prepare_host_smbios_raw() {
     HOST_SMBIOS_RAW_TYPES=""
     HOST_SMBIOS_RAW_FILES=()
@@ -438,7 +438,7 @@ prepare_host_smbios_raw() {
         rm -rf "$tmp"
         return 0
     fi
-    local -a extract_args=("$tmp/DMI" "$tmp" 4 7 16 17 19 20)
+    local -a extract_args=("$tmp/DMI" "$tmp" 4 7 16 17 19 20 22)
     if [[ "${VM_RAM:-}" =~ ^[1-9][0-9]*$ ]]; then
         extract_args+=(--ram-gib "$VM_RAM")
     else
@@ -478,7 +478,7 @@ prepare_host_smbios_raw() {
     shopt -u nullglob
     HOST_SMBIOS_RAW_FILES=("${installed[@]}")
     local type
-    for type in 4 7 16 17 19 20; do
+    for type in 4 7 16 17 19 20 22; do
         if compgen -G "$HOST_SMBIOS_RAW_DIR/type${type}-*.bin" >/dev/null; then
             HOST_SMBIOS_RAW_TYPES+=" $type"
         fi
@@ -492,9 +492,10 @@ write_args() {
     local ram_gib="${VM_RAM:-16}"
     local dimm_count=2 dimm_size=$(( ram_gib / 2 ))
     if [[ "$ram_gib" -le 8 ]]; then dimm_count=1; dimm_size="$ram_gib"; fi
-    local raw_type4=0 raw_type17=0
+    local raw_type4=0 raw_type17=0 raw_type22=0
     [[ " ${HOST_SMBIOS_RAW_TYPES:-} " == *" 4 "* ]] && raw_type4=1
     [[ " ${HOST_SMBIOS_RAW_TYPES:-} " == *" 17 "* ]] && raw_type17=1
+    [[ " ${HOST_SMBIOS_RAW_TYPES:-} " == *" 22 "* ]] && raw_type22=1
     local cpu_extra=""
     local type4_fidelity=""
     if (( ! raw_type4 )); then
@@ -556,14 +557,12 @@ write_args() {
             xml_arg "type=17,loc_pfx=$(smbios_esc "${loc}"),bank=$(smbios_esc "${bank}"),manufacturer=$(smbios_esc "${PROF_RAM_MFG}"),serial=$(smbios_esc "${sn}"),asset=$(smbios_esc "${PROF_RAM_PART}"),part=$(smbios_esc "${PROF_RAM_PART}"),speed=${PROF_RAM_SPEED}"
         done
     fi
-    # Type 22 — Chassis Type ∈ {9,10,14} 이면 반드시
-    if [[ "$PROF_CHASSIS_TYPE" == "10" || "$PROF_CHASSIS_TYPE" == "9" || "$PROF_CHASSIS_TYPE" == "14" ]]; then
-        # SV-036 / F4: comma-escape free-text manufacturer/location/serial
-        # (part=Primary and oem-string=0 are fixed literals).
-        xml_arg "type=22,manufacturer=$(smbios_esc "${PROF_BATT_MFG}"),location=$(smbios_esc "${PROF_BATT_LOC}"),serial=$(smbios_esc "${BATT_SN}"),part=Primary,oem-string=0"
-    fi
+    # Type 22 — QEMU's -smbios field parser has no Type 22 builder and aborts
+    # the domain with "Don't know how to build fields for SMBIOS type 22".
+    # A host Type 22 blob is passed through -smbios file= below when available;
+    # otherwise the type is omitted.  Never emit type=22 fields.
     # Host-original blobs for the tables QEMU cannot reproduce faithfully
-    # (Type 4/7/16/17/19/20).  QEMU's own table builders skip a type when a
+    # (Type 4/7/16/17/19/20/22).  QEMU's own table builders skip a type when a
     # binary blob for that type was loaded, so the static Type 4/17 arguments
     # above are omitted whenever the host blobs are present.
     if (( ${#HOST_SMBIOS_RAW_FILES[@]} > 0 )); then
@@ -575,6 +574,9 @@ write_args() {
     # Type 8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
     echo "      <!-- R4 note: Type 7 은 호스트 원본 blob, Type 8/9 는 QEMU -smbios 미지원 -->"
     )"
+    if [[ "$PROF_CHASSIS_TYPE" =~ ^(9|10|14)$ ]] && (( ! raw_type22 )); then
+        log_warn "SMBIOS Type 22: QEMU -smbios 필드 빌더 미지원 — 호스트 raw Type 22가 없어 생략"
+    fi
     args_sha256="$(printf '%s' "$args" | sha256sum | cut -d' ' -f1)"
     printf '%s\n' "$args" | sudo tee "$OUT_ARGS" >/dev/null
     log_ok "qemu:arg 조각 생성: $OUT_ARGS"
@@ -657,15 +659,20 @@ validate_smbios() {
     for pat in "${blocklist[@]}"; do
         # To Be Filled By O.E.M. (대소문자 다름) 은 Dell/Lenovo Type 4 기본값이라 허용
         if [[ "$pat" == "To be filled by O.E.M." ]]; then continue; fi
-        if sudo grep -E "$pat" "$OUT_ENV" "$OUT_ARGS" 2>/dev/null | grep -v '^#' | grep -q .; then
+        if sudo grep -hE "$pat" "$OUT_ENV" "$OUT_ARGS" 2>/dev/null \
+                | grep -vE '^[[:space:]]*(#|<!--)' | grep -q .; then
             log_warn "placeholder 발견: $pat"
             fail=1
         fi
     done
     [[ "$PROF_CHASSIS_TYPE" =~ ^(9|10|14)$ ]] || { log_err "Chassis Type 비노트북: $PROF_CHASSIS_TYPE"; fail=1; }
     [[ -n "$SN_SYSTEM" && -n "$SN_BOARD" && -n "$SN_CHASSIS" ]] || { log_err "serial 비어 있음"; fail=1; }
-    if [[ "${SN_SYSTEM:0:3}" == "${SN_BOARD:0:3}" ]]; then
-        log_ok "serial prefix 일치: ${SN_SYSTEM:0:3}"
+    local prefix="${PROF_SN_PREFIX:-}"
+    if [[ -n "$prefix" &&
+          "${SN_SYSTEM:0:${#prefix}}" == "$prefix" &&
+          "${SN_BOARD:0:${#prefix}}" == "$prefix" &&
+          "${SN_CHASSIS:0:${#prefix}}" == "$prefix" ]]; then
+        log_ok "serial prefix 일치: $prefix"
     else
         log_warn "serial prefix 불일치 — OEM 추적 시 의심"
     fi
