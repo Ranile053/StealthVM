@@ -109,13 +109,11 @@ apply_profile() {
         ;;
     lenovo_legion_9_18iax10)
         # Lenovo Legion 9 18IAX10 (83EY), BIOS RZCN32WW, Core Ultra 9 275HX.
-        # Values read from the local host's DMI, udev memory inventory and
-        # battery sysfs where unprivileged access permits. Root-only values
-        # (system/board/chassis serials, system UUID, CPU socket, OEM strings)
-        # are not readable here: the serials/UUID come from SMBIOS_* (or the
-        # identity store) and the remaining fields are Legion-style defaults.
-        # Type 4 speed/family/ID and the OEM string were read from the host's
-        # dmidecode; current-speed is a snapshot and moves with the host clock.
+        # Values read from the host's DMI, udev memory inventory, battery
+        # sysfs and dmidecode. Root-only system/board/chassis serials and the
+        # system UUID come from SMBIOS_* (or the identity store). Type 4
+        # speed/family/ID and the OEM string are the host's reported values;
+        # current-speed is a snapshot and moves with the host clock.
         PROF_OEM="LENOVO"
         PROF_BIOS_VENDOR="LENOVO"
         PROF_BIOS_VERSION="RZCN32WW"
