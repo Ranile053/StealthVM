@@ -559,6 +559,16 @@ generate_xml() {
     <qemu:arg value='host-x86_64-cpu.x-force-cpuid-0x1f=on'/>"
     fi
 
+    # 게스트 물리 주소 폭이 IOMMU 도메인보다 넓으면 OVMF 가 64비트 BAR 를 매핑할 수 없는 곳에 두고,
+    # QEMU 는 IVSHMEM BAR 를 VFIO 에 매핑하다가 abort 한다. 빈 값이면 host 의 폭을 그대로 쓴다.
+    local maxphysaddr_xml="" phys_limit="${GUEST_PHYS_BITS_LIMIT:-}"
+    if [[ -n "$phys_limit" ]]; then
+        [[ "$phys_limit" =~ ^(3[6-9]|4[0-9]|5[0-2])$ ]] \
+            || die "GUEST_PHYS_BITS_LIMIT='$phys_limit' — 36~52 또는 빈 값이어야 합니다"
+        maxphysaddr_xml="
+    <maxphysaddr mode='passthrough' limit='${phys_limit}'/>"
+    fi
+
     # ── R23 F7: WAET 정책을 도메인(VM)마다 <qemu:env> 로 주입 ──────────
     # 패치된 QEMU(v18-waet-mode)는 ACPI 빌드 시 STEALTHVM_ACPI_WAET_MODE 를
     # g_getenv 로 읽는다. libvirt 는 <qemu:env> 를 QEMU 프로세스 환경에
@@ -964,7 +974,7 @@ ${cpupin_xml}  </cputune>
          레이아웃·ACPI PPTT 왜곡 방지). 게스트 CPUID 0x1F 확장 토폴로지는 아래
          qemu:commandline 의 x-force-cpuid-0x1f 로 열거한다(CPUID_1F_MODE). -->
     <topology sockets='${VM_SOCKETS:-1}' dies='1' cores='${VM_CORES:-8}' threads='${VM_THREADS:-2}'/>
-    <cache mode='passthrough'/>
+    <cache mode='passthrough'/>${maxphysaddr_xml}
     <feature policy='disable' name='hypervisor'/>
     <feature policy='require' name='invtsc'/>
     <feature policy='require' name='x2apic'/>

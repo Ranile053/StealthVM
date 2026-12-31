@@ -44,6 +44,7 @@ profile_env() { bash "$ROOT/templates/profile-corpus.sh" env "$1" > "$R/opt/prof
 
 # ── runs ───────────────────────────────────────────────────────────────────
 run default
+run maxphysaddr GUEST_PHYS_BITS_LIMIT=41
 run features HV_POLICY=features
 fixture passthrough
 mkdir -p "$R/opt/vbios"
@@ -137,6 +138,7 @@ run bad-machine STEALTHVM_MACHINE_TYPE=pc-q35-99.0
 run bad-machine-i440 STEALTHVM_MACHINE_TYPE=pc-i440fx-9.0
 run bad-nic NET_MODEL=ne2k_pci
 run bad-cpu-pm OVERCOMMIT_CPU_PM=maybe
+run bad-maxphysaddr GUEST_PHYS_BITS_LIMIT=35
 run bad-oui NIC_MAC_OUI=E9:9A:8F
 for f in profile-env iommu-env acpi-waet-env acpi-iommu-env ich9-profile-env tsc-env smbios-overrides.env nic-hardening.conf; do
     fixture "unreadable-$f"
@@ -216,6 +218,7 @@ says() {
 
 echo "── generated XML ──────────────────────────────────────────────"
 accept default "shipped configuration"
+accept maxphysaddr "guest physical address width limit"
 accept features "HV_POLICY=features"
 accept passthrough "GPU with VBIOS, NVMe, NIC and USB controller passthrough"
 accept gpu "GPU without VBIOS"
@@ -328,6 +331,13 @@ if (( failed == 0 )); then
         "STEALTHVM_ACPI_WAET_MODE STEALTHVM_ACPI_DMAR_MODE STEALTHVM_ACPI_IVRS_MODE"
     says env-files "pci-topology-env"
     value sgx devices/memory@model sgx-epc
+    value maxphysaddr "cpu/maxphysaddr@mode" passthrough
+    value maxphysaddr "cpu/maxphysaddr@limit" 41
+    if grep -qF maxphysaddr "$SB/xml/default.xml"; then
+        fail "default: maxphysaddr appears although GUEST_PHYS_BITS_LIMIT is empty"
+    else
+        pass "default: no maxphysaddr when GUEST_PHYS_BITS_LIMIT is empty"
+    fi
 fi
 
 echo "── refused settings ───────────────────────────────────────────"
@@ -345,6 +355,7 @@ refused bad-machine "STEALTHVM_MACHINE_TYPE='pc-q35-99.0'"
 refused bad-machine-i440 "STEALTHVM_MACHINE_TYPE='pc-i440fx-9.0'"
 refused bad-nic "NET_MODEL='ne2k_pci'"
 refused bad-cpu-pm "OVERCOMMIT_CPU_PM='maybe'"
+refused bad-maxphysaddr "GUEST_PHYS_BITS_LIMIT='35'"
 refused bad-oui "NIC_MAC_OUI='E9:9A:8F'"
 for f in profile-env iommu-env acpi-waet-env acpi-iommu-env ich9-profile-env tsc-env smbios-overrides.env nic-hardening.conf; do
     refused "unreadable-$f" "읽을 수 없습니다"
