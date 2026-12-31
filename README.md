@@ -145,7 +145,7 @@ StealthVM/
 │   ├── qemu-acpi/             # autovirt-base + v3..v20 ACPI 패치 (QEMU 11.0.3)
 │   ├── host-mmio/             # VFIO MMIO read-emulation 커널 패치 (CONFIG_KVM_VFIO_MMIO_EMU)
 │   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
-│   ├── qemu-smbios/           # v1-amd-genoa 등 SMBIOS
+│   ├── qemu-smbios/           # v1-amd-genoa, v2-type4-fidelity (SMBIOS)
 │   └── qemu-amd-pci/          # amd-root-complex + amd-psp
 ├── probe/x86-state/           # 신규 저수준 x86 상태 프로브 (CPL3+CPL0 JSONL)
 ├── scripts/                   # acpi/ (aml_randomizer·spoof_acpi) + probe/ 자체점검

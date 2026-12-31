@@ -627,6 +627,11 @@ apply_stealthvm_acpi() {
         ["v17-amd-mcfg-ivrs.patch"]="$prefix/.amd-acpi-apply"
         # qemu-smbios: v1-amd-genoa needs m33 profile-env SMBIOS extension
         ["v1-amd-genoa.patch"]="$prefix/profile-env"
+        # qemu-smbios: v2 adds optional exact Type 4 fields. It is
+        # self-contained and leaves stock QEMU output unchanged unless the
+        # new -smbios type=4 options are passed by module 10, so it is
+        # always applied (the v1 AMD persona patch may land before it).
+        ["v2-type4-fidelity.patch"]="-"
         # qemu-amd-pci: AMD root complex + PSP both gated by m36
         ["v1-amd-root-complex.patch"]="$prefix/.amd-platform-apply"
         ["v2-amd-psp.patch"]="$prefix/.amd-platform-apply"

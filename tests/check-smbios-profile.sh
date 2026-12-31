@@ -10,12 +10,18 @@ install_copy lib/common.sh lib/identity.sh modules/10-smbios-hardening.sh
 
 envf="$H/opt/stealthvm/smbios-overrides.env"
 args="$H/opt/stealthvm/smbios-extra-args.xml"
+qemu="$H/fake-qemu"
+stock_qemu="$H/stock-qemu"
+printf '%s\n' '#!/bin/sh' '# socket-designation processor-characteristics' >"$qemu"
+printf '%s\n' '#!/bin/sh' '# stock qemu' >"$stock_qemu"
+chmod 755 "$qemu" "$stock_qemu"
 
 config() {
     printf '%s\n' \
         'VM_NAME=vm' \
         'VM_RAM=16' \
         "SMBIOS_PROFILE=${1:-lenovo_legion_9_18iax10}" \
+        "STEALTHVM_QEMU_BIN=${2:-$qemu}" \
         'SMBIOS_SEED=test-seed' \
         'SMBIOS_SYS_UUID=11111111-2222-4333-8444-555555555555' \
         'SMBIOS_SYS_SERIAL=PFSYS0001' \
@@ -39,7 +45,7 @@ is "the configured serials replace the seed-derived serials" \
     'grep -q "^SMBIOS_SYS_SERIAL=\"PFSYS0001\"$" "$envf" &&
      grep -q "^SMBIOS_BOARD_SERIAL=\"PFBRD0001\"$" "$envf" &&
      grep -q "^SMBIOS_CHASSIS_SERIAL=\"PFCHS0001\"$" "$envf"'
-is "both host DIMMs keep their serials and locators" \
+is "the profile emits both host DIMM serials and locators" \
     'grep -q "type=17,.*serial=33E54876,.*" "$args" &&
      grep -q "type=17,.*serial=33E54711,.*" "$args" &&
      grep -q "type=17,loc_pfx=Controller0-ChannelA-DIMM1," "$args" &&
@@ -54,6 +60,21 @@ is "the host processor family, ID and speeds are emitted" \
      grep -q "processor-id=0xBFEBFBFF000C0662" "$args" &&
      grep -q "max-speed=8500,current-speed=4554" "$args" &&
      grep -q "Processor ID: 0xBFEBFBFF000C0662" "$H/opt/stealthvm/smbios-dmidecode.txt"'
+is "the patched QEMU receives every exact Type 4 field" \
+    'grep -q "socket-designation=U3E1" "$args" &&
+     grep -q "voltage=0x8A" "$args" &&
+     grep -q "external-clock=100" "$args" &&
+     grep -q "processor-upgrade=0x56" "$args" &&
+     grep -q "l1-cache-handle=0x000A" "$args" &&
+     grep -q "l2-cache-handle=0x000B" "$args" &&
+     grep -q "l3-cache-handle=0x000C" "$args" &&
+     grep -q "processor-characteristics=0xEC" "$args"'
+is "the QEMU Type 4 fidelity patch ships the exact-field options" \
+    'grep -q "socket-designation" "$ROOT/patches/qemu-smbios/v2-type4-fidelity.patch" &&
+     grep -q "voltage" "$ROOT/patches/qemu-smbios/v2-type4-fidelity.patch" &&
+     grep -q "processor-characteristics" "$ROOT/patches/qemu-smbios/v2-type4-fidelity.patch"'
+is "module 09 applies the QEMU Type 4 fidelity patch unconditionally" \
+    'grep -q "v2-type4-fidelity.patch.*\"-\"" "$ROOT/modules/09-qemu-acpi-hardening.sh"'
 is "the host CPU part placeholder is emitted" \
     'grep -q "part=To Be Filled By O.E.M." "$args" &&
      grep -q "Part Number: To Be Filled By O.E.M." "$H/opt/stealthvm/smbios-dmidecode.txt"'
@@ -63,6 +84,15 @@ is "the host OEM strings are emitted" \
 is "the host RAM speed and part number are emitted" \
     'grep -q "type=17,.*speed=5600" "$args" &&
      grep -q "Part Number: M425R4GA3EB0-CWMOD" "$H/opt/stealthvm/smbios-dmidecode.txt"'
+
+config lenovo_legion_9_18iax10 "$stock_qemu"
+run modules/10-smbios-hardening.sh
+is "a stock QEMU does not receive unknown Type 4 options" \
+    '[[ $rc == 0 ]] &&
+     ! grep -q "socket-designation=" "$args" &&
+     ! grep -q "processor-characteristics=" "$args"'
+is "the skipped Type 4 options are reported" \
+    'said "SMBIOS Type 4 전체 필드 옵션 생략"'
 
 config dell_xps_15_9510
 run modules/10-smbios-hardening.sh

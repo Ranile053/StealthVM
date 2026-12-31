@@ -58,6 +58,10 @@ apply_profile() {
     PROF_RAM_BANK_A=""; PROF_RAM_BANK_B=""
     PROF_USE_CONFIG_SERIALS=""
     PROF_CPU_FAMILY=""; PROF_CPU_ID=""
+    PROF_CPU_TYPE4_FIDELITY=""
+    PROF_CPU_VOLTAGE=""; PROF_CPU_UPGRADE=""
+    PROF_CPU_L1_CACHE_HANDLE=""; PROF_CPU_L2_CACHE_HANDLE=""
+    PROF_CPU_L3_CACHE_HANDLE=""; PROF_CPU_CHARACTERISTICS=""
     case "$p" in
     dell_xps_15_9510)
         PROF_OEM="Dell Inc."
@@ -139,9 +143,16 @@ apply_profile() {
         PROF_CPU_MFG="Intel(R) Corporation"
         PROF_CPU_VERSION="Intel(R) Core(TM) Ultra 9 275HX"
         PROF_CPU_FAMILY="8087"
+        PROF_CPU_TYPE4_FIDELITY="1"
         PROF_CPU_MAX_MHZ="8500"
         PROF_CPU_CUR_MHZ="4554"
         PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_VOLTAGE="0x8A"
+        PROF_CPU_UPGRADE="0x56"
+        PROF_CPU_L1_CACHE_HANDLE="0x000A"
+        PROF_CPU_L2_CACHE_HANDLE="0x000B"
+        PROF_CPU_L3_CACHE_HANDLE="0x000C"
+        PROF_CPU_CHARACTERISTICS="0xEC"
         PROF_CPU_CORE_COUNT="24"
         PROF_CPU_CORE_EN="24"
         PROF_CPU_THREAD_COUNT="24"
@@ -388,6 +399,16 @@ xml_arg() { echo "      <qemu:arg value='-smbios'/>"; echo "      <qemu:arg valu
 # doubled (',,'). Apply to all free-text -smbios field values below.
 smbios_esc() { printf '%s' "${1-}" | sed 's/,/,,/g'; }
 
+# The v2 qemu-smbios patch adds optional -smbios type=4 fields that stock
+# QEMU rejects as unknown options. Detect the patched binary before emitting
+# them: the option names are QemuOptDesc string literals in the binary.
+qemu_type4_fidelity_supported() {
+    local bin="${STEALTHVM_QEMU_BIN:-}"
+    [[ -n "$bin" && -x "$bin" ]] || return 1
+    grep -aq -- 'socket-designation' "$bin" 2>/dev/null || return 1
+    grep -aq -- 'processor-characteristics' "$bin" 2>/dev/null || return 1
+}
+
 write_args() {
     sudo mkdir -p "$OUT_DIR"
     local ram_gib="${VM_RAM:-16}"
@@ -396,6 +417,21 @@ write_args() {
     local cpu_extra=""
     [[ -n "${PROF_CPU_FAMILY:-}" ]] && cpu_extra+=",processor-family=${PROF_CPU_FAMILY}"
     [[ -n "${PROF_CPU_ID:-}" ]] && cpu_extra+=",processor-id=${PROF_CPU_ID}"
+    local type4_fidelity=""
+    if [[ "${PROF_CPU_TYPE4_FIDELITY:-0}" == "1" ]]; then
+        if qemu_type4_fidelity_supported; then
+            [[ -n "${PROF_CPU_SOCKET:-}" ]] && type4_fidelity+=",socket-designation=$(smbios_esc "${PROF_CPU_SOCKET}")"
+            [[ -n "${PROF_CPU_VOLTAGE:-}" ]] && type4_fidelity+=",voltage=${PROF_CPU_VOLTAGE}"
+            [[ -n "${PROF_CPU_EXT_CLOCK:-}" ]] && type4_fidelity+=",external-clock=${PROF_CPU_EXT_CLOCK}"
+            [[ -n "${PROF_CPU_UPGRADE:-}" ]] && type4_fidelity+=",processor-upgrade=${PROF_CPU_UPGRADE}"
+            [[ -n "${PROF_CPU_L1_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l1-cache-handle=${PROF_CPU_L1_CACHE_HANDLE}"
+            [[ -n "${PROF_CPU_L2_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l2-cache-handle=${PROF_CPU_L2_CACHE_HANDLE}"
+            [[ -n "${PROF_CPU_L3_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l3-cache-handle=${PROF_CPU_L3_CACHE_HANDLE}"
+            [[ -n "${PROF_CPU_CHARACTERISTICS:-}" ]] && type4_fidelity+=",processor-characteristics=${PROF_CPU_CHARACTERISTICS}"
+        else
+            log_warn "SMBIOS Type 4 전체 필드 옵션 생략: ${STEALTHVM_QEMU_BIN:-<unset>} 에 패치된 QEMU 옵션이 없음 (QEMU_ACPI_BUILD=true 로 빌드 후 모듈 09·10 재실행)"
+        fi
+    fi
 
     local args
     args="$(
@@ -408,7 +444,7 @@ write_args() {
     # Type 3 — Chassis Type enum 반드시 (10=Notebook)
     xml_arg "type=3,manufacturer=$(smbios_esc "${PROF_CHASSIS_MFG}"),version=$(smbios_esc "${PROF_CHASSIS_VERSION}"),serial=$(smbios_esc "${SN_CHASSIS}"),asset=$(smbios_esc "${PROF_CHASSIS_ASSET}"),sku=$(smbios_esc "${PROF_SYS_SKU}")"
     # Type 4 — full population
-    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}${cpu_extra}"
+    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}${cpu_extra}${type4_fidelity}"
     # Type 11 — OEM Strings (value= 하나당 문자열 하나; 콤마는 ',,' 로 이스케이프해 보존)
     local oem_val
     for oem_val in "${PROF_OEM_STRINGS[@]}"; do
