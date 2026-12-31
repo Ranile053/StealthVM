@@ -51,6 +51,12 @@ pick_profile() {
 # ── 프로필 데이터 적용 ─────────────────────────────────────
 apply_profile() {
     local p="$1"
+    # Optional per-DIMM and serial overrides. Existing laptop profiles leave
+    # these empty and keep the deterministic seed-derived identity.
+    PROF_DIMM_SN_A=""; PROF_DIMM_SN_B=""
+    PROF_RAM_LOC_A=""; PROF_RAM_LOC_B=""
+    PROF_RAM_BANK_A=""; PROF_RAM_BANK_B=""
+    PROF_USE_CONFIG_SERIALS=""
     case "$p" in
     dell_xps_15_9510)
         PROF_OEM="Dell Inc."
@@ -99,6 +105,67 @@ apply_profile() {
         PROF_BATT_MFG_DATE="2024/03/14"
         PROF_OEM_STRINGS=("Dell System" "1[0A62]" "3[1.0]" "12[www.dell.com]" "14[1]" "15[0]")
         PROF_SN_PREFIX="$(seed_hex sn 4)"
+        ;;
+    lenovo_legion_9_18iax10)
+        # Lenovo Legion 9 18IAX10 (83EY), BIOS RZCN32WW, Core Ultra 9 275HX.
+        # Values read from the local host's DMI, udev memory inventory and
+        # battery sysfs where unprivileged access permits. Root-only values
+        # (system/board/chassis serials, system UUID, CPU socket, OEM strings)
+        # are not readable here: the serials/UUID come from SMBIOS_* (or the
+        # identity store) and the remaining fields are Legion-style defaults.
+        PROF_OEM="LENOVO"
+        PROF_BIOS_VENDOR="LENOVO"
+        PROF_BIOS_VERSION="RZCN32WW"
+        PROF_BIOS_DATE="05/14/2025"
+        PROF_BIOS_SIZE="32768"
+        PROF_BIOS_REL_MAJOR="1"; PROF_BIOS_REL_MINOR="32"
+        PROF_EC_MAJOR="1"; PROF_EC_MINOR="32"
+        PROF_SYS_MFG="LENOVO"
+        PROF_SYS_PRODUCT="83EY"
+        PROF_SYS_VERSION="Legion 9 18IAX10"
+        PROF_SYS_FAMILY="Legion 9 18IAX10"
+        PROF_SYS_SKU="LENOVO_MT_83EY_BU_idea_FM_Legion 9 18IAX10"
+        PROF_BOARD_MFG="LENOVO"
+        PROF_BOARD_PRODUCT="LNVNB161216"
+        PROF_BOARD_VERSION=" NO DPK"
+        PROF_BOARD_ASSET="NO Asset Tag"
+        PROF_BOARD_LOC="Part Component"
+        PROF_CHASSIS_MFG="LENOVO"
+        PROF_CHASSIS_VERSION="Legion 9 18IAX10"
+        PROF_CHASSIS_TYPE="10"
+        PROF_CHASSIS_ASSET="NO Asset Tag"
+        PROF_CPU_SOCKET="U3E1"
+        PROF_CPU_MFG="Intel(R) Corporation"
+        PROF_CPU_VERSION="Intel(R) Core(TM) Ultra 9 275HX"
+        PROF_CPU_MAX_MHZ="5400"
+        PROF_CPU_CUR_MHZ="2700"
+        PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_CORE_COUNT="24"
+        PROF_CPU_CORE_EN="24"
+        PROF_CPU_THREAD_COUNT="24"
+        PROF_CPU_PART="Core Ultra 9 275HX"
+        PROF_RAM_MFG="Samsung"
+        PROF_RAM_TYPE="34"
+        PROF_RAM_FORM="13"
+        PROF_RAM_SPEED="5600"
+        PROF_RAM_PART="M425R4GA3EB0-CWMOD"
+        PROF_RAM_BANK_BASE="BANK"; PROF_RAM_LOC_BASE="Controller0-ChannelA-DIMM"
+        PROF_RAM_LOC_A="Controller0-ChannelA-DIMM1"
+        PROF_RAM_LOC_B="Controller0-ChannelB-DIMM1"
+        PROF_RAM_BANK_A="BANK 0"
+        PROF_RAM_BANK_B="BANK 1"
+        PROF_RAM_VOLT="1100"
+        PROF_BATT_MFG="SMP"
+        PROF_BATT_LOC="Primary"
+        PROF_BATT_CHEM="LION"
+        PROF_BATT_CAP_MWH="99900"
+        PROF_BATT_DESIGN_V="15520"
+        PROF_BATT_MFG_DATE="Unknown"
+        PROF_OEM_STRINGS=("Legion 9 18IAX10" "83EY" "LENOVO")
+        PROF_SN_PREFIX="PF"
+        PROF_DIMM_SN_A="33E54876"
+        PROF_DIMM_SN_B="33E54711"
+        PROF_USE_CONFIG_SERIALS="1"
         ;;
     lenovo_thinkpad_t14_g3)
         PROF_OEM="LENOVO"
@@ -257,6 +324,13 @@ gen_identity() {
     DIMM_SN_A="$(seed_hex dimm_a 4)"
     DIMM_SN_B="$(seed_hex dimm_b 4)"
     BATT_SN="$(seed_hex batt 3)"
+    [[ -n "${PROF_DIMM_SN_A:-}" ]] && DIMM_SN_A="$PROF_DIMM_SN_A"
+    [[ -n "${PROF_DIMM_SN_B:-}" ]] && DIMM_SN_B="$PROF_DIMM_SN_B"
+    if [[ "${PROF_USE_CONFIG_SERIALS:-0}" == "1" ]]; then
+        [[ -n "${SMBIOS_SYS_SERIAL:-}" ]] && SN_SYSTEM="$SMBIOS_SYS_SERIAL"
+        [[ -n "${SMBIOS_BOARD_SERIAL:-}" ]] && SN_BOARD="$SMBIOS_BOARD_SERIAL"
+        [[ -n "${SMBIOS_CHASSIS_SERIAL:-}" ]] && SN_CHASSIS="$SMBIOS_CHASSIS_SERIAL"
+    fi
     if [[ -z "${SMBIOS_SYS_UUID:-}" ]]; then
         local h; h=$(printf '%s' "$(smbios_seed):uuid" | sha256sum | cut -c1-32)
         SMBIOS_SYS_UUID="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"
@@ -337,9 +411,14 @@ write_args() {
     local i
     for ((i=0; i<dimm_count; i++)); do
         local loc bank sn
-        loc="${PROF_RAM_LOC_BASE}-${i}"
-        bank="${PROF_RAM_BANK_BASE}-${i}"
         if (( i == 0 )); then sn="$DIMM_SN_A"; else sn="$DIMM_SN_B"; fi
+        if (( i == 0 )); then
+            loc="${PROF_RAM_LOC_A:-${PROF_RAM_LOC_BASE}-0}"
+            bank="${PROF_RAM_BANK_A:-${PROF_RAM_BANK_BASE}-0}"
+        else
+            loc="${PROF_RAM_LOC_B:-${PROF_RAM_LOC_BASE}-1}"
+            bank="${PROF_RAM_BANK_B:-${PROF_RAM_BANK_BASE}-1}"
+        fi
         # SV-036 / F4: comma-escape every free-text value (loc_pfx/bank/
         # manufacturer/serial/asset/part); speed is numeric so it is left raw.
         xml_arg "type=17,loc_pfx=$(smbios_esc "${loc}"),bank=$(smbios_esc "${bank}"),manufacturer=$(smbios_esc "${PROF_RAM_MFG}"),serial=$(smbios_esc "${sn}"),asset=$(smbios_esc "${PROF_RAM_PART}"),part=$(smbios_esc "${PROF_RAM_PART}"),speed=${PROF_RAM_SPEED}"

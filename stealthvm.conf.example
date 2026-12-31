@@ -81,7 +81,8 @@ SMBIOS_RAM_SERIAL="$(sv_persist_id SMBIOS_RAM_SERIAL sv_gen_hex 4)"
 
 # ── R4 D1-smbios-full (모듈 10) ─────────────────────────────
 # 월별 로테이션 대신 특정 프로필 고정:
-#   dell_xps_15_9510 | lenovo_thinkpad_t14_g3 | hp_elitebook_840_g9 | samsung_galaxybook3_pro
+#   dell_xps_15_9510 | lenovo_thinkpad_t14_g3 | hp_elitebook_840_g9 | samsung_galaxybook3_pro |
+#   lenovo_legion_9_18iax10
 # 비워두면 date -u +%Y%m 기준 월별 자동 로테이션
 SMBIOS_PROFILE=""
 
