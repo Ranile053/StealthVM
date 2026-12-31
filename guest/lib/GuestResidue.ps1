@@ -507,7 +507,16 @@ function Get-VmcResidueInventory {
     }
 
     # 4d. Registry keys. The parent is listed instead of using a wildcard
-    #     path, because a wildcard hides "access denied".
+    #     path, because a wildcard hides "access denied". An Enum key that holds
+    #     a present device is the identity the host or hypervisor gave it: it
+    #     is not residue and is never deleted. Its non-present nodes stay
+    #     candidates of 4f.
+    $enumRoot = "HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum"
+    $presentNodes = $null   # $null: the present devices could not be listed
+    try {
+        $presentNodes = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object { "$enumRoot\$($_.InstanceId)\" })
+        if ($presentNodes.Count -eq 0) { throw "no present device was listed" }
+    } catch { $presentNodes = $null; _incomplete "registry" "present devices could not be listed: $($_.Exception.Message)" }
     foreach ($r in $script:VmcRegistryKeys) {
         $cut = $r.path.LastIndexOf('\')
         $parent = $r.path.Substring(0, $cut); $leaf = $r.path.Substring($cut + 1)
@@ -533,6 +542,12 @@ function Get-VmcResidueInventory {
             # virtio storage is protected, preserve the whole VEN_1AF4 enum.
             if (($r.vendor -eq 'virtio') -and (($prot.boot_storage -contains 'viostor') -or ($prot.boot_storage -contains 'vioscsi') -or $prot.detection_uncertain)) {
                 $pv = @($true, "boot-critical VirtIO storage enum (cannot isolate boot subkey)")
+            }
+            if (-not $pv[0] -and $full -like "$enumRoot\*") {
+                if ($null -eq $presentNodes) { $pv = @($true, "present devices could not be listed -> preserved") }
+                elseif (@($presentNodes | Where-Object { $_.StartsWith("$full\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) {
+                    $pv = @($true, "key of a present device (identity set by the host/hypervisor)")
+                }
             }
             $al = Test-VmcAllowlisted -Allowlist $Allowlist -Vendor $r.vendor
             $pv = & $byKey "registry" $h.PSPath $pv $al

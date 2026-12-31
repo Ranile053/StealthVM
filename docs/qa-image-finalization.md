@@ -116,7 +116,8 @@ name) and supplies the product key at specialize time.
 - **Registry** (Enum/Services/vendor Software hives): `Enum\PCI\VEN_1AF4` (VirtIO),
   `VEN_1B36` (QEMU), `VEN_80EE` (VBox), `VEN_15AD` (VMware), `Enum\ACPI\QEMU*`,
   `VBOX*`, `SOFTWARE\Oracle\VirtualBox Guest Additions`, `SOFTWARE\VMware, Inc.\VMware Tools`,
-  `SOFTWARE\Parallels\Tools`.
+  `SOFTWARE\Parallels\Tools`. An `Enum` key that holds a present device is not
+  removed (see "Present devices" below).
 - **Ghost devices**: non-present PnP nodes (`DEVMGR_SHOW_NONPRESENT_DEVICES`) whose
   instance IDs match VM vendor IDs, removed via `pnputil /remove-device`.
 - **Host-controlled device names**: reported only. PCI/ACPI identities (names,
@@ -147,6 +148,33 @@ removes.
 
 The `VEN_1AF4` PCI enum key is preserved whole when virtio storage is
 boot-critical (the boot subkey cannot be isolated safely).
+
+### Present devices (identities set by the host)
+
+The `Enum` rules match vendor IDs, so they also match devices the VM has right
+now, for example the QEMU xHCI controller (`PCI\VEN_1B36&DEV_000D`) or fw_cfg
+(`ACPI\QEMU0002`). Such a key is not residue: the host presents the device, and
+deleting its key inside the guest would not take the device away. This repository
+does not currently remove or rename either of these two, so they are expected to
+stay listed.
+
+- A key that holds at least one present device (`Get-PnpDevice -PresentOnly`,
+  which includes disabled devices and devices without a driver) is not deleted.
+  It is listed in `protected_items` with the reason
+  `key of a present device (identity set by the host/hypervisor)` and recorded as
+  `kept-protected`; the device is also listed in `host_controlled_devices`. A key
+  already kept for another reason above shows that reason.
+- A passing report therefore **does not** mean that the guest shows no VM device
+  identity. It means that no removable residue remains.
+- The whole key is kept even if it also holds nodes that are no longer present.
+  Those nodes are still handled as ghost devices.
+- A key that holds no present device is residue as before.
+- If the present devices cannot be listed, or none is listed, the registry step
+  removes no `Enum` key, the failure is in `incomplete_observations`, and
+  finalize exits 2. Other residue is still removed in that run, including ghost
+  devices.
+- A removal that fails is still recorded as `failed`; nothing is retried with
+  more rights and no permission is changed.
 
 ## Report: schema, binding, and excluded secrets
 
@@ -228,7 +256,7 @@ are refused for redefinition. The start path checks the saved image if present.
   `install.sh --self-check`. Exit 2 = an input file is missing, 77 = no Python.
 - `tests/check-guest-residue-model.sh` — runs copies of all guest scripts with
   Windows PowerShell 5.1 on a simulated guest: failed and empty lookups, the
-  registry allowlist, failed removals, exit codes, report files, log and WMI
+  registry allowlist, keys of present devices, failed removals, exit codes, report files, log and WMI
   options, sysprep preconditions. Also starts the first-boot command of the
   unattend template. Exits 77 where Windows PowerShell 5.1 is not available, so
   run it on a Windows machine before a release.
@@ -244,3 +272,12 @@ The simulated guest replaces the registry, PnP, `pnputil`, `sc.exe`, `wevtutil`,
 `winmgmt`, `mofcomp`, the uninstallers and Sysprep. Their real behaviour, a
 reboot after cleanup and the first boot after `/generalize` need a run on an
 actual Windows guest before production use.
+
+This includes `Enum` keys that hold no present device. A real guest refused to
+delete the keys of two present devices with "Cannot delete a subkey tree because
+the subkey does not exist", a message .NET also gives when a key cannot be opened
+for writing. It may therefore refuse stale keys too: the registry step would then
+record `failed`, and the removal would rest on `pnputil /remove-device`. Whether
+`pnputil` also drops the emptied device ID key is not verified. If that key stays,
+it keeps being reported as residue; an allowlist entry with its full `HKLM` path
+excuses it and is recorded in the report.

@@ -110,6 +110,21 @@ want "$MODEL" 'active NIC' "active NIC protection reason"
 want "$MODEL" 'fail-safe' "fail-safe: preserve storage/net when observation uncertain"
 want "$MODEL" 'detection_uncertain' "uncertainty surfaced in report"
 
+echo "== keys of present devices are not residue =="
+# Code-shape checks: they catch the obvious ways to lose the rule, not every way.
+# tests/check-guest-residue-model.sh runs the behaviour, on Windows only.
+want "$MODEL" 'Get-PnpDevice -PresentOnly -ErrorAction Stop \| ForEach-Object \{ "\$enumRoot' "present devices are listed for the registry rules"
+want "$MODEL" '\.StartsWith\("\$full\\", \[StringComparison\]::OrdinalIgnoreCase\) \}\)\.Count -gt 0\)' "a key with a present device under it is matched by whole segments"
+want "$MODEL" 'key of a present device' "such a key is kept, with its reason"
+want "$MODEL" 'catch \{ \$presentNodes = \$null; _incomplete "registry"' "a failed listing is not read as no present device"
+want "$MODEL" 'present devices could not be listed -> preserved' "Enum keys are kept when present devices cannot be listed"
+want "$MODEL" '_act \$cat \$it\.target "failed" \$_\.Exception\.Message' "a removal that throws is recorded as failed"
+registry_removal="$(sed -n '/^ *"registry" {$/,/^ *"ghost" {$/p' "$MODEL")"
+if grep -q 'Remove-Item -LiteralPath \$it\.target -Recurse -Force -ErrorAction Stop' <<<"$registry_removal" &&
+   ! grep -Eqiw 'try|catch|SilentlyContinue|Ignore' <<<"$registry_removal"; then
+  ok "the registry removal does not swallow its error"
+else bad "the registry removal does not swallow its error"; fi
+
 echo "== report schema required fields (in the pure builder) =="
 for field in 'schema' 'schema_version' 'generated_utc' 'hostname' 'os_build' 'image_identity' 'vm_name' 'vm_uuid' 'checks' 'summary' 'cleanup_actions' 'protected_devices' 'overall_pass' 'evidence_sha256' 'canonicalization'; do
   want "$MODEL" "$field" "schema field: $field"
