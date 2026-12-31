@@ -72,7 +72,7 @@ pt_preflight() {
 
 pt_verify_support() {
     local msr hi kern="?"
-    msr=$(rdmsr -c -u 0x481 2>/dev/null || true)
+    msr=$(rdmsr -c 0x481 2>/dev/null || true)
     msr="${msr#0x}"
     if [[ "${msr}" =~ ^[0-9a-fA-F]+$ && -n "${msr}" ]]; then
         # SV-033: IA32_VMX_PINBASED_CTLS (0x481) holds allowed-0 settings in
