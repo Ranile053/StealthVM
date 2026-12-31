@@ -105,6 +105,22 @@ clone_edk2() {
     # H-12: 이전 실행이 바꾼 소스와 빌드 결과를 모두 되돌린다. 남겨 두면 찾을 원본
     # 문자열이 없어 새 ACPI_OEM_* 값이 적용되지 않는다.
     git reset -q --hard HEAD && git clean -ffdxq || die "edk2 작업트리 초기화 실패"
+    # edk2-stable202405 의 .gitmodules 는 삭제된 https://github.com/Zeex/subhook.git 를
+    # 가리킨다. GitHub 은 그 주소에 404 를 돌려주므로 git 이 자격 증명을 묻는 것처럼 보이고,
+    # 실패한다. upstream 은 같은 gitlink 커밋을 보존한 tianocore/edk2-subhook 로 옮겼다.
+    # 추적 파일(.gitmodules)은 건드리지 않고 저장소 로컬 설정으로 주소만 바꾼다.
+    local subhook_path="UnitTestFrameworkPkg/Library/SubhookLib/subhook"
+    local subhook_mirror="https://github.com/tianocore/edk2-subhook.git"
+    if [[ "$(git config -f .gitmodules --get "submodule.$subhook_path.url" 2>/dev/null || true)" \
+          == "https://github.com/Zeex/subhook.git" ]]; then
+        git config "submodule.$subhook_path.url" "$subhook_mirror" \
+            || die "subhook submodule 주소 설정 실패"
+        # 이미 초기화된 작업트리가 있으면 그 저장소의 origin 도 함께 바꾼다.
+        if [[ -f "$EDK2_DIR/.git/modules/$subhook_path/config" ]]; then
+            git config -f "$EDK2_DIR/.git/modules/$subhook_path/config" remote.origin.url "$subhook_mirror" \
+                || die "subhook submodule origin 설정 실패"
+        fi
+    fi
     git submodule update --init --recursive --force || die "edk2 submodule 초기화 실패"
     git submodule foreach -q --recursive 'git reset -q --hard && git clean -ffdxq' \
         || die "edk2 submodule 정리 실패"
