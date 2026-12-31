@@ -38,7 +38,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_ANCHOR_COOKIE_TTL_SEC:=300}"
 : "${STEALTHVM_ANCHOR_SET_WAIT_MS:=3000}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 
 HELPER_SRC="${STEALTHVM_ROOT}/templates/stealthvm-anchor-helper.c"
 HELPER_DST="/usr/local/sbin/stealthvm-anchor-helper"
@@ -75,9 +74,9 @@ am_preflight() {
         *) die_m "STEALTHVM_ANCHOR_SET_POLICY must be strict|force|lazy" ;;
     esac
     if [[ "${KVM_PATCH}" == "true" ]]; then
-        [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die_m "bad KVM_SRC_DIR"
         [[ -r "${PATCH_DIR}/${PATCH_FILE}" ]] || die_m "missing ${PATCH_FILE}"
         have patch make depmod || die_m "need patch/make/depmod"
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
     fi
 }
 
