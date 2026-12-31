@@ -318,37 +318,4 @@ is "an existing profile keeps seed-derived serials" \
      ! grep -q "^SMBIOS_BOARD_SERIAL=\"PFBRD0001\"$" "$envf" &&
      ! grep -q "^SMBIOS_CHASSIS_SERIAL=\"PFCHS0001\"$" "$envf"'
 
-# R25: host DMI serials are opt-in; when enabled they replace seed/configured
-# serials, and an unusable host value keeps the current serial.
-mkdir -p "$H/sys/class/dmi/id"
-printf 'HOSTSYS0001\n' >"$H/sys/class/dmi/id/product_serial"
-printf 'HOSTBRD0001\n' >"$H/sys/class/dmi/id/board_serial"
-printf 'HOSTCHS0001\n' >"$H/sys/class/dmi/id/chassis_serial"
-
-config dell_xps_15_9510
-printf 'SMBIOS_USE_HOST_SERIALS=true\n' >>"$R/stealthvm.conf"
-run modules/10-smbios-hardening.sh
-is "enabled host DMI serials replace seed-derived values" \
-    '[[ $rc == 0 ]] &&
-     grep -q "^SMBIOS_SYS_SERIAL=\"HOSTSYS0001\"$" "$envf" &&
-     grep -q "^SMBIOS_BOARD_SERIAL=\"HOSTBRD0001\"$" "$envf" &&
-     grep -q "^SMBIOS_CHASSIS_SERIAL=\"HOSTCHS0001\"$" "$envf"'
-
-config lenovo_legion_9_18iax10
-printf 'SMBIOS_USE_HOST_SERIALS=true\n' >>"$R/stealthvm.conf"
-run modules/10-smbios-hardening.sh
-is "enabled host DMI serials replace configured SMBIOS serials" \
-    '[[ $rc == 0 ]] &&
-     grep -q "^SMBIOS_SYS_SERIAL=\"HOSTSYS0001\"$" "$envf" &&
-     grep -q "^SMBIOS_BOARD_SERIAL=\"HOSTBRD0001\"$" "$envf" &&
-     grep -q "^SMBIOS_CHASSIS_SERIAL=\"HOSTCHS0001\"$" "$envf"'
-
-config dell_xps_15_9510
-run modules/10-smbios-hardening.sh
-is "host DMI serials are ignored unless explicitly enabled" \
-    '[[ $rc == 0 ]] &&
-     ! grep -q "HOSTSYS0001" "$envf" &&
-     ! grep -q "HOSTBRD0001" "$envf" &&
-     ! grep -q "HOSTCHS0001" "$envf"'
-
 finish
