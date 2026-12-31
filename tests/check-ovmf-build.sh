@@ -37,6 +37,12 @@ printf 'OEM "BOCHS " TABLE "BXPC    "\n' >"$edk2/OvmfPkg/Dsdt.asl"
 printf 'char *model = "QEMU Standard PC";\n' >"$edk2/OvmfPkg/Model.c"
 printf 'char *vendor = "EDK II";\n' >"$edk2/OvmfPkg/Smbios.c"
 printf 'int unrelated;\n' >"$edk2/MdePkg/Lib.c"
+mkdir -p "$edk2/MdeModulePkg"
+cat >"$edk2/MdeModulePkg/MdeModulePkg.dec" <<'DEC'
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemId|"INTEL "|VOID*|0x30001034
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultOemTableId|0x20202020324B4445|UINT64|0x30001035
+  gEfiMdeModulePkgTokenSpaceGuid.PcdAcpiDefaultCreatorId|0x20202020|UINT32|0x30001037
+DEC
 cat >"$edk2/edksetup.sh" <<'SH'
 if [ -n "$WORKSPACE" ] && [ -z "$PACKAGES_PATH" ]; then
     export EDK_TOOLS_PATH="$WORKSPACE/BaseTools"
@@ -46,6 +52,9 @@ SH
 printf 'Build/\nConf/\n' >"$edk2/.gitignore"
 fake_commit "$edk2" v1
 printf 'OEM "INTEL " TABLE "OVMF    "\n' >"$edk2/OvmfPkg/Dsdt.asl"
+# v2 는 OvmfPkg 뿐 아니라 MdeModulePkg 의 ACPI 기본 PCD 도 없는 리비전이다.
+# 아래 경고 테스트가 실제로 "바꿀 OEM 문자열이 없는" 경우를 보게 한다.
+rm -f -- "$edk2/MdeModulePkg/MdeModulePkg.dec"
 fake_commit "$edk2" v2-no-oem-strings
 stub build 'if [[ -e "$S/build-fails" ]]; then echo "error: broken toolchain"; exit 1; fi
 fv="$WORKSPACE/Build/OvmfX64/RELEASE_GCC5/FV"; mkdir -p "$fv"
@@ -65,9 +74,15 @@ run modules/03-ovmf-build.sh
 is "a first build works although edksetup.sh reads unset variables" '[[ $rc == 0 && -s "$out/OVMF_CODE.fd" && -s "$out/OVMF_VARS.fd" ]]'
 is "the deleted subhook URL is replaced by the upstream mirror" \
     '[[ $rc == 0 && -s "$H/opt/stealthvm/build/edk2/UnitTestFrameworkPkg/Library/SubhookLib/subhook/include/subhook.h" ]]'
+is "BaseTools is built with the GCC 16 C23 compatibility fallback" \
+    'logged "^make -C BaseTools .*CC=gcc -std=gnu11 .*EXTRA_OPTFLAGS=-Wno-unused-but-set-variable"'
 is "the firmware has the configured OEM values" 'grep -q "\"AAAAAA\" TABLE \"TABLE1  \"" "$out/OVMF_CODE.fd"'
+is "the ACPI OEM PCDs carry the configured identity" \
+    'grep -qF "PcdAcpiDefaultOemId|\"AAAAAA\"" "$H/opt/stealthvm/build/edk2/MdeModulePkg/MdeModulePkg.dec" &&
+     grep -qF "PcdAcpiDefaultOemTableId|0x202031454C424154" "$H/opt/stealthvm/build/edk2/MdeModulePkg/MdeModulePkg.dec" &&
+     grep -qF "PcdAcpiDefaultCreatorId|0x31455243" "$H/opt/stealthvm/build/edk2/MdeModulePkg/MdeModulePkg.dec"'
 is "the manifest records the values and the result" \
-    'recorded "acpi_oem_id='"'AAAAAA'"'" && recorded "patched_acpi_files=1" && recorded build=complete'
+    'recorded "acpi_oem_id='"'AAAAAA'"'" && recorded "patched_acpi_files=2" && recorded build=complete'
 is "the pair is published with the hashes that module 06 compares" \
     '[[ "$(sed "s/.*[ *]//" "$out/OVMF.sha256" | tr "\n" " ")" == "OVMF_CODE.fd OVMF_VARS.fd " ]] && (cd "$out" && sha256sum --quiet -c OVMF.sha256)'
 is "no certificate download can fail the build" '! logged "^(wget|curl)"'

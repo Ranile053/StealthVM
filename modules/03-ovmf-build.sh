@@ -163,10 +163,26 @@ patch_sources() {
 
 sed_escape() { printf '%s' "$1" | sed 's/[&/\\]/\\&/g'; }
 
+# edk2 의 PCD 는 OEM Table ID(8바이트)와 Creator ID(4바이트)를 little-endian
+# 정수로 저장한다. 문자열을 뒤에서부터 16진수로 이어 붙여 그 값을 만든다.
+pcd_hex_le() {
+    local value="$1" out="" i code ch
+    for (( i = ${#value} - 1; i >= 0; i-- )); do
+        ch="${value:i:1}"
+        if [[ "$ch" == "'" ]]; then
+            code=39
+        else
+            printf -v code '%d' "'$ch"
+        fi
+        printf -v out '%s%02X' "$out" "$code"
+    done
+    printf '0x%s' "$out"
+}
+
 patch_acpi_oem() {
     log_step "ACPI OEM ID 패치 — BOCHS/BXPC → '${OEM_ID}'/'${OEM_TABLE}'"
     cd "$EDK2_DIR"
-    local id table creator
+    local id table creator table_hex creator_hex pcd_patched
     id="$(sed_escape "$OEM_ID")" table="$(sed_escape "$OEM_TABLE")" creator="$(sed_escape "$OEM_CREATOR")"
 
     # ── OvmfPkg 내 ACPI 테이블 소스 패치 ───────────────────
@@ -187,6 +203,22 @@ patch_acpi_oem() {
         -e 's/QEMU Standard PC/ASUS System Product/g' \
         -e 's/QEMU/ASUS/g'
     MODEL_PATCHED=$PATCHED
+
+    # edk2-stable202405 의 OvmfPkg ACPI 테이블은 OEM 문자열을 직접 들고 있지 않고
+    # MdeModulePkg 의 AcpiTableDxe 가 아래 PCD 로 RSDT/XSDT/BGRT 등의 OEM ID 를
+    # 채운다. 이 PCD 를 바꾸지 않으면 위 파일 패치가 성공해도 펌웨어에는 기본값이
+    # 남으므로, 이 리비전에서는 PCD 까지 함께 바꾼다.
+    table_hex="$(pcd_hex_le "$OEM_TABLE")"
+    creator_hex="$(pcd_hex_le "$OEM_CREATOR")"
+    pcd_patched=0
+    if [[ -d MdeModulePkg ]]; then
+        patch_sources 'PcdAcpiDefault(OemId|OemTableId)|PcdAcpiDefaultCreatorId' MdeModulePkg 'dec' \
+            -e "s/\(PcdAcpiDefaultOemId|\)\"[^\"]*\"/\1\"${id}\"/" \
+            -e "s/\(PcdAcpiDefaultOemTableId|\)0x[0-9A-Fa-f]*/\1${table_hex}/" \
+            -e "s/\(PcdAcpiDefaultCreatorId|\)0x[0-9A-Fa-f]*/\1${creator_hex}/"
+        pcd_patched=$PATCHED
+    fi
+    ACPI_PATCHED=$((ACPI_PATCHED + pcd_patched))
 
     if (( ACPI_PATCHED > 0 )); then
         log_ok "ACPI OEM ID 패치: ${ACPI_PATCHED}개 파일, 모델 문자열: ${MODEL_PATCHED}개 파일"
@@ -232,7 +264,16 @@ build_ovmf() {
     load_edk2_environment
 
     # BaseTools 빌드
-    make -C BaseTools -j"$(nproc)" || die "edk2 BaseTools 빌드 실패"
+    # GCC 16 은 기본 C 표준을 C23 으로 바꿨다. edk2-stable202405 의 Pccts 는 C23 에서
+    # `()` 를 "인자 없음"으로 해석해 컴파일되지 않고, StringFuncs.c 의 새
+    # unused-but-set-variable 경고는 -Werror 로 승격되어 빌드를 멈춘다. Pccts 하위
+    # makefile 은 BaseTools 의 CFLAGS/EXTRA_OPTFLAGS 를 물려받지 않으므로 CC 에도
+    # 표준을 붙인다. 이 경고는 BaseTools 의 -Werror 보다 뒤에 EXTRA_OPTFLAGS 로 끈다.
+    local base_cc="${CC:-gcc}"
+    make -C BaseTools -j"$(nproc)" \
+        CC="$base_cc -std=gnu11" \
+        EXTRA_OPTFLAGS="-Wno-unused-but-set-variable" \
+        || die "edk2 BaseTools 빌드 실패"
 
     # OVMF 빌드 — Secure Boot + TPM + SMM
     build \
