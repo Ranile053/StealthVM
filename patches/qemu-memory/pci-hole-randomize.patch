@@ -1,83 +1,134 @@
 From: StealthVM R5.1 D3-pci-hole-mcfg
 Subject: [PATCH] q35 + pc: env-driven PCI MMIO hole + MCFG/ECAM base
 
-Two hunks (R5 -> R5.1 unchanged -- module 14 is where the vendor-matched
-ECAM base pool and power-of-2 hole64 pool are now computed; this patch
-consumes whatever the env file sets):
+Module 14 computes the ECAM base and hole64 pools; this patch consumes
+whatever the env file sets.
 
- 1. hw/pci-host/q35.c: in q35_host_initfn() read STEALTHVM_ECAM_BASE/_SIZE
-    from env and overwrite the PCIEXBAR defaults the DEFINE_PROP_UINT64
-    entry seeded before instance_init was invoked.
- 2. hw/i386/pc.c: in pc_machine_initfn() read STEALTHVM_MAX_RAM_BELOW_4G
-    and STEALTHVM_PCI_HOLE64_SIZE and override pcms/pcmc defaults.
+ 1. hw/pci-host/q35.c
+    - STEALTHVM_ECAM_BASE/_SIZE replace the PCIEXBAR reset value in
+      mch_reset() (after the stock default, before mch_update()), so it
+      survives every reset.  The window stays disabled at reset as on stock
+      q35.  Firmware programs PCIEXBAR itself, with its own base (OVMF:
+      PcdPciExpressBaseAddress, SeaBIOS: 0xB0000000), and that is what the
+      guest's MCFG table then reports.
+    - STEALTHVM_PCI_HOLE64_SIZE replaces the host bridge's pci-hole64-size
+      default.  PCMachineClass has no such member in 11.0.3.
+ 2. hw/i386/pc.c: in pc_machine_initfn() STEALTHVM_MAX_RAM_BELOW_4G
+    overrides pcms->max_ram_below_4g.
 
-Values that fail validation fall back to stock with stderr warning.
+Unset or invalid values keep stock (ECAM: with a warning on stderr).  ECAM:
+size 64, 128 or 256 MiB (unparsable: 256 MiB); base 256 MiB aligned, at least
+0x40000000, ending at or below 0xFEC00000.
 
-R18 F1: rewrote all 4 hunks against real QEMU 11.0.3 context (no elision
-markers), used the actual include order (hw/i386/pc.h is already present
-in q35.c so stdlib/errno slot after qdev-properties.h), and kept the
-balanced pre/post context patch -F0 demands.
-
-Targets: QEMU v11.0.3. Applied by modules/14-memory-layout-hardening.sh.
+Targets: QEMU v11.0.3. Applied by modules/09-qemu-acpi-hardening.sh and
+modules/14-memory-layout-hardening.sh.
 ---
- hw/pci-host/q35.c | 36 +++++++++++++++++++++++++++++++++
- hw/i386/pc.c      | 21 ++++++++++++++++++++
- 2 files changed, 57 insertions(+)
+ hw/pci-host/q35.c | 74 ++++++++++++++++++++++++++++++++++++++++++
+ hw/i386/pc.c      | 13 ++++++++
+ 2 files changed, 87 insertions(+)
 
 diff --git a/hw/pci-host/q35.c b/hw/pci-host/q35.c
 --- a/hw/pci-host/q35.c
 +++ b/hw/pci-host/q35.c
-@@ -33,6 +33,9 @@
- #include "hw/i386/pc.h"
- #include "hw/pci-host/q35.h"
- #include "hw/core/qdev-properties.h"
-+#include <stdlib.h>
-+#include <errno.h>
-+void stealthvm_apply_q35_env(Q35PCIHost *s, PCIExpressHost *pehb); /* SV-057: forward-declare before the call in q35_host_initfn() */
- #include "migration/vmstate.h"
- #include "qapi/error.h"
- #include "qapi/visitor.h"
-@@ -249,7 +251,40 @@
-     object_property_add_link(obj, PCI_HOST_PROP_IO_MEM, TYPE_MEMORY_REGION,
-                              (Object **) &s->mch.address_space_io,
-                              qdev_prop_allow_set_link_before_realize, 0);
-+    stealthvm_apply_q35_env(s, pehb);
- }
-+
-+void stealthvm_apply_q35_env(Q35PCIHost *s, PCIExpressHost *pehb)
+@@ -213,8 +213,22 @@ static void q35_host_initfn(Object *obj)
+     qdev_prop_set_bit(DEVICE(&s->mch), "multifunction", false);
+     /* mch's object_initialize resets the default value, set it again */
+     qdev_prop_set_uint64(DEVICE(s), PCI_HOST_PROP_PCI_HOLE64_SIZE,
+                          Q35_PCI_HOST_HOLE64_SIZE_DEFAULT);
++    /* StealthVM: a GiB-aligned STEALTHVM_PCI_HOLE64_SIZE replaces it */
++    {
++        const char *env_hole64 = getenv("STEALTHVM_PCI_HOLE64_SIZE");
++        char *endp = NULL;
++        if (env_hole64 && *env_hole64) {
++            errno = 0;
++            uint64_t v = (uint64_t)strtoull(env_hole64, &endp, 0);
++            if (!errno && endp && *endp == '\0' && v >= 1 * GiB &&
++                (v & (1 * GiB - 1)) == 0) {
++                qdev_prop_set_uint64(DEVICE(s), PCI_HOST_PROP_PCI_HOLE64_SIZE,
++                                     v);
++            }
++        }
++    }
+ 
+     object_property_add(obj, PCI_HOST_PROP_PCI_HOLE_START, "uint32",
+                         q35_host_get_pci_hole_start,
+                         NULL, NULL, NULL);
+@@ -534,15 +548,75 @@ static const VMStateDescription vmstate_
+         VMSTATE_END_OF_LIST()
+     }
+ };
+ 
++/*
++ * StealthVM: STEALTHVM_ECAM_BASE/_SIZE replace the PCIEXBAR reset value.  As
++ * on stock q35 the window stays disabled until the firmware programs the
++ * register.  Unset or invalid values keep the stock value.
++ */
++static void stealthvm_apply_q35_env(PCIDevice *d)
 +{
 +    const char *env_base = getenv("STEALTHVM_ECAM_BASE");
 +    const char *env_size = getenv("STEALTHVM_ECAM_SIZE");
-+    uint64_t new_base, new_size;
++    uint64_t base, size = 256 * MiB, length;
 +    char *endp;
-+    if (!env_base || !*env_base) return;
-+    errno = 0; endp = NULL;
-+    new_base = (uint64_t)strtoull(env_base, &endp, 0);
-+    if (errno || !endp || *endp != '\0') {
-+        fprintf(stderr, "stealthvm: STEALTHVM_ECAM_BASE='%s' unparsable\n", env_base);
++
++    if (!env_base || !*env_base) {
 +        return;
 +    }
-+    new_size = MCH_HOST_BRIDGE_PCIEXBAR_SIZE_256M;
++    errno = 0;
++    base = strtoull(env_base, &endp, 0);
++    if (errno || *endp != '\0') {
++        fprintf(stderr, "stealthvm: STEALTHVM_ECAM_BASE='%s' unparsable\n",
++                env_base);
++        return;
++    }
 +    if (env_size && *env_size) {
-+        errno = 0; endp = NULL;
-+        new_size = (uint64_t)strtoull(env_size, &endp, 0);
-+        if (errno || !endp || *endp != '\0') new_size = MCH_HOST_BRIDGE_PCIEXBAR_SIZE_256M;
++        errno = 0;
++        size = strtoull(env_size, &endp, 0);
++        if (errno || *endp != '\0') {
++            size = 256 * MiB;
++        }
 +    }
-+    if (new_size != 0x04000000ULL && new_size != 0x08000000ULL && new_size != 0x10000000ULL) return;
-+    if ((new_base & (new_size - 1)) != 0) return;
-+    if (new_base < 0x40000000ULL || (new_base + new_size) > 0xFEC00000ULL) return;
-+    pehb->base_addr = new_base;
-+    s->mch.pciexbar  = new_base;
-+    switch (new_size) {
-+    case 0x10000000ULL: break;
-+    case 0x08000000ULL: s->mch.pciexbar |= (1ULL << 1); break;
-+    case 0x04000000ULL: s->mch.pciexbar |= (2ULL << 1); break;
++    switch (size) {
++    case 256 * MiB:
++        length = MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_256M;
++        break;
++    case 128 * MiB:
++        length = MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_128M;
++        break;
++    case 64 * MiB:
++        length = MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_64M;
++        break;
++    default:
++        length = MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_RVD;
++        break;
 +    }
-+    fprintf(stderr, "stealthvm: q35 ECAM remapped base=0x%" PRIx64 " size=0x%" PRIx64 "\n", new_base, new_size);
++    /*
++     * 256 MiB aligned at every size: mch_update_pciexbar() masks off address
++     * bit 27 (and 26 for 64 MiB) and would map the window below such a base.
++     */
++    if (length == MCH_HOST_BRIDGE_PCIEXBAR_LENGTH_RVD ||
++        (base & (MCH_HOST_BRIDGE_PCIEXBAR_MAX - 1)) ||
++        base < 0x40000000ULL || base > 0xFEC00000ULL - size) {
++        fprintf(stderr, "stealthvm: ECAM base=0x%" PRIx64 " size=0x%" PRIx64
++                " rejected, keeping stock\n", base, size);
++        return;
++    }
++    pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR, base | length);
++    fprintf(stderr, "stealthvm: q35 PCIEXBAR reset base=0x%" PRIx64
++            " size=0x%" PRIx64 "\n", base, size);
 +}
++
+ static void mch_reset(DeviceState *qdev)
+ {
+     PCIDevice *d = PCI_DEVICE(qdev);
+     MCHPCIState *mch = MCH_PCI_DEVICE(d);
  
- static const TypeInfo q35_host_info = {
-     .name       = TYPE_Q35_HOST_DEVICE,
+     pci_set_quad(d->config + MCH_HOST_BRIDGE_PCIEXBAR,
+                  MCH_HOST_BRIDGE_PCIEXBAR_DEFAULT);
++    stealthvm_apply_q35_env(d);
+ 
+     if (mch->has_smm_ranges) {
+         d->config[MCH_HOST_BRIDGE_SMRAM] = MCH_HOST_BRIDGE_SMRAM_DEFAULT;
+         d->config[MCH_HOST_BRIDGE_ESMRAMC] = MCH_HOST_BRIDGE_ESMRAMC_DEFAULT;
 diff --git a/hw/i386/pc.c b/hw/i386/pc.c
 --- a/hw/i386/pc.c
 +++ b/hw/i386/pc.c
@@ -90,26 +141,18 @@ diff --git a/hw/i386/pc.c b/hw/i386/pc.c
  #include "qemu/units.h"
  #include "exec/target_page.h"
  #include "hw/i386/pc.h"
-@@ -1605,6 +1607,25 @@
+@@ -1710,6 +1712,17 @@ static void pc_machine_initfn(Object *ob
      if (pcmc->pci_enabled) {
          cxl_machine_init(obj, &pcms->cxl_devices_state);
      }
 +    {
 +        const char *env_mrb4g  = getenv("STEALTHVM_MAX_RAM_BELOW_4G");
-+        const char *env_hole64 = getenv("STEALTHVM_PCI_HOLE64_SIZE");
 +        char *endp = NULL;
 +        if (env_mrb4g && *env_mrb4g) {
 +            errno = 0;
 +            uint64_t v = (uint64_t)strtoull(env_mrb4g, &endp, 0);
 +            if (!errno && endp && *endp == '\0' && v >= 1*MiB && v <= 4*GiB) {
 +                pcms->max_ram_below_4g = v;
-+            }
-+        }
-+        if (env_hole64 && *env_hole64) {
-+            errno = 0; endp = NULL;
-+            uint64_t v = (uint64_t)strtoull(env_hole64, &endp, 0);
-+            if (!errno && endp && *endp == '\0' && v >= 1*GiB && (v & (1*GiB - 1)) == 0) {
-+                pcmc->pci_hole64_size = v;
 +            }
 +        }
 +    }

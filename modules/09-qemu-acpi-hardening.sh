@@ -39,7 +39,7 @@ ICH9_PROFILE_ENV_FILE="${ICH9_PROFILE_ENV_FILE:-$STEALTHVM_PREFIX/ich9-profile-e
 # for.  SINGLE SOURCE OF TRUTH shared by resolve_ich9_profile (validation +
 # auto) and documented in stealthvm.conf.example / the v20 header table.  Each
 # id is sourced from Linux v6.6 drivers/i2c/busses/i2c-i801.c (see the patch).
-STEALTHVM_ICH9_PROFILES="cml-h tgl-lp tgl-h adl-s adl-p rpl-s mtl-p"
+STEALTHVM_ICH9_PROFILES="cml-h tgl-lp tgl-h adl-s adl-p rpl-s mtl-p arl-hx"
 
 # ───────────────────────────────────────────────────────────────
 # R23 F7: resolve the operator WAET policy (native|omit|keep) into a concrete
