@@ -82,8 +82,8 @@ Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 
 개별 도구의 선택적 하위 검사도 로그에서 확인한다. [빌드 증빙 규약](docs/kvm-build-validation.md)을 참조한다.
 
 `patches/kvm`에는 43개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
-fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 25개(ACPI 20, AMD PCI 2,
-memory 2, SMBIOS 1)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
+fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 27개(ACPI 20, AMD PCI 2,
+memory 2, SMBIOS 3)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
 적용 성공 횟수를 뜻하지 않는다.
 
 다음 회귀 시험은 대역과 임시 파일을 사용한다. 실제 서비스와 커널 동작은 별도 증빙이 필요하다.
@@ -145,7 +145,7 @@ StealthVM/
 │   ├── qemu-acpi/             # autovirt-base + v3..v20 ACPI 패치 (QEMU 11.0.3)
 │   ├── host-mmio/             # VFIO MMIO read-emulation 커널 패치 (CONFIG_KVM_VFIO_MMIO_EMU)
 │   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
-│   ├── qemu-smbios/           # v1-amd-genoa 등 SMBIOS
+│   ├── qemu-smbios/           # v1-amd-genoa, v2-type4-fidelity, v3-smbios-36 (SMBIOS)
 │   └── qemu-amd-pci/          # amd-root-complex + amd-psp
 ├── probe/x86-state/           # 신규 저수준 x86 상태 프로브 (CPL3+CPL0 JSONL)
 ├── scripts/                   # acpi/ (aml_randomizer·spoof_acpi) + probe/ 자체점검

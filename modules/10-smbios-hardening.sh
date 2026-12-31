@@ -17,6 +17,9 @@ OUT_DIR="/opt/stealthvm"
 OUT_ENV="$OUT_DIR/smbios-overrides.env"
 OUT_ARGS="$OUT_DIR/smbios-extra-args.xml"
 OUT_DMI="$OUT_DIR/smbios-dmidecode.txt"
+HOST_SMBIOS_RAW_DIR="$OUT_DIR/smbios-host"
+HOST_SMBIOS_RAW_TYPES=""
+HOST_SMBIOS_RAW_FILES=()
 
 # ── 유틸: 시드 기반 결정론적 난수 ──────────────────────────
 smbios_seed() {
@@ -58,6 +61,11 @@ apply_profile() {
     PROF_RAM_BANK_A=""; PROF_RAM_BANK_B=""
     PROF_USE_CONFIG_SERIALS=""
     PROF_CPU_FAMILY=""; PROF_CPU_ID=""
+    PROF_CPU_TYPE4_FIDELITY=""
+    PROF_CPU_VOLTAGE=""; PROF_CPU_UPGRADE=""
+    PROF_CPU_L1_CACHE_HANDLE=""; PROF_CPU_L2_CACHE_HANDLE=""
+    PROF_CPU_L3_CACHE_HANDLE=""; PROF_CPU_CHARACTERISTICS=""
+    PROF_HOST_SMBIOS_RAW=""
     case "$p" in
     dell_xps_15_9510)
         PROF_OEM="Dell Inc."
@@ -114,6 +122,9 @@ apply_profile() {
         # system UUID come from SMBIOS_* (or the identity store). Type 4
         # speed/family/ID and the OEM string are the host's reported values;
         # current-speed is a snapshot and moves with the host clock.
+        # The host's own Type 4/7/16/17/19/20 blobs are preferred when
+        # readable; the static fields above remain the fallback.
+        PROF_HOST_SMBIOS_RAW="1"
         PROF_OEM="LENOVO"
         PROF_BIOS_VENDOR="LENOVO"
         PROF_BIOS_VERSION="RZCN32WW"
@@ -139,9 +150,16 @@ apply_profile() {
         PROF_CPU_MFG="Intel(R) Corporation"
         PROF_CPU_VERSION="Intel(R) Core(TM) Ultra 9 275HX"
         PROF_CPU_FAMILY="8087"
+        PROF_CPU_TYPE4_FIDELITY="1"
         PROF_CPU_MAX_MHZ="8500"
         PROF_CPU_CUR_MHZ="4554"
         PROF_CPU_EXT_CLOCK="100"
+        PROF_CPU_VOLTAGE="0x8A"
+        PROF_CPU_UPGRADE="0x56"
+        PROF_CPU_L1_CACHE_HANDLE="0x000A"
+        PROF_CPU_L2_CACHE_HANDLE="0x000B"
+        PROF_CPU_L3_CACHE_HANDLE="0x000C"
+        PROF_CPU_CHARACTERISTICS="0xEC"
         PROF_CPU_CORE_COUNT="24"
         PROF_CPU_CORE_EN="24"
         PROF_CPU_THREAD_COUNT="24"
@@ -374,6 +392,7 @@ SMBIOS_CHASSIS_ASSET="$PROF_CHASSIS_ASSET"
 SMBIOS_CPU_MANUFACTURER="$PROF_CPU_MFG"
 SMBIOS_CPU_VERSION="$PROF_CPU_VERSION"
 SMBIOS_PROFILE_ACTIVE="$PROF_ID"
+SMBIOS_HOST_RAW_TYPES="$HOST_SMBIOS_RAW_TYPES"
 ENV
     log_ok "env 생성: $OUT_ENV"
 }
@@ -388,14 +407,105 @@ xml_arg() { echo "      <qemu:arg value='-smbios'/>"; echo "      <qemu:arg valu
 # doubled (',,'). Apply to all free-text -smbios field values below.
 smbios_esc() { printf '%s' "${1-}" | sed 's/,/,,/g'; }
 
+# The v2 qemu-smbios patch adds optional -smbios type=4 fields that stock
+# QEMU rejects as unknown options. Detect the patched binary before emitting
+# them: the option names are QemuOptDesc string literals in the binary.
+qemu_type4_fidelity_supported() {
+    local bin="${STEALTHVM_QEMU_BIN:-}"
+    [[ -n "$bin" && -x "$bin" ]] || return 1
+    grep -aq -- 'socket-designation' "$bin" 2>/dev/null || return 1
+    grep -aq -- 'processor-characteristics' "$bin" 2>/dev/null || return 1
+}
+
+# Read the host's own SMBIOS tables through QEMU's existing -smbios file=
+# interface.  This is used for the tables where QEMU's generated version
+# cannot represent the host faithfully: Type 4 (51-byte layout, Thread
+# Enabled, exact handles), Type 7 cache information, and the Type 16/17/19/20
+# memory inventory.  The static profile values remain the fallback.
+prepare_host_smbios_raw() {
+    HOST_SMBIOS_RAW_TYPES=""
+    HOST_SMBIOS_RAW_FILES=()
+    [[ "${PROF_HOST_SMBIOS_RAW:-0}" == "1" ]] || return 0
+
+    local dmi=/sys/firmware/dmi/tables/DMI
+    local tmp
+    tmp="$(mktemp -d)" || { log_warn "SMBIOS 임시 디렉터리 생성 실패 — 정적 프로필 값으로 폴백"; return 0; }
+    if ! sudo cat "$dmi" >"$tmp/DMI" 2>/dev/null; then
+        log_warn "호스트 SMBIOS DMI 테이블을 읽을 수 없음 — 정적 프로필 값으로 폴백"
+        rm -rf "$tmp"
+        return 0
+    fi
+    if ! python3 "$SCRIPT_DIR/scripts/extract_smbios_tables.py" \
+            "$tmp/DMI" "$tmp" 4 7 16 17 19 20 >/dev/null 2>&1; then
+        log_warn "호스트 SMBIOS 테이블 추출 실패 — 정적 프로필 값으로 폴백"
+        rm -rf "$tmp"
+        return 0
+    fi
+    local -a extracted=("$tmp"/type*.bin)
+    if [[ ! -e "${extracted[0]}" ]]; then
+        log_warn "호스트 SMBIOS 테이블에서 필요한 타입을 찾지 못함 — 정적 프로필 값으로 폴백"
+        rm -rf "$tmp"
+        return 0
+    fi
+    if ! sudo mkdir -p "$HOST_SMBIOS_RAW_DIR"; then
+        log_warn "호스트 SMBIOS 원본 저장 디렉터리 생성 실패 — 정적 프로필 값으로 폴백"
+        rm -rf "$tmp"
+        return 0
+    fi
+    local old
+    for old in "$HOST_SMBIOS_RAW_DIR"/type*.bin; do
+        if [[ -e "$old" ]]; then sudo rm -f "$old"; fi
+    done
+    local f
+    for f in "${extracted[@]}"; do
+        if ! sudo install -m 0644 "$f" "$HOST_SMBIOS_RAW_DIR/"; then
+            log_warn "호스트 SMBIOS 원본 테이블 설치 실패 — 정적 프로필 값으로 폴백"
+            rm -rf "$tmp"
+            return 0
+        fi
+    done
+    shopt -s nullglob
+    local -a installed=("$HOST_SMBIOS_RAW_DIR"/type*.bin)
+    shopt -u nullglob
+    HOST_SMBIOS_RAW_FILES=("${installed[@]}")
+    local type
+    for type in 4 7 16 17 19 20; do
+        if compgen -G "$HOST_SMBIOS_RAW_DIR/type${type}-*.bin" >/dev/null; then
+            HOST_SMBIOS_RAW_TYPES+=" $type"
+        fi
+    done
+    log_info "호스트 SMBIOS 원본 테이블 사용:${HOST_SMBIOS_RAW_TYPES:- 없음}"
+    rm -rf "$tmp"
+}
+
 write_args() {
     sudo mkdir -p "$OUT_DIR"
     local ram_gib="${VM_RAM:-16}"
     local dimm_count=2 dimm_size=$(( ram_gib / 2 ))
     if [[ "$ram_gib" -le 8 ]]; then dimm_count=1; dimm_size="$ram_gib"; fi
+    local raw_type4=0 raw_type17=0
+    [[ " ${HOST_SMBIOS_RAW_TYPES:-} " == *" 4 "* ]] && raw_type4=1
+    [[ " ${HOST_SMBIOS_RAW_TYPES:-} " == *" 17 "* ]] && raw_type17=1
     local cpu_extra=""
-    [[ -n "${PROF_CPU_FAMILY:-}" ]] && cpu_extra+=",processor-family=${PROF_CPU_FAMILY}"
-    [[ -n "${PROF_CPU_ID:-}" ]] && cpu_extra+=",processor-id=${PROF_CPU_ID}"
+    local type4_fidelity=""
+    if (( ! raw_type4 )); then
+        [[ -n "${PROF_CPU_FAMILY:-}" ]] && cpu_extra+=",processor-family=${PROF_CPU_FAMILY}"
+        [[ -n "${PROF_CPU_ID:-}" ]] && cpu_extra+=",processor-id=${PROF_CPU_ID}"
+        if [[ "${PROF_CPU_TYPE4_FIDELITY:-0}" == "1" ]]; then
+            if qemu_type4_fidelity_supported; then
+                [[ -n "${PROF_CPU_SOCKET:-}" ]] && type4_fidelity+=",socket-designation=$(smbios_esc "${PROF_CPU_SOCKET}")"
+                [[ -n "${PROF_CPU_VOLTAGE:-}" ]] && type4_fidelity+=",voltage=${PROF_CPU_VOLTAGE}"
+                [[ -n "${PROF_CPU_EXT_CLOCK:-}" ]] && type4_fidelity+=",external-clock=${PROF_CPU_EXT_CLOCK}"
+                [[ -n "${PROF_CPU_UPGRADE:-}" ]] && type4_fidelity+=",processor-upgrade=${PROF_CPU_UPGRADE}"
+                [[ -n "${PROF_CPU_L1_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l1-cache-handle=${PROF_CPU_L1_CACHE_HANDLE}"
+                [[ -n "${PROF_CPU_L2_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l2-cache-handle=${PROF_CPU_L2_CACHE_HANDLE}"
+                [[ -n "${PROF_CPU_L3_CACHE_HANDLE:-}" ]] && type4_fidelity+=",l3-cache-handle=${PROF_CPU_L3_CACHE_HANDLE}"
+                [[ -n "${PROF_CPU_CHARACTERISTICS:-}" ]] && type4_fidelity+=",processor-characteristics=${PROF_CPU_CHARACTERISTICS}"
+            else
+                log_warn "SMBIOS Type 4 전체 필드 옵션 생략: ${STEALTHVM_QEMU_BIN:-<unset>} 에 패치된 QEMU 옵션이 없음 (QEMU_ACPI_BUILD=true 로 빌드 후 모듈 09·10 재실행)"
+            fi
+        fi
+    fi
 
     local args
     args="$(
@@ -407,37 +517,54 @@ write_args() {
     xml_arg "type=2,manufacturer=$(smbios_esc "${PROF_BOARD_MFG}"),product=$(smbios_esc "${PROF_BOARD_PRODUCT}"),version=$(smbios_esc "${PROF_BOARD_VERSION}"),serial=$(smbios_esc "${SN_BOARD}"),asset=$(smbios_esc "${PROF_BOARD_ASSET}"),location=$(smbios_esc "${PROF_BOARD_LOC}")"
     # Type 3 — Chassis Type enum 반드시 (10=Notebook)
     xml_arg "type=3,manufacturer=$(smbios_esc "${PROF_CHASSIS_MFG}"),version=$(smbios_esc "${PROF_CHASSIS_VERSION}"),serial=$(smbios_esc "${SN_CHASSIS}"),asset=$(smbios_esc "${PROF_CHASSIS_ASSET}"),sku=$(smbios_esc "${PROF_SYS_SKU}")"
-    # Type 4 — full population
-    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}${cpu_extra}"
+    # Type 4 — full population unless the host's own Type 4 blob is provided
+    if (( raw_type4 )); then
+        : # supplied as -smbios file=... below
+    else
+        xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}${cpu_extra}${type4_fidelity}"
+    fi
     # Type 11 — OEM Strings (value= 하나당 문자열 하나; 콤마는 ',,' 로 이스케이프해 보존)
     local oem_val
     for oem_val in "${PROF_OEM_STRINGS[@]}"; do
         xml_arg "type=11,value=$(smbios_esc "${oem_val}")"
     done
-    # Type 17 — DIMM 당 1개
-    local i
-    for ((i=0; i<dimm_count; i++)); do
-        local loc bank sn
-        if (( i == 0 )); then sn="$DIMM_SN_A"; else sn="$DIMM_SN_B"; fi
-        if (( i == 0 )); then
-            loc="${PROF_RAM_LOC_A:-${PROF_RAM_LOC_BASE}-0}"
-            bank="${PROF_RAM_BANK_A:-${PROF_RAM_BANK_BASE}-0}"
-        else
-            loc="${PROF_RAM_LOC_B:-${PROF_RAM_LOC_BASE}-1}"
-            bank="${PROF_RAM_BANK_B:-${PROF_RAM_BANK_BASE}-1}"
-        fi
-        # SV-036 / F4: comma-escape every free-text value (loc_pfx/bank/
-        # manufacturer/serial/asset/part); speed is numeric so it is left raw.
-        xml_arg "type=17,loc_pfx=$(smbios_esc "${loc}"),bank=$(smbios_esc "${bank}"),manufacturer=$(smbios_esc "${PROF_RAM_MFG}"),serial=$(smbios_esc "${sn}"),asset=$(smbios_esc "${PROF_RAM_PART}"),part=$(smbios_esc "${PROF_RAM_PART}"),speed=${PROF_RAM_SPEED}"
-    done
+    # Type 17 — QEMU's generated table is used only when the host's raw
+    # Type 16/17/19/20 memory inventory is unavailable.
+    if (( ! raw_type17 )); then
+        local i
+        for ((i=0; i<dimm_count; i++)); do
+            local loc bank sn
+            if (( i == 0 )); then sn="$DIMM_SN_A"; else sn="$DIMM_SN_B"; fi
+            if (( i == 0 )); then
+                loc="${PROF_RAM_LOC_A:-${PROF_RAM_LOC_BASE}-0}"
+                bank="${PROF_RAM_BANK_A:-${PROF_RAM_BANK_BASE}-0}"
+            else
+                loc="${PROF_RAM_LOC_B:-${PROF_RAM_LOC_BASE}-1}"
+                bank="${PROF_RAM_BANK_B:-${PROF_RAM_BANK_BASE}-1}"
+            fi
+            # SV-036 / F4: comma-escape every free-text value (loc_pfx/bank/
+            # manufacturer/serial/asset/part); speed is numeric so it is left raw.
+            xml_arg "type=17,loc_pfx=$(smbios_esc "${loc}"),bank=$(smbios_esc "${bank}"),manufacturer=$(smbios_esc "${PROF_RAM_MFG}"),serial=$(smbios_esc "${sn}"),asset=$(smbios_esc "${PROF_RAM_PART}"),part=$(smbios_esc "${PROF_RAM_PART}"),speed=${PROF_RAM_SPEED}"
+        done
+    fi
     # Type 22 — Chassis Type ∈ {9,10,14} 이면 반드시
     if [[ "$PROF_CHASSIS_TYPE" == "10" || "$PROF_CHASSIS_TYPE" == "9" || "$PROF_CHASSIS_TYPE" == "14" ]]; then
         # SV-036 / F4: comma-escape free-text manufacturer/location/serial
         # (part=Primary and oem-string=0 are fixed literals).
         xml_arg "type=22,manufacturer=$(smbios_esc "${PROF_BATT_MFG}"),location=$(smbios_esc "${PROF_BATT_LOC}"),serial=$(smbios_esc "${BATT_SN}"),part=Primary,oem-string=0"
     fi
-    # Type 7/8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
-    echo "      <!-- R4 note: Type 7/8/9 는 QEMU -smbios 미지원. OVMF SMBIOS 제너레이터 패치 필요 -->"
+    # Host-original blobs for the tables QEMU cannot reproduce faithfully
+    # (Type 4/7/16/17/19/20).  QEMU's own table builders skip a type when a
+    # binary blob for that type was loaded, so the static Type 4/17 arguments
+    # above are omitted whenever the host blobs are present.
+    if (( ${#HOST_SMBIOS_RAW_FILES[@]} > 0 )); then
+        local raw_file
+        for raw_file in "${HOST_SMBIOS_RAW_FILES[@]}"; do
+            xml_arg "file=$raw_file"
+        done
+    fi
+    # Type 8/9 는 QEMU -smbios 가 미지원. OVMF SMBIOS 제너레이터 패치가 필요 (모듈 03 확장).
+    echo "      <!-- R4 note: Type 7 은 호스트 원본 blob, Type 8/9 는 QEMU -smbios 미지원 -->"
     )"
     args_sha256="$(printf '%s' "$args" | sha256sum | cut -d' ' -f1)"
     printf '%s\n' "$args" | sudo tee "$OUT_ARGS" >/dev/null
@@ -448,6 +575,7 @@ write_args() {
 write_dmi_dump() {
     sudo tee "$OUT_DMI" >/dev/null <<DMI
 # dmidecode-style emulated dump — profile: $PROF_ID
+# host raw SMBIOS tables:${HOST_SMBIOS_RAW_TYPES:- none}
 Handle 0x0000, DMI type 0, BIOS Information
     Vendor: $PROF_BIOS_VENDOR
     Version: $PROF_BIOS_VERSION
@@ -549,6 +677,7 @@ main() {
     log_info "프로필: $profile"
     apply_profile "$profile"
     gen_identity
+    prepare_host_smbios_raw
     local args_sha256
     write_args
     write_env

@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000008 Mon Sep 17 00:00:00 2001
+From: StealthVM <stealthvm@local>
+Subject: [PATCH] hw/smbios: expose exact Type 4 processor fields
+
+QEMU derives the Type 4 socket designation from sock_pfx plus an instance
+suffix, and hardcodes voltage, external clock, processor upgrade, cache
+handles, and characteristics.  This leaves a guest unable to reproduce a
+physical machine's DMI Type 4 record without a custom SMBIOS blob.
+
+Add type=4 options for those fields:
+  socket-designation, voltage, external-clock, processor-upgrade,
+  l1-cache-handle, l2-cache-handle, l3-cache-handle,
+  processor-characteristics
+
+All are optional.  When an option is absent, the existing upstream values
+are preserved, including the AMD persona overrides added by
+v1-amd-genoa.patch.  The exact socket designation option replaces the
+generated suffix; without it the upstream "%s%2x" behaviour is retained.
+---
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -74,14 +74,29 @@
+ static struct {
+     uint16_t processor_family;
+     const char *sock_pfx, *manufacturer, *version, *serial, *asset, *part;
++    const char *socket_designation;
+     uint64_t max_speed;
+     uint64_t current_speed;
+     uint64_t processor_id;
++    uint64_t voltage;
++    uint64_t external_clock;
++    uint64_t processor_upgrade;
++    uint64_t l1_cache_handle;
++    uint64_t l2_cache_handle;
++    uint64_t l3_cache_handle;
++    uint64_t processor_characteristics;
+ } type4 = {
+     .max_speed = DEFAULT_CPU_SPEED,
+     .current_speed = DEFAULT_CPU_SPEED,
+     .processor_id = 0,
+     .processor_family = 0x01, /* Other */
++    .voltage = 0,
++    .external_clock = UINT64_MAX,
++    .processor_upgrade = 0x01, /* Other */
++    .l1_cache_handle = 0xFFFF,
++    .l2_cache_handle = 0xFFFF,
++    .l3_cache_handle = 0xFFFF,
++    .processor_characteristics = UINT64_MAX,
+ };
+ 
+ struct type8_instance {
+@@ -331,6 +346,38 @@
+         .name = "processor-id",
+         .type = QEMU_OPT_NUMBER,
+         .help = "processor id",
++    }, {
++        .name = "socket-designation",
++        .type = QEMU_OPT_STRING,
++        .help = "exact socket designation (overrides sock_pfx instance suffix)",
++    }, {
++        .name = "voltage",
++        .type = QEMU_OPT_NUMBER,
++        .help = "SMBIOS processor voltage byte",
++    }, {
++        .name = "external-clock",
++        .type = QEMU_OPT_NUMBER,
++        .help = "external clock in MHz",
++    }, {
++        .name = "processor-upgrade",
++        .type = QEMU_OPT_NUMBER,
++        .help = "SMBIOS processor upgrade value",
++    }, {
++        .name = "l1-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "L1 cache handle",
++    }, {
++        .name = "l2-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "L2 cache handle",
++    }, {
++        .name = "l3-cache-handle",
++        .type = QEMU_OPT_NUMBER,
++        .help = "L3 cache handle",
++    }, {
++        .name = "processor-characteristics",
++        .type = QEMU_OPT_NUMBER,
++        .help = "SMBIOS processor characteristics bitmask",
+     },
+     { /* end of list */ }
+ };
+@@ -690,7 +737,11 @@
+     SMBIOS_BUILD_TABLE_PRE_SIZE(4, T4_BASE + instance,
+                                 true, tbl_len); /* required */
+ 
+-    snprintf(sock_str, sizeof(sock_str), "%s%2x", type4.sock_pfx, instance);
++    if (type4.socket_designation) {
++        snprintf(sock_str, sizeof(sock_str), "%s", type4.socket_designation);
++    } else {
++        snprintf(sock_str, sizeof(sock_str), "%s%2x", type4.sock_pfx, instance);
++    }
+     SMBIOS_TABLE_SET_STR(4, socket_designation_str, sock_str);
+     t->processor_type = 0x03; /* CPU */
+     t->processor_family = 0xfe; /* use Processor Family 2 field */
+@@ -738,6 +789,19 @@
+         return;
+     }
+ 
++    t->voltage = type4.voltage;
++    if (type4.external_clock != UINT64_MAX) {
++        t->external_clock = cpu_to_le16(type4.external_clock);
++    }
++    t->processor_upgrade = type4.processor_upgrade;
++    t->l1_cache_handle = cpu_to_le16(type4.l1_cache_handle);
++    t->l2_cache_handle = cpu_to_le16(type4.l2_cache_handle);
++    t->l3_cache_handle = cpu_to_le16(type4.l3_cache_handle);
++    if (type4.processor_characteristics != UINT64_MAX) {
++        t->processor_characteristics =
++            cpu_to_le16(type4.processor_characteristics);
++    }
++
+     SMBIOS_BUILD_TABLE_POST;
+     smbios_type4_count++;
+ }
+@@ -1471,6 +1535,7 @@
+                 return;
+             }
+             save_opt(&type4.sock_pfx, opts, "sock_pfx");
++            save_opt(&type4.socket_designation, opts, "socket-designation");
+             type4.processor_family = qemu_opt_get_number(opts,
+                                                          "processor-family",
+                                                          0x01 /* Other */);
+@@ -1485,11 +1550,40 @@
+                                                   DEFAULT_CPU_SPEED);
+             type4.current_speed = qemu_opt_get_number(opts, "current-speed",
+                                                       DEFAULT_CPU_SPEED);
++            type4.voltage = qemu_opt_get_number(opts, "voltage", 0);
++            type4.external_clock = qemu_opt_get_number(opts, "external-clock",
++                                                        UINT64_MAX);
++            type4.processor_upgrade = qemu_opt_get_number(opts,
++                                                          "processor-upgrade",
++                                                          0x01 /* Other */);
++            type4.l1_cache_handle = qemu_opt_get_number(opts,
++                                                         "l1-cache-handle",
++                                                         0xFFFF);
++            type4.l2_cache_handle = qemu_opt_get_number(opts,
++                                                         "l2-cache-handle",
++                                                         0xFFFF);
++            type4.l3_cache_handle = qemu_opt_get_number(opts,
++                                                         "l3-cache-handle",
++                                                         0xFFFF);
++            type4.processor_characteristics =
++                qemu_opt_get_number(opts, "processor-characteristics",
++                                    UINT64_MAX);
+             if (type4.max_speed > UINT16_MAX ||
+                 type4.current_speed > UINT16_MAX) {
+                 error_setg(errp, "SMBIOS CPU speed is too large (> %d)",
+                            UINT16_MAX);
+             }
++            if (type4.voltage > UINT8_MAX ||
++                (type4.external_clock != UINT64_MAX &&
++                 type4.external_clock > UINT16_MAX) ||
++                type4.processor_upgrade > UINT8_MAX ||
++                type4.l1_cache_handle > UINT16_MAX ||
++                type4.l2_cache_handle > UINT16_MAX ||
++                type4.l3_cache_handle > UINT16_MAX ||
++                (type4.processor_characteristics != UINT64_MAX &&
++                 type4.processor_characteristics > UINT16_MAX)) {
++                error_setg(errp, "SMBIOS type 4 field value is too large");
++            }
+             return;
+         case 8:
+             if (!qemu_opts_validate(opts, qemu_smbios_type8_opts, errp)) {

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000009 Mon Sep 17 00:00:00 2001
+From: StealthVM <stealthvm@local>
+Subject: [PATCH] hw/smbios: report SMBIOS 3.6 and default to the 64-bit entry point
+
+The custom QEMU build is used for host-identity work.  Leave the
+automatic entry point selection, which prefers the SMBIOS 2.8 (32-bit)
+anchor, and select the 64-bit anchor by default.  The 64-bit anchor now
+reports SMBIOS 3.6 instead of 3.0, matching the target host's anchor
+version.
+
+The Type 4 structure length and Thread Enabled field are supplied by the
+host's own SMBIOS blob via -smbios file= (see module 10); this patch does
+not change the built-in Type 4 layout.
+---
+diff --git a/hw/i386/pc.c b/hw/i386/pc.c
+--- a/hw/i386/pc.c
++++ b/hw/i386/pc.c
+@@ -1670,7 +1670,7 @@
+     mc->smp_props.cache_supported[CACHE_LEVEL_AND_TYPE_L2] = true;
+     mc->smp_props.cache_supported[CACHE_LEVEL_AND_TYPE_L3] = true;
+     mc->default_ram_id = "pc.ram";
+-    pcmc->default_smbios_ep_type = SMBIOS_ENTRY_POINT_TYPE_AUTO;
++    pcmc->default_smbios_ep_type = SMBIOS_ENTRY_POINT_TYPE_64;
+ 
+     object_class_property_add(oc, PC_MACHINE_MAX_RAM_BELOW_4G, "size",
+         pc_machine_get_max_ram_below_4g, pc_machine_set_max_ram_below_4g,
+diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -1138,9 +1138,9 @@
+         ep.ep30.entry_point_revision = 1;
+         ep.ep30.reserved = 0;
+ 
+-        /* compliant with smbios spec 3.0 */
++        /* report the SMBIOS 3.6 anchor version */
+         ep.ep30.smbios_major_version = 3;
+-        ep.ep30.smbios_minor_version = 0;
++        ep.ep30.smbios_minor_version = 6;
+         ep.ep30.smbios_doc_rev = 0;
+ 
+         /* set during table construct, but BIOS might override */
