@@ -167,6 +167,16 @@ presentF "$DOC_HOST" 'msr-tools' "host timing doc covers msr-tools coexistence"
 presentF "${ROOT}/README.md" 'host-timing-prerequisites.md' "README links the host timing prerequisite doc"
 
 # ---------------------------------------------------------------------------
+sec "KVM tree reuse (modules 17/19 via module 08 check)"
+presentF "${ROOT}/lib/kvm-patch.sh" 'stealthvm_kvm_select_tree()' "lib/kvm-patch.sh defines the shared KVM tree selector"
+presentF "${ROOT}/modules/08-kvm-patch.sh" 'check_patched_kvm()' "module 08 has a read-only tree check"
+presentF "${ROOT}/modules/08-kvm-patch.sh" 'if [[ "${1:-}" == check ]]; then' "module 08 dispatches check mode"
+presentF "$M17" 'stealthvm_kvm_select_tree' "mod17 selects the module 08 KVM tree"
+presentF "$M19" 'stealthvm_kvm_select_tree' "mod19 selects the module 08 KVM tree"
+absentF  "$M17" ': "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"' "mod17 no longer defaults to the nonexistent /usr/src/linux-stealthvm"
+absentF  "$M19" ': "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"' "mod19 no longer defaults to the nonexistent /usr/src/linux-stealthvm"
+
+# ---------------------------------------------------------------------------
 echo ""
 if (( fail == 0 )); then
     echo "ok  : runtime-remediation gate -- all invariants hold"

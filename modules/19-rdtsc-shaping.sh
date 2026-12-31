@@ -33,7 +33,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${TSC_ENV_FILE:=${STEALTHVM_PREFIX}/tsc-env}"
 : "${STEALTHVM_RDTSC_ENABLE:=1}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 # R23 CPUID-TSC: INVD/WBINVD cache-fidelity master gate (kvm.ko param
 # stealthvm_cache_fidelity, patches/kvm/invd-wbinvd-fidelity.patch). Plumbed
 # alongside the RDTSC master gate because both live in the same patched kvm.ko
@@ -85,6 +84,7 @@ rdtsc_preflight() {
     [[ -r "${SYSTEMD_UNIT_SRC}" ]] || die "missing ${SYSTEMD_UNIT_SRC}"
     rdtsc_require_tsc_env
     if [[ "${KVM_PATCH}" == "true" ]]; then
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
         [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die "bad KVM_SRC_DIR"
         [[ -r "${PATCH_DIR}/rdtsc-flatten.patch"        ]] || die "missing rdtsc-flatten.patch"
         [[ -r "${PATCH_DIR}/tsc-deadline-latency.patch" ]] || die "missing tsc-deadline-latency.patch"
