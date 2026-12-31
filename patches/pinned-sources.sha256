@@ -14,18 +14,27 @@
 #   * NO entry for the tarball           -> hard fail, unless the operator
 #                                           sets STEALTHVM_ALLOW_UNVERIFIED_SRC=1
 #
-# WHY THIS FILE SHIPS WITHOUT ACTIVE ENTRIES
-# ------------------------------------------
-# Two of the three inputs cannot carry a universally-correct pin in-tree:
-#   - The KVM kernel source basename is derived from `uname -r` at install
-#     time (linux-<ver>.tar.xz), so it varies per host and cannot be pinned
-#     to a single digest here.
-#   - QEMU is pinned to a project-internal version (QEMU_ACPI_VERSION, default
-#     11.0.3); the authoritative upstream digest must be supplied by whoever
-#     builds against a specific mirror, not fabricated in this repo.
-# Shipping a wrong digest would fail-closed on a *legitimate* download, so the
-# manifest ships with NO active entries. Populate it (or use the per-source
-# env overrides) before a real build, or opt into the documented override.
+# WHAT IS PINNED, AND WHAT IS NOT
+# -------------------------------
+# Pinned: linux-7.3.11.tar.xz, the kernel that patches/kvm targets. Module 08
+# asks for linux-<ver>.tar.xz, where <ver> is `uname -r` up to the first '-', so
+# every 7.3.11 flavour (arch, zen, lts, ...) uses this entry. It vouches for the
+# vanilla kernel.org archive, not for a distribution's patched sources.
+# The digest is the one that kernel.org publishes, checked on 2026-12-31:
+#   - https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc lists it, with a
+#     good signature of the kernel.org checksum autosigner
+#     (B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1);
+#   - the archive with this digest passes the release signature of Greg
+#     Kroah-Hartman (linux-7.3.11.tar.sign,
+#     647F28654894E3BD457199BE38DBBDC86092693E).
+#
+# Not pinned, so fail-closed until someone pins them:
+#   - Every other kernel version: it is another archive with its own digest.
+#   - QEMU. Its version is fixed (QEMU_ACPI_VERSION, default 11.0.3), but the
+#     authoritative upstream digest must be supplied by whoever builds against a
+#     specific mirror, not fabricated in this repo.
+# Add only digests that were checked against the publisher. A wrong one fails
+# closed on a *legitimate* download.
 #
 # HOW TO POPULATE (operator / maintainer)
 # ---------------------------------------
@@ -35,6 +44,12 @@
 #        sha256sum linux-6.6.tar.xz
 #        sha256sum qemu-11.0.3.tar.xz
 #    and verify it against the publisher's signed SHA256SUMS / GPG signature.
+#    kernel.org signs the *uncompressed* tar:
+#        gpg --locate-keys torvalds@kernel.org gregkh@kernel.org
+#        xz -cd linux-<ver>.tar.xz | gpg --verify linux-<ver>.tar.sign -
+#    Compare the fingerprint it prints with https://www.kernel.org/signature.html.
+#    The digest that the "no pinned SHA-256" failure prints is that of the file
+#    just downloaded. Compare it with the publisher's; never copy it in unchecked.
 # 2. Append the line(s) below (uncomment and replace the digest):
 #
 #   # linux-6.6.tar.xz        <-- match your exact uname -r / download name
@@ -50,5 +65,6 @@
 # Last-resort override (project STEALTHVM_ALLOW_* convention) — proceed with
 # an UNVERIFIED download when no pin is available (NOT when a pin mismatches):
 #   STEALTHVM_ALLOW_UNVERIFIED_SRC=1
-#
-# (no active entries — see "WHY THIS FILE SHIPS WITHOUT ACTIVE ENTRIES" above)
+
+# Active entries (provenance: see "WHAT IS PINNED" above)
+8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e  linux-7.3.11.tar.xz
