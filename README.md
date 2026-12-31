@@ -258,6 +258,53 @@ SHA-256이 일치해야 한다. 이전 형식이나 다른 VM의 파일이 섞�
 정의 후 시작 실패 또는 조회 불확실 시에는 정의와 디스크를 보존한다.
 동시 관리자 변경, 외부 저장소 및 스냅샷 복구는 자동 처리 범위 밖이다.
 
+#### 외부 모니터가 없을 때: GPU 없이 VNC로 설치
+
+GPU를 넘기면 설치 화면은 그 GPU의 출력으로만 나가고, 설치용 XML에는 VNC/VGA가 들어가지
+않는다. 외부 모니터 없이 노트북 내장 패널(호스트 iGPU)만 있는 경우에는 설치 단계에서만
+GPU 패스스루를 빼고 VNC로 접속한다.
+
+1. VM을 정상 종료한다. 화면이 없어 ACPI 종료가 되지 않으면 `sudo virsh destroy <VM>`을 쓴다.
+2. GPU 설정을 백업하고 GPU 관련 값을 비운다.
+
+```bash
+cp -p stealthvm.conf stealthvm.conf.with-gpu.bak
+sed -i -E \
+  's/^(GPU_PCI|GPU_AUDIO_PCI|GPU_VENDOR_ID|GPU_DEVICE_ID|GPU_AUDIO_DEVICE_ID)=.*/\1=""/' \
+  stealthvm.conf
+```
+
+3. VNC/VGA가 포함된 설치용 XML을 다시 만들고 시작한다.
+
+```bash
+sudo bash modules/06-xml-generate.sh
+sudo bash modules/07-deploy.sh install /path/to/windows.iso
+```
+
+4. VNC 주소를 확인한다. `vnc://127.0.0.1:5900`이면 display 번호는 `0`이라
+   `gvncviewer 127.0.0.1:0`으로 접속한다. 포트가 `5901`이면 `127.0.0.1:1`이다.
+
+```bash
+sudo virsh domdisplay DESKTOP-C0C2D456
+# vnc://127.0.0.1:5900
+gvncviewer 127.0.0.1:0
+# 또는 virt-manager 에서 해당 VM 콘솔 열기
+```
+
+`virsh domdisplay`가 “그래픽 디스플레이를 찾을 수 없음”을 출력하면 GPU가 아직 넘어가
+있거나 VNC가 없는 정의로 시작한 것이다.
+
+5. VNC로 Windows를 설치한 뒤 Windows 안에서 RDP(Pro)나 Parsec 같은 원격 접속을 켠다.
+   GPU를 되돌리면 최종 VM에는 VNC가 없으므로, 모니터가 없으면 이 원격 접속으로 들어간다.
+   `guest/finalize-qa-image.ps1` 실행과 QA 리포트 복사도 이때 한다.
+6. VM을 종료하고 GPU 설정을 되돌린 뒤 최종 정의를 적용한다.
+
+```bash
+cp -p stealthvm.conf.with-gpu.bak stealthvm.conf
+sudo bash modules/06-xml-generate.sh
+sudo bash modules/07-deploy.sh all
+```
+
 ### 08 — KVM Patch
 
 별도 실행 시 설정에 따라 패치 적용 또는 빌드·설치까지 수행한다. 설치 중 파일 교체나
