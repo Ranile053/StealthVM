@@ -67,8 +67,8 @@
 
 set -uo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+gate_dir="$(dirname -- "${BASH_SOURCE[0]}")" || exit 2
+CDPATH='' cd -- "$gate_dir/.." || exit 2
 
 GATE="check-build-unverified-artifacts"
 log()  { printf '%s: %s\n' "$GATE" "$*" >&2; }
@@ -193,24 +193,40 @@ if (( ! kvm_intent && ! qemu_intent && ! helper_intent )); then
 fi
 
 RECORD="${STEALTHVM_BUILD_VERIFIED_RECORD:-}"
+
+# Name the first failed prerequisite without publishing operator paths in CI.
+check_evidence_input() {
+    local lane="$1" key="$2" path="$3" reason
+    if [[ -z "$path" ]]; then
+        reason="is unset or empty"
+    elif [[ ! -f "$path" ]]; then
+        reason="does not resolve to a regular file"
+    elif [[ ! -r "$path" ]]; then
+        reason="is not readable"
+    elif [[ ! -s "$path" ]]; then
+        reason="points to an empty file"
+    else
+        return 0
+    fi
+    log "$lane: $key $reason"
+    return 1
+}
+
 # Bind an operator statement to this revision and the explicitly supplied
 # artifact. Never take a file path from the statement itself. Only record-
 # gated lanes need Python, Git metadata and a clean tracked checkout.
 record_matches() {
     local lane="$1" key="STEALTHVM_${1^^}_ARTIFACT" artifact head timestamp prefix py
     artifact="${!key:-}"
-    [[ -f "$RECORD" && -r "$RECORD" && -s "$RECORD" ]] || return 1
-    if [[ ! -f "$artifact" || ! -r "$artifact" || ! -s "$artifact" ]]; then
-        log "$lane: missing or empty artifact ($key)"
+    check_evidence_input "$lane" STEALTHVM_BUILD_VERIFIED_RECORD "$RECORD" || return 1
+    check_evidence_input "$lane" "$key" "$artifact" || return 1
+    if ! prefix=$(git rev-parse --show-prefix) || [[ -n "$prefix" ]] ||
+       ! head=$(git rev-parse --verify HEAD) ||
+       ! timestamp=$(git show -s --format=%ct "$head") ||
+       ! git diff --no-ext-diff --quiet "$head" --; then
+        log "$lane: cannot attribute evidence to a clean tracked revision"
         return 1
     fi
-    prefix=$(git rev-parse --show-prefix) && [[ -z "$prefix" ]] &&
-        head=$(git rev-parse --verify HEAD) &&
-        timestamp=$(git show -s --format=%ct "$head") &&
-        git diff --no-ext-diff --quiet "$head" -- || {
-            log "$lane: cannot attribute evidence to a clean tracked revision"
-            return 1
-        }
     for py in python python3; do
         command -v "$py" >/dev/null 2>&1 || continue
         "$py" -I - "$RECORD" "$head" "$timestamp" "$lane" "$artifact" <<'PY'

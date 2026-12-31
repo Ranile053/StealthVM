@@ -69,6 +69,128 @@ and the operator's statement are unauthenticated. Build, installation,
 loaded binary, boot ID and guest results each need independent evidence.
 `tests/build-unverified-artifacts-test.sh` exercises synthetic fixtures.
 
+### Diagnosing a QEMU evidence refusal
+
+The gate checks the record first and the artifact second. Both paths come
+from the gate's environment. There is no default evidence location. Relative
+paths resolve from the repository root. Standalone `--self-check` reads the
+lane switches through the gate's simple config reader. It does not run the
+full installer's config loader. The `(conf: ...)` label alone does not show
+which values the child process received.
+
+Read the first `qemu:` diagnostic before the final refusal. It identifies an
+unset or empty variable, a path that cannot be resolved to a regular file,
+an unreadable file, or a zero-byte file. A failure on the record leaves the
+artifact, Git revision and JSON contents unchecked. Older versions were
+silent at this first check. A refusal alone cannot establish a build failure.
+
+The full installation runs preflight before its modules and never invokes
+module 09. Module 09 writes a local installation manifest
+(`.qemu-acpi-manifest`) in key/value format. It carries no operator approval
+for a Git revision. The gate does not import it or check which executable
+module 06 ultimately selects.
+
+Run `bash tests/build-evidence-inputs-test.sh` from the repository root to
+check these refusals without producing an approval record. It reports a
+skip for the permission cases if the account can still read a mode 000 file.
+
+### Reproducing the log's `QEMU_ACPI_BUILD=true` refusal
+
+The failing self-check in `error-log.txt:116-124` ran with the QEMU lane
+selected (`QEMU_ACPI_BUILD=true`) and no evidence variables set, so the gate
+refused it fail-closed:
+
+```
+check-build-unverified-artifacts: ... QEMU_ACPI_BUILD=true ...
+check-build-unverified-artifacts: selected: QEMU_ACPI_BUILD=true selects the AR-37 QEMU bundle (scanned 25 patches)
+FAIL: QEMU lane: no approved isolated-build evidence matching HEAD and STEALTHVM_QEMU_ARTIFACT.
+```
+
+This is the intended policy, not a defect: there is no in-install QEMU build
+path, so a selected QEMU lane with no static defect still requires a matching
+operator record (`tests/check-build-unverified-artifacts.sh:54-55,295-307`).
+The gate is never relaxed. There are exactly two supported ways to clear the
+refusal, depending on whether a module-09 QEMU rebuild is actually wanted.
+
+**(a) The QEMU rebuild is not needed — change one setting.** The committed
+default is already `QEMU_ACPI_BUILD="false"` (`stealthvm.conf.example:302-311`);
+the log's run came from a `stealthvm.conf` that set it to `true`. Set it back
+to `false` in `stealthvm.conf`:
+
+```
+QEMU_ACPI_BUILD="false"
+```
+
+With the lane deselected the gate reports it as present-but-not-selected and
+does not block (`:188-193`). This does **not** drop any ACPI patch or weaken
+any check — it only means the install deploys without module 09's separately
+built, separately attested QEMU. The full install never runs module 09 on its
+own (`README.md`, and `docs/kvm-build-validation.md` above), so `false` is the
+correct value unless you are deliberately deploying a custom-built QEMU.
+
+**(b) The QEMU rebuild is wanted — supply isolated-build approval evidence.**
+Keep `QEMU_ACPI_BUILD="true"` and give the gate the two inputs it reads from
+its own environment (`:195,218-221`): an approval record in
+`STEALTHVM_BUILD_VERIFIED_RECORD` and the actual built artifact in
+`STEALTHVM_QEMU_ARTIFACT`. Neither has a default path; a relative path resolves
+from the repository root. Prepare them like this:
+
+1. Build the AR-37 QEMU bundle (the four `patches/qemu-*` directories applied
+   onto QEMU 11.0.3) in your approved isolated build environment and keep the
+   resulting artifact — e.g. the packaged `qemu-system-x86_64` or the build
+   tarball. The gate hashes exactly the bytes you point it at; it does not
+   build, install or boot anything itself (`:330`).
+2. Commit the tree you built from. The gate attributes evidence only to a
+   clean, fully tracked checkout: it runs `git rev-parse --verify HEAD` and
+   requires `git diff` against HEAD to be empty, and it must run from the
+   repository root (`:223-229`). Record the HEAD and the lowercase artifact
+   digest:
+
+   ```bash
+   HEAD=$(git rev-parse --verify HEAD)
+   SHA=$(sha256sum /path/to/qemu-artifact | cut -d' ' -f1)
+   DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # must be >= the HEAD commit time and <= now
+   ```
+
+3. Write a UTF-8 JSON record (no duplicate keys) whose top-level `commit`
+   equals `$HEAD` and whose `targets.qemu` row has `result: "pass"`,
+   `completed_at` in ISO 8601 **with a timezone** inside the interval
+   [commit time, now], and `artifact_sha256` equal to `$SHA`
+   (`:241-256`). The `qemu` lane needs no `boot` field (only the `helper` lane
+   does):
+
+   ```json
+   {
+     "commit": "<full 40-hex HEAD>",
+     "targets": {
+       "qemu": {
+         "result": "pass",
+         "completed_at": "2026-12-31T00:00:00Z",
+         "artifact_sha256": "<lowercase sha256 of the artifact>"
+       }
+     }
+   }
+   ```
+
+4. Point the gate at both files and run it from the repository root:
+
+   ```bash
+   STEALTHVM_BUILD_VERIFIED_RECORD=/path/to/record.json \
+   STEALTHVM_QEMU_ARTIFACT=/path/to/qemu-artifact \
+   QEMU_ACPI_BUILD=true \
+   bash tests/check-build-unverified-artifacts.sh
+   ```
+
+   On a match the QEMU lane prints `ok  : QEMU lane allowed: ... operator
+   isolated-build attestation` and the gate exits 0. The `(conf: ...)` label
+   does not prove the child saw the same values; when driving the full
+   installer, confirm the same environment reaches the gate's child process.
+   The record binds an operator statement to a revision and a byte digest; it
+   does not by itself certify the build ran, the binary was installed, or a
+   guest booted (`check-build-unverified-artifacts.sh:4-8,330`).
+
+### Recovery after changes to host state
+
 For module 08, index failure triggers reverse file recovery and a second
 `depmod` only after successful file recovery. Failure of either recovery
 step requires manual reconciliation with the logged backup.

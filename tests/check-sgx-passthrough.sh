@@ -20,6 +20,38 @@ set -Eeuo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_ROOT"
 
+# ── 환경 격리 (부모 install.sh self_check 로부터의 상속 차단) ────────────────
+# install.sh 는 `set -a; load_config; set +a` 로 운영 설정값을 전부 export 한 뒤
+# (install.sh:138-140) 이 게이트를 self_check 의 자식으로 실행한다(install.sh:418,224).
+# 그래서 OVMF_VARS_TEMPLATE(/opt/stealthvm/ovmf/OVMF_VARS.fd), GUEST_CPUS/HOST_CPUS
+# (conf.example:213-214 의 4-19/0-3), PROFILE_ENV_FILE, STEALTHVM_PREFIX, 그리고 conf 의
+# `: "${VM_VCPUS:=16}"` 류 기본값을 가로채는 VM_*/CPUID_*/SGX_* 가 이 게이트 안으로 새어
+# 들어와 샌드박스 픽스처를 덮는다. 그 결과 생성기가 설치 기본 경로의 OVMF VARS 를 찾고,
+# 4-vCPU 사례의 CPU 범위가 어긋나며, 상속한 profile-env 를 읽는다(로그 396,425,429 행).
+# 이 게이트는 자기 픽스처만 써야 하므로, 각 사례가 start()/conf 로 명시적으로 넘기는 값을
+# 제외한 설치 설정 변수를 시작 시 전부 제거한다. 테스트가 입력으로 읽는
+# STEALTHVM_LIBVIRT_RNG(선택적 libvirt 스키마 경로)만 보존한다.
+sgx_gate_isolate_env() {
+    local v
+    # 설치기가 export 하는 비(非)-STEALTHVM_ 설정 계열. 빈 확장은 unset 의 무인자 no-op.
+    unset -v "${!SGX_@}" "${!OVMF_@}" "${!VM_@}" "${!CPUID_@}" "${!HV_@}" \
+             "${!SMBIOS_@}" "${!NIC_@}" "${!GPU_@}" "${!NVME_@}" "${!USB_@}" \
+             "${!TPM_@}" "${!HUGEPAGE_@}" "${!EDID_@}" "${!LG_@}" "${!IOMMU_@}" \
+             "${!ACPI_@}" "${!ICH9_@}" "${!WAET_@}" "${!TSC_@}" "${!PCI_@}" \
+             "${!NET_@}" "${!OVERCOMMIT_@}" 2>/dev/null || true
+    unset -v GUEST_CPUS HOST_CPUS ISOLATE_CPUS LOOKING_GLASS KVM_PV_ENFORCE_CPUID \
+             PROFILE_ENV_FILE FASTPATH_ENV_FILE SIDECHAN_ENV_FILE 2>/dev/null || true
+    # 모든 STEALTHVM_* 설정 노브(테스트 입력 LIBVIRT_RNG 만 보존). 이름 목록은 루프
+    # 시작 전에 한 번 확장되므로 순회 중 unset 해도 안전하다.
+    for v in ${!STEALTHVM_@}; do
+        case "$v" in
+            STEALTHVM_LIBVIRT_RNG) ;;
+            *) unset -v "$v" 2>/dev/null || true ;;
+        esac
+    done
+}
+sgx_gate_isolate_env
+
 violations=0
 ok()   { printf 'ok  : %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; violations=$((violations + 1)); }
@@ -71,6 +103,7 @@ SMBIOS_EXTRA_ARGS="/nonexistent"
 NIC_HARDENING_MAC="e8:9a:8f:00:00:01"
 USB_DEVICES=()
 OVMF_CODE="$SBX/ovmf/OVMF_CODE.fd"
+OVMF_VARS_TEMPLATE="$SBX/ovmf/OVMF_VARS.fd"
 STEALTHVM_QA_FINALIZE_GATE=0
 EOF
 # Only the stubs below and file commands whose destination (the last argument) is
@@ -159,12 +192,14 @@ expect() {
     shift 3
     out="$("$@" 2>&1)" || rc=$?
     if (( rc != want )); then
-        fail "$label: rc=$rc, want $want: ${out##*$'\n'}"
+        fail "$label: rc=$rc, want $want"
     elif [[ "$text" != "-" && "$out" != *"$text"* ]]; then
-        fail "$label: output lacks '$text'"
+        fail "$label: rc=$rc, output lacks '$text'"
     else
         ok "$label (rc=$rc)"
+        return 0
     fi
+    tail -n 8 <<< "$out" >&2
 }
 
 echo "── (1) settings ───────────────────────────────────────────────"
@@ -247,11 +282,14 @@ unset -f virsh
 # start <name> <module> <host> <profile> [KEY=VALUE...] runs in the background and
 # leaves run/<name>/{rc,log,opt}. An older XML is planted to prove that a refused
 # run does not touch it.
+printf 'previous\n' > "$SBX/previous"
+pending=()
 start() {
     local dir="$SBX/run/$1" module="$2" host="$3" profile="$4"
+    pending+=("$1")
     shift 4
     mkdir -p "$dir/opt"
-    [[ -f "$dir/opt/qa-sgx.xml" ]] || printf 'previous\n' > "$dir/opt/qa-sgx.xml"
+    [[ -f "$dir/opt/qa-sgx.xml" ]] || cp "$SBX/previous" "$dir/opt/qa-sgx.xml"
     cp "$SBX/env/$profile" "$dir/opt/profile-env"
     (
         rc=0
@@ -260,8 +298,38 @@ start() {
         printf '%s\n' "$rc" > "$dir/rc"
     ) &
 }
+# A bare wait does not report missing results from individual background jobs.
+# Never count a missing or corrupt status as an expected refusal.
+finish_runs() {
+    local name dir rc
+    wait
+    for name in ${pending[@]+"${pending[@]}"}; do
+        dir="$SBX/run/$name"
+        [[ -s "$dir/rc" && -f "$dir/rc" && ! -L "$dir/rc" && -f "$dir/log" && ! -L "$dir/log" ]] \
+            || setup_error "$name: missing or unsafe status file or log"
+        rc="$(<"$dir/rc")"
+        if [[ ! "$rc" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( rc > 255 )); then
+            setup_error "$name: invalid status"
+        fi
+    done
+    pending=()
+}
+run_failure() {
+    local dir="$SBX/run/$1"
+    fail "$1: $2 (rc=$(<"$dir/rc"))"
+    tail -n 8 "$dir/log" >&2
+}
 gen=06-xml-generate
 pt=SGX_MODE=passthrough
+# CPU 조건: 각 사례는 자기 vCPU 토폴로지만 쓴다. 아래에서 VM_* 를 넘기지 않는 사례는
+# 임시 conf 의 기본값(VM_VCPUS=16 = VM_SOCKETS 1 × VM_CORES 8 × VM_THREADS 2)을,
+# on-custom/base-custom 은 VM_VCPUS=4 (= 1 × VM_CORES 2 × VM_THREADS 2)를 받는다. 두 값
+# 모두 stealthvm_check_topology(lib/common.sh:256) 의 곱 불변식을 만족한다. GUEST_CPUS/
+# HOST_CPUS(CPU 핀닝 배치)는 어느 사례에도 설정하지 않는다 — 위 환경 격리가 상속분을
+# 지우므로 lib/resource-checks.sh 의 check_cpu_placement 는 no-op 이 되고, 이 게이트는
+# 러너의 물리 /sys/devices/system/cpu/online 수에 의존하지 않는다(핀닝 배치 검증은
+# check-resource-limits.sh/check-cpu-single.sh 가 담당). 생성기의 SGX NUMA 셀
+# cpus='0-(VM_VCPUS-1)' 는 사례별 VM_VCPUS 로 결정되며 모델이 vcpus=16/4 로 대조한다.
 start baseline     06-baseline no-sgx adl-p
 start base-icx    06-baseline no-sgx icx-sp
 start off-plain    $gen no-sgx adl-p SGX_EPC_SIZE=junk
@@ -279,16 +347,62 @@ start bad-kvm      $gen kvm-off icx-sp $pt
 start bad-config   $gen cfg-off icx-sp $pt
 start bad-unknown  $gen kvm-absent icx-sp $pt
 start bad-11       11-cpuid-hardening good adl-p $pt
-wait
+finish_runs
 
 xml() { printf '%s' "$SBX/run/$1/opt/qa-sgx.xml"; }
+# A failed generator leaves "previous" behind. Two copies compare equal and
+# a text scan can mistake either for a domain without SGX. Check both the
+# producer status and the document before handing it to any consumer.
+declare -A valid_xml=()
+check_generated() {
+    local name="$1" file detail
+    valid_xml[$name]=0
+    file="$(xml "$name")"
+    if [[ "$(<"$SBX/run/$name/rc")" != 0 ]]; then
+        run_failure "$name" "generator failed"
+    elif [[ ! -s "$file" || ! -f "$file" || -L "$file" ]]; then
+        run_failure "$name" "expected a non-empty regular XML file"
+    elif cmp -s "$SBX/previous" "$file"; then
+        run_failure "$name" "generator left the previous marker in place"
+    elif ! detail="$("$PY" -I - "$file" 2>&1 <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except (OSError, ET.ParseError) as exc:
+    sys.exit(str(exc))
+if root.tag != "domain":
+    sys.exit(f"expected <domain>, got <{root.tag}>")
+PY
+    )"; then
+        run_failure "$name" "invalid generated XML: $detail"
+    else
+        valid_xml[$name]=1
+    fi
+}
+needs_xml() {
+    local label="$1" name missing=""
+    shift
+    for name in "$@"; do
+        case "${valid_xml[$name]:-}" in
+            1) ;;
+            0) missing+=" $name" ;;
+            *) setup_error "$label: unknown XML producer '$name'" ;;
+        esac
+    done
+    [[ -n "$missing" ]] || return 0
+    printf 'BLOCKED: %s (no valid XML from%s)\n' "$label" "$missing" >&2
+    return 1
+}
 for name in baseline base-icx off-plain off-sgx off-old on-default on-custom base-custom; do
-    [[ "$(<"$SBX/run/$name/rc")" == 0 ]] || { fail "$name: generator failed"; tail -5 "$SBX/run/$name/log" >&2; }
+    check_generated "$name"
 done
-if cmp -s "$(xml baseline)" "$(xml off-plain)"; then
-    ok "off on a host without SGX: XML is byte-identical to the generator without SGX hooks"
-else
-    fail "off on a host without SGX changes the XML"
+if needs_xml "byte comparison" baseline off-plain; then
+    if cmp -s "$(xml baseline)" "$(xml off-plain)"; then
+        ok "off on a host without SGX: XML is byte-identical to the generator without SGX hooks"
+    else
+        fail "off on a host without SGX changes the XML"
+    fi
 fi
 cat > "$SBX/cases" <<'EOF'
 off, host without SGX: no EPC, no SGX features|none|off-plain/opt/qa-sgx.xml|baseline/opt/qa-sgx.xml|
@@ -298,18 +412,29 @@ passthrough: features, EPC, NUMA, maxMemory, QEMU arguments|passthrough|on-defau
 passthrough: 128M, provisionkey, no launch control|passthrough|on-custom/opt/qa-sgx.xml|base-custom/opt/qa-sgx.xml|ram=8,vcpus=4,epc=131072,lc=0,provision=on
 EOF
 "$PY" -I "$MODEL" selftest || fail "model self-test"
-"$PY" -I "$MODEL" check "$SBX/run" < "$SBX/cases" || fail "generated XML"
+while IFS= read -r row; do
+    IFS='|' read -r label _ candidate reference _ <<< "$row"
+    if needs_xml "$label" "${candidate%%/*}" "${reference%%/*}"; then
+        printf '%s\n' "$row"
+    fi
+done < "$SBX/cases" > "$SBX/ready-cases"
+if [[ -s "$SBX/ready-cases" ]]; then
+    "$PY" -I "$MODEL" check "$SBX/run" < "$SBX/ready-cases" || fail "generated XML"
+fi
 
-# refused <name> <text>: the run failed with the message and left the old XML alone
+# refused <name> <text> [cause]: require the actual rejection and the exact old file.
 refused() {
-    local rc log
+    local rc log file
     rc="$(<"$SBX/run/$1/rc")"
     log="$(<"$SBX/run/$1/log")"
+    file="$(xml "$1")"
     if [[ "$rc" == 0 ]]; then
         fail "$1: generator accepted it"
     elif [[ "$log" != *"$2"* ]]; then
-        fail "$1: log lacks '$2': ${log##*$'\n'}"
-    elif [[ "$(<"$(xml "$1")")" != previous ]]; then
+        run_failure "$1" "log lacks '$2'"
+    elif [[ -n "${3:-}" && "$log" != *"$3"* ]]; then
+        run_failure "$1" "log lacks '$3'"
+    elif [[ -L "$file" || ! -f "$file" ]] || ! cmp -s "$SBX/previous" "$file"; then
         fail "$1: replaced the existing XML"
     else
         ok "$1 refused: $2"
@@ -318,16 +443,17 @@ refused() {
 refused bad-mode    "SGX_MODE='on'"
 refused bad-size    "2MiB 배수가 아닙니다"
 refused bad-amd     "AMD 입니다"
-refused bad-profile "SGX 가 없습니다"
+refused bad-profile "CPU 에는 SGX 가 없습니다"
 refused bad-host    "sgx 플래그 없음"
 refused bad-kvm     "kvm_intel.sgx=N"
 refused bad-config  "CONFIG_X86_SGX_KVM=y 없음"
 refused bad-unknown "INCOMPLETE: host"
-refused bad-11      "CPUID 프로파일이 허용하지 않음"
+refused bad-11      "CPUID 프로파일이 허용하지 않음" "CPU 에는 SGX 가 없습니다"
 
 rng="${STEALTHVM_LIBVIRT_RNG:-/usr/share/libvirt/schemas/domain.rng}"
 if [[ -r "$rng" ]] && command -v xmllint >/dev/null 2>&1; then
     for name in off-plain off-sgx on-default; do
+        needs_xml "$name schema check" "$name" || continue
         if xmllint --noout --relaxng "$rng" "$(xml "$name")" 2>"$SBX/rng.log"; then
             ok "$name: XML is valid against $rng"
         else
@@ -342,12 +468,16 @@ fi
 echo
 echo "── (5) module 07 deploy gate ──────────────────────────────────"
 # deploy <name> <xml from run> <host> <define|all> [KEY=VALUE...]
+declare -A deploy_started=()
 deploy() {
     local name="$1" from="$2" host="$3" action="$4"
     shift 4
+    deploy_started[$name]=0
+    needs_xml "$name" "$from" || return 0
     mkdir -p "$SBX/run/$name/opt"
     cp "$(xml "$from")" "$(xml "$name")"
     ACTION="$action" start "$name" 07-deploy "$host" icx-sp "$@"
+    deploy_started[$name]=1
 }
 deploy dep-off      off-sgx    good    define
 deploy dep-on       on-default good    define $pt
@@ -355,22 +485,23 @@ deploy dep-stale    off-sgx    good    define $pt
 deploy dep-leftover on-default good    all
 deploy dep-host     on-default kvm-off define $pt
 deploy dep-libvirt  on-default good    define $pt SBX_SGX_CAP=no
-wait
+finish_runs
 calls() { cat "$SBX/run/$1/opt/calls.log" 2>/dev/null || true; }
 for name in dep-off dep-on; do
+    [[ "${deploy_started[$name]}" == 1 ]] || continue
     if [[ "$(<"$SBX/run/$name/rc")" == 0 && "$(calls "$name")" == *"virsh define --validate"* ]]; then
         ok "$name: defined"
     else
-        fail "$name: not defined"
-        tail -3 "$SBX/run/$name/log" >&2
+        run_failure "$name" "not defined"
     fi
 done
 # blocked <name> <text>: refused with the message, and nothing but a query was run
 blocked() {
     local log
+    [[ "${deploy_started[$1]}" == 1 ]] || return 0
     log="$(<"$SBX/run/$1/log")"
     if [[ "$(<"$SBX/run/$1/rc")" == 0 || "$log" != *"$2"* ]]; then
-        fail "$1: not refused with '$2'"
+        run_failure "$1" "not refused with '$2'"
     elif calls "$1" | grep -qv '^virsh domcapabilities '; then
         fail "$1: ran other commands before refusing"
     else
@@ -388,26 +519,37 @@ echo "── (6) module 29 coherence ──────────────�
 # number of conditions it could not verify
 coherence() {
     local dir
-    dir="$(mktemp -d "$SBX/run/co.XXXXXX")"
-    cp "$SBX/env/$1" "$dir/profile-env"
-    [[ "$2" == "-" ]] || cp "$2" "$dir/qa-sgx.xml"
+    # expect captures the status, so errexit cannot protect these writes.
+    dir="$(mktemp -d "$SBX/run/co.XXXXXX")" || return 2
+    if [[ "$dir" != "$SBX"/run/co.* || ! -d "$dir" || -L "$dir" ]]; then
+        printf 'coherence: missing or unsafe temporary directory\n' >&2
+        return 2
+    fi
+    cp "$SBX/env/$1" "$dir/profile-env" || return 2
+    if [[ "$2" != "-" ]]; then
+        cp "$2" "$dir/qa-sgx.xml" || return 2
+    fi
     shift 2
     # shellcheck disable=SC2016
     env STEALTHVM_PREFIX="$dir" STEALTHVM_RUN_DIR="$dir" VM_NAME=qa-sgx CPUID_BRAND="Xeon" "$@" \
         bash -c '. "$SBX/repo/modules/29-functions.sh"; co_check_sgx; echo "incomplete=${#CO_INCOMPLETE[@]}"'
 }
-sed -e "/<memory model='sgx-epc'>/,/<\/memory>/d" "$(xml on-default)" > "$SBX/half.xml"
 expect 0 "passthrough, SGX profile, no XML yet" "incomplete=0" coherence icx-sp - $pt
-expect 0 "passthrough, matching XML" "incomplete=0" coherence icx-sp "$(xml on-default)" $pt
-expect 0 "off, hidden XML" "incomplete=0" coherence adl-p "$(xml off-sgx)"
 expect 1 "passthrough with a profile without SGX" "conflicts with the CPUID profile" coherence adl-p - $pt
 expect 1 "passthrough with an AMD vendor" "conflicts with the CPUID profile" coherence icx-sp - $pt CPUID_VENDOR=AuthenticAMD
 expect 1 "passthrough with a malformed size" "invalid SGX_* settings" coherence icx-sp - $pt SGX_EPC_SIZE=1
-expect 1 "XML with SGX but no EPC" "mismatch" coherence icx-sp "$SBX/half.xml" $pt
 expect 0 "profile-env without the SGX field" "incomplete=1" coherence stale - $pt
-expect 0 "passthrough, XML from off mode" "incomplete=1" coherence icx-sp "$(xml off-sgx)" $pt
-expect 0 "off, XML from passthrough mode" "incomplete=1" coherence icx-sp "$(xml on-default)"
-expect 1 "strict mode refuses a stale XML" "INCOMPLETE (strict)" coherence icx-sp "$(xml off-sgx)" $pt STEALTHVM_COHERENCE_STRICT=1
+if needs_xml "coherence: matching, missing EPC, opposite mode" on-default; then
+    expect 0 "passthrough, matching XML" "incomplete=0" coherence icx-sp "$(xml on-default)" $pt
+    sed -e "/<memory model='sgx-epc'>/,/<\/memory>/d" "$(xml on-default)" > "$SBX/half.xml"
+    expect 1 "XML with SGX but no EPC" "mismatch" coherence icx-sp "$SBX/half.xml" $pt
+    expect 0 "off, XML from passthrough mode" "incomplete=1" coherence icx-sp "$(xml on-default)"
+fi
+if needs_xml "coherence: hidden, opposite mode, strict" off-sgx; then
+    expect 0 "off, hidden XML" "incomplete=0" coherence adl-p "$(xml off-sgx)"
+    expect 0 "passthrough, XML from off mode" "incomplete=1" coherence icx-sp "$(xml off-sgx)" $pt
+    expect 1 "strict mode refuses a stale XML" "INCOMPLETE (strict)" coherence icx-sp "$(xml off-sgx)" $pt STEALTHVM_COHERENCE_STRICT=1
+fi
 
 echo
 echo "── (7) wiring ─────────────────────────────────────────────────"
@@ -422,6 +564,11 @@ has modules/29-profile-coherence.sh '^    co_check_sgx$' "module 29 main runs co
 has modules/11-cpuid-hardening.sh '^    validate_sgx_policy$' "module 11 main runs validate_sgx_policy"
 has modules/00-profile-env.sh '^ +STEALTHVM_PROFILE_SGX$' "module 00 requires STEALTHVM_PROFILE_SGX"
 has install.sh '^[^#]*tests/check-sgx-passthrough\.sh' "install.sh self_check runs this gate"
+
+if [[ -s "$SBX/denied/refused" ]]; then
+    fail "sandbox blocked host commands"
+    head -n 5 "$SBX/denied/refused" >&2
+fi
 
 echo
 if (( violations > 0 )); then
