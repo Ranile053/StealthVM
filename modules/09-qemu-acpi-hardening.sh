@@ -593,6 +593,15 @@ apply_stealthvm_acpi() {
         # adds a new header (include/hw/stealthvm-ich9-profile.h) and only widens
         # three class_init device_id literals, so no orchestrator sentinel.
         ["v20-ich9-profile.patch"]="-"
+        # R25: v21 remaps the remaining QEMU-only PCI identities (qemu-xhci,
+        # pcie-root-port) to the host's Intel/Lenovo profile and suppresses
+        # the fw_cfg ACPI device QEMU0002.  Gate "-": env unset/off keeps
+        # stock QEMU; module 06 injects STEALTHVM_ICH9_PROFILE=arl-hx.
+        ["v21-pci-id-profile.patch"]="-"
+        # R25: v22 injects the host APIC-ID map and per-P/E CPUID 0x1A/0x1F
+        # values for the 24c/24t Arrow Lake-HX hybrid profile.  Gate "-":
+        # only active when STEALTHVM_HYBRID_PROFILE=arl-hx is in qemu:env.
+        ["v22-hybrid-profile.patch"]="-"
         # v4/v5 need m18 iommu-env (vendor-aware DMAR flags + DSDT IOMMU HID)
         ["v4-iommu.patch"]="$prefix/iommu-env"
         ["v5-dsdt-iommu.patch"]="$prefix/iommu-env"

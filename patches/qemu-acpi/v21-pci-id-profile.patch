@@ -1,0 +1,169 @@
+diff --git a/hw/usb/hcd-xhci-pci.c b/hw/usb/hcd-xhci-pci.c
+--- a/hw/usb/hcd-xhci-pci.c
++++ b/hw/usb/hcd-xhci-pci.c
+@@ -31,6 +31,7 @@
+ #include "hcd-xhci-pci.h"
+ #include "trace.h"
+ #include "qapi/error.h"
++#include "hw/stealthvm-pci-profile.h"
+ 
+ #define OFF_MSIX_TABLE  0x3000
+ #define OFF_MSIX_PBA    0x3800
+@@ -276,10 +277,19 @@
+ static void qemu_xhci_class_init(ObjectClass *klass, const void *data)
+ {
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    const StealthVmPciId *id = stealthvm_pci_profile_lookup("xhci");
+ 
+-    k->vendor_id    = PCI_VENDOR_ID_REDHAT;
+-    k->device_id    = PCI_DEVICE_ID_REDHAT_XHCI;
+-    k->revision     = 0x01;
++    if (id) {
++        k->vendor_id            = id->vendor_id;
++        k->device_id            = id->device_id;
++        k->subsystem_vendor_id  = id->subsystem_vendor_id;
++        k->subsystem_id         = id->subsystem_id;
++        k->revision             = id->revision;
++    } else {
++        k->vendor_id    = PCI_VENDOR_ID_REDHAT;
++        k->device_id    = PCI_DEVICE_ID_REDHAT_XHCI;
++        k->revision     = 0x01;
++    }
+ }
+ 
+ static void qemu_xhci_instance_init(Object *obj)
+diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_port.c
+--- a/hw/pci-bridge/gen_pcie_root_port.c
++++ b/hw/pci-bridge/gen_pcie_root_port.c
+@@ -19,6 +19,7 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "migration/vmstate.h"
+ #include "qom/object.h"
++#include "hw/stealthvm-pci-profile.h"
+ 
+ #define TYPE_GEN_PCIE_ROOT_PORT                "pcie-root-port"
+ OBJECT_DECLARE_SIMPLE_TYPE(GenPCIERootPort, GEN_PCIE_ROOT_PORT)
+@@ -140,9 +141,18 @@
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+     PCIERootPortClass *rpc = PCIE_ROOT_PORT_CLASS(klass);
++    const StealthVmPciId *id = stealthvm_pci_profile_lookup("rootport");
+ 
+-    k->vendor_id = PCI_VENDOR_ID_REDHAT;
+-    k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;
++    if (id) {
++        k->vendor_id            = id->vendor_id;
++        k->device_id            = id->device_id;
++        k->subsystem_vendor_id  = id->subsystem_vendor_id;
++        k->subsystem_id         = id->subsystem_id;
++        k->revision             = id->revision;
++    } else {
++        k->vendor_id = PCI_VENDOR_ID_REDHAT;
++        k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;
++    }
+     dc->desc = "PCI Express Root Port";
+     dc->vmsd = &vmstate_rp_dev;
+     device_class_set_props(dc, gen_rp_props);
+diff --git a/hw/i386/fw_cfg.c b/hw/i386/fw_cfg.c
+--- a/hw/i386/fw_cfg.c
++++ b/hw/i386/fw_cfg.c
+@@ -25,6 +25,7 @@
+ #include "qapi/error.h"
+ #include CONFIG_DEVICES
+ #include "target/i386/cpu.h"
++#include "hw/stealthvm-pci-profile.h"
+ 
+ #if !defined(CONFIG_HPET)
+ struct hpet_fw_config hpet_fw_cfg = {.count = UINT8_MAX};
+@@ -216,6 +217,11 @@
+ void fw_cfg_add_acpi_dsdt(Aml *scope, FWCfgState *fw_cfg)
+ {
+     uint8_t io_size;
++
++    if (stealthvm_pci_profile_active()) {
++        /* The fw_cfg PIO/DMA transport remains available to firmware. */
++        return;
++    }
+     Aml *dev = aml_device("FWCF");
+     Aml *crs = aml_resource_template();
+ 
+diff --git a/hw/nvram/fw_cfg-acpi.c b/hw/nvram/fw_cfg-acpi.c
+--- a/hw/nvram/fw_cfg-acpi.c
++++ b/hw/nvram/fw_cfg-acpi.c
+@@ -7,10 +7,16 @@
+ #include "qemu/osdep.h"
+ #include "hw/nvram/fw_cfg_acpi.h"
+ #include "hw/acpi/aml-build.h"
++#include "hw/stealthvm-pci-profile.h"
+ 
+ void fw_cfg_acpi_dsdt_add(Aml *scope, const MemMapEntry *fw_cfg_memmap)
+ {
+-    Aml *dev = aml_device("FWCF");
++    Aml *dev;
++
++    if (stealthvm_pci_profile_active()) {
++        return;
++    }
++    dev = aml_device("FWCF");
+     aml_append(dev, aml_name_decl("_HID", aml_string("QEMU0002")));
+     /* device present, functioning, decoding, not shown in UI */
+     aml_append(dev, aml_name_decl("_STA", aml_int(0xB)));
+diff --git a/include/hw/stealthvm-pci-profile.h b/include/hw/stealthvm-pci-profile.h
+--- /dev/null
++++ b/include/hw/stealthvm-pci-profile.h
+@@ -0,0 +1,55 @@
++/*
++ * StealthVM R25 (v21-pci-id-profile): keep QEMU-only PCI identities out of
++ * a bare-metal persona.
++ *
++ * The target profile is the Lenovo Legion 9 18IAX10 (LNL/ARL-HX):
++ *   xHCI     8086:7f6e  subsystem 8086:7270  rev 0x10
++ *   rootport 8086:7ecc  subsystem 17aa:3810  rev 0x10
++ *
++ * Only the PCI class's vendor/device/subsystem/revision fields change; the
++ * class code, programming interface and BAR layout stay untouched so the
++ * inbox Windows USB/PCIe drivers still bind.  The env is supplied per-domain
++ * by modules/06 as <qemu:env name='STEALTHVM_ICH9_PROFILE' .../>.
++ */
++#ifndef HW_STEALTHVM_PCI_PROFILE_H
++#define HW_STEALTHVM_PCI_PROFILE_H
++
++typedef struct StealthVmPciId {
++    const char *profile;
++    const char *role;
++    uint16_t vendor_id;
++    uint16_t device_id;
++    uint16_t subsystem_vendor_id;
++    uint16_t subsystem_id;
++    uint8_t revision;
++} StealthVmPciId;
++
++static const StealthVmPciId stealthvm_pci_ids[] = {
++    { "arl-hx", "xhci",     0x8086, 0x7f6e, 0x8086, 0x7270, 0x10 },
++    { "arl-hx", "rootport", 0x8086, 0x7ecc, 0x17aa, 0x3810, 0x10 },
++};
++
++static inline bool stealthvm_pci_profile_active(void)
++{
++    const char *profile = g_getenv("STEALTHVM_ICH9_PROFILE");
++    return profile && *profile && strcmp(profile, "off");
++}
++
++static inline const StealthVmPciId *stealthvm_pci_profile_lookup(const char *role)
++{
++    const char *profile = g_getenv("STEALTHVM_ICH9_PROFILE");
++    size_t i;
++
++    if (!profile || !*profile || !strcmp(profile, "off")) {
++        return NULL;
++    }
++    for (i = 0; i < ARRAY_SIZE(stealthvm_pci_ids); i++) {
++        if (!strcmp(profile, stealthvm_pci_ids[i].profile) &&
++            !strcmp(role, stealthvm_pci_ids[i].role)) {
++            return &stealthvm_pci_ids[i];
++        }
++    }
++    return NULL;
++}
++
++#endif /* HW_STEALTHVM_PCI_PROFILE_H */

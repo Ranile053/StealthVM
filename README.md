@@ -33,7 +33,7 @@ PowerShell 스크립트가 게스트-내부 아티팩트를 다룬다. 두 계�
 | MSR #GP / 그룹별 fidelity | `ignore_msrs=0` + msr-gp-shaping, AMD VM_CR/DEBUGCTL, HV MSR | 01, 25, 28, 08 |
 | 펌웨어 (SMBIOS/ACPI/DMI) | SMBIOS Type 0..22 위조 + OVMF ACPI OEM + QEMU ACPI v3..v20 (WAET/DMAR/IVRS/ICH9 정책 포함) | 03, 09, 10, 31, 35 |
 | 하드웨어 passthrough (GPU/NVMe/NIC/USB) | VFIO full passthrough + virtio 블랙리스트 | 02, 06, 12 |
-| host MMIO 판독 에뮬 / VM별 EDID | VFIO MMIO read blob(opt-in, QA) + HDMI 더미 EDID 재작성 | 39, 40 |
+| host MMIO 판독 에뮬 / VM별 EDID | VFIO MMIO read blob(opt-in, QA) + HDMI 더미 EDID 재작성 | 08, 39, 40 |
 | 타이밍 | CPU 핀닝/hugepages + TSC 10 ppm 게이트 + rdtsc-flatten | 05, 16, 19 |
 | TPM / 측정부팅 | swtpm 제조사 위조 + EK/PCR0 + OVMF Secure Boot 요청 (키 등록·부팅 별도 검증) | 03, 04, 13 |
 | HV persona / 중첩 | TLFS v8/v9 persona(모듈 30: 기본 `STEALTHVM_HV_V9_ENABLE=1`, 단 `KVM_PATCH=true` 전까지 strict NO-OP), nested enlightenment(모듈 32: 노브 기본 전부 OFF) | 17, 30, 32 |
@@ -81,10 +81,10 @@ sudo ./install.sh --full
 Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 중단하고 2에서는 경고 후 계속한다.
 개별 도구의 선택적 하위 검사도 로그에서 확인한다. [빌드 증빙 규약](docs/kvm-build-validation.md)을 참조한다.
 
-`patches/kvm`에는 43개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
-fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 27개(ACPI 20, AMD PCI 2,
-memory 2, SMBIOS 3)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
-적용 성공 횟수를 뜻하지 않는다.
+모듈 08은 `patches/kvm`의 패치 44개를 `priority` 순서로 적용한다. 적용 전에 소스를
+백업하고 실패하면 복원한다. 마지막 [host-MMIO 패치](patches/kvm/host-mmio-read-emulation.patch)도
+항상 이 순서에 포함되며 기능은 기본적으로 꺼져 있다. QEMU 패치 29개(ACPI 22, AMD PCI 2,
+memory 2, SMBIOS 3)는 별도다. 파일 수와 hunk 수는 적용 성공 횟수를 뜻하지 않는다.
 
 다음 회귀 시험은 대역과 임시 파일을 사용한다. 실제 서비스와 커널 동작은 별도 증빙이 필요하다.
 
@@ -143,7 +143,7 @@ StealthVM/
 ├── patches/
 │   ├── kvm/                   # Linux 7.3.11 커널 패치 (apply-order = patches/kvm/README.md)
 │   ├── qemu-acpi/             # autovirt-base + v3..v20 ACPI 패치 (QEMU 11.0.3)
-│   ├── host-mmio/             # VFIO MMIO read-emulation 커널 패치 (CONFIG_KVM_VFIO_MMIO_EMU)
+│   ├── host-mmio/             # VFIO MMIO 판독 에뮬레이션 안내서 (패치는 kvm/에 포함)
 │   ├── qemu-memory/           # e820-normalize + pci-hole-randomize
 │   ├── qemu-smbios/           # v1-amd-genoa, v2-type4-fidelity, v3-smbios-36 (SMBIOS)
 │   └── qemu-amd-pci/          # amd-root-complex + amd-psp
@@ -307,6 +307,14 @@ sudo bash modules/07-deploy.sh all
 ```
 
 ### 08 — KVM Patch
+
+사전 검사 통과만으로 모듈 08의 실행이나 커널 모듈의 빌드·설치·적재를 확인할 수 없다.
+`KVM_PATCH=true`로 모듈 08을 별도 실행한다. `HOST_MMIO_EMULATION=true`와
+`STEALTHVM_KVM_BUILD=1`을 함께 지정하면 기존 `.config`에서 `CONFIG_KVM_VFIO_MMIO_EMU=y`를
+요청하고 `make olddefconfig`와 `make syncconfig` 후 빌드 입력을 확인한다.
+설정 준비에 실패하면 빌드와 모듈 설치를 진행하지 않는다. 검토 전용 실행(`STEALTHVM_KVM_BUILD=0`)은
+설정을 바꾸지 않는다. 기본값 `HOST_MMIO_EMULATION=false`로 빌드할 때 이전 활성 설정이
+남아 있으면 중단한다. [빌드 및 비활성화 절차](patches/host-mmio/README.md#build-and-apply)를 참고한다.
 
 별도 실행 시 설정에 따라 패치 적용 또는 빌드·설치까지 수행한다. 설치 중 파일 교체나
 `depmod`가 실패하면 이번 실행에서 바꾼 모듈을 역순으로 되돌린다. 색인을 건드린 경우
@@ -557,7 +565,7 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   CPUID를 명시적으로 숨긴다. 기본 프로파일(`adl-p`, i7-11800H)은 SGX가 없어
   passthrough를 쓸 수 없고, `icx-sp`/`spr-sp`/`off` 프로파일과 해당 CPU 브랜드가
   필요하다. 상세·호스트 준비·한계: `docs/sgx-passthrough.md`.
-- **host MMIO 판독 에뮬레이션 (모듈 39, opt-in QA 전용).** `HOST_MMIO_EMULATION=true`
+- **host MMIO 판독 에뮬레이션 (모듈 08·39, opt-in QA 전용).** `HOST_MMIO_EMULATION=true`
   이면 `modules/39-host-mmio-emulation.sh`가 `HOST_MMIO_EMULATION_RULES`(gpa/size/blob
   + 선택 flags/vfio_fd/bdf/bar/sha256)를 커널과 동일 규칙으로 fail-closed 검증해
   interface 디렉터리(`/run/stealthvm/mmio-emu`)에 원자적으로 스테이징하고 JSON
@@ -928,7 +936,10 @@ Every new `kvm.ko` module param ships default=0 (strict NO-OP). `STEALTHVM_PROFI
 
 ### Apply order
 
-- **KVM patches:** 모듈 08 `apply_r1_r12_patches()` 의 고정 `priority` 배열 순서로 fail-closed 적용(총 43개). 앞머리는 `kconfig-hv-stealth` → `00-stealthvm-params-def`(Kconfig 게이트 + 단일 정의 extern TU)이고, 이어 HV nested/evmcs/enlighten → mtrr/smm/pmu-lbr/rdtsc/tsc-deadline → hv-persona-full → hv-reference-tsc … AMD corpus → anchor-migration → nested-vmx/sidechan/tsx/mcu → cpuid-timing-passthrough/feature-control-init 순으로 이어지며, 꼬리는 `… → svm-msr-fidelity → intel-debugctl-fidelity → 7.3.11-kvm-port-fixes`(Linux 7.3.11 컴파일·적용 보정)로 끝난다. 번호가 매겨진 1..43 전체 순서는 [patches/kvm/README.md](patches/kvm/README.md) 참고.
+- **KVM 패치 44개**를 모듈 08의 `apply_r1_r12_patches()`가 고정 `priority` 순서로 적용한다.
+  `kconfig-hv-stealth` → `00-stealthvm-params-def`로 시작해 `intel-debugctl-fidelity` →
+  `7.3.11-kvm-port-fixes` → `host-mmio-read-emulation`으로 끝난다.
+  [전체 적용 순서](patches/kvm/README.md#apply-order)는 모듈 08과 함께 검증한다.
 - **QEMU ACPI patches** (모듈 09 적용 순서 = `sort -V`, `autovirt-base` 는 루프 이전에 선적용): autovirt-base → v3-delta → v4-iommu → v5-dsdt-iommu → v6-pcihp-cleanup → v7-madt-x2apic → v8-srat-x2apic-affinity → v10-oem-uniformity → v11-dmar-cap-mask → v12a-env-helpers → v12b-mcfg-base → v12-bert-pptt → v13-amd-srat-ccd → v14-amd-hmat-ccd → v15-amd-pptt → v16-ivrs-cap-mask → v17-amd-mcfg-ivrs → v18-waet-mode → v19-dmar-mode → v20-ich9-profile. 마지막 세 개(v18/v19/v20)는 게이트 `-`(항상 적용)이며, env 미설정 시 상류와 바이트 동일하다.
 
 ## R11 — AMD Zen4/Zen5 persona corpus

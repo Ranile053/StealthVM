@@ -72,7 +72,7 @@ DefinitionBlock ("spoofed_devices.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__"
              */
             Method (_FST, 0, Serialized)
             {
-                Store (^BAT0.ACS, Local0)
+                Store (\_SB.PCI0.LPCB.EC0.BAT0.ACS, Local0)
                 If (LEqual (Local0, Zero))
                 {
                     Return (Package (0x03) { Zero, Zero, Zero })

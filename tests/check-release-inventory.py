@@ -26,11 +26,17 @@ require(all((ROOT / "tests" / name).is_file() for name in entries), "missing gat
 priority = read("modules/08-kvm-patch.sh").split("local -a priority=(", 1)[1].split("\n    )", 1)[0].split()
 require(sorted(priority) == sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob("patches/kvm/*.patch")),
         "KVM priority list differs from inventory")
+order = read("patches/kvm/README.md").split("## Apply order\n", 1)[1].split("\n## ", 1)[0]
+require(re.findall(r"^(\d+)\.\s+(\S+)", order, re.M) ==
+        [(str(i), Path(p).stem) for i, p in enumerate(priority, 1)],
+        "documented KVM order differs from module 08")
+require(priority[-1] == "patches/kvm/host-mmio-read-emulation.patch" and
+        not any(ROOT.glob("patches/host-mmio/*.patch")), "host-MMIO must ship once at the end of the KVM series")
 qemu = list(ROOT.glob("patches/qemu-*/*.patch"))
 hunks = sum(len(re.findall("^@@ ", read(p), re.M)) for p in qemu)
-require((len(priority), len(qemu), hunks) == (43, 27, 106), "update the patch inventory")
-for token in ("검사 20개", "43개", "QEMU 패치 27개", "01, 02, 03, 05, 06, 07"):
+require((len(priority), len(qemu), hunks) == (44, 29, 125), "update the patch inventory")
+for token in ("검사 20개", "44개", "QEMU 패치 29개", "01, 02, 03, 05, 06, 07"):
     require(token in read("README.md"), f"README missing {token}")
-for token in ("20 gates", "43 KVM patches", "27 QEMU patches", "106 QEMU hunks"):
+for token in ("20 gates", "44 KVM patches", "29 QEMU patches", "125 QEMU hunks"):
     require(token in read("docs/kvm-build-validation.md"), f"validation guide missing {token}")
-print("ok: base 01-03/05-07, 20+1 checks, 43 KVM, 27 QEMU / 106 hunks")
+print("ok: base 01-03/05-07, 20+1 checks, 44 KVM, 29 QEMU / 125 hunks")

@@ -2,7 +2,7 @@
 # tests/mmio_emulation_model.py -- StealthVM R23 ws2b
 #
 # Pure-Python behavioural model of the in-kernel MMIO read-emulation served by
-# patches/host-mmio/0001-kvm-vfio-mmio-read-emulation.patch (virt/kvm/mmio_emu.c).
+# patches/kvm/host-mmio-read-emulation.patch (virt/kvm/mmio_emu.c).
 # It mirrors the kernel semantics line-for-line so the policy can be exercised
 # and regression-tested on any host (no kernel build, no /dev/kvm):
 #

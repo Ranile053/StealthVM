@@ -4,14 +4,15 @@
 #           다른 곳에서 등록한 rule-*.json 은 지우거나 바꾸지 않는다.
 #   M10     매니페스트에 적힌 위치가 실제 위치이고, 동시에 등록해도 규칙을 잃지 않는다.
 #   L4      읽을 수 없는 규칙 표현은 파일을 바꾸기 전에 거부한다.
+# applier 와 libvirt 훅의 설치, 제거와 동작은 check-host-mmio-applier.sh 가 확인한다.
 # 종료 코드: 0 통과, 1 실패, 2 준비 오류, 77 Python 이 없어 시험하지 못함
 for py in python python3 ""; do [[ -z "$py" ]] || ! "$py" -I -c 'import sys' >/dev/null 2>&1 || break; done
 [[ -n "$py" ]] || { echo "SKIP: Python 이 없어 시험하지 못함. 통과가 아닙니다" >&2; exit 77; }
 . "$(dirname -- "${BASH_SOURCE[0]}")/module-sandbox.sh"
 deny_host_tools "$S/denied"
 
-install_module lib/common.sh modules/39-host-mmio-emulation.sh
-mkdir -p "$R/scripts/host"; source_of scripts/host/mmio_emulation_ctl.py >"$R/scripts/host/mmio_emulation_ctl.py"
+install_module lib/common.sh lib/file-txn.sh modules/39-host-mmio-emulation.sh templates/libvirt-hooks/qemu.d/90-stealthvm-mmio.sh
+install_mmio_tools
 CTL="$R/scripts/host/mmio_emulation_ctl.py" IFACE="$H/run/stealthvm/mmio-emu"
 native() { cygpath -m "$1" 2>/dev/null || printf '%s\n' "$1"; }
 
@@ -49,7 +50,7 @@ BLOB="$(native "$S/blobs/a.bin")"
 A="gpa=0xf0000000 size=0x1000 blob=$BLOB" B="gpa=0xf0001000 size=0x1000 blob=$BLOB flags=repeat" C="gpa=0xf0002000 size=8 blob=$BLOB"
 RESET=true
 publish() {   # 규칙... 실행할 때의 고장은 FAULT 로 준다
-    { printf 'HOST_MMIO_EMULATION=true\nHOST_MMIO_EMULATION_INTERFACE_DIR=%q\nHOST_MMIO_EMULATION_RESET=%s\nHOST_MMIO_EMULATION_RULES=(' "$IFACE" "$RESET"
+    { printf 'VM_NAME=testvm\nHOST_MMIO_EMULATION=true\nHOST_MMIO_EMULATION_INTERFACE_DIR=%q\nHOST_MMIO_EMULATION_RESET=%s\nHOST_MMIO_EMULATION_RULES=(' "$IFACE" "$RESET"
       printf ' %q' "$@"; echo ' )'; } >"$R/stealthvm.conf"
     RUN_ENV=(FAULT="${FAULT:-}"); run modules/39-host-mmio-emulation.sh
 }

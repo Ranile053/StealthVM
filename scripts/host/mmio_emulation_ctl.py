@@ -2,16 +2,17 @@
 # scripts/host/mmio_emulation_ctl.py -- StealthVM R23 ws2b
 #
 # Userspace control + validation front-end for the opt-in in-kernel MMIO
-# read-emulation facility (patches/host-mmio/, CONFIG_KVM_VFIO_MMIO_EMU).
+# read-emulation facility in patches/kvm/host-mmio-read-emulation.patch
+# (CONFIG_KVM_VFIO_MMIO_EMU).
 #
 # The kernel registration itself is a VM ioctl (KVM_REGISTER_MMIO_READ_EMU on
-# the KVM VM fd), which only a privileged applier holding that fd can issue.
+# the KVM VM fd), issued in the VM creator's address space by the applier.
 # This tool is the control plane one layer above it: it reads a blob fixture
 # file, makes the kernel's own range and size checks (fail-closed, so bad input
 # never reaches an ioctl), assigns a handle, and records the rule in an
 # "interface directory" as JSON -- a manifest store a privileged applier (or
 # the VMM hook) consumes to issue the real ioctls. A rule that passes here can
-# still be refused by the kernel, e.g. because of a closed vfio_fd. Because the
+# still be refused by the kernel, e.g. because of an existing range. Because the
 # directory is injectable with --interface-dir, the whole control plane is
 # unit-testable on any host (Windows Git Bash included) with no kernel and no
 # /dev/kvm.
@@ -302,7 +303,8 @@ def publish(interface_dir, changes):
         for name in names:
             path = os.path.join(interface_dir, name)
             if changes[name] is not None:
-                atomic_write_json(path, changes[name], 0o644 if name == MANIFEST_NAME else 0o600)
+                # The manifest contains the same blob bytes as the rule files.
+                atomic_write_json(path, changes[name])
             elif journal[name]:
                 os.unlink(path)
         drop_backup(backup)
@@ -496,7 +498,7 @@ def cmd_manifest(args):
         manifest = make_manifest(args.interface_dir, list(files.values()), managed)
         if args.out:
             try:
-                atomic_write_json(args.out, manifest, 0o644)
+                atomic_write_json(args.out, manifest)
             except OSError as e:
                 raise CtlError("cannot write manifest %s: %s" % (args.out, e))
     if args.out:

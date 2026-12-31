@@ -1,6 +1,6 @@
 StealthVM R23 ws2b: opt-in in-kernel MMIO read-emulation for VFIO test devices
 
-Target: pristine Linux v6.6 (apply with `git apply -p1` or `patch -p1`).
+Target: pristine Linux 7.3.11 (apply with `git apply -p1` or `patch -p1`).
 
 Summary
 -------
@@ -54,8 +54,18 @@ and to explicit unregister, not to VFIO device close. See the VFIO BAR
 read path (drivers/vfio/pci/vfio_pci_core.c vfio_pci_core_read) discussed as
 an alternative anchor in docs/r23-host-mmio-emulation.md.
 
-Real v6.6 anchor symbols (studied, not invented)
-------------------------------------------------
+Changes in the rebase from v6.6 to 7.3.11
+-----------------------------------------
+  * ioctl numbers moved from 0xd2/0xd3/0xd4 to 0xf0/0xf1/0xf2: 7.3.11 uses 0xd2
+    for KVM_SET_MEMORY_ATTRIBUTES and 0xd4 for KVM_CREATE_GUEST_MEMFD.
+    Userspace must be rebuilt against the new header; struct kvm_mmio_read_emu
+    and the flags are unchanged.
+  * struct fd has no .file member any more: the vfio_fd check uses
+    CLASS(fd, f)() and fd_empty().
+  * Contexts, hunk headers and index lines recomputed. Behaviour is unchanged.
+
+Real 7.3.11 anchor symbols (studied, not invented)
+--------------------------------------------------
   include/kvm/iodev.h        struct kvm_io_device{,_ops}, kvm_iodevice_init
   include/linux/kvm_host.h   struct kvm, KVM_MMIO_BUS, kvm_io_bus_register_dev,
                              kvm_io_bus_unregister_dev
@@ -63,16 +73,29 @@ Real v6.6 anchor symbols (studied, not invented)
                              kvm_io_bus_{read,register_dev,unregister_dev}
   arch/x86/kvm/x86.c         vcpu_mmio_read -> kvm_io_bus_read(KVM_MMIO_BUS)
   virt/kvm/coalesced_mmio.c  lifetime/ownership model this mirrors
-  include/uapi/linux/kvm.h   KVMIO ioctl space (0xd2/0xd3/0xd4 free in v6.6)
+  include/linux/file.h       CLASS(fd, ...), fd_empty
+  include/uapi/linux/kvm.h   KVMIO ioctl space (0xf0/0xf1/0xf2 free in 7.3.11)
 
-Build/load/runtime UNVERIFIED: this environment cannot build or load a kernel.
-Anchors verified with `git apply --check` against a pristine v6.6 copy only.
+Verified: `git apply --check -p1` against pristine 7.3.11 (Arch Linux tag
+v7.3.11-arch1), a full x86_64 build (bzImage + modules, KVM_WERROR=y), a KVM
+build with the symbol off, and a functional test of the ioctls in an emulated
+machine (QEMU TCG, kvm-amd). NOT verified: real hardware, kvm-intel at run
+time, TDX guests, a real VFIO device, and architectures other than x86_64.
+
+Known limitations
+-----------------
+  * TDX guests: do not register rules for them without fixing stock
+    tdx_mmio_read() first (new since v6.6). It returns 8 bytes of an
+    uninitialised variable, and a rule makes that path reachable: a 1/2/4-byte
+    read can expose host stack bytes if CONFIG_INIT_STACK_NONE=y.
+  * 32-bit x86: mmio_emu_fill() needs __umoddi3, so kvm.ko cannot link. The
+    v6.6 patch has the same problem.
 
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
-index fb6c610..d8c2804 100644
+index 375c2a3b12c5..ebbb1e3d024c 100644
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
-@@ -771,6 +771,16 @@ struct kvm {
+@@ -837,6 +837,16 @@ struct kvm {
  	spinlock_t ring_lock;
  	struct list_head coalesced_zones;
  #endif
@@ -90,12 +113,12 @@ index fb6c610..d8c2804 100644
  	struct mutex irq_lock;
  #ifdef CONFIG_HAVE_KVM_IRQCHIP
 diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
-index 13065dd..d072ff0 100644
+index ac2d77d14963..43406d57c5cd 100644
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
-@@ -2256,4 +2256,37 @@ struct kvm_s390_zpci_op {
- /* flags for kvm_s390_zpci_op->u.reg_aen.flags */
- #define KVM_S390_ZPCIOP_REGAEN_HOST    (1 << 0)
+@@ -1665,6 +1665,39 @@ struct kvm_create_guest_memfd {
+ 	__u64 reserved[6];
+ };
  
 +/*
 + * StealthVM R23 ws2b -- deterministic in-kernel MMIO read-emulation for
@@ -126,13 +149,15 @@ index 13065dd..d072ff0 100644
 +/* writes fall through to the stock path (default: accept + discard) */
 +#define KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH	(1 << 1)
 +
-+#define KVM_REGISTER_MMIO_READ_EMU   _IOWR(KVMIO, 0xd2, struct kvm_mmio_read_emu)
-+#define KVM_UNREGISTER_MMIO_READ_EMU _IOW(KVMIO,  0xd3, struct kvm_mmio_read_emu)
-+#define KVM_GET_MMIO_READ_EMU        _IOWR(KVMIO, 0xd4, struct kvm_mmio_read_emu)
++#define KVM_REGISTER_MMIO_READ_EMU   _IOWR(KVMIO, 0xf0, struct kvm_mmio_read_emu)
++#define KVM_UNREGISTER_MMIO_READ_EMU _IOW(KVMIO,  0xf1, struct kvm_mmio_read_emu)
++#define KVM_GET_MMIO_READ_EMU        _IOWR(KVMIO, 0xf2, struct kvm_mmio_read_emu)
 +
- #endif /* __LINUX_KVM_H */
+ #define KVM_PRE_FAULT_MEMORY	_IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)
+ 
+ struct kvm_pre_fault_memory {
 diff --git a/virt/kvm/Kconfig b/virt/kvm/Kconfig
-index 484d087..2ea1663 100644
+index c3c0ee253fc7..c026dbb45c65 100644
 --- a/virt/kvm/Kconfig
 +++ b/virt/kvm/Kconfig
 @@ -62,6 +62,20 @@ config HAVE_KVM_CPU_RELAX_INTERCEPT
@@ -157,7 +182,7 @@ index 484d087..2ea1663 100644
         bool
  
 diff --git a/virt/kvm/Makefile.kvm b/virt/kvm/Makefile.kvm
-index 2c27d5d..070b2d3 100644
+index d047d4cf58c9..da5f1fa221e7 100644
 --- a/virt/kvm/Makefile.kvm
 +++ b/virt/kvm/Makefile.kvm
 @@ -8,6 +8,7 @@ KVM ?= ../../../virt/kvm
@@ -169,18 +194,18 @@ index 2c27d5d..070b2d3 100644
  kvm-$(CONFIG_HAVE_KVM_IRQ_ROUTING) += $(KVM)/irqchip.o
  kvm-$(CONFIG_HAVE_KVM_DIRTY_RING) += $(KVM)/dirty_ring.o
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index 486800a..ed352a8 100644
+index ac4f26bbe4ea..cee50b4f7eec 100644
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -58,6 +58,7 @@
+@@ -55,6 +55,7 @@
  #include <linux/uaccess.h>
  
  #include "coalesced_mmio.h"
 +#include "mmio_emu.h"
  #include "async_pf.h"
+ #include "guest_memfd.h"
  #include "kvm_mm.h"
- #include "vfio.h"
-@@ -1235,6 +1236,8 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+@@ -1214,6 +1215,8 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
  	if (r)
  		goto out_err_no_mmu_notifier;
  
@@ -189,7 +214,7 @@ index 486800a..ed352a8 100644
  	r = kvm_coalesced_mmio_init(kvm);
  	if (r < 0)
  		goto out_no_coalesced_mmio;
-@@ -4860,6 +4863,39 @@ static long kvm_vm_ioctl(struct file *filp,
+@@ -5316,6 +5319,39 @@ static long kvm_vm_ioctl(struct file *filp,
  		r = kvm_vm_ioctl_unregister_coalesced_mmio(kvm, &zone);
  		break;
  	}
@@ -231,10 +256,10 @@ index 486800a..ed352a8 100644
  		struct kvm_irqfd data;
 diff --git a/virt/kvm/mmio_emu.c b/virt/kvm/mmio_emu.c
 new file mode 100644
-index 0000000..12a7e0b
+index 000000000000..3794c2942f95
 --- /dev/null
 +++ b/virt/kvm/mmio_emu.c
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,371 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * KVM deterministic MMIO read-emulation for VFIO-assigned QA test devices.
@@ -486,11 +511,10 @@ index 0000000..12a7e0b
 +	 * reference is held (holding one would pin the device open and defeat
 +	 * VMM-side device close), so this is a sanity check only. */
 +	if (e->vfio_fd >= 0) {
-+		struct fd f = fdget(e->vfio_fd);
++		CLASS(fd, f)(e->vfio_fd);
 +
-+		if (!f.file)
++		if (fd_empty(f))
 +			return -EBADF;
-+		fdput(f);
 +	}
 +
 +	r = kzalloc(struct_size(r, blob, e->blob_len), GFP_KERNEL_ACCOUNT);
@@ -609,7 +633,7 @@ index 0000000..12a7e0b
 +}
 diff --git a/virt/kvm/mmio_emu.h b/virt/kvm/mmio_emu.h
 new file mode 100644
-index 0000000..8b4bcfd
+index 000000000000..441605b32697
 --- /dev/null
 +++ b/virt/kvm/mmio_emu.h
 @@ -0,0 +1,38 @@
@@ -651,4 +675,3 @@ index 0000000..8b4bcfd
 +#endif /* CONFIG_KVM_VFIO_MMIO_EMU */
 +
 +#endif /* __KVM_MMIO_EMU_H__ */
-

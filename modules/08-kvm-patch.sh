@@ -11,6 +11,9 @@
 #  shipped .patch files, so install.sh:348 advertised an apply step
 #  that was in fact a no-op. This module now closes that gap.
 #
+#  44개 필수 패치를 priority 순서로 적용한다. 마지막 host-MMIO 패치는
+#  기본 비활성이고 HOST_MMIO_EMULATION=true 빌드에서만 설정을 켠다.
+#
 #    08-kvm-patch.sh                패치하고, STEALTHVM_KVM_BUILD=1 이면 빌드·설치한다
 #    08-kvm-patch.sh check [TREE]   트리가 이 번들로 패치되어 그 빌드가 설치되어 있는지 확인만 한다
 # ═══════════════════════════════════════════════════════════════
@@ -261,7 +264,12 @@ restore_tree() {
     local f failed=0
     log_warn "  fail-closed 롤백 수행 (트리를 적용 전 상태로 복원)"
     for f in "${KVM_TREE_SAVED[@]}"; do
-        cmp -s "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f" && continue
+        # olddefconfig can drop a requested option and leave identical bytes
+        # with a new mtime. Kbuild uses that mtime to invalidate auto.conf.
+        if [[ ! "$KVM_TREE_ROOT/$f" -nt "$KVM_RUN_BACKUP/$f" && ! "$KVM_TREE_ROOT/$f" -ot "$KVM_RUN_BACKUP/$f" ]] \
+            && cmp -s "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f"; then
+            continue
+        fi
         if mkdir -p "$KVM_TREE_ROOT/${f%/*}" \
             && cp -a --remove-destination "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f"; then
             log_info "    restored: $f"
@@ -454,6 +462,7 @@ apply_r1_r12_patches() {
         patches/kvm/svm-msr-fidelity.patch
         patches/kvm/intel-debugctl-fidelity.patch
         patches/kvm/7.3.11-kvm-port-fixes.patch
+        patches/kvm/host-mmio-read-emulation.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -558,7 +567,7 @@ apply_r1_r12_patches() {
 
     pushd "$kernel_src" >/dev/null
 
-    # ── priority pass: R13 G4 Kconfig+params-def + R12 D1a..D1e ──────
+    # ── priority pass: full required series in dependency order ──────
     for rel in "${priority[@]}"; do
         p="$SCRIPT_DIR/$rel"
         base="$(basename "$p")"
@@ -742,6 +751,7 @@ prepare_kvm_tree() {
     local symvers="$build/Module.symvers"
     local running="$BUILD_DIR/running-kernel.config"
     local -a edits=() keep=(DEBUG_INFO_BTF_MODULES)   # struct module: a mismatch cannot load
+    local host_mmio="${HOST_MMIO_EMULATION:-false}"
 
     log_info "빌드 트리 준비 (실행 커널 $KERNEL_VERSION 기준): $src"
     if grep -qsx "config $gate" "$src/arch/x86/kvm/Kconfig"; then
@@ -758,6 +768,13 @@ prepare_kvm_tree() {
             && grep -qsx 'CONFIG_KVM=m' "$src/include/config/auto.conf" \
             && { (( ! has_gate )) || grep -qsx "CONFIG_$gate=y" "$src/include/config/auto.conf"; } \
             || die "실행 커널의 빌드 트리는 설정을 바꾸지 않음 (DKMS 등이 함께 씀): $src — CONFIG_KVM=m·CONFIG_$gate=y 로 준비돼 있지 않음. 소스를 복사해 STEALTHVM_KERNEL_SRC 로 지정"
+        if [[ "$host_mmio" == true ]]; then
+            grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+                || die "HOST_MMIO_EMULATION=true 이지만 실행 커널 빌드 트리의 auto.conf 에 CONFIG_KVM_VFIO_MMIO_EMU=y 없음: $src — 소스를 복사해 STEALTHVM_KERNEL_SRC 로 지정"
+        else
+            ! grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+                || die "HOST_MMIO_EMULATION=false 이지만 실행 커널 빌드 트리에 CONFIG_KVM_VFIO_MMIO_EMU=y 활성: $src"
+        fi
         KVM_LOCALVERSION=""
         return 0
     fi
@@ -784,6 +801,7 @@ prepare_kvm_tree() {
         log_info "  .config: 트리의 기존 설정 유지"
     fi
     if (( has_gate )); then edits+=(--enable KVM_HYPERV --enable "$gate"); fi
+    if [[ "$host_mmio" == true ]]; then edits+=(--enable KVM_VFIO_MMIO_EMU); fi
     if (( ${#edits[@]} )); then
         ( cd "$src" && ./scripts/config --file .config "${edits[@]}" ) || die "scripts/config 실패: $src"
     fi
@@ -794,6 +812,12 @@ prepare_kvm_tree() {
     fi
 
     grep -qx 'CONFIG_KVM=m' "$src/.config" || die "빌드 설정의 CONFIG_KVM 이 =m 이 아님: $src/.config$kept"
+    if [[ "$host_mmio" == true ]]; then
+        grep -qx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/.config" \
+            || die "CONFIG_KVM_VFIO_MMIO_EMU 가 켜지지 않음 (KVM_MMIO/KVM 의존성 확인) — 게이트 없이는 빌드하지 않음: $src/.config$kept"
+    elif grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/.config"; then
+        die "HOST_MMIO_EMULATION=false 이지만 CONFIG_KVM_VFIO_MMIO_EMU=y 가 활성: $src/.config — 비활성화 후 다시 실행"
+    fi
     if (( has_gate )) && ! grep -qx "CONFIG_$gate=y" "$src/.config"; then
         die "CONFIG_$gate 가 켜지지 않음 (KVM_HYPERV 와 KVM_INTEL/KVM_AMD 필요) — 게이트 없이는 빌드하지 않음: $src/.config$kept"
     fi
@@ -812,6 +836,11 @@ prepare_kvm_tree() {
     # LOCALVERSION must be right here. Arch and other distro kernels add a suffix
     # (7.3.11 + -arch1-2); kernelrelease needs include/config/auto.conf first.
     ( cd "$src" && make -s syncconfig ) || die "make syncconfig 실패: $src"
+    if [[ "$host_mmio" == true ]]; then
+        grep -qx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+            && grep -qx '#define CONFIG_KVM_VFIO_MMIO_EMU 1' "$src/include/generated/autoconf.h" \
+            || die "CONFIG_KVM_VFIO_MMIO_EMU=y 가 생성된 빌드 설정에 반영되지 않음: $src"
+    fi
     release="$(cd "$src" && make -s LOCALVERSION= kernelrelease)" || die "make kernelrelease 실패: $src"
     # Only a suffix may be missing: "7.3.1" is a prefix of 7.3.11, not its source.
     [[ "$KERNEL_VERSION" == "$release" || "$KERNEL_VERSION" == "$release"[-+]* ]] \
@@ -1051,9 +1080,17 @@ install_and_reload() {
 # print_config_hint
 #
 #   R13 B6 companion — how the CONFIG_KVM_HYPERV_STEALTH gate gets on, and the
-#   same preparation as prepare_kvm_tree() for a build by hand.
+#   same preparation as prepare_kvm_tree() for a build by hand. An explicit
+#   HOST_MMIO_EMULATION=true build adds CONFIG_KVM_VFIO_MMIO_EMU to that
+#   preparation.
 # -----------------------------------------------------------------------------
 print_config_hint() {
+    if [[ "${HOST_MMIO_EMULATION:-false}" == true && "${STEALTHVM_KVM_BUILD:-0}" != 1 ]]; then
+        log_info "HOST_MMIO_EMULATION=true — 검토 전용 실행은 .config 를 바꾸지 않습니다."
+        log_info "  STEALTHVM_KVM_BUILD=1 로 재실행하거나, 수동 빌드 전에 소스 트리에서 실행:"
+        log_info "  scripts/config --enable CONFIG_KVM_VFIO_MMIO_EMU && make olddefconfig && make syncconfig"
+        log_info "  .config 와 include/config/auto.conf 에 CONFIG_KVM_VFIO_MMIO_EMU=y 가 있는지 확인하세요."
+    fi
     cat <<CONFIGHINT
 
 ═══════════════════════════════════════════════════════════════
@@ -1560,6 +1597,8 @@ main() {
     prune_intel_debugctl_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
+        [[ "${HOST_MMIO_EMULATION:-false}" != true ]] \
+            || die "모듈 08 에서 HOST_MMIO_EMULATION=true 를 사용하려면 KVM_PATCH=true 가 필요합니다"
         log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
         log_info "비활성 시 kvm=off + hv_vendor_id + ignore_msrs 만으로는 R23 커널측 충실도(0x15/0x16·RDTSC·INVD/WBINVD)가 적용되지 않음"
         return 0
@@ -1572,9 +1611,23 @@ main() {
     if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == "1" && "${PMU_LBR_HARDENING:-false}" == "true" ]]; then
         die "STEALTHVM_KVM_LEGACY_SED=1 은 PMU_LBR_HARDENING=true 와 함께 쓸 수 없음 — R5 패치는 기본 경로(patches/kvm 시리즈)로만 적용됨. 둘 중 하나를 해제"
     fi
+    if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == 1 && "${HOST_MMIO_EMULATION:-false}" == true ]]; then
+        die "STEALTHVM_KVM_LEGACY_SED=1 은 HOST_MMIO_EMULATION=true 에 필요한 KVM 패치를 적용하지 않습니다"
+    fi
 
     check_prerequisites
     extract_kvm_source
+
+    # A reused tree can still carry an earlier opt-in. Never rewrite the
+    # operator's config on the default path or silently build with MMIO on.
+    if [[ "${STEALTHVM_KVM_BUILD:-0}" == 1 && "${HOST_MMIO_EMULATION:-false}" != true ]]; then
+        local cfg
+        for cfg in .config include/config/auto.conf include/generated/autoconf.h; do
+            if grep -qsEx 'CONFIG_KVM_VFIO_MMIO_EMU=y|#define CONFIG_KVM_VFIO_MMIO_EMU 1' "$STEALTHVM_KERNEL_SRC/$cfg"; then
+                die "HOST_MMIO_EMULATION=false 이지만 $cfg 에서 CONFIG_KVM_VFIO_MMIO_EMU 활성 — 비활성화 후 make olddefconfig && make syncconfig 필요"
+            fi
+        done
+    fi
 
     if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == "1" ]]; then
         apply_antidetect_legacy_sed

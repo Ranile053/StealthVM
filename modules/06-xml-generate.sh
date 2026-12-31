@@ -62,6 +62,12 @@ else
     ARAT_PRESENT=1
     HPET_PRESENT=no
 fi
+# TIMING_FORCE_HPET is an explicit operator override; honor it even when the
+# tsc-env was produced before the config changed.
+case "${TIMING_FORCE_HPET:-auto}" in
+    yes) HPET_PRESENT=yes ;;
+    no)  HPET_PRESENT=no  ;;
+esac
 
 # ── TSX 정책: profile-env 의 effective IA32_TSX_CTRL 로 guest CPUID 정렬 ──
 # /opt/stealthvm/profile-env (모듈 00 산출물, 코퍼스 유래) 의
@@ -627,6 +633,20 @@ generate_xml() {
             ;;
     esac
 
+    # R25: QEMU hybrid-topology profile.  The stock q35 topology cannot emit
+    # the real Ultra 9 275HX P/E APIC map or the asymmetric CPUID 0x1F core
+    # counts (P: EBX=1 / E: EBX=4) and 0x1A core type.  v22-hybrid-profile
+    # consumes this env and injects the host APIC map plus CPUID leaves.
+    local hybrid_env_cmdline=""
+    local _hybrid_profile="${STEALTHVM_HYBRID_PROFILE:-}"
+    case "$_hybrid_profile" in
+        ""|off) : ;;
+        *)
+            hybrid_env_cmdline="    <!-- R25: hybrid APIC/CPUID profile (modules/09 v22-hybrid-profile) -->
+    <qemu:env name='STEALTHVM_HYBRID_PROFILE' value='$(xml_escape "$_hybrid_profile")'/>"
+            ;;
+    esac
+
     local emulator_bin machine_type
     emulator_bin="$(resolve_emulator_bin)"
     machine_type="$(resolve_machine_type "$emulator_bin")" || exit 1
@@ -896,6 +916,40 @@ generate_xml() {
         fi
     fi
 
+    # ── ACPI payloads: EC/battery SSDTs + host-only OEM tables ──
+    # modules/09 compiles fake_battery.aml / spoofed_devices.aml through
+    # spoof_acpi; module 06 only wires the resulting blobs.  MSDM/NHLT are
+    # copied from the real host because no QEMU ACPI builder emits them.
+    # Paths stay world-readable for the libvirt/QEMU user.
+    local acpi_extra=""
+    local _acpi_fw_dir="/opt/stealthvm/qemu-acpi/firmware"
+    local _acpi_host_dir="/opt/stealthvm/acpi-host"
+    local _acpi_tbl _acpi_path
+    for _acpi_tbl in fake_battery spoofed_devices; do
+        _acpi_path="${_acpi_fw_dir}/${_acpi_tbl}.aml"
+        if [[ -r "$_acpi_path" ]]; then
+            acpi_extra+="    <qemu:arg value='-acpitable'/>
+    <qemu:arg value='file=$(xml_escape "$_acpi_path")'/>
+"
+        else
+            log_warn "ACPI ${_acpi_tbl}.aml 없음 — modules/09(spoof_acpi)를 다시 실행하세요: ${_acpi_path}"
+        fi
+    done
+    for _acpi_tbl in MSDM NHLT; do
+        if sudo test -r "/sys/firmware/acpi/tables/${_acpi_tbl}"; then
+            if sudo install -d -m 0755 "$_acpi_host_dir" \
+               && sudo install -m 0644 "/sys/firmware/acpi/tables/${_acpi_tbl}" "${_acpi_host_dir}/${_acpi_tbl}.bin"; then
+                acpi_extra+="    <qemu:arg value='-acpitable'/>
+    <qemu:arg value='file=$(xml_escape "${_acpi_host_dir}/${_acpi_tbl}.bin")'/>
+"
+            else
+                log_warn "호스트 ACPI ${_acpi_tbl} 복사 실패 — 계속"
+            fi
+        else
+            log_warn "호스트 ACPI ${_acpi_tbl} 없음 또는 읽기 불가 — 계속"
+        fi
+    done
+
     # ── 최종 XML 조립 (AR-23: temp → validate → atomic replace) ──
     local tmp_xml
     tmp_xml="$(mktemp "${TMPDIR:-/tmp}/stealthvm-xml.XXXXXX")" || die "임시 XML 생성 실패"
@@ -1114,13 +1168,15 @@ fi )
 
     <!-- ═══ R4 D1: SMBIOS 추가 (모듈 10 산출물 — Types 0/1/2/3/4/11/17/22) ═══ -->
 ${smbios_extra}
+${acpi_extra}
 
     <!-- PIT lost-tick 정책 (원본의 mis-labeled 줄 분리) -->
     <qemu:arg value='-global'/>
     <qemu:arg value='kvm-pit.lost_tick_policy=delay'/>
 ${waet_env_cmdline}
 ${iommu_acpi_env_cmdline}
-${ich9_env_cmdline}${sgx_qemu_args}
+${ich9_env_cmdline}
+${hybrid_env_cmdline}${sgx_qemu_args}
   </qemu:commandline>
 
 </domain>

@@ -184,7 +184,7 @@ DefinitionBlock ("fake_battery.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__", _
                 Method (_BST, 0, Serialized)
                 {
                     Increment (BCNT)
-                    Store (^ECSB, Local3)
+                    Store (\_SB.PCI0.LPCB.EC0.ECSB, Local3)
                     If (LNotEqual (Local3, 0xFF))
                     {
                         And (Local3, 0x01, ACS)
@@ -256,7 +256,7 @@ DefinitionBlock ("fake_battery.aml", "SSDT", 2, "__OEMID__", "__OEMTABLEID__", _
              */
             Method (_PSR, 0, NotSerialized)
             {
-                Return (^EC0.BAT0.ACS)
+                Return (\_SB.PCI0.LPCB.EC0.BAT0.ACS)
             }
 
             Method (_PIF, 0, NotSerialized)
