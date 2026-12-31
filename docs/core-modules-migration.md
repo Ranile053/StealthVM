@@ -12,6 +12,7 @@
 | `STEALTHVM_CONF` | 저장소의 `stealthvm.conf`가 아닌 파일을 가리키면 멈춘다. 예전에는 00만 그 파일을 읽었다. | 값을 해제하거나 그 내용을 `stealthvm.conf`로 옮긴다. |
 | `/opt/stealthvm/profile-env` | `--full`, 메뉴 7, 번들 g–m이 매번 다시 만들고 `STEALTHVM_PROFILE`과 같은지 확인한다. `STEALTHVM_PROFILE_ENV_FILE`과 `PROFILE_ENV_FILE`은 같은 설정의 두 이름이라 값이 다르면 멈춘다. | 경로를 바꾸려면 한쪽만 지정한다. 메뉴 l은 AMD 프로필(genoa, bergamo, siena, turin)에서만 실행된다. |
 | `/etc/default/grub` | 도구가 넣은 값을 `# stealthvm-managed` 주석에 적고 그 값만 바꾸거나 지운다. 이번 부팅에서 지운 값은 `# stealthvm-removed`에 적는다. `GRUB_CMDLINE_LINUX`와 `GRUB_CMDLINE_LINUX_DEFAULT`를 모두 본다. | 예전 버전이 넣은 값에는 기록이 없다. 설정과 값이 다르면 "conflicting GRUB parameter"로 멈추므로 그 매개변수를 한 번 직접 지운다. 05가 만든 `(D4)` 블록은 `05-performance.sh boot`가 옮긴다. |
+| `/etc/mkinitcpio.conf` (Arch 계열) | 02가 이 파일을 고치지 않고 `/etc/mkinitcpio.conf.d/vfio-stealthvm.conf`를 쓴다. 파일이 심볼릭 링크여도 경로 전체가 root 소유이고 다른 사용자가 쓸 수 없으면 읽는다. EndeavourOS처럼 dracut(`dracut-rebuild`)을 쓰는 host에서는 `/etc/dracut.conf.d/vfio-stealthvm.conf`를 쓰고 `dracut-rebuild`로 다시 만든다. 예전에는 이 파일이 링크이거나 없으면 "mkinitcpio 설정이 일반 파일이 아님"으로 멈췄다. 생성기와 설정은 이제 GRUB을 바꾸기 전에 확인한다. | 뒤에 읽히는 drop-in의 `MODULES=(...)`는 `MODULES+=(...)`로 바꾼다. preset의 `ALL_config`는 주석 처리하면 drop-in을 쓴다. 예전 버전이 기본 설정 끝에 붙인 줄은 그대로 둬도 된다. |
 | `NVME_PCI`, `NIC_PCI`, `USB_PCI` | 장치 종류와 IOMMU 그룹을 확인하고, host가 쓰는 디스크나 기본 경로 NIC이면 거부한다. NIC은 그 위의 bond, bridge, VLAN까지 따라간다. `NVME_PCI`는 NVMe 컨트롤러만 받고 SATA 컨트롤러는 거부한다. 07도 define과 start 직전에 같은 검사를 한다. | `sudo bash modules/02-iommu-vfio.sh check`로 미리 본다. 아무것도 바꾸지 않는다. 같은 그룹의 다른 장치는 함께 넘기거나 `vfio-pci`나 `pci-stub`에 묶어 둔다. |
 | `SMBIOS_SYS_UUID` | 비어 있으면 06이 한 번 만들어 `.stealthvm-identity.env`에 저장하고 07이 그 값을 쓴다. 예전에는 06이 실행할 때마다 새 값을 만들어 07이 배포를 거부했다. | 이미 쓰는 VM이 있으면 그 UUID를 `stealthvm.conf`에 적는다. |
 | `VM_VCPUS`, `VM_SOCKETS`, `VM_CORES`, `VM_THREADS` | 매니페스트를 쓰지 않아도 06이 `VM_VCPUS`와 나머지 세 값의 곱을 비교하고, 다르면 XML을 만들지 않는다. | 네 값을 함께 맞춘다. 비워 둔 값은 차례로 16, 1, 8, 2로 본다. |
@@ -67,7 +68,7 @@ finalize 리포트가 있으면 설정에 `WINDOWS_ISO`가 남아 있어도 일�
 |---|---|
 | 커널 매개변수 | 05가 넣은 값은 `KERNEL_CMDLINE_PATCH="false"`로 두고 `05-performance.sh boot`를 실행하면 사라진다. 원본은 `/etc/default/grub.stealthvm.bak.*`에 있다. |
 | `/etc/libvirt/qemu.conf` | `/etc/libvirt/qemu.conf.stealthvm.bak.*` |
-| `/etc/mkinitcpio.conf` (Arch) | `/etc/mkinitcpio.conf.stealthvm.bak.*` |
+| initramfs의 VFIO 등록 (Arch 계열) | `/etc/mkinitcpio.conf.d/vfio-stealthvm.conf`나 `/etc/dracut.conf.d/vfio-stealthvm.conf`를 지우고 `mkinitcpio -P`나 `dracut-rebuild`를 실행한다. preset이 drop-in을 꺼서 02가 `/etc/mkinitcpio.conf`를 고쳤거나 예전 버전이 고쳤다면 원본은 `/etc/mkinitcpio.conf.stealthvm.bak.*`에 있다. 생성기나 initramfs 확인이 실패하면 02가 바꾼 설정 파일을 스스로 되돌린다. |
 | CPU 거버너, IRQ | `/opt/stealthvm/perf-restore/cpu-governor.bak`, `irq-affinity.*.json`에 이전 값이 있다. 자동 복원은 하지 않는다. |
 | `stealthvm.slice` | 예전 버전이 만든 파일이다. 내용이 지금 설정으로 만들었을 것과 같고 systemd가 `inactive`라고 답할 때만 `05-performance.sh boot`가 지운다. 아니면 남겨 두고 이유를 알린다. |
 | `/etc/modules-load.d/vfio.conf` | 예전 버전이 만들었을 수 있다. 관리자가 만든 파일일 수도 있어 도구가 지우지 않는다. |
@@ -82,7 +83,7 @@ finalize 리포트가 있으면 설정에 `WINDOWS_ISO`가 남아 있어도 일�
 | `tests/check-config-loading.sh` | `conf.d`, 매니페스트, `profile-env` 경로 |
 | `tests/check-conf-d-loading.sh` | 같은 조각을 설치기와 모듈로 읽었을 때의 값과 종료 코드 |
 | `tests/check-installer-flow.sh` | `--full`과 메뉴의 실행 순서, 프로필 갱신, 재부팅 안내, 리포트와 ISO의 선택, 정합성 결과, self-check 집계 |
-| `tests/check-iommu-setup.sh` | 모듈 01·02, 장치 검사, GRUB 편집 |
+| `tests/check-iommu-setup.sh` | 모듈 01·02, 장치 검사, GRUB 편집, Arch 계열 initramfs 설정(mkinitcpio drop-in·preset·링크·권한·롤백, EndeavourOS의 dracut) |
 | `tests/check-ovmf-build.sh` | 모듈 03 |
 | `tests/check-tpm-state-safety.sh` | 모듈 04 |
 | `tests/check-performance-module.sh` | 모듈 05 |
