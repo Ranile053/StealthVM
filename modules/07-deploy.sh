@@ -733,7 +733,16 @@ start_vm() {
     check_host_devices "$definition"
     sudo virsh start "$VM_NAME" || die "VM 시작 실패 — 정의와 디스크 보존"
 
-    if LC_ALL=C sudo virsh dominfo "$VM_NAME" 2>/dev/null | grep -q "running"; then
+    # virsh start can return while QEMU is still paused for VFIO/GPU setup.
+    # Poll instead of checking once. LC_ALL must be set after sudo: sudo's
+    # default env_reset removes it, and virsh then localizes "State: running".
+    local state="" i
+    for i in {1..60}; do
+        state="$(sudo env LC_ALL=C virsh dominfo "$VM_NAME" 2>/dev/null)" || state=""
+        grep -q '^State:[[:space:]]*running' <<<"$state" && break
+        sleep 0.5
+    done
+    if grep -q '^State:[[:space:]]*running' <<<"$state"; then
         log_ok "VM 실행 중!"
         if (( installing )); then
             [[ -n "${GPU_PCI:-}" ]] || log_info "설치 화면: sudo virsh domdisplay $VM_NAME (host 의 localhost VNC)"
@@ -743,7 +752,7 @@ start_vm() {
             log_info "화면: looking-glass-client"
         fi
     else
-        log_err "VM 시작 실패 — 로그 확인: sudo virsh domblkerror $VM_NAME"
+        log_err "VM 시작 후 30초 안에 실행 중으로 확인되지 않음 — 'sudo virsh dominfo $VM_NAME'와 libvirt/QEMU 로그 확인"
         return 1   # AR-51: propagate failure instead of returning 0 (false success)
     fi
 }

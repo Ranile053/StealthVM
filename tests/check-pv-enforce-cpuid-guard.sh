@@ -269,6 +269,9 @@ EOF
     printf '#!/usr/bin/env bash\nset -o pipefail\n"%s" "$@" | tr -d "\\r"\n' "$PY" > "$SB/bin/python3"
     cat > "$SB/bin/sudo" <<'EOF'
 #!/usr/bin/env bash
+# sudo's default env_reset drops LC_ALL/LANG. Reproduce that so a module that
+# relies on sudo preserving LC_ALL cannot pass this test.
+unset LC_ALL LANG LC_MESSAGES
 # Run the command, but never with an absolute path outside the sandbox.
 for a in "$@"; do
     [[ "$a" != /* || "$a" == "$PVG_SB"/* ]] || { echo "sudo stub: refusing $a" >&2; exit 99; }
@@ -281,7 +284,22 @@ EOF
 echo "$1" >> "$PVG_SB/virsh.log"
 case "$1" in
     dominfo) [[ -f "$PVG_SB/defined.xml" ]] || exit 1
-             if [[ -f "$PVG_SB/running" ]]; then echo "State: running"; else echo "State: shut off"; fi ;;
+             if [[ -f "$PVG_SB/running" ]]; then
+                 # First report paused after start: virsh start can return before
+                 # a VFIO/GPU-backed domain reaches running. The module must poll.
+                 if [[ -f "$PVG_SB/starting" ]]; then
+                     rm -f "$PVG_SB/starting"
+                     if [[ "${LC_ALL:-}" == C ]]; then echo "State: paused"; else echo "상태: 일시 중지"; fi
+                 # A localized state line must still be usable after `sudo env
+                 # LC_ALL=C`; a bare `LC_ALL=C sudo` is not enough.
+                 elif [[ "${LC_ALL:-}" == C ]]; then
+                     echo "State: running"
+                 else
+                     echo "상태: 실행 중"
+                 fi
+             else
+                 if [[ "${LC_ALL:-}" == C ]]; then echo "State: shut off"; else echo "상태: 종료"; fi
+             fi ;;
     domuuid) echo "11111111-2222-3333-4444-555555555555" ;;
     list)    [[ ! -f "$PVG_SB/list-fails" ]] || exit 1
              [[ ! -f "$PVG_SB/saved.xml" ]] || echo "pvguard"
@@ -289,7 +307,7 @@ case "$1" in
     dumpxml) cat "$PVG_SB/defined.xml" ;;
     managedsave-dumpxml) cat "$PVG_SB/saved.xml" ;;
     define)  cp -- "${!#}" "$PVG_SB/defined.xml" ;;
-    start)   : > "$PVG_SB/running" ;;
+    start)   : > "$PVG_SB/running"; : > "$PVG_SB/starting" ;;
     *)       echo "virsh stub: unexpected: $*" >&2; exit 98 ;;
 esac
 EOF
@@ -387,7 +405,7 @@ section_module06() {
 # ── module 07 ────────────────────────────────────────────────────────────────
 # $1=XML file for module 07 ("" = none) $2=stored definition $3=managed save image
 state07() {
-    rm -f "$XML" "$SB/defined.xml" "$SB/saved.xml" "$SB/running" "$SB/list-fails"
+    rm -f "$XML" "$SB/defined.xml" "$SB/saved.xml" "$SB/running" "$SB/starting" "$SB/list-fails"
     : > "$SB/virsh.log"
     : > "$SB/side.log"
     [[ -z "${1:-}" ]] || cp -- "$SB/$1" "$XML"
