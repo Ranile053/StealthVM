@@ -83,7 +83,7 @@ Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 
 
 모듈 08은 `patches/kvm`의 패치 44개를 `priority` 순서로 적용한다. 적용 전에 소스를
 백업하고 실패하면 복원한다. 마지막 [host-MMIO 패치](patches/kvm/host-mmio-read-emulation.patch)도
-항상 이 순서에 포함되며 기능은 기본적으로 꺼져 있다. QEMU 패치 27개(ACPI 20, AMD PCI 2,
+항상 이 순서에 포함되며 기능은 기본적으로 꺼져 있다. QEMU 패치 29개(ACPI 22, AMD PCI 2,
 memory 2, SMBIOS 3)는 별도다. 파일 수와 hunk 수는 적용 성공 횟수를 뜻하지 않는다.
 
 다음 회귀 시험은 대역과 임시 파일을 사용한다. 실제 서비스와 커널 동작은 별도 증빙이 필요하다.
@@ -177,7 +177,6 @@ KVM, QEMU, libvirt, swtpm 등 기본 패키지를 설치합니다. KVM 모듈 �
 - `bridge-utils` → `iproute2` (`ip`/`bridge`; `bridge-utils` 는 공식 저장소에서 제거됨)
 - `iptables-nft` → `iptables` (nft 백엔드)
 - 모듈 09 의 `xxd` 는 이미 설치돼 있으면 그대로 두고, 없을 때만 `tinyxxd` 를 추가
-- `cpuid` → AUR `cpuid` (모듈 16; 공식 저장소에는 없음). 공식 `msr-tools`의 `/usr/bin/cpuid`는 CPUID 0x15를 읽지 못하고 AUR 패키지와 파일이 충돌하므로 대체할 수 없습니다. 모듈 21용 `rdmsr`/`wrmsr`는 `scripts/install-msr-tools-rdmsr.sh`로 분리 설치합니다. 자세한 절차는 [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md).
 
 설치가 실패하면 실행한 명령 전체와 종료 코드를 출력하고, Arch 에서는 저장소에서 해석되지 않는 대상을 따로 알려 줍니다. Arch/EndeavourOS 에서는 설치 전에 `sudo pacman -Syu` 로 동기화 DB 를 갱신하십시오. 이름 목록 회귀 시험은 `bash tests/check-distro-packages.sh` 이며, Arch/EndeavourOS host 에서는 `/var/lib/pacman/sync` 의 동기화 DB 와도 대조합니다.
 
@@ -356,7 +355,7 @@ IEEE MA-L 검증된 OUI 풀(Intel/Realtek/Broadcom/Lenovo)에서 랜덤 선택�
 | 39 | R23 · `--module` | host MMIO 판독 에뮬레이션(opt-in `HOST_MMIO_EMULATION`, QA 전용; `CONFIG_KVM_VFIO_MMIO_EMU` + 규칙 스테이징). 전용 메뉴·자동 번들 없음 |
 | 40 | R23 · `n` | VM별 HDMI 더미 EDID 프로파일 재작성(opt-in `EDID_PROFILE_ENABLE`; EDID 1.4/CTA-861 유효, host 소비자용 산출물) |
 
-**TSC 대조** · 16은 CPUID.15 유도값과 `CPUID_TSC_FREQ` 차이를 올림해 기본 10 ppm을 넘으면 중단한다. 설정이 비면 비교를 건너뛴다. 06은 같은 부팅에서 24시간 이내 생성된 동일 주파수·허용치의 기록만 사용한다. 없거나 오래되면 XML에서 `frequency`를 생략하고 미검증으로 표시한다. 실제 시계 정확도는 측정하지 않는다. 기록 갱신 절차와 호스트 `cpuid`/`msr-tools` 준비는 [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md) 참고.
+**TSC 대조** · 16은 CPUID.15 유도값과 `CPUID_TSC_FREQ` 차이를 올림해 기본 10 ppm을 넘으면 중단한다. 설정이 비면 비교를 건너뛴다. 06은 같은 부팅에서 24시간 이내 생성된 동일 주파수·허용치의 기록만 사용한다. 없거나 오래되면 XML에서 `frequency`를 생략하고 미검증으로 표시한다. 실제 시계 정확도는 측정하지 않는다.
 
 ## Guest Scripts
 
@@ -410,7 +409,6 @@ HOST_CPUS="0-3"
 | `STEALTHVM_CACHE_FIDELITY` | `false` | 활성 시 모든 온라인 호스트 CPU에 writeback+invalidate를 요청하는 근사 동작 |
 | `STEALTHVM_VMCALL_FALLBACK_UD` | `true` | 미인식 VMCALL/VMMCALL → #UD(PV 숨긴 게스트 한정) |
 | `CPUID_1F_MODE` | `auto` | 0x1F 방출: `auto`=Intel 12세대+ 만, `force\|on`=강제, `off\|no`=미적용, AMD force=`die` |
-| `GUEST_PHYS_BITS_LIMIT` | (빈 값) | 게스트 CPUID 물리 주소 폭 상한(36~52). VFIO/IOMMU 도메인이 CPU 폭보다 좁은 host 에서 그 폭(예: 41)으로 설정 |
 | `CPUID_STRICT` | `true` | vendor/topology/brand·per-core 스레드·하이브리드 불일치 시 `die` |
 | `TSC_TOLERANCE_PPM` | `10` | \|`CPUID_TSC_FREQ` − host TSC\| 가 이 ppm 초과면 모듈 16 `die` |
 | `NET_MODEL` | `e1000e` | `e1000e\|rtl8139` 화이트리스트(virtio-* 자동 거부) |
@@ -515,13 +513,11 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   매니페스트의 `acpi.present.{DMAR,IVRS}`(또는 `acpi.iommu_table_present`)를 읽어
   해석한다. `ICH9_PROFILE`(`off|auto|<profile>`,
   `patches/qemu-acpi/v20-ich9-profile.patch`)은 q35 ICH9 사우스브리지의 SMBus
-  `device_id`만 대상 PCH 세대(cml-h/tgl-lp/tgl-h/adl-s/adl-p/rpl-s/mtl-p/arl-hx)로
+  `device_id`만 대상 PCH 세대(cml-h/tgl-lp/tgl-h/adl-s/adl-p/rpl-s/mtl-p)로
   바꾼다(vendor/class/revision/prog-if 유지). 모두 module 09가 env로 해석하고
   module 06이 도메인별 `<qemu:env>`로 per-VM 주입하며, 패치된
   `QEMU_ACPI_BUILD=true` 빌드에서만 적용된다. 상세:
   `docs/r23-acpi-chipset-coverage-audit.md`.
-  `arl-hx`(0x7f23)는 Core Ultra 9 275HX/HM870 800 Series용이며 현재
-  `STEALTHVM_PROFILE` corpus에 Arrow Lake 행이 없어 명시 지정 전용이다.
 - **호스트 덤프 기반 하드웨어 신원 매니페스트.** `scripts/hardware_profile.py
   dump|validate|env`가 Linux sysfs/tools에서 CPU·SMBIOS·ACPI table presence(WAET·
   DMAR·IVRS 포함)·NIC(MAC/OUI)·TPM·disk·GPU/audio/USB controller를 수집해
@@ -596,7 +592,7 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
 |---|---|
 | 모듈 27과 이관 | 제거 시 타이머·서비스의 소유 경로와 정지 상태를 확인한다. 대기 자료가 있으면 삭제하지 않는다. SET 응답 오류는 이미 반영됐을 수 있다. `OUTCOME_UNKNOWN`이면 `recv/.<uuid>.set-pending/input` 사본과 대상 상태를 대조할 때까지 자동 재시도를 막는다. `/run` 자료는 재부팅 후 유지되지 않는다. |
 | 시계와 VMX | `STEALTHVM_FASTPATH_SHAPE_ENABLED=0`, `STEALTHVM_PREEMPT_TIMER_ENABLE=0`이 기본이다. 19의 arm/fire 지연도 기본 0이다. 만료 처리, 선행 기한과 즉시 종료 보존, Hyper-V reference TSC의 VM 전체 중지·재개 갱신은 미검증이다. |
-| 토폴로지 | CPU 열거와 XML 시험은 BSP/AP 시작·종료, 실패 정리와 재시작을 확인하지 않는다. BERT·Intel PPTT는 실게스트에서 검증하지 않았으므로 `STEALTHVM_ACPI_DEEP_BERT_PPTT=0`으로 함께 끈다. MADT v7은 기존 방출 함수를 사용한다. AMD PPTT v15는 Core까지만 생성한다. |
+| 토폴로지 | CPU 열거와 XML 시험은 BSP/AP 시작·종료, 실패 정리와 재시작을 확인하지 않는다. Intel PPTT의 자식 보유 코어가 leaf이므로 `STEALTHVM_ACPI_DEEP_BERT_PPTT=0`으로 함께 끈다. MADT v7은 기존 방출 함수를 사용한다. AMD PPTT v15는 Core까지만 생성한다. |
 | 메모리·장치 | 중첩 TLB 기능 표시는 memslot 변경 후 원격 무효화 완료의 증거가 아니다. AMD PSP 표본은 MSI 벡터를 등록하지만 인터럽트를 전달하지 않는다. 초기화 실패 정리는 별도 검증 대상이다. |
 | AMD 전력 관리 | CPPC_ENABLE은 해당 게스트 쓰기를 수락하되 버리고 읽을 때 1을 반환한다. CPPC_REQ의 별도 상태와 구분한다. 전력 제어와 이관을 입증하지 않는다. |
 | 프로브 | 사용자 측정과 마지막 runner 기록이 필요하다. 0건이나 불완전한 수집은 거부한다. 이번 실행이 적재한 모듈의 해제 실패는 종료 코드 4다. |
@@ -637,7 +633,6 @@ OUI · APIC 0x0B/0x1F · 0x15/0x16 · 사이클 베이스라인 · RDTSC/INVD/WB
 | [docs/hardware-profile.md](docs/hardware-profile.md) | 하드웨어 신원 매니페스트 schema·dump/validate/env·프로젝트 매핑·로더 API |
 | [scripts/acpi/README-acpi-native-diff.md](scripts/acpi/README-acpi-native-diff.md) | 네이티브 vs 게스트 ACPI 덤프 비교 도구 사용법 |
 | [docs/pv-msr-enforce-checklist.md](docs/pv-msr-enforce-checklist.md) | 숨김 KVM PV `kvm-pv-enforce-cpuid=on` 유지·검증 운영 체크리스트 |
-| [docs/host-timing-prerequisites.md](docs/host-timing-prerequisites.md) | 모듈 16/21 호스트 도구(`cpuid`·`rdmsr`), TSC 기록 신선도, `cpuid`/`msr-tools` 공존 |
 | [docs/sgx-passthrough.md](docs/sgx-passthrough.md) | 선택적 Intel SGX 패스스루 요구사항·EPC/XML 배선·호스트 준비·한계 |
 | [docs/r23-host-mmio-emulation.md](docs/r23-host-mmio-emulation.md) · [docs/r23-edid-profile-generator.md](docs/r23-edid-profile-generator.md) | host MMIO 판독 에뮬(모듈 39)·VM별 EDID 프로파일(모듈 40) 설계·배선·한계 |
 | [docs/r23-acpi-chipset-coverage-audit.md](docs/r23-acpi-chipset-coverage-audit.md) | DMAR/IVRS 방출 정책 + ICH9/PCH `device_id` 매핑 커버리지(R23 F8) |
@@ -982,7 +977,7 @@ Three further external symbols land in `stealthvm_params.c` for the AMD performa
 
 ### SMBIOS Type 4 shaping
 
-`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0x6B` (AMD Zen, `patches/qemu-smbios/v1-amd-genoa.patch`), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
+`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0xB3` (Zen), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
 
 ### ACPI deep tables
 

@@ -7,9 +7,9 @@ outcomes. None compiles or links the Linux 7.3.11 kernel modules or QEMU
 11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
 in the Windows review environment.
 
-The current inventory covers 44 KVM patches and 27 QEMU patches (20 ACPI,
-two AMD PCI, two memory, three SMBIOS) with 106 QEMU hunks. Earlier audit
-counts below are historical.
+The current inventory covers 44 KVM patches and 29 QEMU patches (22 ACPI,
+two AMD PCI, two memory, one SMBIOS, plus two R25 PCI/hybrid patches) with
+125 QEMU hunks. Earlier audit counts below are historical.
 
 ## Module 08 and host-MMIO
 
@@ -38,7 +38,6 @@ rerun, and checks the MMIO patch in reverse with zero fuzz. Its configuration
 and host tests use stand-ins. The MMIO gate checks the standalone patch on
 pristine files. Passing these gates or installer preflight supplies no
 evidence that a kernel module was compiled, installed or loaded.
-
 
 ## How self-check reports coverage
 
@@ -76,7 +75,7 @@ independently selected lanes: `KVM_PATCH=true` (AR-34 kernel patch),
 
 | Finding | What the gate checks | Review status |
 | --- | --- | --- |
-| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | PR #30 repaired it (function/file-scope constructs moved out of `kvm_vm_ioctl()`); `detect_ar34` no longer fires on the shipped patch. Module 08 has 42 priority entries. Application, linkage and compilation require separate evidence. |
+| AR-34 | A function definition or spinlock marker and an ioctl switch in the same UUID patch hunk | PR #30 moved the file-scope constructs out of `kvm_vm_ioctl()`. `detect_ar34` no longer fires on the shipped patch. Application, linkage and compilation require separate evidence. |
 | AR-35 | The two userspace helpers (opt-in lane) | Cross-process ioctl behavior (`-EIO`) remains an UNRESOLVED, separate design issue, now **decoupled** from the KVM kernel-build lane: it never blocks the default install. Surfaced as a non-blocking note unless `STEALTHVM_UUID_HELPER_DEPLOY=true`, which then requires an isolated build+boot attestation record. The gate performs no runtime test. |
 | AR-37 | Added includes using four known obsolete paths across `patches/qemu-*/*.patch` | PR #30 repaired all to the actual QEMU 11.0.3 headers. The gate reports no obsolete include paths in the shipped QEMU patches. `QEMU_ACPI_BUILD` ships `false`; when selected, AR-37 findings still block. Compile and Meson execution remain unverified. |
 
@@ -131,7 +130,7 @@ refused it fail-closed:
 
 ```
 check-build-unverified-artifacts: ... QEMU_ACPI_BUILD=true ...
-check-build-unverified-artifacts: selected: QEMU_ACPI_BUILD=true selects the AR-37 QEMU bundle (scanned 25 patches)
+check-build-unverified-artifacts: selected: QEMU_ACPI_BUILD=true selects the AR-37 QEMU bundle (scanned 29 patches)
 FAIL: QEMU lane: no approved isolated-build evidence matching HEAD and STEALTHVM_QEMU_ARTIFACT.
 ```
 

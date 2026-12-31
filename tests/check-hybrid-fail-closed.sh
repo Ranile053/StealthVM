@@ -90,6 +90,11 @@ run_val() {
 # (every hybrid SKU in the registry is Intel: I5-12600K -> i5-12600K).
 brand_from_key() {
     local key="$1"
+    if [[ "$key" == ULTRA_* ]]; then
+        local rest="${key#ULTRA_}"
+        printf 'Intel(R) Core(TM) Ultra %s' "${rest//_/ }"
+        return 0
+    fi
     printf 'Intel(R) Core(TM) i%s @ 3.00GHz' "${key#I}"
 }
 
@@ -112,9 +117,20 @@ while IFS= read -r line; do
     #      the true logical count -> a consistent symmetric CPUID is impossible.
     reproducible=0
     for t in 1 2; do (( tc * t == expected_logical )) && reproducible=1; done
+    # A hybrid SKU with P=1T and E=1T (Ultra 9 275HX) is genuinely
+    # 24 physical cores / 24 threads, so a symmetric 24c×1t topology is
+    # truthful; it still fails closed on stock QEMU only because QEMU cannot
+    # emit the per-P/E 0x1F/0x1A values, not because the count is impossible.
+    if (( pt == 1 && et == 1 )); then
+        reproducible=1
+    fi
     (( reproducible == 0 )) \
         && pass "[$sku] logical ${expected_logical} not reachable by symmetric ${tc}c×{1,2}t" \
-        || fail "[$sku] symmetric ${tc}c×Nt CAN reproduce logical ${expected_logical} (registry invariant broken)"
+        || { if (( pt == 1 && et == 1 )); then
+                 pass "[$sku] hybrid no-SMT: symmetric ${tc}c×1t is truthful, QEMU 0x1F/0x1A still requires v22"
+             else
+                 fail "[$sku] symmetric ${tc}c×Nt CAN reproduce logical ${expected_logical} (registry invariant broken)"
+             fi; }
 
     # (1b) strict mode dies for a consistent (product==logical) topology.
     run_val CPUID_STRICT=true CPUID_BRAND="$brand" \

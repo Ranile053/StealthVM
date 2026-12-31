@@ -45,7 +45,8 @@ _STEALTHVM_SKU_TOPOLOGY_LOADED=1
 # 번호가 같아도 구성이 다른 변형이 있으므로 사양을 확인하지 않고 묶지 말 것:
 #   i3-10100Y 2c/4t, i5-10400H 4c/8t, i5-12600H 4P+8E, i7-12700H 6P+8E,
 #   Ryzen 9 5900XT 16c/32t (5900X 는 12c/24t)
-# 모바일(H/HX 등) 변형은 현재 I7-11800H 만 등재되어 있다.
+# 모바일(H/HX 등) 변형은 I7-11800H 와 Ultra 9 275HX(Arrow Lake-HX,
+# 8P+16E, P/E 모두 1T)가 등재되어 있다.
 _SKU_TOPO_DATA='
 # ── Intel 대칭 (non-hybrid), Hyper-Threading (코어당 2 스레드) ──
 I3-10100,I3-10100F,I3-10100T,I3-10100E,I3-10100TE,I3-10300,I3-10300T|intel|4|8|4|0|2|0|0|0
@@ -64,6 +65,9 @@ I7-13700K,I7-13700KF,I7-13700,I7-13700F,I7-13700T,I7-13700E,I7-13700TE|intel|16|
 I7-14700K,I7-14700KF,I7-14700,I7-14700F,I7-14700T|intel|20|28|8|12|2|1|1|1
 I9-12900,I9-12900F,I9-12900K,I9-12900KF,I9-12900KS,I9-12900T,I9-12900E,I9-12900TE|intel|16|24|8|8|2|1|1|1
 I9-13900K,I9-13900KF,I9-13900KS,I9-13900,I9-13900F,I9-13900T,I9-13900E,I9-13900TE,I9-14900K,I9-14900KF,I9-14900KS,I9-14900,I9-14900F,I9-14900T|intel|24|32|8|16|2|1|1|1
+# ── Intel 하이브리드, no-SMT (Arrow Lake-HX; P:1T / E:1T) ──
+# QEMU v22-hybrid-profile 이 P/E 별 APIC ID·0x1A·0x1F 서브리프를 주입한다.
+ULTRA_9_275HX|intel|24|24|8|16|1|1|1|1
 # ── AMD Zen3/Zen4 (SMT2) — 0x1F 비대상(0xB + 0x8000001E topoext 경로, Zen4 는 0x80000026 도 열거) ──
 RYZEN_5_5600X,RYZEN_5_5600,RYZEN_5_5600F,RYZEN_5_5600T,RYZEN_5_5600XT,RYZEN_5_5600X3D,RYZEN_5_5600G,RYZEN_5_5600GE,RYZEN_5_5600GT,RYZEN_5_7600X,RYZEN_5_7600,RYZEN_5_7600X3D|amd|6|12|6|0|2|0|0|0
 RYZEN_7_5700X,RYZEN_7_5700,RYZEN_7_5700X3D,RYZEN_7_5700G,RYZEN_7_5700GE,RYZEN_7_5800X,RYZEN_7_5800,RYZEN_7_5800XT,RYZEN_7_5800X3D,RYZEN_7_7700X,RYZEN_7_7700,RYZEN_7_7700X3D|amd|8|16|8|0|2|0|0|0
@@ -80,9 +84,12 @@ RYZEN_9_5950X,RYZEN_9_5900XT,RYZEN_9_7950X,RYZEN_9_7950X3D|amd|16|32|16|0|2|0|0|
 sku_extract_token() {
     local brand="${1:-}" tok=""
     local intel='(^|[^[:alnum:]])[Ii]([3579]-[0-9]{3,5}[A-Za-z0-9]{0,3})([^[:alnum:]]|$)'
+    local intel_ultra='(^|[^[:alnum:]])[Uu][Ll][Tt][Rr][Aa][[:space:]]+([3579])[[:space:]]+([0-9]{3}[A-Za-z0-9]{0,3})([^[:alnum:]]|$)'
     local amd='(^|[^[:alnum:]])[Rr][Yy][Zz][Ee][Nn][[:space:]]+([3579])[[:space:]]+([0-9]{3,4}[A-Za-z0-9]{0,4})([^[:alnum:]]|$)'
     if [[ "$brand" =~ $intel ]]; then
         tok="i${BASH_REMATCH[2]}"
+    elif [[ "$brand" =~ $intel_ultra ]]; then
+        tok="Ultra ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
     elif [[ "$brand" =~ $amd ]]; then
         tok="Ryzen ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
     else
