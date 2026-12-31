@@ -36,7 +36,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_FASTPATH_SHAPE_ENABLED:=0}"
 : "${STEALTHVM_NESTED_VMX_MASK_PROFILE:=adl}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 
 PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
@@ -116,12 +115,12 @@ fp_preflight() {
     esac
 
     if [[ "${KVM_PATCH}" == "true" ]]; then
-        [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die_m "bad KVM_SRC_DIR"
         have patch make depmod install || die_m "need patch/make/depmod/install"
         local p
         for p in "${PATCHES[@]}"; do
             [[ -r "${PATCH_DIR}/${p}" ]] || die_m "missing patch: ${p}"
         done
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
     fi
 }
 

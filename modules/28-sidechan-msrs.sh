@@ -36,7 +36,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
 : "${STEALTHVM_SIDECHAN_ENABLE:=1}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 # R10 D2 write-shadow (tsx-ctrl-write-shadow.patch): 0=R9 D4 static corpus,
 # 1=per-vCPU write-shadow. The shadow's reset seed (kvm.ko param
 # stealthvm_profile_tsx_ctrl) MUST equal the effective TSX_CTRL; leave
@@ -196,9 +195,9 @@ sc_preflight() {
     [[ -r "${PROFILE_CORPUS}" ]] || warn "profile corpus ${PROFILE_CORPUS} not found"
     [[ -r "${PROCBASED_CORPUS}" ]] || warn "procbased-ctls2 corpus ${PROCBASED_CORPUS} not found"
     if [[ "${KVM_PATCH}" == "true" ]]; then
-        [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die_m "bad KVM_SRC_DIR"
         [[ -r "${PATCH_DIR}/${PATCH_FILE}" ]] || die_m "missing ${PATCH_FILE}"
         have patch make depmod || die_m "need patch/make/depmod"
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
     fi
 }
 

@@ -31,7 +31,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_VM_UUID_ENABLE:=1}"
 : "${STEALTHVM_VM_UUID_UNINSTALL:=0}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 
 PATCH_DIR="${STEALTHVM_ROOT}/patches/kvm"
 SUMMARY_FILE="${STEALTHVM_RUN_DIR}/${MODULE_NAME}.summary"
@@ -52,9 +51,9 @@ vu_preflight() {
     [[ -r "${HELPER_SRC}" ]] || die_m "missing ${HELPER_SRC}"
     [[ -r "${HOOK_SRC}"   ]] || die_m "missing ${HOOK_SRC}"
     if [[ "${KVM_PATCH}" == "true" ]]; then
-        [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] || die_m "bad KVM_SRC_DIR"
         [[ -r "${PATCH_DIR}/stealthvm-uuid-ioctl.patch" ]] || die_m "missing patch"
         have patch make depmod || die_m "need patch/make/depmod"
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
     fi
     vu_plan_top_hook
 }
