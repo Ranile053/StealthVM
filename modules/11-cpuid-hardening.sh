@@ -130,6 +130,16 @@ validate_topology() {
         # 는 모든 코어에 동일한 T 를 적용하므로 (혼합 SMT + 물리코어 수) 를 동시에 표현 불가.
         local expected_logical=$(( sockets * (pcores * pthreads + ecores * ethreads) ))
         local symmetric_reports=$(( sockets * cores * threads ))
+        # R25: with the QEMU v22 hybrid profile the P/E APIC map and the
+        # per-core-type CPUID 0x1A/0x1F values are injected by QEMU, so the
+        # stock-QEMU limitations below do not apply.  Keep the XML topology
+        # symmetric (24c/24t here); QEMU v22 supplies the core types.
+        if [[ "${STEALTHVM_HYBRID_PROFILE:-off}" == "arl-hx" \
+              && "$pthreads" == "1" && "$ethreads" == "1" \
+              && "$expected_logical" == "$symmetric_reports" ]]; then
+            log_ok "하이브리드 프로파일 '${STEALTHVM_HYBRID_PROFILE}': ${pcores}P(×${pthreads}T)+${ecores}E(×${ethreads}T) = ${tcores}c/${tthreads}t — QEMU v22 가 P/E APIC ID·0x1A·0x1F(비대칭 EBX)를 주입한다 — strict 허용."
+            return 0
+        fi
         log_warn "하이브리드 SKU '$brand' ($sku): ${pcores}P(×${pthreads}T)+${ecores}E(×${ethreads}T) = ${tcores}c/${tthreads}t, 기대 논리 CPU=${expected_logical}."
         log_warn "  현재 대칭 <topology sockets=${sockets} cores=${cores} threads=${threads}> 는 ${symmetric_reports} 논리 CPU(코어×스레드)를 보고 — 혼합 SMT 와 물리코어 수를 동시에 표현 불가."
         log_warn "  (cores=${tcores} threads=2 => $((sockets*tcores*2)) 논리(≠${expected_logical}); cores=${pcores} threads=2 => $((sockets*pcores*2)) 논리이나 물리 ${pcores}c(≠${tcores}); 어느 대칭 조합도 동시 충족 불가.)"
@@ -145,12 +155,6 @@ validate_topology() {
         #   • CPUID.7.0.EDX[15](Hybrid) 비트 이름 미정의 → <feature>/-cpu 로 제어 불가:
         #     target/i386/cpu.c:1219-1230 (FEAT_7_0_EDX.feat_names[15]=NULL).
         log_warn "  stock QEMU 11.0.3 는 코어별 SMT 폭 차등과 CPUID 0x1A core-type 를 방출할 수 없다 (소스 근거는 docs/r23-apic-topology.md)."
-        if [[ "${STEALTHVM_HYBRID_PROFILE:-off}" == "arl-hx" \
-              && "$pthreads" == "1" && "$ethreads" == "1" \
-              && "$expected_logical" == "$symmetric_reports" ]]; then
-            log_ok "하이브리드 프로파일 '${STEALTHVM_HYBRID_PROFILE}': QEMU v22 가 P/E APIC ID·0x1A·0x1F(비대칭 EBX)를 주입한다 — strict 허용."
-            return 0
-        fi
         if [[ "$strict" == "true" ]]; then
             die "CPUID_STRICT=true — 하이브리드 P+E 를 stock QEMU 11.0.3/libvirt 로 충실히 열거할 수 없어 fail-closed.
        근거(읽기 전용 소스): 토폴로지는 단일 대칭곱(threads_per_core=ms->smp.threads, hw/i386/x86.c:56;

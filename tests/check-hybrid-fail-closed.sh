@@ -71,6 +71,7 @@ run_val() {
         exec 2>&1
         unset VM_SOCKETS VM_CORES VM_THREADS VM_VCPUS
         unset CPUID_BRAND CPUID_VENDOR CPUID_STRICT CPUID_1F_MODE
+        unset STEALTHVM_HYBRID_PROFILE
         for assignment in "$@"; do export "$assignment"; done
         log_info() { :; }
         log_ok()   { echo "[OK] $*"; }
@@ -169,6 +170,20 @@ if (( hybrid_count >= 6 )); then
     pass "registry exercised ${hybrid_count} hybrid SKUs"
 else
     fail "expected >=6 hybrid SKUs, saw ${hybrid_count} (registry shrank?)"
+fi
+
+# R25: the arl-hx profile (QEMU v22) resolves the hybrid topology limitation
+# for the no-SMT Ultra 9 275HX: strict must pass and the stock-QEMU warnings
+# must not be emitted.
+run_val CPUID_STRICT=true CPUID_BRAND="$(brand_from_key ULTRA_9_275HX)" \
+        STEALTHVM_HYBRID_PROFILE=arl-hx \
+        VM_SOCKETS=1 VM_CORES=24 VM_THREADS=1 VM_VCPUS=24
+if [[ "$RC" -eq 0 && "$OUT" == *"QEMU v22"* \
+      && "$OUT" != *"stock QEMU"* && "$OUT" != *"[WARN]"* ]]; then
+    pass "arl-hx profile: Ultra 9 275HX allowed without stock-QEMU warnings"
+else
+    fail "arl-hx profile did not suppress stock-QEMU warnings (rc=$RC)"
+    printf '  out: %s\n' "$OUT" >&2
 fi
 
 echo ""
