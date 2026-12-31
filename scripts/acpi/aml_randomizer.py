@@ -324,7 +324,9 @@ def _check_no_live_local7(body: str, method_name: str) -> None:
 _DEAD_POOL = (
     "Store (Zero, Local7)",
     "Add (Zero, Zero, Local7)",
-    "If (Zero) { Return (Zero) }",
+    # Never put a Return here: every method gets these, and iasl rejects an
+    # Integer return (Error 6105) where the name must return something else.
+    "If (Zero) { Store (Zero, Local7) }",
     # SV-066: a method may begin with any pool entry (sampling is with
     # replacement), so every entry's FIRST Local7 op must be a write. The old
     # "Increment (Local7)" read Local7 before any store -> if picked first the

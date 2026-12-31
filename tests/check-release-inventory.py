@@ -34,9 +34,9 @@ require(priority[-1] == "patches/kvm/host-mmio-read-emulation.patch" and
         not any(ROOT.glob("patches/host-mmio/*.patch")), "host-MMIO must ship once at the end of the KVM series")
 qemu = list(ROOT.glob("patches/qemu-*/*.patch"))
 hunks = sum(len(re.findall("^@@ ", read(p), re.M)) for p in qemu)
-require((len(priority), len(qemu), hunks) == (44, 29, 125), "update the patch inventory")
+require((len(priority), len(qemu), hunks) == (44, 29, 127), "update the patch inventory")
 for token in ("검사 20개", "44개", "QEMU 패치 29개", "01, 02, 03, 05, 06, 07"):
     require(token in read("README.md"), f"README missing {token}")
-for token in ("20 gates", "44 KVM patches", "29 QEMU patches", "125 QEMU hunks"):
+for token in ("20 gates", "44 KVM patches", "29 QEMU patches", "127 QEMU hunks"):
     require(token in read("docs/kvm-build-validation.md"), f"validation guide missing {token}")
-print("ok: base 01-03/05-07, 20+1 checks, 44 KVM, 29 QEMU / 125 hunks")
+print("ok: base 01-03/05-07, 20+1 checks, 44 KVM, 29 QEMU / 127 hunks")

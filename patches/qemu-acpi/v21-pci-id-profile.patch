@@ -43,7 +43,7 @@ diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_po
  
  #define TYPE_GEN_PCIE_ROOT_PORT                "pcie-root-port"
  OBJECT_DECLARE_SIMPLE_TYPE(GenPCIERootPort, GEN_PCIE_ROOT_PORT)
-@@ -140,9 +141,18 @@
+@@ -140,9 +141,22 @@
      DeviceClass *dc = DEVICE_CLASS(klass);
      PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
      PCIERootPortClass *rpc = PCIE_ROOT_PORT_CLASS(klass);
@@ -52,11 +52,15 @@ diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_po
 -    k->vendor_id = PCI_VENDOR_ID_REDHAT;
 -    k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;
 +    if (id) {
-+        k->vendor_id            = id->vendor_id;
-+        k->device_id            = id->device_id;
-+        k->subsystem_vendor_id  = id->subsystem_vendor_id;
-+        k->subsystem_id         = id->subsystem_id;
-+        k->revision             = id->revision;
++        k->vendor_id    = id->vendor_id;
++        k->device_id    = id->device_id;
++        k->revision     = id->revision;
++        /*
++         * Root ports have a type 1 header: PCIDeviceClass.subsystem_* must
++         * stay 0 (asserted in pci.c), the IDs go in the SSVID capability.
++         */
++        rpc->ssvid      = id->subsystem_vendor_id;
++        rpc->ssid       = id->subsystem_id;
 +    } else {
 +        k->vendor_id = PCI_VENDOR_ID_REDHAT;
 +        k->device_id = PCI_DEVICE_ID_REDHAT_PCIE_RP;
@@ -64,6 +68,30 @@ diff --git a/hw/pci-bridge/gen_pcie_root_port.c b/hw/pci-bridge/gen_pcie_root_po
      dc->desc = "PCI Express Root Port";
      dc->vmsd = &vmstate_rp_dev;
      device_class_set_props(dc, gen_rp_props);
+diff --git a/hw/pci-bridge/pcie_root_port.c b/hw/pci-bridge/pcie_root_port.c
+--- a/hw/pci-bridge/pcie_root_port.c
++++ b/hw/pci-bridge/pcie_root_port.c
+@@ -75,7 +75,8 @@
+     }
+     pcie_port_init_reg(d);
+ 
+-    rc = pci_bridge_ssvid_init(d, rpc->ssvid_offset, dc->vendor_id,
++    rc = pci_bridge_ssvid_init(d, rpc->ssvid_offset,
++                               rpc->ssvid ? rpc->ssvid : dc->vendor_id,
+                                rpc->ssid, errp);
+     if (rc < 0) {
+         error_append_hint(errp, "Can't init SSV ID, error %d\n", rc);
+diff --git a/include/hw/pci/pcie_port.h b/include/hw/pci/pcie_port.h
+--- a/include/hw/pci/pcie_port.h
++++ b/include/hw/pci/pcie_port.h
+@@ -92,6 +92,7 @@
+     int ssvid_offset;
+     int acs_offset;    /* If nonzero, optional ACS capability offset */
+     int ssid;
++    uint16_t ssvid;    /* SSVID capability vendor; if 0, use vendor_id */
+ };
+ 
+ #endif /* QEMU_PCIE_PORT_H */
 diff --git a/hw/i386/fw_cfg.c b/hw/i386/fw_cfg.c
 --- a/hw/i386/fw_cfg.c
 +++ b/hw/i386/fw_cfg.c
@@ -111,7 +139,7 @@ diff --git a/hw/nvram/fw_cfg-acpi.c b/hw/nvram/fw_cfg-acpi.c
 diff --git a/include/hw/stealthvm-pci-profile.h b/include/hw/stealthvm-pci-profile.h
 --- /dev/null
 +++ b/include/hw/stealthvm-pci-profile.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,61 @@
 +/*
 + * StealthVM R25 (v21-pci-id-profile): keep QEMU-only PCI identities out of
 + * a bare-metal persona.
@@ -120,10 +148,16 @@ diff --git a/include/hw/stealthvm-pci-profile.h b/include/hw/stealthvm-pci-profi
 + *   xHCI     8086:7f6e  subsystem 8086:7270  rev 0x10
 + *   rootport 8086:7ecc  subsystem 17aa:3810  rev 0x10
 + *
-+ * Only the PCI class's vendor/device/subsystem/revision fields change; the
-+ * class code, programming interface and BAR layout stay untouched so the
-+ * inbox Windows USB/PCIe drivers still bind.  The env is supplied per-domain
-+ * by modules/06 as <qemu:env name='STEALTHVM_ICH9_PROFILE' .../>.
++ * Only the vendor/device/subsystem/revision IDs change; the class code,
++ * programming interface and BAR layout stay untouched so the inbox Windows
++ * USB/PCIe drivers still bind.  The env is supplied per-domain by modules/06
++ * as <qemu:env name='STEALTHVM_ICH9_PROFILE' .../>.
++ *
++ * Where the subsystem IDs live depends on the header type.  xHCI is a type 0
++ * endpoint and uses PCIDeviceClass.subsystem_*.  A root port is a type 1
++ * bridge, which has no such header registers (QEMU asserts that the class
++ * fields are 0), so its IDs are reported through the SSVID capability (0x0d)
++ * via PCIERootPortClass.ssvid/ssid.
 + */
 +#ifndef HW_STEALTHVM_PCI_PROFILE_H
 +#define HW_STEALTHVM_PCI_PROFILE_H

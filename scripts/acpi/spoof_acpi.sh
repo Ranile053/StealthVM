@@ -58,6 +58,10 @@ spoof_acpi() {
   # AutoVirt R3 ACPI spoof.  See file header for the delta over v2.
   (
     set -euo pipefail
+    # D3: bash ignores the `set -e` above when the caller tests this call
+    # (`spoof_acpi || ...`, `if spoof_acpi`). The steps that patch the sources and
+    # produce the tables therefore `exit 1` themselves. Do not move that to their
+    # call sites: `_compile_one ... || exit 1` turns `set -e` off inside the helper.
 
     # ── StealthVM native integration (R24 M9) ────────────────────────────────
     # spoof_acpi() was inherited verbatim from AutoVirt's modules/qemu.sh and
@@ -109,7 +113,9 @@ spoof_acpi() {
       if (( DRY_RUN )); then
         fmtr::info "[dry-run] sed -i on $f : $*"
       else
-        LC_ALL=C sed -i "$@" "$f"
+        LC_ALL=C sed -i "$@" "$f" || {
+          fmtr::error "spoof_acpi: sed failed on '$f'"; exit 1
+        }
       fi
     }
 
@@ -393,10 +399,14 @@ spoof_acpi() {
         aml_seed=$(printf '%08x' $(( RANDOM * 65537 + RANDOM )))
       fi
     fi
-    if (( ! DRY_RUN )); then
-      printf '%s\n' "$aml_seed" >"$aml_seed_file"
-      chmod 0644 "$aml_seed_file"
-    fi
+    # D4: the seed is persisted after the iasl step, once both tables compiled.
+    # The same seed fails the same way every time, so a failing one that an earlier
+    # run persisted is dropped; the next run then picks a new one.
+    _drop_failed_seed() {
+      [[ -f "$aml_seed_file" && "$(<"$aml_seed_file")" == "$aml_seed" ]] || return 0
+      rm -f -- "$aml_seed_file"
+      fmtr::warn "spoof_acpi: dropped persisted AML seed ${aml_seed} (SPOOF_ACPI_AML_SEED=${aml_seed} retries it)"
+    }
 
     # ---------------- per-sub-patch fingerprint ----------------
     declare -A FP=(
@@ -429,6 +439,9 @@ spoof_acpi() {
 
     # ---------------- backups ----------------
     if (( ! DRY_RUN )); then
+      # The stamp describes a finished run. Without this, a run that patches the
+      # sources and then fails would leave the older stamp vouching for them.
+      rm -f -- "$stamp"
       [[ -f "${h}.autovirt.orig"       ]] || cp "$h"       "${h}.autovirt.orig"
       [[ -f "${c}.autovirt.orig"       ]] || cp "$c"       "${c}.autovirt.orig"
       [[ -f "$fwcfg_c" && ! -f "${fwcfg_c}.autovirt.orig" ]] && cp "$fwcfg_c" "${fwcfg_c}.autovirt.orig"
@@ -453,23 +466,24 @@ spoof_acpi() {
         "s|^(#define[[:space:]]+ACPI_BUILD_CREATOR_ID[[:space:]]+)\"[^\"]*\"|\\1\"${esc_cid}\"|"
     fi
 
+    # These patterns use `|` for alternation, so it cannot also be the delimiter.
     if _changed oem_rev; then
       _run_sed_i "$c" -E \
-        "s|^(uint32_t[[:space:]]+acpi_build_oem_rev)[[:space:]]*(;|=[[:space:]]*(0|0x[0-9A-Fa-f]+)[[:space:]]*;)|\\1 = ${oem_rev_c};|"
+        "s#^(uint32_t[[:space:]]+acpi_build_oem_rev)[[:space:]]*(;|=[[:space:]]*(0|0x[0-9A-Fa-f]+)[[:space:]]*;)#\\1 = ${oem_rev_c};#"
     fi
     if _changed creator_rev; then
       _run_sed_i "$c" -E \
-        "s|^(uint32_t[[:space:]]+acpi_build_creator_rev)[[:space:]]*(;|=[[:space:]]*(0|0x[0-9A-Fa-f]+)[[:space:]]*;)|\\1 = ${cre_rev_c};|"
+        "s#^(uint32_t[[:space:]]+acpi_build_creator_rev)[[:space:]]*(;|=[[:space:]]*(0|0x[0-9A-Fa-f]+)[[:space:]]*;)#\\1 = ${cre_rev_c};#"
     fi
 
     if _changed pm_profile; then
       if (( pm_profile == 2 )); then
         fmtr::warn "Host FADT: Preferred_PM_Profile is 2 (Mobile) -- flipping QEMU build"
         _run_sed_i "$c" -E \
-          "s|(build_append_int_noprefix\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*,[[:space:]]*)[12]([[:space:]]*/\\*[[:space:]]*(Desktop|Mobile)[[:space:]]*\\*/[[:space:]]*,[[:space:]]*1[[:space:]]*\\)[[:space:]]*;)|\\12 /* Mobile */, 1);|"
+          "s#(build_append_int_noprefix\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*,[[:space:]]*)[12]([[:space:]]*/\\*[[:space:]]*(Desktop|Mobile)[[:space:]]*\\*/[[:space:]]*,[[:space:]]*1[[:space:]]*\\)[[:space:]]*;)#\\12 /* Mobile */, 1);#"
       else
         _run_sed_i "$c" -E \
-          "s|(build_append_int_noprefix\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*,[[:space:]]*)[12]([[:space:]]*/\\*[[:space:]]*(Desktop|Mobile)[[:space:]]*\\*/[[:space:]]*,[[:space:]]*1[[:space:]]*\\)[[:space:]]*;)|\\11 /* Desktop */, 1);|"
+          "s#(build_append_int_noprefix\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*,[[:space:]]*)[12]([[:space:]]*/\\*[[:space:]]*(Desktop|Mobile)[[:space:]]*\\*/[[:space:]]*,[[:space:]]*1[[:space:]]*\\)[[:space:]]*;)#\\11 /* Desktop */, 1);#"
       fi
     fi
 
@@ -488,7 +502,7 @@ spoof_acpi() {
     if [[ -f "$fwcfg_c" && -n "$dma_sig_hex" ]] && _changed dma_sig; then
       local dma_sig_c="0x${dma_sig_hex}ULL"
       _run_sed_i "$fwcfg_c" -E \
-        "s|(static[[:space:]]+uint64_t[[:space:]]+fw_cfg_dma_signature[[:space:]]*=[[:space:]]*)(FW_CFG_DMA_SIGNATURE_DEFAULT|FW_CFG_DMA_SIGNATURE|0x[0-9A-Fa-f]+[ULul]*)([[:space:]]*;)|\\1${dma_sig_c}\\3|"
+        "s#(static[[:space:]]+uint64_t[[:space:]]+fw_cfg_dma_signature[[:space:]]*=[[:space:]]*)(FW_CFG_DMA_SIGNATURE_DEFAULT|FW_CFG_DMA_SIGNATURE|0x[0-9A-Fa-f]+[ULul]*)([[:space:]]*;)#\\1${dma_sig_c}\\3#"
     fi
 
     # ---------------- model/OEM pool + nameplate randomization ----------------
@@ -626,13 +640,13 @@ spoof_acpi() {
 
       # ---- execution (real path only below this point) ----
       if (( promote )); then
-        cp "$f" "$tmpl"
+        cp "$f" "$tmpl" || exit 1
       fi
       [[ -f "$tmpl" ]] || {
         fmtr::warn "spoof_acpi: DSL template '${tmpl}' missing -- skipping"
         return 0
       }
-      cp "$tmpl" "$f"
+      cp "$tmpl" "$f" || exit 1
 
       local E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 E11 E12 E13 E14 E15 E16
       E1=$(_sed_rhs_escape "$dsl_oem_id_trim")
@@ -662,7 +676,7 @@ spoof_acpi() {
         -e "s|__BATT_RATE_D__|${E12}|g"    -e "s|__BATT_VOLT_D__|${E13}|g" \
         -e "s|__BATT_RATE_C__|${E14}|g"    -e "s|__BATT_VOLT_C__|${E15}|g" \
         -e "s|__BATT_START_RMC__|${E16}|g" \
-        "$f"
+        "$f" || { fmtr::error "spoof_acpi: sentinel substitution failed on '$f'"; exit 1; }
     }
     _apply_sentinels "$batt_dsl" "$ssdt_rev_batt"
     _apply_sentinels "$dev_dsl"  "$ssdt_rev_dev"
@@ -684,27 +698,28 @@ spoof_acpi() {
           return 0
         fi
         local tmp_in
-        tmp_in=$(mktemp "${f}.rand.XXXXXX")
-        cp "$f" "$tmp_in"
+        tmp_in=$(mktemp "${f}.rand.XXXXXX") || exit 1
+        cp "$f" "$tmp_in" || exit 1
         if ! python3 -I "$aml_rand" --seed "$aml_seed" --in "$tmp_in" --out "$f" \
              >>"$LOG_FILE" 2>&1; then
           fmtr::error "spoof_acpi: aml_randomizer failed on '$f' -- see $LOG_FILE"
           rm -f -- "$tmp_in"
-          return 1
+          _drop_failed_seed
+          exit 1
         fi
         rm -f -- "$tmp_in"
       }
       _randomize_one "$batt_dsl"
       _randomize_one "$dev_dsl"
-      fmtr::info "spoof_acpi: AML randomization seed = ${aml_seed}  (persisted in ${aml_seed_file})"
+      fmtr::info "spoof_acpi: AML randomization seed = ${aml_seed}  (persisted in ${aml_seed_file} once both tables compile)"
     fi
 
     # ---------------- iasl compile ----------------
     if (( ! DRY_RUN )); then
-      $ROOT_ESC mkdir -p "$OUT_DIR/firmware"
+      $ROOT_ESC mkdir -p "$OUT_DIR/firmware" || exit 1
     fi
     local tmp_build
-    tmp_build=$(mktemp -d)
+    tmp_build=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$tmp_build"' EXIT
 
     _compile_one() {
@@ -718,7 +733,7 @@ spoof_acpi() {
         fi
         return 0
       fi
-      cp "$src" "$tmp_build/${name}.dsl"
+      cp "$src" "$tmp_build/${name}.dsl" || exit 1
       # -vs quiets the signon banner, -vr quiets the version banner.
       # The .aml bytes still carry iasl's CreatorID/CreatorRev at
       # offsets 28/32; _strip_iasl_banner below overwrites them.
@@ -726,25 +741,33 @@ spoof_acpi() {
       # optimizations, so keep the compiler flags to the supported subset.
       if ! ( cd "$tmp_build" && iasl -oa -vs -vr -p "$name" "${name}.dsl" ) >>"$LOG_FILE" 2>&1; then
         fmtr::error "spoof_acpi: iasl failed on ${name}.dsl -- see $LOG_FILE"
-        return 1
+        _drop_failed_seed
+        exit 1
       fi
       [[ -f "$tmp_build/${name}.aml" ]] || {
-        fmtr::error "spoof_acpi: iasl produced no ${name}.aml"; return 1
+        fmtr::error "spoof_acpi: iasl produced no ${name}.aml"; exit 1
       }
       # Strip BEFORE install -- $tmp_build/*.aml is owned by the invoking
       # user, so the helper doesn't need elevation.
       if ! _strip_iasl_banner "$tmp_build/${name}.aml" "$creator_id" "$cre_rev_c"; then
         fmtr::error "spoof_acpi: banner strip failed on ${name}.aml"
-        return 1
+        exit 1
       fi
       $ROOT_ESC install -m 0644 -- "$tmp_build/${name}.aml" "$OUT_DIR/firmware/${name}.aml" \
-        || $ROOT_ESC cp -f -- "$tmp_build/${name}.aml" "$OUT_DIR/firmware/${name}.aml"
+        || $ROOT_ESC cp -f -- "$tmp_build/${name}.aml" "$OUT_DIR/firmware/${name}.aml" \
+        || { fmtr::error "spoof_acpi: cannot install '$OUT_DIR/firmware/${name}.aml'"; exit 1; }
       $ROOT_ESC chown "${SUDO_USER:-$USER}:${SUDO_USER:-$USER}" \
         "$OUT_DIR/firmware/${name}.aml" 2>/dev/null || true
       fmtr::info "spoof_acpi: compiled '$OUT_DIR/firmware/${name}.aml'"
     }
     _compile_one "$batt_dsl"
     _compile_one "$dev_dsl"
+
+    # D4: both tables compiled with this seed, so later builds may reuse it.
+    if (( ! DRY_RUN )); then
+      printf '%s\n' "$aml_seed" >"$aml_seed_file"
+      chmod 0644 "$aml_seed_file"
+    fi
 
     # ---------------- mobile-host SSDT copy (iasl -d, not ASCII grep) ----------------
     if (( pm_profile == 2 )); then
