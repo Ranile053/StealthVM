@@ -44,7 +44,6 @@ have() { local _c; for _c in "$@"; do command -v "$_c" >/dev/null 2>&1 || return
 : "${STEALTHVM_HV_REF_TSC_RECOMPUTE:=1}"
 : "${STEALTHVM_HV_NESTED_TLFS5:=1}"
 : "${KVM_PATCH:=false}"
-: "${KVM_SRC_DIR:=/usr/src/linux-stealthvm}"
 : "${STEALTHVM_RUN_DIR:=/var/lib/stealthvm/run}"
 : "${STEALTHVM_SEED:?STEALTHVM_SEED must be set in stealthvm.conf (operator-provided; no module auto-generates it) -- AR-15}"
 
@@ -156,11 +155,10 @@ hv_preflight() {
         || die "required bundle file missing/unreadable (install aborted before any write): ${APPLY_SCRIPT_SRC}"
 
     if [[ "${KVM_PATCH}" == "true" ]]; then
-        [[ -d "${KVM_SRC_DIR}/arch/x86/kvm" ]] \
-            || die "KVM_PATCH=true but ${KVM_SRC_DIR} is not a kernel source tree"
         [[ -r "${PATCH_FILE}" ]] || die "patch file not found: ${PATCH_FILE}"
         have patch || die "'patch' command missing"
         have make  || die "'make' command missing"
+        stealthvm_kvm_select_tree   # sets KVM_SRC_DIR
     fi
 }
 

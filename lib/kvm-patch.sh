@@ -1,15 +1,48 @@
 # shellcheck shell=bash
 # KVM 패치를 커널 소스에 적용하고, 빌드한 모듈을 설치한다. lib/file-txn.sh 다음에 읽는다.
 #
+#   stealthvm_kvm_select_tree
 #   stealthvm_kvm_patch_install NAME TREE PATCH...
 #
-# 끝까지 성공하거나 이전 상태로 되돌린다. 패치가 바꿀 소스와 이미 설치된 모듈을 먼저 백업하므로,
-# 패치가 중간까지만 적용되었거나 빌드가 실패해도 원본으로 돌아간다. 복원을 확인하지 못하면 백업을
-# 남기고 위치를 알린다. 빌드가 만든 중간 파일은 지우지 않는다. 모두 이미 적용된 트리는 건너뛴다.
+# stealthvm_kvm_select_tree 는 쓸 트리를 KVM_SRC_DIR 에 정한다. host 를 바꾸기 전에 부른다.
+# 모듈 08 이 패치한 트리가 있으면 그것만 쓰고, 08 의 check 가 확인하지 못하면 중단한다. 08 의
+# 패치는 서로 겹쳐 있어 하나만 따로 맞춰 볼 수 없고, 다른 트리에서 빌드하면 08 이 설치한 모듈을
+# 패치가 빠진 것으로 덮어쓴다.
+#
+# stealthvm_kvm_patch_install 은 끝까지 성공하거나 이전 상태로 되돌린다. 패치가 바꿀 소스와 이미
+# 설치된 모듈을 먼저 백업하므로, 패치가 중간까지만 적용되었거나 빌드가 실패해도 원본으로 돌아간다.
+# 복원을 확인하지 못하면 백업을 남기고 위치를 알린다. 빌드가 만든 중간 파일은 지우지 않는다. 모두
+# 이미 적용된 트리는 건너뛴다.
+
+# patches/kvm 전체가 적용·빌드·설치된 것을 모듈 08 이 확인한 트리
+KVM_READY_TREE=""
+
+stealthvm_kvm_select_tree() {
+    local tree="${KVM_SRC_DIR:-}" release
+    : "${tree:=/usr/src/linux-stealthvm}"
+    if [[ -e /opt/stealthvm/build/kvm-patch-manifest.txt || -e "$tree/arch/x86/kvm/stealthvm-kvm.sha256" ]]; then
+        KVM_READY_TREE="$(bash "$STEALTHVM_ROOT/modules/08-kvm-patch.sh" check "${KVM_SRC_DIR:-}")" \
+            || die "모듈 08 이 패치한 KVM 을 확인하지 못함. 위 오류에 방법이 없으면 STEALTHVM_KVM_BUILD=1 로 모듈 08 을 다시 실행한 뒤 재시도하세요"
+        KVM_SRC_DIR="$KVM_READY_TREE"
+        return 0
+    fi
+
+    # 배포판의 헤더 패키지에도 arch/x86/kvm 폴더는 있다.
+    [[ -f "$tree/arch/x86/kvm/x86.c" ]] \
+        || die "KVM 소스가 있는 커널 트리가 아님: $tree. STEALTHVM_KVM_BUILD=1 로 모듈 08 을 먼저 실행하세요"
+    release="$(cat "$tree/include/config/kernel.release" 2>/dev/null)" || release=""
+    [[ "$release" == "$(uname -r)" ]] \
+        || die "실행 커널 $(uname -r) 용으로 준비된 트리가 아님: $tree (${release:-준비되지 않음})"
+    KVM_SRC_DIR="$tree"
+}
 
 stealthvm_kvm_patch_install() {
     local name="$1" tree="$2" release patch out line ko applied=0 files=() kos=()
     shift 2
+    if [[ -n "$KVM_READY_TREE" && "$tree" == "$KVM_READY_TREE" ]]; then
+        log_info "모듈 08 이 이미 적용해 빌드·설치함: ${*##*/} ($tree)"
+        return 0
+    fi
     release="$(uname -r)" || die "커널 버전을 확인하지 못함"
     txn_begin "$name-kvm"
 

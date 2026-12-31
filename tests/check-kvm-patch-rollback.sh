@@ -40,6 +40,7 @@ for name in tsc-deadline-latency nested-vmx-msr-mask; do make_patch "$name" 9 tw
 fresh() {   # 처음 상태로 되돌리고 모든 대역을 정상 동작으로 만든다
     rm -rf -- "${TREE:?}" "${H:?}/lib/modules" "${RUNDIR:?}"
     mkdir -p "$KVM" "$UPDATES"; seq -f 'line %g' 1 14 >"$KVM/x86.c"; touch -d 2020-01-01 "$KVM/x86.c"
+    mkdir -p "$TREE/include/config"; echo test >"$TREE/include/config/kernel.release"
     echo old-kvm >"$UPDATES/kvm.ko"; echo old-intel >"$UPDATES/kvm-intel.ko"
     files >"$S/before"
     stub make "$GOOD_MAKE"; stub depmod; stub install "$INSTALL_STUB"; rm -f -- "$S/bin/patch"
