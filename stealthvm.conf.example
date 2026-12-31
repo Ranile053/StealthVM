@@ -324,6 +324,26 @@ QEMU_BUILD_TYPE="release"
 ACPI_AUTOVIRT_BASE_PATCH=""
 ACPI_AML_SEED=""
 
+# ── ACPI 배터리 프로필 (모듈 09 spoof_acpi, 선택) ─────────────
+# 비워 두면 기존 model_oem_pool/랜덤 동작. 값을 지정하면 해당 필드만 고정된다.
+# 시리얼은 이 설정과 무관하게 매 실행 8자리 대문자 hex 랜덤으로 생성된다.
+# 단위: DESIGN/LFC/START_RMC=mWh, DVOLT/VOLT_*=mV, RATE_*=mW.
+# 실행 호스트의 /sys/class/power_supply/BAT*/ 값 매핑:
+#   model_name, manufacturer, energy_full_design/1000, energy_full/1000,
+#   voltage_min_design/1000, cycle_count, energy_now/1000, voltage_now/1000
+# 아래는 예시 값(99.9Wh, 15.52V 설계)이다. 본인 배터리의 값으로 바꿔서 사용한다.
+#BATT_MODEL="L24M4PC1"
+#BATT_OEM="SMP"
+#BATT_DESIGN_MWH="99900"
+#BATT_LFC_MWH="99900"
+#BATT_DVOLT_MV="15520"
+#BATT_CYCLES="4"
+#BATT_RATE_D_MW="12488"
+#BATT_VOLT_D_MV="15520"
+#BATT_RATE_C_MW="33300"
+#BATT_VOLT_C_MV="16529"
+#BATT_START_RMC_MWH="75770"
+
 # ── R23 F7: WAET (Windows ACPI Emulated Devices Table) 방출 정책 ──────────
 # 물리 머신에서 WAET 는 선택적이며 그 존재 자체가 플랫폼 프로파일 속성이다.
 # 업스트림 QEMU 11.0.3 은 build_waet() 로 WAET 를 무조건 방출한다. 이 정책은
