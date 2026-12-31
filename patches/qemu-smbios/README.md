@@ -8,6 +8,7 @@ version-sorted order; the per-patch gate is declared in its `gate_for` map.
 | --- | --- | --- |
 | `v1-amd-genoa.patch` | `profile-env` | AMD EPYC Genoa/Bergamo/Siena/Turin Type 4 persona |
 | `v2-type4-fidelity.patch` | `-` (always) | Optional exact Type 4 fields |
+| `v3-smbios-36.patch` | `-` (always) | 64-bit SMBIOS anchor by default, anchor version 3.6 |
 
 ## `v2-type4-fidelity.patch` (QEMU Type 4 fidelity)
 
@@ -47,11 +48,53 @@ resolved `STEALTHVM_QEMU_BIN` contains the new option names (that is, the
 patched QEMU is actually installed).  Stock QEMU rejects unknown
 `-smbios` options, so the module omits them and warns instead.
 
+## `v3-smbios-36.patch` (anchor version)
+
+The stock machine class leaves `smbios-entry-point-type` at `auto`, which
+prefers the 32-bit SMBIOS 2.8 anchor.  The v3 patch selects the 64-bit
+anchor by default and changes its reported version from 3.0 to 3.6.
+This is the anchor-level half of the host match; the Type 4 structure
+length and Thread Enabled field are supplied by the host's own Type 4
+blob (see below).
+
+## Host-original SMBIOS tables (module 10)
+
+QEMU's existing `-smbios file=` interface accepts a raw SMBIOS structure.
+When the selected profile sets `PROF_HOST_SMBIOS_RAW=1` (the Lenovo
+Legion 9 profile does), modules/10:
+
+1. reads `/sys/firmware/dmi/tables/DMI` with `sudo`;
+2. extracts the host's Type 4, 7, 16, 17, 19 and 20 structures via
+   `scripts/extract_smbios_tables.py` into `/opt/stealthvm/smbios-host/`;
+3. passes each structure as `-smbios file=<path>`;
+4. omits its generated Type 4 and Type 17 arguments, because QEMU
+   rejects fields for a type whose binary blob is already loaded.
+
+This is what makes the remaining details exact rather than approximated:
+
+- the host's Type 4 already has the 51-byte SMBIOS 3.6 layout, Thread
+  Enabled, the original handle and cache handles;
+- the host's Type 7 tables are present at the handles referenced by
+  Type 4 (including split L1 instruction/data entries and any hybrid
+  per-core tables present in firmware);
+- the host's Type 16/17/19/20 memory inventory is used verbatim, so the
+  QEMU Type 17 global singleton no longer matters.
+
+QEMU's built-in Type 4/16/17/19 builders skip those types when the
+corresponding blob is present.  The static profile values and the v2
+Type 4 options remain the fallback when the host DMI table cannot be
+read (for example a non-root run or a non-x86 host).
+
 ## Limits
 
-- QEMU still does not generate Type 7 Cache Information tables.  The
-  Type 4 cache handles can now match a host, but `dmidecode -t 7` has no
-  corresponding cache structures unless a separate patch adds them.
-- QEMU's SMBIOS entry point remains 3.0 with a 48-byte Type 4 table;
-  SMBIOS 3.6's Thread Enabled field and the larger table length are not
-  added here.
+- The raw-table path needs a privileged read of the host DMI table.  If
+  that is unavailable, the static fallback still has QEMU's 48-byte
+  Type 4, no Type 7 tables, and the single global Type 17 state.
+- The host's raw tables still must be copied before the domain starts;
+  module 10 installs the files with mode 0644 under
+  `/opt/stealthvm/smbios-host/`.
+- The guest's OS-visible RAM is still controlled by the VM memory
+  configuration (16 GiB in the target setup); the raw Type 16/17/19/20
+  tables describe the host's installed memory, not the memory backing
+  the guest.  The Type 4/7 identity and memory inventory match the host,
+  but actual usable RAM does not.
