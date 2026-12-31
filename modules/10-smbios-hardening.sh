@@ -353,36 +353,6 @@ gen_identity() {
         [[ -n "${SMBIOS_BOARD_SERIAL:-}" ]] && SN_BOARD="$SMBIOS_BOARD_SERIAL"
         [[ -n "${SMBIOS_CHASSIS_SERIAL:-}" ]] && SN_CHASSIS="$SMBIOS_CHASSIS_SERIAL"
     fi
-    # R25: prefer the real host's DMI serials over seed-generated AND
-    # configured values when explicitly enabled.  The product/board/chassis
-    # serials are root-readable sysfs attributes; a random "PFxxxxxx" or
-    # persisted sv_persist_id value looks plausible but is not the machine the
-    # SMBIOS, CPUID and ACPI persona claim to be.  Keep the current value when
-    # the host has no usable serial (container, VM, permission failure, or a
-    # sandbox without real sysfs).
-    if [[ "${SMBIOS_USE_HOST_SERIALS:-false}" == "true" ]]; then
-        local _host_serial _host_file _host_var
-        for _host_var in SN_SYSTEM SN_BOARD SN_CHASSIS; do
-            case "$_host_var" in
-                SN_SYSTEM)  _host_file=product_serial ;;
-                SN_BOARD)   _host_file=board_serial ;;
-                SN_CHASSIS) _host_file=chassis_serial ;;
-            esac
-            _host_serial="$(sudo cat "/sys/class/dmi/id/${_host_file}" 2>/dev/null | tr -d '\r\n' || true)"
-            case "${_host_serial,,}" in
-                ""|none|"not specified"|"to be filled by o.e.m."|"system serial number"|default\ string)
-                    : ;;
-                *)
-                    case "$_host_var" in
-                        SN_SYSTEM)  SN_SYSTEM="$_host_serial" ;;
-                        SN_BOARD)   SN_BOARD="$_host_serial" ;;
-                        SN_CHASSIS) SN_CHASSIS="$_host_serial" ;;
-                    esac
-                    ;;
-            esac
-        done
-        unset _host_serial _host_file _host_var
-    fi
     if [[ -z "${SMBIOS_SYS_UUID:-}" ]]; then
         local h; h=$(printf '%s' "$(smbios_seed):uuid" | sha256sum | cut -c1-32)
         SMBIOS_SYS_UUID="${h:0:8}-${h:8:4}-4${h:13:3}-8${h:17:3}-${h:20:12}"

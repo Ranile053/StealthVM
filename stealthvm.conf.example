@@ -89,8 +89,6 @@ SMBIOS_PROFILE="lenovo_legion_9_18iax10"
 # 결정론적 시드 — 빈 값이면 VM_NAME sha256 에서 자동 도출.
 # 재빌드 시 같은 VM 에 대해 동일한 serial/UUID 를 얻으려면 고정 값 지정.
 SMBIOS_SEED=""
-# R25: prefer real host DMI serials when readable (fallback: generated).
-SMBIOS_USE_HOST_SERIALS="false"
 
 # ── 공통 결정론적 시드 (modules 16/17/18/19/20) ──────────────
 # AR-15: STEALTHVM_SEED 는 timing(16)/HV-MSR(17)/IOMMU-ACPI(18)/rdtsc(19)/
