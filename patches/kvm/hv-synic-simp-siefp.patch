@@ -21,8 +21,9 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -155,3 +155,15 @@ MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
- 	"R10 D3: STIMERx reset defaults. 0=real HV (enable=0, sintx=0), 1=strict (full zero).");
+@@ -362,6 +362,18 @@
+ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entries,
+ 		int *nent, int maxnent);
  
 +static bool stealthvm_hv_synic_simp_v9 __read_mostly = true;
 +module_param_named(stealthvm_hv_synic_simp_v9, stealthvm_hv_synic_simp_v9, bool, 0444);
@@ -37,34 +38,36 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +static int stealthvm_hv_synic_wipe_page(struct kvm_vcpu *vcpu, u64 msr_data);
  static unsigned int stealthvm_hv_stimer_persona __read_mostly;
-@@ -1072,6 +1083,11 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic, u32 msr, u64 data,
- 	synic->version = data;
- 		break;
- 	case HV_X64_MSR_SIEFP:
+ module_param_named(stealthvm_hv_stimer_persona, stealthvm_hv_stimer_persona, uint, 0444);
+ MODULE_PARM_DESC(stealthvm_hv_stimer_persona,
+@@ -1303,6 +1315,11 @@
+  * On AMD builds return -ENOTTY so userspace cleanly detects "feature
+  * not present" instead of reading zero counters. Returns -EFAULT on
+  * copy failure.
 +		if (stealthvm_hv_is_active() &&
 +		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
 +		    (data & STEALTHVM_HV_SYNIC_SIEFP_ENABLE)) {
 +			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
 +		}
- 		if (data & HV_SYNIC_SIEFP_ENABLE)
- 			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
- 					    PAGE_SIZE)) {
-@@ -1094,6 +1110,11 @@ static int synic_set_msr(struct kvm_vcpu_hv_synic *synic, u32 msr, u64 data,
- 		synic->evt_page = data;
- 		break;
- 	case HV_X64_MSR_SIMP:
+  *
+  * Storage for stealthvm_hv_evmcs_trace is NOT defined here: R13 G4
+  * owns arch/x86/kvm/stealthvm_params.c (unconditional storage, gated
+@@ -1325,6 +1342,11 @@
+ 	memset(&out, 0, sizeof(out));
+ 	out.bit15_count     = READ_ONCE(hv_vcpu->evmcs_stats.bit15_count);
+ 	out.all_ffff_count  = READ_ONCE(hv_vcpu->evmcs_stats.all_ffff_count);
 +		if (stealthvm_hv_is_active() &&
 +		    READ_ONCE(stealthvm_hv_synic_simp_v9) &&
 +		    (data & STEALTHVM_HV_SYNIC_SIMP_ENABLE)) {
 +			(void)stealthvm_hv_synic_wipe_page(vcpu, data);
 +		}
- 		if (data & HV_SYNIC_SIMP_ENABLE)
- 			if (kvm_clear_guest(vcpu->kvm, data & PAGE_MASK,
- 					    PAGE_SIZE)) {
-@@ -2700,3 +2721,40 @@ void stealthvm_hv_ref_tsc_vm_resume(struct kvm *kvm)
+ 	out.total_vmentries = READ_ONCE(hv_vcpu->evmcs_stats.total_vmentries);
+ 
+ 	if (copy_to_user(argp, &out, sizeof(out)))
+@@ -4537,3 +4559,40 @@
  	(void)stealthvm_hv_write_ref_tsc_v9(kvm, true);
  }
- EXPORT_SYMBOL_GPL(stealthvm_hv_ref_tsc_vm_resume);
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_ref_tsc_vm_resume);
 +
 +/*
 + * R10 D3 (c): zero-fill the SIMP/SIEFP backing page AND lay out the

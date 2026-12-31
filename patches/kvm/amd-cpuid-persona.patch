@@ -40,8 +40,8 @@ AMD-persona override intent on the current translation unit:
 diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
 --- a/arch/x86/kvm/cpuid.c
 +++ b/arch/x86/kvm/cpuid.c
-@@ -30,6 +30,103 @@
- #include "xen.h"
+@@ -36,6 +36,103 @@
+ #include "x86.h"
  
  /*
 + * R11 D2 AMD persona CPUID synthesis.  Storage for stealthvm_amd_persona
@@ -144,7 +144,7 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
   * Unlike "struct cpuinfo_x86.x86_capability", kvm_cpu_caps doesn't need to be
   * aligned to sizeof(unsigned long) because it's not accessed via bitops.
   */
-@@ -1307,6 +1404,19 @@
+@@ -1974,6 +2071,19 @@
  
  	r = 0;
  
@@ -164,5 +164,6 @@ diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
  out:
  	put_cpu();
  
+
 -- 
 2.44.0

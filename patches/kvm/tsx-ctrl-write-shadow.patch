@@ -65,10 +65,10 @@ Signed-off-by: StealthVM <stealthvm@invalid>
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1000,6 +1000,15 @@
-
+@@ -1030,6 +1030,14 @@
+ 
  	u64 msr_kvm_poll_control;
-
+ 
 +	/*
 +	 * StealthVM R10 D2: per-vCPU write-shadow for IA32_TSX_CTRL (0x122).
 +	 * Mask: bits [1:0] == (RTM_DISABLE | TSX_CPUID_CLEAR); upper bits are
@@ -77,17 +77,38 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 +	 * `stealthvm_profile_tsx_ctrl` in vcpu_reset().
 +	 */
 +	u32 stealthvm_tsx_ctrl_shadow;
-+
- 	/* set at EPT violation at this point */
- 	unsigned long exit_qualification;
-
+ 	/* pv related host specific info */
+ 	struct {
+ 		bool pv_unhalted;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -231,6 +231,31 @@
- int __read_mostly pi_inject_timer = -1;
- module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
-
+@@ -10139,6 +10139,8 @@
+ 		kvm_load_guest_fpu(vcpu);
+ }
+ 
++extern void stealthvm_tsx_ctrl_reset_shadow(struct kvm_vcpu *vcpu);
++
+ void kvm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+ {
+ 	struct kvm_cpuid_entry2 *cpuid_0x1;
+@@ -10207,6 +10209,9 @@
+ 		vcpu->arch.ia32_misc_enable_msr = MSR_IA32_MISC_ENABLE_PEBS_UNAVAIL |
+ 						  MSR_IA32_MISC_ENABLE_BTS_UNAVAIL;
+ 
++		/* R10 D2: (re)seed per-vCPU TSX_CTRL shadow from profile corpus. */
++		stealthvm_tsx_ctrl_reset_shadow(vcpu);
++
+ 		__kvm_set_xcr(vcpu, 0, XFEATURE_MASK_FP);
+ 		kvm_msr_write(vcpu, MSR_IA32_XSS, 0);
+ 	}
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -97,6 +97,38 @@
+ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
+ 	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
+ 
 +/*
 + * StealthVM R10 D2: IA32_TSX_CTRL (MSR 0x122) per-vCPU shadow.
 + *
@@ -113,10 +134,17 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +MODULE_PARM_DESC(stealthvm_tsx_ctrl_shadow_enable,
 +	"R10 D2: route IA32_TSX_CTRL (0x122) read+write through per-vCPU shadow. Default 0 = upstream.");
 +
- /* Enable/disable PMU virtualization */
- bool __read_mostly enable_pmu = true;
- EXPORT_SYMBOL_GPL(enable_pmu);
-@@ -4207,6 +4232,21 @@
++void stealthvm_tsx_ctrl_reset_shadow(struct kvm_vcpu *vcpu)
++{
++	vcpu->arch.stealthvm_tsx_ctrl_shadow =
++		(u32)(stealthvm_profile_tsx_ctrl & STEALTHVM_TSX_CTRL_WRITE_MASK);
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_tsx_ctrl_reset_shadow);
++
+ 
+ 
+ 
+@@ -1946,6 +1978,21 @@
  			return 1;
  		vcpu->arch.msr_misc_features_enables = data;
  		break;
@@ -128,7 +156,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		 * metal regardless of host TSX_CTRL state.
 +		 */
 +		if (!stealthvm_tsx_ctrl_shadow_enable)
-+			return KVM_MSR_RET_INVALID;	/* fall through to upstream */
++			return KVM_MSR_RET_UNSUPPORTED;
 +		if (!msr_info->host_initiated &&
 +		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
 +			return 1;			/* #GP: guest without TSX_CTRL CPUID */
@@ -138,7 +166,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  #ifdef CONFIG_X86_64
  	case MSR_IA32_XFD:
  		if (!msr_info->host_initiated &&
-@@ -4687,14 +4727,6 @@
+@@ -2591,14 +2638,6 @@
  			return 0;
  		msr_info->data = vcpu->arch.arch_capabilities;
  		break;
@@ -151,15 +179,15 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 -		msr_info->data = vcpu->arch.ia32_tsx_ctrl;
 -		break;
  	case MSR_IA32_PERF_CAPABILITIES:
- 		if (!msr_info->host_initiated &&
- 		    !guest_cpuid_has(vcpu, X86_FEATURE_PDCM))
-@@ -4943,6 +4975,15 @@
+ 		if (!guest_cpu_cap_has(vcpu, X86_FEATURE_PDCM))
+ 			return KVM_MSR_RET_UNSUPPORTED;
+@@ -2843,6 +2882,15 @@
  	case MSR_MISC_FEATURES_ENABLES:
  		msr_info->data = vcpu->arch.msr_misc_features_enables;
  		break;
 +	case MSR_IA32_TSX_CTRL:
 +		if (!stealthvm_tsx_ctrl_shadow_enable)
-+			return KVM_MSR_RET_INVALID;	/* fall through to upstream */
++			return KVM_MSR_RET_UNSUPPORTED;
 +		if (!msr_info->host_initiated &&
 +		    !(vcpu->arch.arch_capabilities & ARCH_CAP_TSX_CTRL_MSR))
 +			return 1;			/* #GP: no TSX_CTRL CPUID */
@@ -169,14 +197,3 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
  	case MSR_K7_HWCR:
  		msr_info->data = vcpu->arch.msr_hwcr;
  		break;
-@@ -12844,6 +12885,10 @@
- 		vcpu->arch.ia32_misc_enable_msr = MSR_IA32_MISC_ENABLE_PEBS_UNAVAIL |
- 						  MSR_IA32_MISC_ENABLE_BTS_UNAVAIL;
-
-+		/* R10 D2: (re)seed per-vCPU TSX_CTRL shadow from profile corpus. */
-+		vcpu->arch.stealthvm_tsx_ctrl_shadow =
-+			(u32)(stealthvm_profile_tsx_ctrl & STEALTHVM_TSX_CTRL_WRITE_MASK);
-+
- 		__kvm_set_xcr(vcpu, 0, XFEATURE_MASK_FP);
- 		__kvm_set_msr(vcpu, MSR_IA32_XSS, 0, true);
- 	}

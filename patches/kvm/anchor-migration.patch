@@ -62,10 +62,9 @@
 #   STEALTHVM_ANCHOR_FLAG_NO_INIT   = 1<<2  GET: do not lazy-init
 
 diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
-index abcd001..abcd002 100644
 --- a/include/uapi/linux/kvm.h
 +++ b/include/uapi/linux/kvm.h
-@@ -1580,6 +1580,29 @@
+@@ -1370,6 +1370,29 @@
  #define KVM_GET_SREGS             _IOR(KVMIO,  0x83, struct kvm_sregs)
  #define KVM_SET_SREGS             _IOW(KVMIO,  0x84, struct kvm_sregs)
  #define KVM_TRANSLATE             _IOWR(KVMIO, 0x85, struct kvm_translation)
@@ -93,13 +92,12 @@ index abcd001..abcd002 100644
 +#define KVM_SET_STEALTHVM_ANCHOR_STATE _IOWR(KVMIO, 0xfb, struct stealthvm_anchor_state)
 +
  #define KVM_INTERRUPT             _IOW(KVMIO,  0x86, struct kvm_interrupt)
- /* KVM_DEBUG_GUEST is no longer supported, use KVM_SET_GUEST_DEBUG instead */
- #define KVM_DEBUG_GUEST           __KVM_DEPRECATED_VCPU_W_0x87
+ #define KVM_GET_MSRS              _IOWR(KVMIO, 0x88, struct kvm_msrs)
+ #define KVM_SET_MSRS              _IOW(KVMIO,  0x89, struct kvm_msrs)
 diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
-index abcd003..abcd004 100644
 --- a/arch/x86/kvm/hyperv.h
 +++ b/arch/x86/kvm/hyperv.h
-@@ -163,6 +163,10 @@
+@@ -315,6 +315,10 @@
  	return !(to_kvm_hv(vcpu->kvm)->hv_invtsc_control & HV_EXPOSE_INVARIANT_TSC);
  }
  
@@ -111,10 +109,9 @@ index abcd003..abcd004 100644
  
  void kvm_hv_setup_tsc_page(struct kvm *kvm,
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
-index 7c2dac6..bf7bb64 100644
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -2705,6 +2705,155 @@ int kvm_vm_ioctl_hv_eventfd(struct kvm *kvm, struct kvm_hyperv_eventfd *args)
+@@ -3655,6 +3655,155 @@
  	return kvm_hv_eventfd_assign(kvm, args->conn_id, args->fd);
  }
  
@@ -192,7 +189,7 @@ index 7c2dac6..bf7bb64 100644
 +	memzero_explicit(&s, sizeof(s));
 +	return 0;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_hv_get_anchor_state_ioctl);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_get_anchor_state_ioctl);
 +
 +int stealthvm_hv_set_anchor_state_ioctl(struct kvm *kvm, void __user *argp)
 +{
@@ -265,16 +262,15 @@ index 7c2dac6..bf7bb64 100644
 +	memzero_explicit(&s, sizeof(s));
 +	return rc;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_hv_set_anchor_state_ioctl);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_set_anchor_state_ioctl);
 +
  int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
  		     struct kvm_cpuid_entry2 __user *entries)
  {
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index abcd007..abcd008 100644
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -7099,6 +7099,12 @@
+@@ -5163,6 +5163,12 @@
  		r = kvm_vm_ioctl_set_msr_filter(kvm, &filter);
  		break;
  	}

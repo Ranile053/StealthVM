@@ -12,7 +12,7 @@ R12.1 D1 knob + the R11 D2 AMD persona set + stealthvm_amd_persona_enabled).
 B3 fix: ship arch/x86/kvm/stealthvm_params.c as the sole non-static
 definer for every stealthvm_hv_* / stealthvm_amd_* / stealthvm_persona_*
 symbol listed in <linux/stealthvm-params.h>.  Every symbol is
-EXPORT_SYMBOL_GPL so kvm-intel.ko (eVMCS trace, enlighten_vmentry
+EXPORT_SYMBOL_FOR_KVM_INTERNAL so kvm-intel.ko (eVMCS trace, enlighten_vmentry
 observer) and kvm-amd.ko (MSR shaping, CPPC, RAPL, CPUID persona) can
 link against them without a second declaring TU.
 
@@ -65,7 +65,7 @@ new file mode 100644
 + * static unsigned int defs that previously lived in hyperv.c D1c/D1d/D1e
 + * patches) by moving all storage to this single TU.
 + *
-+ * Every symbol is EXPORT_SYMBOL_GPL-exported so kvm-intel.ko and
++ * Every symbol is EXPORT_SYMBOL_FOR_KVM_INTERNAL-exported so kvm-intel.ko and
 + * kvm-amd.ko can READ_ONCE() the knobs without redeclaring them.
 + *
 + * Userspace-visible sysfs names drop the "stealthvm_" prefix per the
@@ -96,10 +96,10 @@ new file mode 100644
 + * allocate a crypto_shash, which may sleep).
 + * ----------------------------------------------------------------- */
 +u8 stealthvm_kvm_seed[STEALTHVM_SEED_LEN] __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_kvm_seed);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_kvm_seed);
 +
 +uuid_t stealthvm_boot_id __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_boot_id);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_boot_id);
 +
 +void stealthvm_boot_entropy_ensure(void)
 +{
@@ -117,7 +117,7 @@ new file mode 100644
 +	}
 +	mutex_unlock(&once_lock);
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_boot_entropy_ensure);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_boot_entropy_ensure);
 +
 +/* -----------------------------------------------------------------
 + * R12.1 D1: diagnostic Hyper-V knobs (five). All typed `int` to
@@ -126,19 +126,19 @@ new file mode 100644
 + * a stock =n build exposes no new sysfs entries.
 + * ----------------------------------------------------------------- */
 +int stealthvm_hv_fastpath_xmm __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_fastpath_xmm);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_fastpath_xmm);
 +
 +int stealthvm_hv_evmcs_trace __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_evmcs_trace);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_evmcs_trace);
 +
 +int stealthvm_hv_directhypercall __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_directhypercall);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_directhypercall);
 +
 +int stealthvm_hv_enlighten_vmentry_mode __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_enlighten_vmentry_mode);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_enlighten_vmentry_mode);
 +
 +int stealthvm_hv_amd_nested_tlb __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_hv_amd_nested_tlb);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_amd_nested_tlb);
 +
 +#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +module_param_named(hv_fastpath_xmm, stealthvm_hv_fastpath_xmm, int, 0644);
@@ -177,63 +177,63 @@ new file mode 100644
 + * fields are 0444 as well so a probe cannot flip them post-boot.
 + * ----------------------------------------------------------------- */
 +bool stealthvm_amd_persona __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_persona);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_persona);
 +module_param_named(amd_persona, stealthvm_amd_persona, bool, 0444);
 +MODULE_PARM_DESC(amd_persona,
 +	"R11 D2: enable AMD persona CPUID/MSR synthesis (locked after insmod).");
 +
 +unsigned int stealthvm_persona_family __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_family);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_family);
 +module_param_named(persona_family, stealthvm_persona_family, uint, 0444);
 +MODULE_PARM_DESC(persona_family,
 +	"R11 D2: AMD persona CPUID 0x80000001:EAX family bits (0=auto).");
 +
 +unsigned int stealthvm_persona_model __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_model);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_model);
 +module_param_named(persona_model, stealthvm_persona_model, uint, 0444);
 +MODULE_PARM_DESC(persona_model,
 +	"R11 D2: AMD persona CPUID 0x80000001:EAX model bits (0=auto).");
 +
 +unsigned int stealthvm_persona_stepping __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_stepping);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_stepping);
 +module_param_named(persona_stepping, stealthvm_persona_stepping, uint, 0444);
 +MODULE_PARM_DESC(persona_stepping,
 +	"R11 D2: AMD persona CPUID 0x80000001:EAX stepping bits (0=auto).");
 +
 +unsigned int stealthvm_persona_cores __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_cores);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_cores);
 +module_param_named(persona_cores, stealthvm_persona_cores, uint, 0444);
 +MODULE_PARM_DESC(persona_cores,
 +	"R11 D2: AMD persona advertised physical core count (0=auto).");
 +
 +unsigned int stealthvm_persona_threads __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_threads);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_threads);
 +module_param_named(persona_threads, stealthvm_persona_threads, uint, 0444);
 +MODULE_PARM_DESC(persona_threads,
 +	"R11 D2: AMD persona SMT threads per core (0=auto; 1=no SMT, 2=SMT).");
 +
 +unsigned int stealthvm_persona_cores_per_ccd __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_cores_per_ccd);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_cores_per_ccd);
 +module_param_named(persona_cores_per_ccd,
 +		   stealthvm_persona_cores_per_ccd, uint, 0444);
 +MODULE_PARM_DESC(persona_cores_per_ccd,
 +	"R11 D2: AMD persona cores per CCD (0=auto).");
 +
 +unsigned int stealthvm_persona_l3_per_ccd_mb __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_l3_per_ccd_mb);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_l3_per_ccd_mb);
 +module_param_named(persona_l3_per_ccd_mb,
 +		   stealthvm_persona_l3_per_ccd_mb, uint, 0444);
 +MODULE_PARM_DESC(persona_l3_per_ccd_mb,
 +	"R11 D2: AMD persona L3 cache per CCD in MiB (0=auto).");
 +
 +unsigned int stealthvm_persona_cbit __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_cbit);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_cbit);
 +module_param_named(persona_cbit, stealthvm_persona_cbit, uint, 0444);
 +MODULE_PARM_DESC(persona_cbit,
 +	"R11 D2: AMD persona SEV-SNP C-bit position in PTEs (0=auto).");
 +
 +unsigned int stealthvm_persona_pa_reduction __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_persona_pa_reduction);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_persona_pa_reduction);
 +module_param_named(persona_pa_reduction,
 +		   stealthvm_persona_pa_reduction, uint, 0444);
 +MODULE_PARM_DESC(persona_pa_reduction,
@@ -244,7 +244,7 @@ new file mode 100644
 +{
 +	return READ_ONCE(stealthvm_amd_persona);
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_amd_persona_enabled);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_persona_enabled);
 +
 +/* -----------------------------------------------------------------
 + * R11 D3: AMD MSR shaping (patch level).
@@ -257,7 +257,7 @@ new file mode 100644
 + * stealthvm.conf.example STEALTHVM_AMD_RAPL_TDP_UW -> m38).
 + * ----------------------------------------------------------------- */
 +u64 stealthvm_amd_patch_level __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_patch_level);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_patch_level);
 +module_param_named(amd_patch_level, stealthvm_amd_patch_level, ullong, 0444);
 +MODULE_PARM_DESC(amd_patch_level,
 +	"R11 D3: AMD IA32_UCODE_REV (MSR 0x8B) patch level override (0=passthrough).");
@@ -271,47 +271,45 @@ new file mode 100644
 + * amd_rapl_taskspec / amd_rapl_canonical knobs were removed.
 + * ----------------------------------------------------------------- */
 +bool stealthvm_amd_microcode __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_microcode);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_microcode);
 +module_param_named(amd_microcode, stealthvm_amd_microcode, bool, 0644);
 +MODULE_PARM_DESC(amd_microcode,
 +	"R11 D5: enable AMD microcode-revision shaping: intercept guest "
 +	"RDMSR(MSR_AMD64_PATCH_LEVEL/0x8B) and return amd_microcode_revision.");
 +
 +unsigned int stealthvm_amd_microcode_revision __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_microcode_revision);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_microcode_revision);
 +module_param_named(amd_microcode_revision,
 +		   stealthvm_amd_microcode_revision, uint, 0644);
 +MODULE_PARM_DESC(amd_microcode_revision,
 +	"R11 D5: AMD microcode revision value (0=passthrough).");
 +
 +bool stealthvm_amd_rapl __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_rapl);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_rapl);
 +module_param_named(amd_rapl, stealthvm_amd_rapl, bool, 0644);
 +MODULE_PARM_DESC(amd_rapl,
 +	"R11 D5: enable AMD RAPL MSR shaping (0xC0010299..0xC001029B).");
 +
 +bool stealthvm_amd_cppc __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_cppc);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_cppc);
 +module_param_named(amd_cppc, stealthvm_amd_cppc, bool, 0644);
 +MODULE_PARM_DESC(amd_cppc,
 +	"R11 D5: enable AMD Collaborative Processor Performance Control (CPPC) shaping.");
 +
 +unsigned int stealthvm_amd_cppc_lowest __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_lowest);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_cppc_lowest);
 +module_param_named(amd_cppc_lowest, stealthvm_amd_cppc_lowest, uint, 0644);
 +MODULE_PARM_DESC(amd_cppc_lowest,
 +	"R11 D5: AMD CPPC lowest-performance capability value (0=passthrough).");
 +
 +unsigned int stealthvm_amd_cppc_nominal __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_nominal);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_cppc_nominal);
 +module_param_named(amd_cppc_nominal, stealthvm_amd_cppc_nominal, uint, 0644);
 +MODULE_PARM_DESC(amd_cppc_nominal,
 +	"R11 D5: AMD CPPC nominal-performance capability value (0=passthrough).");
 +
 +unsigned int stealthvm_amd_cppc_highest __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_amd_cppc_highest);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_amd_cppc_highest);
 +module_param_named(amd_cppc_highest, stealthvm_amd_cppc_highest, uint, 0644);
 +MODULE_PARM_DESC(amd_cppc_highest,
 +	"R11 D5: AMD CPPC highest-performance capability value (0=passthrough).");
---
-2.44.0

@@ -48,7 +48,7 @@
 # Exit: 0 pass | 1 fail | 2 setup error | 77 missing tree, Python or model.
 #
 # Tree resolution (first match wins):
-#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
+#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-7.3.11  reference/linux
 
 set -Eeuo pipefail
 
@@ -267,7 +267,7 @@ fi
 # =====================================================================
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${SVM_C}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -275,7 +275,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${SVM_C}" ]]; then
     cat >&2 <<EOF
 SKIP: apply/logic sections could NOT verify -- no pristine Linux tree with
       ${SVM_C}. Provide \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
+      .cache/linux-7.3.11 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
 EOF
     (( fail > 0 )) && exit 1
     exit 77
@@ -335,7 +335,7 @@ if SVMDIR="$(apply_into svm "$SVM_PATCH" "$SVM_C" "$SVM_H")"; then
         || err "applied svm_get_msr VM_CR lost the upstream nested.vm_cr_msr base read"
     [[ "$vmcr_get" == *"if (stealthvm_vm_cr_fidelity && !msr_info->host_initiated)"* ]] \
         || err "applied VM_CR shaping is not gated on (fidelity && !host_initiated) (migration-safe)"
-    [[ "$vmcr_get" == *"guest_cpuid_has(vcpu, X86_FEATURE_SVM)"* ]] \
+    [[ "$vmcr_get" == *"guest_cpu_cap_has(vcpu, X86_FEATURE_SVM)"* ]] \
         || err "applied VM_CR shaping does not branch on guest CPUID SVM exposure"
     [[ "$vmcr_get" == *"SVM_VM_CR_SVM_LOCK_MASK |"*"SVM_VM_CR_SVM_DIS_MASK"* ]] \
         || err "applied VM_CR shaping does not OR SVM_LOCK|SVM_DIS when SVM is hidden"
@@ -360,7 +360,7 @@ fi
 # A/L. PERF (0x3A): applied x86.c carries no dead FEATURE_CONTROL case.
 # ---------------------------------------------------------------------
 pa0=$fail
-if PERFDIR="$(apply_into perf "$PERF_PATCH" "$X86_C" "$X86_H")"; then
+if PERFDIR="$(apply_into perf "$PERF_PATCH" "$X86_C" "$X86_H" "arch/x86/kvm/msrs.c")"; then
     ok "perf-msrs-gp-shaping.patch applies against pristine"
     grep -q 'vcpu->arch.msr_ia32_feature_control' "$PERFDIR/$X86_C" \
         && err "applied x86.c still references the non-existent msr_ia32_feature_control field" \

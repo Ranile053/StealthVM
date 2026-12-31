@@ -39,28 +39,12 @@
 #   amd_microcode            (bool, default false)  enable gate
 #   amd_microcode_revision   (uint, default 0)      revision value (0=passthrough)
 
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -230,5 +230,17 @@ MODULE_PARM_DESC(stealthvm_sidechan_msrs_profile,
- 	"R9 D4: 0=off 1=adl 2=skx 3=icx 4=spr");
- 
-+/* ---- StealthVM R11 D5 (a): AMD microcode revision shaping ----
-+ * F1: the enable gate is now the header knob stealthvm_amd_microcode
-+ * (storage + module_param_named(amd_microcode) + EXPORT in the R13 G4 TU
-+ * arch/x86/kvm/stealthvm_params.c); this TU consumes it via READ_ONCE and no
-+ * longer defines a file-static stealthvm_amd_microcode_enable (which was a
-+ * prefixed duplicate of the dead header knob). */
-+
-+/* Default 0x0A605112F is the task-text value for Genoa B1. Real-silicon
-+ * dumps from amd-genoa-msr-cpuid corpus suggest 0x0A101148..0x0A10115E
-+ * for 2024-2025 Genoa production; override via module param when a
-+ * specific dump is available. */
-+
- bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
- 
-@@ -3700,4 +3713,13 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -2332,6 +2332,15 @@
+ 		msr_info->data = 0;
+ 		break;
  	case MSR_IA32_UCODE_REV:
 +		/* R11 D5 (a): MSR 0x8B is MSR_AMD64_PATCH_LEVEL on AMD;
 +		 * shared number with Intel's IA32_UCODE_REV. Host-initiated

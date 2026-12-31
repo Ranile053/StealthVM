@@ -68,7 +68,6 @@
 #   EXIT_REASON 52 path") is reaffirmed here for the reasons above.
 
 diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
-index d4f6a98..e8f721c 100644
 --- a/arch/x86/kvm/lapic.c
 +++ b/arch/x86/kvm/lapic.c
 @@ -27,6 +27,7 @@
@@ -76,13 +75,13 @@ index d4f6a98..e8f721c 100644
  #include <linux/math64.h>
  #include <linux/slab.h>
 +#include <linux/random.h>
- #include <asm/processor.h>
- #include <asm/mce.h>
- #include <asm/msr.h>
-@@ -51,6 +52,33 @@
+ #include <linux/delay.h>
+ #include <linux/moduleparam.h>
+ #include <asm/apic.h>
+@@ -165,6 +166,33 @@
  #define mod_64(x, y) ((x) % (y))
  #endif
-
+ 
 +/*
 + * R8.1 D1: process-context fire-latency shaping for the VMX preempt-
 + * timer path. Called from handle_preemption_timer(); 0..31 ns jitter
@@ -108,17 +107,16 @@ index d4f6a98..e8f721c 100644
 +	total = ns + jitter;
 +	ndelay((unsigned long)total);
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_tsc_deadline_fire_delay);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_tsc_deadline_fire_delay);
 +
  /* 14 is the version for Xeon and Pentium 8.4.8*/
  #define APIC_VERSION			0x14UL
  #define LAPIC_MMIO_LENGTH		(1 << 12)
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index 7b4e32a..2d917a3 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -6005,8 +6005,11 @@
- 	return EXIT_FASTPATH_NONE;
+@@ -6232,8 +6232,11 @@
+ 	return EXIT_FASTPATH_REENTER_GUEST;
  }
  
 +extern void stealthvm_tsc_deadline_fire_delay(struct kvm_vcpu *vcpu);
@@ -126,6 +124,6 @@ index 7b4e32a..2d917a3 100644
  static int handle_preemption_timer(struct kvm_vcpu *vcpu)
  {
 +	stealthvm_tsc_deadline_fire_delay(vcpu);
- 	handle_fastpath_preemption_timer(vcpu);
- 	return 1;
- }
+ 	/*
+ 	 * This non-fastpath handler is reached if and only if the preemption
+ 	 * timer was being used to emulate a guest timer while L2 is active.

@@ -46,10 +46,9 @@
 # /sys/module/kvm/parameters/* live.
 
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
-index f74a81c..c3d9e21 100644
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -874,6 +874,15 @@
+@@ -924,6 +924,15 @@
  
  	u64 l1_tsc_offset;
  	u64 tsc_offset; /* current tsc offset */
@@ -66,19 +65,18 @@ index f74a81c..c3d9e21 100644
  	u64 last_host_tsc;
  	u64 tsc_offset_adjustment;
 diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
-index a2d3c1b..d4f6a98 100644
 --- a/arch/x86/kvm/lapic.c
 +++ b/arch/x86/kvm/lapic.c
-@@ -28,6 +28,8 @@
+@@ -27,6 +27,8 @@
  #include <linux/export.h>
  #include <linux/math64.h>
  #include <linux/slab.h>
 +#include <linux/delay.h>
 +#include <linux/moduleparam.h>
+ #include <asm/apic.h>
  #include <asm/processor.h>
  #include <asm/mce.h>
- #include <asm/msr.h>
-@@ -50,6 +52,116 @@
+@@ -47,6 +49,116 @@
  #include "hyperv.h"
  #include "smm.h"
  
@@ -150,7 +148,7 @@ index a2d3c1b..d4f6a98 100644
 + * so the storage must stay writable past core init.
 + */
 +u8 kvm_vmx_preemption_timer_rate __read_mostly = 5;
-+EXPORT_SYMBOL_GPL(kvm_vmx_preemption_timer_rate);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_vmx_preemption_timer_rate);
 +
 +static inline u32 stealthvm_fire_ns_to_pt_ticks(u32 ns)
 +{
@@ -195,19 +193,16 @@ index a2d3c1b..d4f6a98 100644
  #ifndef CONFIG_X86_64
  #define mod_64(x, y) ((x) - (y) * div64_u64(x, y))
  #else
-@@ -1840,6 +1941,11 @@ void kvm_set_lapic_tscdeadline_msr(struct kvm_vcpu *vcpu, u64 data)
- 	if (!kvm_apic_present(vcpu) || apic_lvtt_oneshot(apic))
+@@ -2829,6 +2941,8 @@
+ 	if (!kvm_apic_present(vcpu) || !apic_lvtt_tscdeadline(apic))
  		return;
  
-+	/* R7 D1: simulate HW WRMSR(0x6E0) arm latency BEFORE the hrtimer
-+	 * cancel+arm sequence.  Process context, IRQs enabled - ndelay()
-+	 * is a bounded busy-wait, safe to call here. */
++	/* R7 D1: simulate HW WRMSR(0x6E0) arm latency BEFORE the timer reset. */
 +	stealthvm_tsc_deadline_arm_delay();
-+
- 	hrtimer_cancel(&apic->lapic_timer.timer);
+ 	kvm_lapic_reset_timer(apic, false);
  	apic->lapic_timer.tscdeadline = data;
  	start_apic_timer(apic);
-@@ -2660,7 +2766,21 @@ static enum hrtimer_restart apic_timer_fn(struct hrtimer *data)
+@@ -3172,6 +3286,20 @@
  	struct kvm_timer *ktimer = container_of(data, struct kvm_timer, timer);
  	struct kvm_lapic *apic = container_of(ktimer, struct kvm_lapic, lapic_timer);
  
@@ -227,51 +222,33 @@ index a2d3c1b..d4f6a98 100644
 +
  	apic_timer_expired(apic, true);
  
- 	if (lapic_is_periodic(apic)) {
-
+ 	if (lapic_is_periodic(apic) && !WARN_ON_ONCE(!apic->lapic_timer.period)) {
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
-index 9cd1a2f..7b4e32a 100644
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -217,6 +217,14 @@ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
- 
- RCU_LEAKCHECK_DEFINE;
+@@ -162,6 +162,12 @@
+ extern bool __read_mostly allow_smaller_maxphyaddr;
+ module_param(allow_smaller_maxphyaddr, bool, S_IRUGO);
  
 +/*
 + * StealthVM R7 D1 / SV-012: the cached VMX preemption-timer rate shift is
-+ * DEFINED in core (arch/x86/kvm/lapic.c) and only WRITTEN here, at
-+ * hardware_setup(), from IA32_VMX_MISC[4:0]. Core must not import a
-+ * vendor-module symbol, so kvm-intel.ko references the core-owned one.
++ * defined in core (arch/x86/kvm/lapic.c) and only written here.
 + */
 +extern u8 kvm_vmx_preemption_timer_rate;
 +
- /* Default doubles per-vcpu window every exit. */
- static unsigned int ple_window = KVM_VMX_DEFAULT_PLE_WINDOW;
- module_param(ple_window, uint, 0444);
-@@ -7231,6 +7240,46 @@ static fastpath_t vmx_vcpu_run(struct kvm_vcpu *vcpu)
- 	if (vmx->nested.need_vmcs12_to_shadow_sync)
- 		nested_sync_vmcs12_to_shadow(vcpu);
+ module_param(enable_mediated_pmu, bool, 0444);
+ 
+ #define KVM_VM_CR0_ALWAYS_OFF (X86_CR0_NW | X86_CR0_CD)
+@@ -7562,6 +7568,29 @@
+ 	else if (force_immediate_exit)
+ 		smp_send_reschedule(vcpu->cpu);
  
 +	/*
-+	 * StealthVM R7 D1: consume any pending LAPIC-timer fire slack
-+	 * queued by apic_timer_fn (hardirq, never busy-waits).
-+	 *
-+	 * Programming VMCS_VMX_PREEMPTION_TIMER_VALUE here is the ONLY
-+	 * place slack is applied: HW decrements the field against the
-+	 * guest's VM-execution budget, so the latency stamps the guest
-+	 * TSC (where a bare-metal LAPIC would stamp it) rather than the
-+	 * host softirq tail (where the old ndelay() stamped it).
-+	 *
-+	 * We OR PIN_BASED_VMX_PREEMPTION_TIMER (IA32_VMX_PINBASED_CTLS
-+	 * MSR 0x482 bit 6) into pin-based controls only transiently; the
-+	 * forthcoming preemption-timer VMEXIT drops it back in
-+	 * handle_preemption_timer().  If KVM already had the bit set for
-+	 * its own hv-timer accounting we OR without masking - the slack
-+	 * write below does not compare deadlines. Preservation of earlier
-+	 * deadlines and immediate-exit requests remains unverified.
-+	 *
-+	 * Explicitly clear req_immediate_exit: an in-flight slack must
-+	 * not be undercut by KVM's own request for a 0-tick exit.
++	 * StealthVM R7 D1: consume any pending LAPIC-timer fire slack queued by
++	 * apic_timer_fn (hardirq, never busy-waits).  This runs after
++	 * vmx_update_hv_timer() so KVM's own timer programming cannot overwrite
++	 * the shaped value.  A pending slack must not be undercut by KVM's
++	 * immediate-exit request, so clear the local flag as well.
 +	 */
 +	{
 +		u32 slack = READ_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks);
@@ -283,32 +260,30 @@ index 9cd1a2f..7b4e32a 100644
 +			if (!(pin & PIN_BASED_VMX_PREEMPTION_TIMER))
 +				vmcs_write32(PIN_BASED_VM_EXEC_CONTROL,
 +					     pin | PIN_BASED_VMX_PREEMPTION_TIMER);
-+			vmx->req_immediate_exit = false;
-+			/*
-+			 * Clear BEFORE VMRESUME: if we are preempted between
-+			 * here and entry, the next pass must not double-apply.
-+			 */
++			force_immediate_exit = false;
++			/* Clear before VMRESUME: never apply twice on preemption. */
 +			WRITE_ONCE(vcpu->arch.stealthvm_tsc_fire_pt_ticks, 0);
 +		}
 +	}
 +
- 	if (vmx->nested.hv_evmcs_vmptr != EVMPTR_INVALID)
- 		nested_sync_evmcs_to_shadow(vcpu, vmx->nested.hv_evmcs_vmptr);
+ 	kvm_wait_lapic_expire(vcpu);
  
-@@ -8402,4 +8451,16 @@ static __init int hardware_setup(void)
- 	u64 host_pat;
+ 	/* The actual VMENTER/EXIT is in the .noinstr.text section. */
+@@ -8655,6 +8684,17 @@
+ 	struct desc_ptr dt;
  	int r;
  
 +	/*
-+	 * R7 D1: cache IA32_VMX_MISC[4:0] once.  The preemption timer
-+	 * decrements once every (2 ^ rate) TSC ticks; lapic.c reads this
-+	 * to turn shaped fire-slack ns into VMCS ticks on the hardirq
-+	 * path WITHOUT re-reading MSR_IA32_VMX_MISC per interrupt.
++	 * R7 D1: cache IA32_VMX_MISC[4:0] once so lapic.c can turn shaped
++	 * fire-slack ns into VMCS ticks without an MSR read per interrupt.
 +	 */
 +	{
 +		u64 vmx_misc = 0;
-+		rdmsrl_safe(MSR_IA32_VMX_MISC, &vmx_misc);
++
++		rdmsrq_safe(MSR_IA32_VMX_MISC, &vmx_misc);
 +		kvm_vmx_preemption_timer_rate = vmx_misc & 0x1f;
 +	}
 +
  	store_idt(&dt);
+ 	host_idt_base = dt.address;
+ 

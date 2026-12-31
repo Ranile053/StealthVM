@@ -52,7 +52,7 @@
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -38,6 +38,161 @@
+@@ -42,6 +42,161 @@
  
  #define VMX_MISC_EMULATED_PREEMPTION_TIMER_RATE 5
  
@@ -209,12 +209,12 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
 +		return;
 +	stealthvm_nested_vmx_mask_apply(&vmx->nested.msrs);
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_nested_vmx_mask_vcpu);
 +
  enum {
  	VMX_VMREAD_BITMAP,
  	VMX_VMWRITE_BITMAP,
-@@ -1432,6 +1587,13 @@
+@@ -1607,6 +1762,13 @@
  /* Returns 0 on success, non-0 otherwise. */
  int vmx_get_vmx_msr(struct nested_vmx_msrs *msrs, u32 msr_index, u64 *pdata)
  {
@@ -228,7 +228,7 @@ diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
  	switch (msr_index) {
  	case MSR_IA32_VMX_BASIC:
  		*pdata = msrs->basic;
-@@ -7035,6 +7197,12 @@
+@@ -7457,6 +7619,12 @@
  	nested_vmx_setup_cr_fixed(msrs);
  
  	msrs->vmcs_enum = nested_vmx_calc_vmcs_enum_msr();

@@ -42,14 +42,14 @@
 #   1  -- a struct hunk failed to apply at zero fuzz, or a field set is
 #         missing (the SV-048 regression).
 #   2  -- setup error (git/patch dir/patches missing).
-#   77 -- prerequisite unavailable: no pristine Linux 6.6 tree reachable.
+#   77 -- prerequisite unavailable: no pristine Linux 7.3.11 tree reachable.
 #         Matches check-qemu-apply-order.sh -- an un-run gate is NOT a pass.
 #
 # Overrides (first match wins; SV-042: no developer-specific paths baked in)
 #   $1                            positional: pristine Linux tree root
 #   $STEALTHVM_PRISTINE_LINUX     pristine tree root
 #   $KVM_TREE                     alt env name
-#   ${REPO_ROOT}/.cache/linux-6.6 repo-relative snapshot
+#   ${REPO_ROOT}/.cache/linux-7.3.11 repo-relative snapshot
 
 set -Eeuo pipefail
 
@@ -72,20 +72,20 @@ for p in "$PERSONA" "$REFTSC"; do
 done
 
 # ---------------------------------------------------------------------
-# Resolve a pristine Linux 6.6 tree (needs only $REL to exist under it).
+# Resolve a pristine Linux 7.3.11 tree (needs only $REL to exist under it).
 # ---------------------------------------------------------------------
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11"; do
         [[ -d "$cand" ]] && { TREE="$cand"; break; }
     done
 fi
 if [[ -z "$TREE" || ! -r "${TREE}/${REL}" ]]; then
     cat >&2 <<EOF
 SKIP: SV-048 struct-anchor git-apply gate could NOT verify -- no pristine
-      Linux 6.6 tree with ${REL}.
+      Linux 7.3.11 tree with ${REL}.
       Provide one via: \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      or drop a tree under .cache/linux-6.6.
+      or drop a tree under .cache/linux-7.3.11.
       (exit 77 = prerequisite unavailable, this is NOT a pass.)
 EOF
     exit 77

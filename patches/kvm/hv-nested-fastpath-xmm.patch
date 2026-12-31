@@ -64,18 +64,18 @@ drift at build time.
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -41,6 +41,10 @@
- #include "trace.h"
+@@ -42,6 +42,10 @@
  #include "irq.h"
  #include "fpu.h"
-+
+ 
 +#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +#include <linux/stealthvm-params.h>
 +#endif
- 
++
  #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
  
-@@ -2414,6 +2418,92 @@ static void kvm_hv_hypercall_read_xmm(struct kvm_hv_hcall *hc)
+ /*
+@@ -2499,6 +2503,92 @@
  	kvm_fpu_put();
  }
  
@@ -168,7 +168,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  static bool hv_check_hypercall_access(struct kvm_vcpu_hv *hv_vcpu, u16 code)
  {
  	if (!hv_vcpu->enforce_cpuid)
-@@ -2515,6 +2605,27 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+@@ -2597,6 +2687,27 @@
  		goto hypercall_complete;
  	}
  
@@ -199,7 +199,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 --- a/arch/x86/kvm/trace.h
 +++ b/arch/x86/kvm/trace.h
-@@ -109,6 +109,46 @@ TRACE_EVENT(kvm_hv_hypercall_done,
+@@ -126,6 +126,46 @@
  	TP_printk("result 0x%llx", __entry->result)
  );
  
@@ -246,5 +246,6 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
  /*
   * Tracepoint for Xen hypercall.
   */
+
 -- 
 2.44.0

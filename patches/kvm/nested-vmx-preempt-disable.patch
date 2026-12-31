@@ -26,17 +26,16 @@
 # Target: Linux v6.6..v6.12. Applied by modules/24-fastpath-nested.sh.
 
 diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
-index b3f1e02..c4a5d13 100644
 --- a/arch/x86/kvm/vmx/nested.c
 +++ b/arch/x86/kvm/vmx/nested.c
-@@ -68,5 +68,11 @@ MODULE_PARM_DESC(stealthvm_nested_vmx_mask_profile,
- 	"R9 D1 / R10 D2: nested-VMX capability-MSR mask. 0=off 1=adl 2=skx 3=icx 4=spr.");
+@@ -58,9 +58,15 @@
+ 	"R9 D1 + R10 D2: nested-VMX capability-MSR mask. "
+ 	"0=off 1=adl 2=skx 3=icx 4=spr.");
  
 -/* Skylake-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
 -#define STEALTHVM_NESTED_MISC_RATE         5ULL
--#define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
 +/* Haswell-and-later canonical preempt-timer rate (2^5 = 32:1 TSC). */
-+#define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
+ #define STEALTHVM_NESTED_MISC_RATE_MASK    0x1fULL
 +#define STEALTHVM_NESTED_MISC_RATE_DEFAULT 5U
 +
 +static unsigned int stealthvm_nested_vmx_misc_rate __read_mostly = STEALTHVM_NESTED_MISC_RATE_DEFAULT;
@@ -44,7 +43,10 @@ index b3f1e02..c4a5d13 100644
 +		   stealthvm_nested_vmx_misc_rate, uint, 0644);
 +MODULE_PARM_DESC(stealthvm_nested_vmx_misc_rate,
 +	"R10 D2: override IA32_VMX_MISC[4:0] preempt-timer rate (0=pass-through, 1..7=override, >7 clamped). Default 5 (Haswell+).");
-@@ -171,14 +176,20 @@ static inline u64 stealthvm_nested_ept_cap_clear_mask(void)
+ 
+ /*
+  * IA32_VMX_PROCBASED_CTLS2 (MSR 0x48B) secondary_ctls_high bit refs.
+@@ -178,6 +184,7 @@
  static void stealthvm_nested_vmx_mask_apply(struct nested_vmx_msrs *msrs)
  {
  	unsigned int profile = READ_ONCE(stealthvm_nested_vmx_mask_profile);
@@ -52,7 +54,7 @@ index b3f1e02..c4a5d13 100644
  	u32 clear_mask;
  	u32 lo, hi;
  
- 	if (profile == STEALTHVM_NESTED_PROFILE_OFF ||
+@@ -185,10 +192,15 @@
  	    profile > STEALTHVM_NESTED_PROFILE_MAX)
  		return;
  
@@ -69,10 +71,13 @@ index b3f1e02..c4a5d13 100644
 +		lo |= (u32)r;
 +		msrs->misc_low = lo;
 +	}
-@@ -208,3 +216,39 @@ void stealthvm_nested_vmx_mask_vcpu(struct vcpu_vmx *vmx)
- }
- EXPORT_SYMBOL_GPL(stealthvm_nested_vmx_mask_vcpu);
  
+ 	/*
+ 	 * IA32_VMX_PROCBASED_CTLS2 secondary_ctls_high. Per-profile:
+@@ -215,6 +227,42 @@
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_nested_vmx_mask_vcpu);
+ 
+ enum {
 +/*
 + * R10 D2 pre-Haswell auto-disable.
 + *
@@ -109,3 +114,6 @@ index b3f1e02..c4a5d13 100644
 +}
 +late_initcall(stealthvm_nested_vmx_init);
 +
+ 	VMX_VMREAD_BITMAP,
+ 	VMX_VMWRITE_BITMAP,
+ 	VMX_BITMAP_NR

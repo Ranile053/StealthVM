@@ -34,9 +34,9 @@
 diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 --- a/arch/x86/kvm/x86.h
 +++ b/arch/x86/kvm/x86.h
-@@ -540,4 +540,11 @@
- 			 unsigned int port, void *data,  unsigned int count,
- 			 int in);
+@@ -900,4 +900,11 @@
+ 
+ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu);
  
 +/*
 + * StealthVM R9 D2 perf-MSR #GP shaping. Returns true when a write/read
@@ -49,10 +49,10 @@ diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -185,6 +185,21 @@
+@@ -204,6 +204,21 @@
  static int __read_mostly force_emulation_prefix;
  module_param(force_emulation_prefix, int, 0644);
-
+ 
 +/*
 + * StealthVM R9 D2: perf-MSR #GP shaping gate.
 + *
@@ -63,17 +63,17 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 + * R5.1 silent-drop) is introduced here.
 + */
 +bool __read_mostly stealthvm_perf_msr_gp_shaping;
-+EXPORT_SYMBOL_GPL(stealthvm_perf_msr_gp_shaping);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_perf_msr_gp_shaping);
 +module_param(stealthvm_perf_msr_gp_shaping, bool, 0644);
 +MODULE_PARM_DESC(stealthvm_perf_msr_gp_shaping,
 +	"Enforce #GP on locked perf-MSR WRMSR/RDMSR (default off)");
 +
  int __read_mostly pi_inject_timer = -1;
- module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
+ module_param(pi_inject_timer, bint, 0644);
  
-@@ -1696,6 +1719,127 @@
- 	return 0;
+@@ -1010,6 +1025,128 @@
  }
+ #endif
  
 +/* ---- StealthVM R9 D2 masks (SKU-independent stable bits) ---- */
 +#define STEALTHVM_MISC_ENABLE_LOCKABLE_MASK	\
@@ -186,7 +186,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	}
 +	return false;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_perf_msr_write_gp);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_perf_msr_write_gp);
 +
 +bool stealthvm_perf_msr_read_gp(struct kvm_vcpu *vcpu, u32 index)
 +{
@@ -194,15 +194,19 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		return false;
 +	return false;
 +}
-+EXPORT_SYMBOL_GPL(stealthvm_perf_msr_read_gp);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_perf_msr_read_gp);
 +
- static int do_get_msr_feature(struct kvm_vcpu *vcpu, unsigned index, u64 *data)
++
+ static uint32_t div_frac(uint32_t dividend, uint32_t divisor)
  {
- 	struct kvm_msr_entry msr;
-@@ -3631,6 +3779,14 @@
- 	u32 msr = msr_info->index;
- 	u64 data = msr_info->data;
- 
+ 	do_shl32_div32(dividend, divisor);
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1544,6 +1544,14 @@
+ 	 * page setup; it could incur locking paths which are not expected
+ 	 * if userspace sets the MSR in an unusual location.
+ 	 */
 +	/*
 +	 * StealthVM R9 D2 pre-dispatch #GP gate. Runs before the switch
 +	 * so locked perf MSRs #GP regardless of which explicit case claims
@@ -211,10 +215,10 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	if (stealthvm_perf_msr_write_gp(vcpu, msr_info))
 +		return 1;
 +
- 	if (msr && msr == vcpu->kvm->arch.xen_hvm_config.msr)
+ 	if (kvm_xen_is_hypercall_page_msr(vcpu->kvm, msr) &&
+ 	    !msr_info->host_initiated)
  		return kvm_xen_write_hypercall_page(vcpu, data);
- 
-@@ -4048,6 +4204,9 @@
+@@ -2305,6 +2313,9 @@
  
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
@@ -222,5 +226,5 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +		return 1;
 +
  	switch (msr_info->index) {
- 	case MSR_IA32_PLATFORM_ID:
- 	case MSR_IA32_EBL_CR_POWERON:
+ 	case 0xC001029C:
+ 	case 0xC001029D:

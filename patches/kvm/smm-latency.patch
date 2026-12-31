@@ -34,18 +34,18 @@ diff --git a/arch/x86/kvm/smm.c b/arch/x86/kvm/smm.c
 +++ b/arch/x86/kvm/smm.c
 @@ -2,6 +2,9 @@
  #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
-
+ 
  #include <linux/kvm_host.h>
 +#include <linux/delay.h>
 +#include <linux/moduleparam.h>
 +#include <linux/random.h>
  #include "x86.h"
- #include "kvm_cache_regs.h"
+ #include "regs.h"
  #include "kvm_emulate.h"
 @@ -9,6 +12,41 @@
  #include "cpuid.h"
  #include "trace.h"
-
+ 
 +/* StealthVM R5.1 D4 - heavy-tailed SMI entry latency.  See header. */
 +static unsigned int stealthvm_smm_latency_min_us = 5;
 +module_param(stealthvm_smm_latency_min_us, uint, 0644);
@@ -83,11 +83,11 @@ diff --git a/arch/x86/kvm/smm.c b/arch/x86/kvm/smm.c
 +
  #define CHECK_SMRAM32_OFFSET(field, offset) \
  	ASSERT_STRUCT_OFFSET(struct kvm_smram_state_32, field, offset - 0xFE00)
-
-@@ -289,6 +327,13 @@
-
+ 
+@@ -287,6 +325,13 @@
+ 
  	memset(smram.bytes, 0, sizeof(smram.bytes));
-
+ 
 +	/*
 +	 * R5.1 D4: inject heavy-tailed entry latency BEFORE state save.
 +	 * Runs in process context from kvm_check_and_inject_events(), i.e.
@@ -96,16 +96,14 @@ diff --git a/arch/x86/kvm/smm.c b/arch/x86/kvm/smm.c
 +	stealthvm_smm_jitter();
 +
  #ifdef CONFIG_X86_64
- 	if (guest_cpuid_has(vcpu, X86_FEATURE_LM))
+ 	if (guest_cpu_cap_has(vcpu, X86_FEATURE_LM))
  		enter_smm_save_state_64(vcpu, &smram.smram64);
-@@ -577,6 +622,8 @@
+@@ -578,6 +623,8 @@
  	u64 smbase;
  	int ret;
-
+ 
 +	stealthvm_smm_jitter(); /* R5.1 D4: RSM entry latency */
 +
  	smbase = vcpu->arch.smbase;
-
+ 
  	ret = kvm_vcpu_read_guest(vcpu, smbase + 0xfe00, smram.bytes, sizeof(smram));
---
-2.43.0

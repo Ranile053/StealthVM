@@ -53,9 +53,9 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -45,6 +45,81 @@
+@@ -75,6 +75,81 @@
  #define KVM_HV_MAX_SPARSE_VCPU_SET_BITS DIV_ROUND_UP(KVM_MAX_VCPUS, HV_VCPUS_PER_SPARSE_BANK)
-
+ 
  /*
 + * R12 D1e + R13 G5: advertise HV_X64_NESTED_ENLIGHTENED_TLB (CPUID
 + * 0x4000000A EAX bit 22) under an AMD persona.
@@ -135,9 +135,9 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
   * As per Hyper-V TLFS, extended hypercalls start from 0x8001
   * (HvExtCallQueryCapabilities). Response of this hypercalls is a 64 bit value
   * where each bit tells which extended hypercall is available besides
-@@ -2830,6 +2830,17 @@ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
- 			ent->eax = evmcs_ver;
+@@ -3269,6 +3344,17 @@
  			ent->eax |= HV_X64_NESTED_DIRECT_FLUSH;
+ #endif
  			ent->eax |= HV_X64_NESTED_MSR_BITMAP;
 +#if IS_ENABLED(CONFIG_KVM_HYPERV_STEALTH)
 +			/*
@@ -152,6 +152,4 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#endif
  			ent->ebx |= HV_X64_NESTED_EVMCS1_PERF_GLOBAL_CTRL;
  			break;
-
---
-2.44.0
+ 

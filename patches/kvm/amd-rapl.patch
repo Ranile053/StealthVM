@@ -41,11 +41,17 @@
 # Depends on: msr-gp-shaping.patch (shares vm_uuid-seeded jitter path).
 # Intel equivalent lives in msr-gp-shaping.patch (MSR 0x611/0x619).
 
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 3881a14..8712f5f 100644
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -176,6 +176,42 @@ static int stealthvm_handle_unknown_msr_read(struct kvm_vcpu *vcpu,
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ #include <linux/kvm_host.h>
++#include <linux/stealthvm-params.h>
+ #include <asm/intel_pt.h>
+ #include <asm/vmx.h>
+ 
+@@ -44,6 +45,43 @@
  static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
  					      u32 index, u64 data);
  
@@ -85,10 +91,11 @@ index 3881a14..8712f5f 100644
 +static int stealthvm_amd_rapl_set_msr(struct kvm_vcpu *vcpu, u32 index,
 +				      u64 data);
 +
- unsigned int min_timer_period_us = 200;
- module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
++
  
-@@ -4006,6 +4042,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ static bool stealthvm_is_intel_guest(struct kvm_vcpu *vcpu)
+ {
+@@ -1898,6 +1936,9 @@
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr))
  			return kvm_pmu_set_msr(vcpu, msr_info);
@@ -98,29 +105,10 @@ index 3881a14..8712f5f 100644
  		if (stealthvm_handle_unknown_msr_write(vcpu, msr_info->index,
  						       msr_info->data) == 0)
  			return 0;
-@@ -4223,6 +4262,145 @@ static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
- 	return KVM_MSR_RET_INVALID;
+@@ -2108,6 +2149,127 @@
  }
  
-+/*
-+ * ---------------------------------------------------------------------
-+ * R11 N6: AMD RAPL emulation
-+ * ---------------------------------------------------------------------
-+ *
-+ * MSR_AMD_RAPL_POWER_UNIT layout (SDM-like, PPR 56214/55898):
-+ *   bits  3:0  PwrUnits   value n => 1 LSB = 1/2^n  W   (Zen3/4: 3)
-+ *   bits 12:8  EnergyUnit value n => 1 LSB = 1/2^n  J   (Zen3/4: 16)
-+ *   bits 19:16 TimeUnit   value n => 1 LSB = 1/2^n  s   (Zen3/4: 10)
-+ * => 0x000A1003 is the value real Genoa/Bergamo silicon returns.
-+ *
-+ * MSR_AMD_PKG_ENERGY_STATUS / MSR_AMD_CORE_ENERGY_STATUS are 32-bit
-+ * free-running energy accumulators (upper 32 bits read as zero on real
-+ * hardware per AMD PPR). The kernel's amd_energy / powercap_rapl
-+ * driver tracks wrap for userspace, so we only need to produce a value
-+ * that (a) advances monotonically faster than the sampling period and
-+ * (b) is consistent with the declared energy unit.
-+ */
-+
+ 
 +/* Upper 32 bits read as 0 on real AMD silicon (PPR). */
 +#define STEALTHVM_AMD_RAPL_PKG_MASK	0x00000000FFFFFFFFULL
 +
@@ -210,7 +198,7 @@ index 3881a14..8712f5f 100644
 +				      u64 *data)
 +{
 +	if (!READ_ONCE(stealthvm_amd_rapl))
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +
 +	switch (index) {
 +	case 0xC0010299: /* MSR_AMD_RAPL_POWER_UNIT */
@@ -223,28 +211,29 @@ index 3881a14..8712f5f 100644
 +		*data = stealthvm_amd_rapl_pkg_read(vcpu);
 +		return 0;
 +	}
-+	return KVM_MSR_RET_INVALID;
++	return KVM_MSR_RET_UNSUPPORTED;
 +}
 +
 +static int stealthvm_amd_rapl_set_msr(struct kvm_vcpu *vcpu, u32 index,
 +				      u64 data)
 +{
 +	if (!READ_ONCE(stealthvm_amd_rapl))
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	switch (index) {
 +	case 0xC0010299:
 +	case 0xC001029A:
 +	case 0xC001029B:
 +		/* All three are read-only per AMD PPR; writes #GP. */
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	}
-+	return KVM_MSR_RET_INVALID;
++	return KVM_MSR_RET_UNSUPPORTED;
 +}
++
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
  	switch (msr_info->index) {
-@@ -4514,6 +4692,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2428,6 +2590,9 @@
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
  			return kvm_pmu_get_msr(vcpu, msr_info);

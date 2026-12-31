@@ -50,7 +50,7 @@
 diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 --- a/arch/x86/kvm/vmx/vmx.c
 +++ b/arch/x86/kvm/vmx/vmx.c
-@@ -1961,6 +1961,73 @@
+@@ -2146,6 +2146,73 @@
  	return !(msr->data & ~valid_bits);
  }
  
@@ -121,10 +121,10 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 +	vmx->msr_ia32_feature_control = stealthvm_feature_control_default(vmx);
 +}
 +
- static int vmx_get_msr_feature(struct kvm_msr_entry *msr)
+ int vmx_get_feature_msr(u32 msr, u64 *data)
  {
- 	switch (msr->index) {
-@@ -2329,8 +2396,17 @@
+ 	switch (msr) {
+@@ -2534,8 +2601,17 @@
  			return 1;
  
  		vmx->msr_ia32_feature_control = data;
@@ -143,7 +143,7 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
  
  		/* SGX may be enabled/disabled by guest's firmware */
  		vmx_write_encls_bitmap(vcpu, NULL);
-@@ -7822,6 +7898,16 @@
+@@ -8090,6 +8166,16 @@
  		vmx->msr_ia32_feature_control_valid_bits &=
  			~FEAT_CTL_SGX_LC_ENABLED;
  
@@ -163,7 +163,7 @@ diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
 diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
 --- a/arch/x86/kvm/stealthvm_params.c
 +++ b/arch/x86/kvm/stealthvm_params.c
-@@ -313,3 +313,25 @@
+@@ -276,3 +276,25 @@
  	"R23: forward host CPUID basic leaves 0x15/0x16 to host-passthrough "
  	"guests, bounded by the guest max basic leaf and host support "
  	"(0=off, strict upstream).");
@@ -182,7 +182,7 @@ diff --git a/arch/x86/kvm/stealthvm_params.c b/arch/x86/kvm/stealthvm_params.c
 + * sysfs: /sys/module/kvm/parameters/feature_control_init
 + * ----------------------------------------------------------------- */
 +bool stealthvm_feature_control_init __read_mostly;
-+EXPORT_SYMBOL_GPL(stealthvm_feature_control_init);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_feature_control_init);
 +module_param_named(feature_control_init, stealthvm_feature_control_init,
 +		   bool, 0644);
 +MODULE_PARM_DESC(feature_control_init,

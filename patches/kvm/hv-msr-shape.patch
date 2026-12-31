@@ -51,11 +51,10 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  #include <asm/mshyperv.h>
  #include <trace/events/kvm.h>
  
-@@ -166,6 +170,93 @@
-  * Therefore, HV_EXT_CALL_MAX = 0x8001 + 64
+@@ -167,6 +171,93 @@
   */
  #define HV_EXT_CALL_MAX (HV_EXT_CALL_QUERY_CAPABILITIES + 64)
-+
+ 
 +/*
 + * StealthVM R6.1 D2-hv-msr-shape.  All features gated on
 + * stealthvm_hv_enable; upstream behavior is bit-identical when 0.
@@ -142,10 +141,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +static int  stealthvm_hv_setup_tsc_page(struct kvm *kvm, u64 tsc_ref_gpa);
 +static void stealthvm_hv_fill_nested_tlfs5(struct kvm_cpuid_entry2 *entries,
 +                                          int *nent, int maxnent);
- 
++
  static void stimer_mark_pending(struct kvm_vcpu_hv_stimer *stimer,
  				bool vcpu_kick);
-@@ -1583,6 +1674,13 @@
+ 
+@@ -1660,6 +1751,13 @@
  
  	switch (msr) {
  	case HV_X64_MSR_GUEST_OS_ID:
@@ -159,18 +159,18 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		hv->hv_guest_os_id = data;
  		/* setting guest os id to zero disables hypercall page */
  		if (!hv->hv_guest_os_id)
-@@ -1592,6 +1690,10 @@
- 		u8 instructions[9];
+@@ -1670,6 +1768,10 @@
  		int i = 0;
  		u64 addr;
-+
+ 
 +		if (stealthvm_hv_is_active() && stealthvm_hv_hypercall_microsoft)
 +			(void)stealthvm_hv_write_hypercall_page(vcpu,
 +					data & HV_X64_MSR_HYPERCALL_PAGE_ADDRESS_MASK);
- 
++
  		/* if guest os id is not set hypercall should remain disabled */
  		if (!hv->hv_guest_os_id)
-@@ -1630,6 +1732,11 @@
+ 			break;
+@@ -1707,6 +1809,11 @@
  		break;
  	}
  	case HV_X64_MSR_REFERENCE_TSC:
@@ -182,7 +182,7 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
  		hv->hv_tsc_page = data;
  		if (hv->hv_tsc_page & HV_X64_MSR_TSC_REFERENCE_ENABLE) {
  			if (!host)
-@@ -1934,9 +2045,17 @@
+@@ -2011,9 +2118,17 @@
  					pdata);
  	}
  	case HV_X64_MSR_TSC_FREQUENCY:
@@ -197,10 +197,10 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			data = stealthvm_hv_apic_freq_hz;
 +			break;
 +		}
- 		data = APIC_BUS_FREQUENCY;
+ 		data = div64_u64(1000000000ULL,
+ 				 vcpu->kvm->arch.apic_bus_cycle_ns);
  		break;
- 	default:
-@@ -3299,9 +3418,232 @@
+@@ -3381,9 +3496,232 @@
  		}
  	}
  
@@ -436,8 +436,8 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 --- a/arch/x86/kvm/trace.h
 +++ b/arch/x86/kvm/trace.h
-@@ -1469,6 +1469,21 @@
- 		  __entry->reason, __entry->inhibits)
+@@ -1572,6 +1572,21 @@
+ 		  kvm_print_apicv_inhibit_reasons(__entry->inhibits))
  );
  
 +TRACE_EVENT(kvm_hv_guest_os_id_reject,
@@ -461,10 +461,10 @@ diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
-@@ -49,6 +49,8 @@
- 	select INTERVAL_TREE
- 	select HAVE_KVM_PM_NOTIFIER if PM
- 	select KVM_GENERIC_HARDWARE_ENABLING
+@@ -52,6 +52,8 @@
+ config KVM
+ 	tristate "Kernel-based Virtual Machine (KVM) support"
+ 	depends on X86_LOCAL_APIC
 +	select CRC32
 +	select CRYPTO_SHA256
  	help

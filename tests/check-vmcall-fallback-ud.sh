@@ -47,7 +47,7 @@
 # Exit: 0 pass | 1 fail | 2 setup error | 77 missing tree, Python or model.
 #
 # Tree resolution (first match wins):
-#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
+#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-7.3.11  reference/linux
 # reference/linux ships in this repo, so the gate runs in-tree by default.
 
 set -Eeuo pipefail
@@ -221,7 +221,7 @@ grep -q '> log_info .*\$VMCALL_UD_MODPROBE_CONF' <<<"$patch_only" \
 # ---------------------------------------------------------------------
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${REL}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -229,7 +229,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${REL}" ]]; then
     cat >&2 <<EOF
 SKIP: R23 VMCALL-UD apply gate could NOT verify -- no pristine Linux tree with
       ${REL}. Provide: \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6, or reference/linux.
+      .cache/linux-7.3.11, or reference/linux.
       (exit 77 = prerequisite unavailable, NOT a pass.)
 EOF
     (( fail > 0 )) && exit 1
@@ -276,7 +276,7 @@ if [[ -r "$APPLIED" ]]; then
         || err "applied x86.c lacks the stealthvm_hypercall_backend_hidden() predicate"
     grep -Eq 'return vcpu->arch\.kvm_cpuid\.base == 0;' "$APPLIED" \
         || err "predicate is not kvm_cpuid.base == 0 (no-KVM-PV-signature test)"
-    grep -q 'ret == -KVM_ENOSYS &&' "$APPLIED" \
+    grep -q 'vcpu->run->hypercall.ret == (u64)-KVM_ENOSYS &&' "$APPLIED" \
         || err "#UD branch is not scoped to the ret==-KVM_ENOSYS fallback"
     grep -q 'READ_ONCE(stealthvm_vmcall_fallback_ud)' "$APPLIED" \
         || err "#UD branch is not gated on READ_ONCE(stealthvm_vmcall_fallback_ud)"
@@ -287,7 +287,7 @@ if [[ -r "$APPLIED" ]]; then
     # return 1, with NO kvm_skip_emulated_instruction between the guard and that
     # return (no RIP advance, not counted as a hypercall).
     ud_block="$(awk '
-        /if \(ret == -KVM_ENOSYS &&/ { grab = 1 }
+        /if \(ret == 1 &&/ { grab = 1 }
         grab { print }
         grab && /^\t\}/ { exit }
     ' "$APPLIED")"
@@ -301,7 +301,7 @@ if [[ -r "$APPLIED" ]]; then
 
     # Xen / Hyper-V early returns still present and BEFORE the out: fallback.
     xen_ln="$(grep -n 'kvm_xen_hypercall_enabled(vcpu->kvm)' "$APPLIED" | head -1 | cut -d: -f1 || true)"
-    hv_ln="$(grep -n 'kvm_hv_hypercall_enabled(vcpu)' "$APPLIED" | head -1 | cut -d: -f1 || true)"
+    hv_ln="$(grep -n 'kvm_hv_hypercall_enabled(vcpu->kvm)' "$APPLIED" | head -1 | cut -d: -f1 || true)"
     ud_ln="$(grep -n 'READ_ONCE(stealthvm_vmcall_fallback_ud)' "$APPLIED" | head -1 | cut -d: -f1 || true)"
     if [[ -z "$xen_ln" || -z "$hv_ln" || -z "$ud_ln" ]] \
        || (( xen_ln >= ud_ln || hv_ln >= ud_ln )); then
@@ -323,8 +323,14 @@ else
     err "pristine ${VMX_REL} not found -- cannot confirm Intel path"
 fi
 if [[ -r "${TREE}/${SVM_REL}" ]]; then
-    grep -Eq '\[SVM_EXIT_VMMCALL\][[:space:]]*=[[:space:]]*kvm_emulate_hypercall' "${TREE}/${SVM_REL}" \
-        || err "svm.c SVM_EXIT_VMMCALL does not dispatch to kvm_emulate_hypercall"
+    # Linux 7.3.11 routes SVM_EXIT_VMMCALL through vmmcall_interception(), which
+    # performs the nested #UD check before calling the common handler.  Verify
+    # both halves instead of requiring the old direct table assignment.
+    awk '/^static int vmmcall_interception\(struct kvm_vcpu \*vcpu\)/{f=1} f{print} f&&/^}/{exit}' \
+        "${TREE}/${SVM_REL}" | grep -q 'return kvm_emulate_hypercall(vcpu);' \
+        || err "svm.c vmmcall_interception does not return kvm_emulate_hypercall"
+    grep -Eq '\[SVM_EXIT_VMMCALL\][[:space:]]*=[[:space:]]*vmmcall_interception' "${TREE}/${SVM_REL}" \
+        || err "svm.c SVM_EXIT_VMMCALL does not dispatch to vmmcall_interception"
 else
     err "pristine ${SVM_REL} not found -- cannot confirm AMD path"
 fi

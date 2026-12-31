@@ -23,9 +23,10 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -180,3 +180,18 @@ MODULE_PARM_DESC(stealthvm_hv_cpuid_40000006,
- 	"R10 D3: CPUID 0x40000006.EAX = reference HV implementation-features mask (0x533).");
-
+@@ -329,6 +329,21 @@
+ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
+ 	"R10 D3: write TLFS v9 reference-TSC page with sequence metadata. Pause/resume integration unverified.");
+ 
 +static bool stealthvm_hv_crash_v9_passthrough __read_mostly = true;
 +module_param_named(stealthvm_hv_crash_v9_passthrough,
 +		   stealthvm_hv_crash_v9_passthrough, bool, 0444);
@@ -42,7 +43,9 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#define STEALTHVM_HV_EVENTLOG_EVTID	0x1001
 +static void stealthvm_hv_crash_log_eventlog(struct kvm *kvm);
  static bool stealthvm_hv_cpuid_40000005 __read_mostly = true;
-@@ -1478,7 +1491,11 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ module_param_named(stealthvm_hv_cpuid_40000005, stealthvm_hv_cpuid_40000005, bool, 0444);
+ MODULE_PARM_DESC(stealthvm_hv_cpuid_40000005,
+@@ -1975,8 +1990,12 @@
  	case HV_X64_MSR_CRASH_CTL:
  		if (stealthvm_hv_is_active() && stealthvm_hv_crash_reset) {
  			hv->stealthvm_hv_crash_ctl = data;
@@ -56,20 +59,11 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +			}
  			break;
  		}
-diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
---- a/arch/x86/include/asm/kvm_host.h
-+++ b/arch/x86/include/asm/kvm_host.h
-@@ -1240,2 +1240,4 @@ struct kvm_hv {
- 	bool stealthvm_hv_ref_tsc_live;
-+
-+	unsigned long stealthvm_hv_crash_last_log_jiffies;
- };
-diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
---- a/arch/x86/kvm/hyperv.c
-+++ b/arch/x86/kvm/hyperv.c
-@@ -2900,2 +2913,44 @@ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entri
- 	e->edx = 0;
- }
+ 		if (host)
+@@ -2964,6 +2983,48 @@
+ {
+ 	bool longmode;
+ 
 +
 +/* R10 D3 (e): TLFS v9 CRASH_CTL NOTIFY -> host event log (kmsg).
 + * Real Hyper-V never resets the partition clock on this path; we
@@ -112,3 +106,18 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +	hv->stealthvm_hv_crash_p[4] = 0;
 +	hv->stealthvm_hv_crash_ctl   = 0;
 +}
+ 	longmode = is_64_bit_hypercall(vcpu);
+ 	if (longmode)
+ 		kvm_rax_write_raw(vcpu, result);
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1170,6 +1170,8 @@
+ 	u64  stealthvm_hv_ref_tsc_offset;
+ 	u32  stealthvm_hv_ref_tsc_seq;
+ 	bool stealthvm_hv_ref_tsc_live;
++
++	unsigned long stealthvm_hv_crash_last_log_jiffies;
+ };
+ #endif
+ 

@@ -272,6 +272,7 @@ else
     tdir="$(mktemp -d)"
     mkdir -p "${tdir}/arch/x86/kvm" "${tdir}/arch/x86/include/asm"
     cp "${REF}/arch/x86/kvm/x86.c"   "${tdir}/arch/x86/kvm/x86.c"
+    cp "${REF}/arch/x86/kvm/msrs.c"  "${tdir}/arch/x86/kvm/msrs.c"
     cp "${REF}/arch/x86/kvm/cpuid.c" "${tdir}/arch/x86/kvm/cpuid.c"
     # Minimal kvm_host.h stub with the exact anchors the struct hunks expect
     # (reference subset ships no kvm_host.h; this lets the include hunks apply
@@ -279,6 +280,11 @@ else
     cat > "${tdir}/arch/x86/include/asm/kvm_host.h" <<'STUB'
 struct kvm_vcpu_arch {
 	u64 msr_kvm_poll_control;
+
+	/* pv related host specific info */
+	struct {
+		bool pv_unhalted;
+	} pv;
 
 	/* set at EPT violation at this point */
 	unsigned long exit_qualification;
@@ -298,9 +304,11 @@ STUB
       done
       # Verify the substance actually landed in the files.
       g() { grep -q "$1" "$2"; }
-      if g "stealthvm_sidechan_tsx_ctrl" "arch/x86/kvm/x86.c"; then printf '  ok   x86.c has sidechan tsx_ctrl\n'; else printf '  FAIL x86.c missing sidechan tsx_ctrl\n'; rc_all=1; fi
+      if g "stealthvm_sidechan_tsx_ctrl" "arch/x86/kvm/msrs.c"; then printf '  ok   msrs.c has sidechan tsx_ctrl\n'; else printf '  FAIL msrs.c missing sidechan tsx_ctrl\n'; rc_all=1; fi
       if g "stealthvm_tsx_ctrl_shadow" "arch/x86/include/asm/kvm_host.h"; then printf '  ok   kvm_host.h has tsx_ctrl shadow field\n'; else printf '  FAIL kvm_host.h missing shadow field\n'; rc_all=1; fi
-      if g "stealthvm_mcu_opt_ctrl_last_written" "arch/x86/kvm/x86.c"; then printf '  ok   x86.c has mcu shadow\n'; else printf '  FAIL x86.c missing mcu shadow\n'; rc_all=1; fi
+      if g "stealthvm_mcu_opt_ctrl_last_written" "arch/x86/kvm/msrs.c"; then printf '  ok   msrs.c has mcu shadow\n'; else printf '  FAIL msrs.c missing mcu shadow\n'; rc_all=1; fi
+      if g "stealthvm_tsx_ctrl_reset_shadow" "arch/x86/kvm/x86.c"; then printf '  ok   x86.c seeds tsx_ctrl shadow on reset\n'; else printf '  FAIL x86.c missing tsx_ctrl reset hook\n'; rc_all=1; fi
+      if g "stealthvm_mcu_opt_ctrl_reset_shadow" "arch/x86/kvm/x86.c"; then printf '  ok   x86.c seeds mcu shadow on reset\n'; else printf '  FAIL x86.c missing mcu reset hook\n'; rc_all=1; fi
       exit "$rc_all"
     )
     if (( $? == 0 )); then ok "all three patches apply + content verified"; else no "patch stack apply/verify"; fi

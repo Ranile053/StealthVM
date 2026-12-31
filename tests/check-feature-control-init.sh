@@ -41,7 +41,7 @@
 # Exit: 0 pass | 1 fail | 2 setup error | 77 prerequisite (no pristine tree, C
 #       compiler or python, so a tier did not run).
 # Tree resolution (first match wins):
-#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
+#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-7.3.11  reference/linux
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -94,8 +94,8 @@ grep -Eq '^\+module_param_named\(feature_control_init,' "$FC_PATCH" \
     || err "patch does not module_param_named(feature_control_init, ...)"
 grep -Eq '^\+MODULE_PARM_DESC\(feature_control_init,' "$FC_PATCH" \
     || err "patch does not MODULE_PARM_DESC(feature_control_init, ...)"
-grep -Eq '^\+EXPORT_SYMBOL_GPL\(stealthvm_feature_control_init\)' "$FC_PATCH" \
-    || err "patch does not EXPORT_SYMBOL_GPL(stealthvm_feature_control_init)"
+grep -Eq '^\+EXPORT_SYMBOL_FOR_KVM_INTERNAL\(stealthvm_feature_control_init\)' "$FC_PATCH" \
+    || err "patch does not EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_feature_control_init)"
 grep -Eq '^\+extern bool stealthvm_feature_control_init;' "$FC_PATCH" \
     || err "patch vmx.c consumer does not declare 'extern bool stealthvm_feature_control_init;'"
 grep -q 'stealthvm_feature_control_init' "$HEADER" \
@@ -133,7 +133,7 @@ grep -q 'build_kvm_module || die' "$MOD08" \
 # =====================================================================
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${VMX_C}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -141,7 +141,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${VMX_C}" ]]; then
     cat >&2 <<EOF
 SKIP: apply/logic/c-model could NOT verify -- no pristine Linux tree with
       ${VMX_C}. Provide \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
+      .cache/linux-7.3.11 or reference/linux. (exit 77 = prerequisite, NOT a pass.)
 EOF
     (( fail > 0 )) && exit 1
     exit 77
@@ -197,7 +197,7 @@ if [[ -r "$vmxc" && -r "$paramsc" ]]; then
     [[ "$appl" == *"stealthvm_feature_control_may_lock(vmx)"* ]] \
         || err "applied apply_default does not consult the fail-closed guard"
     # call site 1: after_set_cpuid (value seeded once CPUID known).
-    awk '/static void vmx_vcpu_after_set_cpuid/{f=1} f{print} f&&/^}/{exit}' "$vmxc" \
+    awk '/^void vmx_vcpu_after_set_cpuid/{f=1} f{print} f&&/^}/{exit}' "$vmxc" \
         | grep -q 'stealthvm_feature_control_apply_default(vmx);' \
         || err "applied vmx_vcpu_after_set_cpuid does not call apply_default"
     # call site 2: host-initiated reset-0 path, AFTER vmx_leave_nested.
@@ -212,7 +212,7 @@ if [[ -r "$vmxc" && -r "$paramsc" ]]; then
     # gate storage/export/param in the params TU.
     grep -q 'bool stealthvm_feature_control_init __read_mostly;' "$paramsc" \
         || err "applied stealthvm_params.c lacks the gate storage"
-    grep -q 'EXPORT_SYMBOL_GPL(stealthvm_feature_control_init);' "$paramsc" \
+    grep -q 'EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_feature_control_init);' "$paramsc" \
         || err "applied stealthvm_params.c does not export the gate"
     grep -q 'module_param_named(feature_control_init,' "$paramsc" \
         || err "applied stealthvm_params.c does not register the module param"

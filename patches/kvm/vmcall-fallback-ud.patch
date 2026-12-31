@@ -64,9 +64,9 @@ and the behavioural model are checked (tests/check-vmcall-fallback-ud.sh).
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -9814,6 +9814,39 @@
- 	return kvm_skip_emulated_instruction(vcpu);
+@@ -8085,16 +8085,75 @@
  }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(____kvm_emulate_hypercall);
  
 +/* ───── StealthVM R23: VMCALL/VMMCALL fallback #UD fidelity ───── */
 +
@@ -101,13 +101,23 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	return vcpu->arch.kvm_cpuid.base == 0;
 +}
 +
++
  int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
  {
- 	unsigned long nr, a0, a1, a2, a3, ret;
-@@ -9910,6 +9943,25 @@
- 		break;
- 	}
- out:
++	int ret;
++
+ 	if (kvm_xen_hypercall_enabled(vcpu->kvm))
+ 		return kvm_xen_hypercall(vcpu);
+ 
+-	if (kvm_hv_hypercall_enabled(vcpu))
++	if (kvm_hv_hypercall_enabled(vcpu->kvm))
+ 		return kvm_hv_hypercall(vcpu);
+ 
+-	return __kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
+-				       complete_hypercall_exit);
++	ret = ____kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
++					complete_hypercall_exit);
++
 +	/*
 +	 * StealthVM R23: VMCALL/VMMCALL fidelity.  Upstream writes -ENOSYS to RAX
 +	 * and skips the instruction for an unrecognized/unsupported hypercall; on
@@ -115,20 +125,24 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +	 * a VMX/SVM guest.  When no hypercall backend is advertised to this guest
 +	 * (no Xen, no Hyper-V -- both returned early above -- and no KVM paravirt
 +	 * CPUID signature) and the knob is on, deliver that #UD instead of the
-+	 * -ENOSYS tell.  #UD is a fault: no RIP advance, and this is not counted
-+	 * as a serviced hypercall.  Any other ret (e.g. -KVM_EPERM from the
-+	 * CPL!=0 path, or a real hypercall result) is left exactly as upstream,
-+	 * and a guest that *is* presented a KVM paravirt interface keeps -ENOSYS.
++	 * -ENOSYS tell.  #UD is a fault: no RIP advance, and complete_hypercall_exit
++	 * (which would write RAX and skip the instruction) is deliberately skipped.
 +	 */
-+	if (ret == -KVM_ENOSYS &&
++	if (ret == 1 &&
++	    vcpu->run->hypercall.ret == (u64)-KVM_ENOSYS &&
 +	    READ_ONCE(stealthvm_vmcall_fallback_ud) &&
 +	    stealthvm_hypercall_backend_hidden(vcpu)) {
 +		kvm_queue_exception(vcpu, UD_VECTOR);
 +		return 1;
 +	}
 +
- 	if (!op_64_bit)
- 		ret = (u32)ret;
- 	kvm_rax_write(vcpu, ret);
++	if (ret > 0)
++		ret = complete_hypercall_exit(vcpu);
++
++	return ret;
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_emulate_hypercall);
+ 
+
 -- 
 2.44.0

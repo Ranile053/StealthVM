@@ -39,7 +39,7 @@
 # Exit: 0 pass | 1 fail | 2 setup error | 77 missing tree, Python or model.
 #
 # Tree resolution (first match wins):
-#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-6.6  reference/linux
+#   $1  $STEALTHVM_PRISTINE_LINUX  $KVM_TREE  .cache/linux-7.3.11  reference/linux
 # reference/linux ships in this repo, so the gate runs in-tree by default.
 
 set -Eeuo pipefail
@@ -88,8 +88,8 @@ grep -q 'CPUID_TIMING_PASSTHROUGH' "$CONF" \
 # job; here we just assert the pieces are present in this one patch).
 grep -q '^+module_param_named(cpuid_timing_passthrough,' "$PATCH" \
     || err "patch does not register module_param_named(cpuid_timing_passthrough, ...)"
-grep -q '^+EXPORT_SYMBOL_GPL(stealthvm_cpuid_timing_passthrough);' "$PATCH" \
-    || err "patch does not EXPORT_SYMBOL_GPL(stealthvm_cpuid_timing_passthrough)"
+grep -q '^+EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_cpuid_timing_passthrough);' "$PATCH" \
+    || err "patch does not EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_cpuid_timing_passthrough)"
 (( fail == 0 )) && ok "wiring: priority array, modprobe.d, README, header, conf, patch param"
 
 # ---------------------------------------------------------------------
@@ -192,7 +192,7 @@ before_write="$NL${write_cmds%%sudo tee *}"
 # ---------------------------------------------------------------------
 TREE="${1:-${STEALTHVM_PRISTINE_LINUX:-${KVM_TREE:-}}}"
 if [[ -z "$TREE" ]]; then
-    for cand in "${REPO_ROOT}/.cache/linux-6.6" "${REPO_ROOT}/reference/linux"; do
+    for cand in "${REPO_ROOT}/.cache/linux-7.3.11" "${REPO_ROOT}/reference/linux"; do
         [[ -r "${cand}/${REL}" ]] && { TREE="$cand"; break; }
     done
 fi
@@ -200,7 +200,7 @@ if [[ -z "$TREE" || ! -r "${TREE}/${REL}" ]]; then
     cat >&2 <<EOF
 SKIP: R23 CPUID16 apply gate could NOT verify -- no pristine Linux tree with
       ${REL}. Provide: \$1, STEALTHVM_PRISTINE_LINUX=/path, KVM_TREE=/path,
-      .cache/linux-6.6, or reference/linux.
+      .cache/linux-7.3.11, or reference/linux.
       (exit 77 = prerequisite unavailable, NOT a pass.)
 EOF
     # Wiring already checked; honour its result but mark overall un-verified.

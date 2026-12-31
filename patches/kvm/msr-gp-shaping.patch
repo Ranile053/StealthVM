@@ -8,13 +8,12 @@
 # 5=generic-CFL). Reads return plausible per-model values; writes to
 # locked-RW MSRs #GP.
 
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
-index 41cce50..3881a14 100644
---- a/arch/x86/kvm/x86.c
-+++ b/arch/x86/kvm/x86.c
-@@ -151,6 +151,31 @@ bool __read_mostly report_ignored_msrs = true;
- module_param(report_ignored_msrs, bool, S_IRUGO | S_IWUSR);
- EXPORT_SYMBOL_GPL(report_ignored_msrs);
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -19,6 +19,32 @@
+ extern bool stealthvm_lock_perf_msrs;
+ extern void stealthvm_rdtsc_mark_tsc_msr_exit(struct kvm_vcpu *vcpu);
  
 +static bool stealthvm_msr_gp_shaping __read_mostly;
 +module_param_named(stealthvm_msr_gp_shaping, stealthvm_msr_gp_shaping, bool, 0644);
@@ -41,10 +40,11 @@ index 41cce50..3881a14 100644
 +static int stealthvm_handle_unknown_msr_write(struct kvm_vcpu *vcpu,
 +					      u32 index, u64 data);
 +
- unsigned int min_timer_period_us = 200;
- module_param(min_timer_period_us, uint, S_IRUGO | S_IWUSR);
- 
-@@ -3981,6 +4006,9 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
++
+ static bool stealthvm_is_intel_guest(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_cpuid_entry2 *e = kvm_find_cpuid_entry(vcpu, 0);
+@@ -1872,6 +1898,9 @@
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr))
  			return kvm_pmu_set_msr(vcpu, msr_info);
@@ -52,9 +52,9 @@ index 41cce50..3881a14 100644
 +						       msr_info->data) == 0)
 +			return 0;
  
- 		/*
- 		 * Userspace is allowed to write '0' to MSRs that KVM reports
-@@ -4046,6 +4074,155 @@ static int get_msr_mce(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata, bool host)
+ 		return KVM_MSR_RET_UNSUPPORTED;
+ 	}
+@@ -1929,6 +1958,156 @@
  	return 0;
  }
  
@@ -170,7 +170,7 @@ index 41cce50..3881a14 100644
 +		return seed + now_s * (u64)stealthvm_msr_energy_rate_mj_s;
 +	}
 +	default:
-+		if (!rdmsrl_safe(index, &host))
++		if (!rdmsrq_safe(index, &host))
 +			return host;
 +		return 0;
 +	}
@@ -180,11 +180,11 @@ index 41cce50..3881a14 100644
 +					      u32 index, u64 *data)
 +{
 +	if (!READ_ONCE(stealthvm_msr_gp_shaping))
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	if (!stealthvm_msr_model_resolved)
 +		stealthvm_msr_model_autodetect();
 +	if (!stealthvm_msr_in_floor(index) && !stealthvm_msr_in_model_ext(index))
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	*data = stealthvm_msr_plausible_read(vcpu, index);
 +	return 0;
 +}
@@ -193,24 +193,25 @@ index 41cce50..3881a14 100644
 +					       u32 index, u64 data)
 +{
 +	if (!READ_ONCE(stealthvm_msr_gp_shaping))
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	/* RO MSRs #GP on write (per SDM). */
 +	switch (index) {
 +	case 0x606: case 0x60D: case 0x611: case 0x619:
 +	case 0x639: case 0x641: case 0x3F8: case 0x3F9: case 0x3FA:
 +	case 0x17: case 0x8B: case 0x1A2: case 0x1AD: case 0x345:
-+		return KVM_MSR_RET_INVALID;
++		return KVM_MSR_RET_UNSUPPORTED;
 +	}
 +	/* RW on real HW: silently drop (post-boot writes are no-ops anyway). */
 +	if (stealthvm_msr_in_floor(index) || stealthvm_msr_in_model_ext(index))
 +		return 0;
-+	return KVM_MSR_RET_INVALID;
++	return KVM_MSR_RET_UNSUPPORTED;
 +}
++
 +
  int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
  {
  	switch (msr_info->index) {
-@@ -4337,6 +4514,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+@@ -2249,6 +2428,9 @@
  	default:
  		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
  			return kvm_pmu_get_msr(vcpu, msr_info);
@@ -218,5 +219,5 @@ index 41cce50..3881a14 100644
 +						      &msr_info->data) == 0)
 +			return 0;
  
- 		/*
- 		 * Userspace is allowed to read MSRs that KVM reports as
+ 		return KVM_MSR_RET_UNSUPPORTED;
+ 	}

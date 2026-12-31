@@ -17,8 +17,9 @@
 diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 --- a/arch/x86/kvm/hyperv.c
 +++ b/arch/x86/kvm/hyperv.c
-@@ -142,3 +142,18 @@ MODULE_PARM_DESC(stealthvm_hv_ref_tsc_v9,
- 	"R10 D3: write TLFS v9 reference-TSC page with proper sequence semantics; bump sequence on VM pause/resume.");
+@@ -362,6 +362,21 @@
+ static void stealthvm_hv_fill_cpuid_impl_features(struct kvm_cpuid_entry2 *entries,
+ 		int *nent, int maxnent);
  
 +static unsigned int stealthvm_hv_stimer_persona __read_mostly;
 +module_param_named(stealthvm_hv_stimer_persona, stealthvm_hv_stimer_persona, uint, 0444);
@@ -36,10 +37,12 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +#define STEALTHVM_HV_STIMER_CFG_ENABLE		(1ULL << 0)
 +
  #define STEALTHVM_HV_REF_TSC_SEQ_INVALID	0xFFFFFFFFu
-@@ -820,5 +834,42 @@ static int stimer_set_config(struct kvm_vcpu_hv_stimer *stimer, u64 config,
- 	return 0;
+ 
+ #define STEALTHVM_HV_GUEST_OS_ID_MASK      0xFFFFFFFF00000000ULL
+@@ -1060,6 +1075,43 @@
  }
  
+ static int stimer_set_count(struct kvm_vcpu_hv_stimer *stimer, u64 count,
 +/* R10 D3 (b): called from kvm_hv_vcpu_init() and from the partition
 + * reset simulator; clamps the guest-visible STIMERx reset state to
 + * match what a real Hyper-V root partition programs on VP init. */
@@ -75,15 +78,18 @@ diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
 +
 +void stealthvm_hv_stimer_vp_reset(struct kvm_vcpu *vcpu)
 +{ stealthvm_hv_stimer_reset_defaults(vcpu); }
-+EXPORT_SYMBOL_GPL(stealthvm_hv_stimer_vp_reset);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealthvm_hv_stimer_vp_reset);
 +
- static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
- 			  bool host)
-@@ -2020,4 +2068,7 @@ void kvm_hv_vcpu_init(struct kvm_vcpu *vcpu)
- 	stimer_init_all(hv_vcpu);
+ 			    bool host)
+ {
+ 	struct kvm_vcpu *vcpu = hv_stimer_to_vcpu(stimer);
+@@ -1471,6 +1523,9 @@
+ 	for (i = 0; i < ARRAY_SIZE(hv_vcpu->stimer); i++)
+ 		stimer_init(&hv_vcpu->stimer[i], i);
  
 +	/* R10 D3 (b): override KVM's upstream stimer init defaults. */
 +	stealthvm_hv_stimer_reset_defaults(vcpu);
 +
  	hv_vcpu->vp_index = vcpu->vcpu_idx;
+ 
  	for (i = 0; i < HV_NR_TLB_FLUSH_FIFOS; i++) {
