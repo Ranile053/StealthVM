@@ -401,6 +401,7 @@ HOST_CPUS="0-3"
 | `STEALTHVM_CACHE_FIDELITY` | `false` | 활성 시 모든 온라인 호스트 CPU에 writeback+invalidate를 요청하는 근사 동작 |
 | `STEALTHVM_VMCALL_FALLBACK_UD` | `true` | 미인식 VMCALL/VMMCALL → #UD(PV 숨긴 게스트 한정) |
 | `CPUID_1F_MODE` | `auto` | 0x1F 방출: `auto`=Intel 12세대+ 만, `force\|on`=강제, `off\|no`=미적용, AMD force=`die` |
+| `GUEST_PHYS_BITS_LIMIT` | (빈 값) | 게스트 CPUID 물리 주소 폭 상한(36~52). VFIO/IOMMU 도메인이 CPU 폭보다 좁은 host 에서 그 폭(예: 41)으로 설정 |
 | `CPUID_STRICT` | `true` | vendor/topology/brand·per-core 스레드·하이브리드 불일치 시 `die` |
 | `TSC_TOLERANCE_PPM` | `10` | \|`CPUID_TSC_FREQ` − host TSC\| 가 이 ppm 초과면 모듈 16 `die` |
 | `NET_MODEL` | `e1000e` | `e1000e\|rtl8139` 화이트리스트(virtio-* 자동 거부) |

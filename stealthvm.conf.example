@@ -515,6 +515,17 @@ CPUID_STRICT="true"
 # 0x1F 로 오르지 않아 무효. 잘못된 값은 preflight/XML 생성에서 fail-closed.
 CPUID_1F_MODE="auto"
 
+# ── 게스트 물리 주소 폭 상한 (VFIO/IOMMU) ──────────────────
+# host CPU 와 VT-d 가 42-bit 를 광고해도 커널의 first-stage IOMMU 도메인이
+# 41-bit 까지만 매핑하면, 42-bit 게스트에서는 OVMF 가 Looking Glass IVSHMEM 같은
+# 64-bit BAR 를 IOMMU 범위 밖(예: 0x38000000000)에 배치하고 QEMU 가 시작 직후
+# abort 한다. 이 경우 게스트 CPUID 0x80000008 의 물리 주소 폭을 IOMMU 폭 이하로
+# 제한한다.
+#   빈 값 : host CPU 의 폭 그대로 (기본)
+#   36~52 : 게스트 물리 주소 폭 상한. 이 host 처럼 VFIO/IOMMU 도메인이 CPU 폭보다
+#            좁으면 그 폭(예: 41)으로 설정한다.
+GUEST_PHYS_BITS_LIMIT=""
+
 # ── R23: Intel SGX passthrough (선택, 기본 off) ────────────
 # 요구사항, XML/QEMU 배선, 한계: docs/sgx-passthrough.md
 #   off         : EPC 를 할당하지 않는다. host CPU 에 SGX 가 있으면 guest CPUID 에서
