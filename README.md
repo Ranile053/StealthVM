@@ -82,7 +82,7 @@ Python과 모델 파일은 서로 다른 조건이다. 기본 설치는 1에서 
 개별 도구의 선택적 하위 검사도 로그에서 확인한다. [빌드 증빙 규약](docs/kvm-build-validation.md)을 참조한다.
 
 `patches/kvm`에는 43개의 `.patch` 파일이 있고, 모듈 08 이 `priority` 배열 순서로
-fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 27개(ACPI 20, AMD PCI 2,
+fail-closed 적용한다(적용 전 백업, 실패 시 롤백). QEMU 패치 29개(ACPI 22, AMD PCI 2,
 memory 2, SMBIOS 3)와 `patches/host-mmio`의 1개는 별도다. 파일 수와 hunk 수는
 적용 성공 횟수를 뜻하지 않는다.
 

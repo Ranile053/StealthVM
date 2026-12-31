@@ -667,7 +667,7 @@ spoof_acpi() {
       [[ -f "$src" ]] || return 0
       name=$(basename "$src" .dsl)
       if (( DRY_RUN )); then
-        fmtr::info "[dry-run] iasl -oa -vs -vr -Sa -p $name ${name}.dsl -> $OUT_DIR/firmware/${name}.aml"
+        fmtr::info "[dry-run] iasl -oa -vs -vr -p $name ${name}.dsl -> $OUT_DIR/firmware/${name}.aml"
         if (( STRIP_IASL )); then
           fmtr::info "[dry-run] strip iasl banner: creator_id='${creator_id}' creator_rev='${cre_rev_c}'"
         fi
@@ -677,7 +677,9 @@ spoof_acpi() {
       # -vs quiets the signon banner, -vr quiets the version banner.
       # The .aml bytes still carry iasl's CreatorID/CreatorRev at
       # offsets 28/32; _strip_iasl_banner below overwrites them.
-      if ! ( cd "$tmp_build" && iasl -oa -vs -vr -Sa -p "$name" "${name}.dsl" ) >>"$LOG_FILE" 2>&1; then
+      # iasl 20261217 removed the old -Sa option; -oa already disables all
+      # optimizations, so keep the compiler flags to the supported subset.
+      if ! ( cd "$tmp_build" && iasl -oa -vs -vr -p "$name" "${name}.dsl" ) >>"$LOG_FILE" 2>&1; then
         fmtr::error "spoof_acpi: iasl failed on ${name}.dsl -- see $LOG_FILE"
         return 1
       fi

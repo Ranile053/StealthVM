@@ -145,6 +145,12 @@ validate_topology() {
         #   • CPUID.7.0.EDX[15](Hybrid) 비트 이름 미정의 → <feature>/-cpu 로 제어 불가:
         #     target/i386/cpu.c:1219-1230 (FEAT_7_0_EDX.feat_names[15]=NULL).
         log_warn "  stock QEMU 11.0.3 는 코어별 SMT 폭 차등과 CPUID 0x1A core-type 를 방출할 수 없다 (소스 근거는 docs/r23-apic-topology.md)."
+        if [[ "${STEALTHVM_HYBRID_PROFILE:-off}" == "arl-hx" \
+              && "$pthreads" == "1" && "$ethreads" == "1" \
+              && "$expected_logical" == "$symmetric_reports" ]]; then
+            log_ok "하이브리드 프로파일 '${STEALTHVM_HYBRID_PROFILE}': QEMU v22 가 P/E APIC ID·0x1A·0x1F(비대칭 EBX)를 주입한다 — strict 허용."
+            return 0
+        fi
         if [[ "$strict" == "true" ]]; then
             die "CPUID_STRICT=true — 하이브리드 P+E 를 stock QEMU 11.0.3/libvirt 로 충실히 열거할 수 없어 fail-closed.
        근거(읽기 전용 소스): 토폴로지는 단일 대칭곱(threads_per_core=ms->smp.threads, hw/i386/x86.c:56;

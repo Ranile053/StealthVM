@@ -75,6 +75,7 @@ i9-11900|- F K KF T|8 16 8 0 2 0 0 0
 i9-12900|- F K KF KS T E TE|16 24 8 8 2 1 1 1
 i9-13900|- F K KF KS T E TE|24 32 8 16 2 1 1 1
 i9-14900|- F K KF KS T|24 32 8 16 2 1 1 1
+Ultra 9 275HX|-|24 24 8 16 1 1 1 1
 Ryzen 5 5600|- F T X XT X3D G GE GT|6 12 6 0 2 0 0 0
 Ryzen 5 7600|- X X3D|6 12 6 0 2 0 0 0
 Ryzen 7 5700|- X X3D G GE|8 16 8 0 2 0 0 0
@@ -124,7 +125,7 @@ while IFS= read -r line; do
     check "$sku: dump sku is the first key" "${keys%%,*}" "$sku"
     if [[ "$hybrid" == 1 ]]; then
         check "$sku: hybrid has P- and E-cores" 1 "$((pc > 0 && ec > 0))"
-        check "$sku: hybrid P=2T, E=1T" "2 1" "$pt $et"
+        check "$sku: hybrid E=1T and P=1T or 2T" 1 "$(( et == 1 && (pt == 1 || pt == 2) ))"
         check "$sku: hybrid thread count" "$tt" "$((pc * pt + ec * et))"
     else
         check "$sku: symmetric e_cores and e_threads are 0" "0 0" "$ec $et"
@@ -158,6 +159,8 @@ INTEL(R) CORE(TM) I7-11800H @ 2.30GHZ|i7-11800H
 intel(r) core(tm) i5-12600kf|i5-12600kf
 AMD RYZEN 9 7950X 16-CORE PROCESSOR|Ryzen 9 7950X
 amd ryzen 9 7950x 16-core processor|Ryzen 9 7950x
+Intel(R) Core(TM) Ultra 9 275HX|Ultra 9 275HX
+Intel(R) Core(TM) Ultra 9 285K|Ultra 9 285K
   AMD Ryzen  9   7950X|Ryzen 9 7950X
 11th Gen Intel(R) Core(TM) i7-1185G7 @ 3.00GHz|i7-1185G7
 Intel(R) Core(TM) i5-1038NG7 CPU @ 2.00GHz|i5-1038NG7
@@ -178,7 +181,6 @@ i5-12600KFXYZ
 XRyzen 9 7950X
 Ryzen 9 7950XABCDE
 Intel(R) Core(TM) i7 CPU 920 @ 2.67GHz
-Intel(R) Core(TM) Ultra 9 285K
 Intel(R) Xeon(R) W-1290P CPU @ 3.70GHz
 AMD EPYC 7763 64-Core Processor
 AMD Ryzen Threadripper PRO 5995WX 64-Cores

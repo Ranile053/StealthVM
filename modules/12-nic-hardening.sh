@@ -37,6 +37,18 @@ pick_oui() {
     printf '%s\n' "${pool[$idx]}"
 }
 
+# R25: the emulated NIC model decides the OUI.  A QEMU e1000e (Intel
+# 8086:10d3) with a Realtek OUI was a direct vendor/model contradiction.
+# Passthrough still wins because model 12 writes pci-hostdev and skips this.
+pick_oui_for_model() {
+    local model="$1"
+    case "$model" in
+        e1000e|e1000) printf 'E8:9A:8F\n' ;;   # Intel
+        rtl8139)      printf '00:E0:4C\n' ;;   # Realtek
+        *)            printf 'E8:9A:8F\n' ;;
+    esac
+}
+
 gen_plausible_mac() {
     local oui="$1"
     local b1 b2 b3
@@ -128,11 +140,10 @@ main() {
     fi
 
     local oui mac net_model mode="network" dev=""
-    oui="$(pick_oui)"
-    mac="$(gen_plausible_mac "$oui")"
-    log_ok "OUI 선택: ${oui} -> MAC=${mac}"
-
     net_model="$(filter_net_model "${NET_MODEL:-e1000e}")"
+    oui="$(pick_oui_for_model "$net_model")"
+    mac="$(gen_plausible_mac "$oui")"
+    log_ok "OUI 선택: ${oui} (model=${net_model}) -> MAC=${mac}"
 
     local mode_req="${NIC_PASSTHROUGH_MODE:-auto}"
     case "$mode_req" in

@@ -60,7 +60,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PATCH_DIR="${QEMU_ACPI_PATCH_DIR:-${REPO_ROOT}/patches/qemu-acpi}"
-MIN_PASS="${QEMU_ACPI_MIN_PASS:-18}"
+MIN_PASS="${QEMU_ACPI_MIN_PASS:-20}"
 
 info() { printf 'ok  : %s\n' "$*"; }
 note() { printf 'note: %s\n' "$*"; }

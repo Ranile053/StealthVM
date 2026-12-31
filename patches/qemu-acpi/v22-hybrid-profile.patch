@@ -1,0 +1,282 @@
+diff --git a/hw/i386/x86.c b/hw/i386/x86.c
+--- a/hw/i386/x86.c
++++ b/hw/i386/x86.c
+@@ -33,6 +33,7 @@
+ 
+ #include "hw/acpi/aml-build.h"
+ #include "hw/i386/x86.h"
++#include "hw/stealthvm-hybrid-profile.h"
+ #include "hw/i386/topology.h"
+ 
+ #include "hw/core/nmi.h"
+@@ -68,6 +69,11 @@
+                                     unsigned int cpu_index)
+ {
+     X86CPUTopoInfo topo_info;
++    uint32_t stealthvm_apic_id;
++
++    if (stealthvm_hybrid_apic_id(cpu_index, &stealthvm_apic_id)) {
++        return stealthvm_apic_id;
++    }
+ 
+     init_topo_info(&topo_info, x86ms);
+ 
+diff --git a/hw/i386/x86-common.c b/hw/i386/x86-common.c
+--- a/hw/i386/x86-common.c
++++ b/hw/i386/x86-common.c
+@@ -33,6 +33,7 @@
+ 
+ #include "hw/i386/x86.h"
+ #include "target/i386/cpu.h"
++#include "hw/stealthvm-hybrid-profile.h"
+ #include "hw/rtc/mc146818rtc.h"
+ #include "target/i386/sev.h"
+ 
+@@ -83,8 +84,12 @@
+      *
+      * This is used for FW_CFG_MAX_CPUS. See comments on fw_cfg_arch_create().
+      */
+-    x86ms->apic_id_limit = x86_cpu_apic_id_from_index(x86ms,
+-                                                      ms->smp.max_cpus - 1) + 1;
++    if (stealthvm_hybrid_active()) {
++        x86ms->apic_id_limit = stealthvm_hybrid_apic_id_limit();
++    } else {
++        x86ms->apic_id_limit = x86_cpu_apic_id_from_index(x86ms,
++                                                          ms->smp.max_cpus - 1) + 1;
++    }
+ 
+     /*
+      * Can we support APIC ID 255 or higher?  With KVM, that requires
+@@ -147,6 +152,20 @@
+ static CPUArchId *x86_find_cpu_slot(MachineState *ms, uint32_t id, int *idx)
+ {
+     CPUArchId apic_id, *found_cpu;
++    int i;
++
++    if (stealthvm_hybrid_active()) {
++        /* The hybrid profile's APIC-ID map is not sorted by vCPU index. */
++        for (i = 0; i < ms->possible_cpus->len; i++) {
++            if (ms->possible_cpus->cpus[i].arch_id == id) {
++                if (idx) {
++                    *idx = i;
++                }
++                return &ms->possible_cpus->cpus[i];
++            }
++        }
++        return NULL;
++    }
+ 
+     apic_id.arch_id = id;
+     found_cpu = bsearch(&apic_id, ms->possible_cpus->cpus,
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -50,6 +50,7 @@
+ 
+ #include "disas/capstone.h"
+ #include "cpu-internal.h"
++#include "hw/stealthvm-hybrid-profile.h"
+ 
+ static void x86_cpu_realizefn(DeviceState *dev, Error **errp);
+ static void x86_cpu_get_supported_cpuid(uint32_t func, uint32_t index,
+@@ -8624,6 +8625,9 @@
+                 *ecx |= CPUID_7_0_ECX_OSPKE;
+             }
+             *edx = env->features[FEAT_7_0_EDX]; /* Feature flags */
++            if (stealthvm_hybrid_active()) {
++                *edx |= (1u << 15); /* Hybrid */
++            }
+         } else if (count == 1) {
+             *eax = env->features[FEAT_7_1_EAX];
+             *ecx = env->features[FEAT_7_1_ECX];
+@@ -8661,6 +8665,10 @@
+         break;
+     case 0xB:
+         /* Extended Topology Enumeration Leaf */
++        if (stealthvm_hybrid_cpuid_0b(cpu->apic_id, count,
++                                      eax, ebx, ecx, edx)) {
++            break;
++        }
+         if (!cpu->enable_cpuid_0xb) {
+                 *eax = *ebx = *ecx = *edx = 0;
+                 break;
+@@ -8868,6 +8876,10 @@
+     }
+     case 0x1F:
+         /* V2 Extended Topology Enumeration Leaf */
++        if (stealthvm_hybrid_cpuid_1f(cpu->apic_id, count,
++                                      eax, ebx, ecx, edx)) {
++            break;
++        }
+         if (!x86_has_cpuid_0x1f(cpu)) {
+             *eax = *ebx = *ecx = *edx = 0;
+             break;
+@@ -8875,6 +8887,12 @@
+ 
+         encode_topo_cpuid1f(env, count, topo_info, eax, ebx, ecx, edx);
+         break;
++    case 0x1A:
++        /* Hybrid Information Leaf: core type of this vCPU. */
++        if (!stealthvm_hybrid_cpuid_1a(cpu->apic_id, eax, ebx, ecx, edx)) {
++            *eax = *ebx = *ecx = *edx = 0;
++        }
++        break;
+     case 0x24: {
+         *eax = 0;
+         *ebx = 0;
+diff --git a/include/hw/stealthvm-hybrid-profile.h b/include/hw/stealthvm-hybrid-profile.h
+--- /dev/null
++++ b/include/hw/stealthvm-hybrid-profile.h
+@@ -0,0 +1,152 @@
++/*
++ * StealthVM R25 (v22-hybrid-profile): host-faithful hybrid topology for the
++ * Core Ultra 9 275HX (Arrow Lake-HX, 8 P-cores + 16 E-cores, no SMT).
++ *
++ * Stock QEMU can only emit a symmetric topology.  This profile injects:
++ *   - the host APIC-ID map for vCPU index 0..23;
++ *   - CPUID 0xB (legacy) with 24 threads at the core level;
++ *   - CPUID 0x1F with per-core-type EBX (P: 1, E: 4 at sub-leaf 1);
++ *   - CPUID 0x1A core type (P: 0x40000003, E: 0x20000003).
++ *
++ * Everything is gated by the per-domain env STEALTHVM_HYBRID_PROFILE=arl-hx.
++ * With the env unset or "off" every helper returns false and the upstream
++ * QEMU path is used unchanged.
++ */
++#ifndef HW_STEALTHVM_HYBRID_PROFILE_H
++#define HW_STEALTHVM_HYBRID_PROFILE_H
++
++/*
++ * /proc/cpuinfo order and the host's real APIC IDs.  vCPU i is pinned to
++ * host CPU i by the domain cpuset, so this mapping keeps CPUID 0x1A/0x1F
++ * and the local APIC ID coherent.
++ */
++static const uint32_t stealthvm_arl_hx_apic_ids[] = {
++    0, 8, 32, 40, 48, 56, 80, 88,
++    16, 18, 20, 22, 24, 26, 28, 30,
++    64, 66, 68, 70, 72, 74, 76, 78,
++};
++
++static inline bool stealthvm_hybrid_active(void)
++{
++    const char *profile = g_getenv("STEALTHVM_HYBRID_PROFILE");
++    return profile && !strcmp(profile, "arl-hx");
++}
++
++static inline bool stealthvm_hybrid_apic_id(unsigned int cpu_index,
++                                            uint32_t *apic_id)
++{
++    if (!stealthvm_hybrid_active() ||
++        cpu_index >= ARRAY_SIZE(stealthvm_arl_hx_apic_ids)) {
++        return false;
++    }
++    *apic_id = stealthvm_arl_hx_apic_ids[cpu_index];
++    return true;
++}
++
++static inline uint32_t stealthvm_hybrid_apic_id_limit(void)
++{
++    uint32_t max_id = 0;
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(stealthvm_arl_hx_apic_ids); i++) {
++        if (stealthvm_arl_hx_apic_ids[i] > max_id) {
++            max_id = stealthvm_arl_hx_apic_ids[i];
++        }
++    }
++    return max_id + 1;
++}
++
++static inline bool stealthvm_hybrid_is_p(uint32_t apic_id)
++{
++    static const uint32_t p_apics[] = { 0, 8, 32, 40, 48, 56, 80, 88 };
++    size_t i;
++
++    for (i = 0; i < ARRAY_SIZE(p_apics); i++) {
++        if (p_apics[i] == apic_id) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static inline bool stealthvm_hybrid_cpuid_0b(uint32_t apic_id,
++                                             uint32_t count,
++                                             uint32_t *eax, uint32_t *ebx,
++                                             uint32_t *ecx, uint32_t *edx)
++{
++    if (!stealthvm_hybrid_active()) {
++        return false;
++    }
++    *edx = apic_id;
++    switch (count) {
++    case 0:
++        *eax = 1;   /* SMT shift */
++        *ebx = 1;   /* 1 thread per core */
++        *ecx = 0x100; /* level type SMT */
++        break;
++    case 1:
++        *eax = 7;   /* package shift */
++        *ebx = 24;  /* threads per package */
++        *ecx = 0x201; /* level type CORE */
++        break;
++    default:
++        *eax = 0;
++        *ebx = 0;
++        *ecx = count & 0xff; /* invalid level type 0 */
++        break;
++    }
++    return true;
++}
++
++static inline bool stealthvm_hybrid_cpuid_1f(uint32_t apic_id,
++                                             uint32_t count,
++                                             uint32_t *eax, uint32_t *ebx,
++                                             uint32_t *ecx, uint32_t *edx)
++{
++    bool is_p;
++
++    if (!stealthvm_hybrid_active()) {
++        return false;
++    }
++    is_p = stealthvm_hybrid_is_p(apic_id);
++    *edx = apic_id;
++    switch (count) {
++    case 0:
++        *eax = 1;
++        *ebx = 1;
++        *ecx = 0x100; /* SMT */
++        break;
++    case 1:
++        *eax = 3;
++        *ebx = is_p ? 1 : 4; /* per-core-type EBX: P=1, E=4 */
++        *ecx = 0x201; /* CORE */
++        break;
++    case 2:
++        *eax = 7;
++        *ebx = 24;
++        *ecx = 0x302; /* MODULE */
++        break;
++    default:
++        *eax = 0;
++        *ebx = 0;
++        *ecx = count & 0xff; /* invalid level type 0 */
++        break;
++    }
++    return true;
++}
++
++static inline bool stealthvm_hybrid_cpuid_1a(uint32_t apic_id,
++                                             uint32_t *eax, uint32_t *ebx,
++                                             uint32_t *ecx, uint32_t *edx)
++{
++    if (!stealthvm_hybrid_active()) {
++        return false;
++    }
++    *eax = stealthvm_hybrid_is_p(apic_id) ? 0x40000003 : 0x20000003;
++    *ebx = 0;
++    *ecx = 0;
++    *edx = 0;
++    return true;
++}
++
++#endif /* HW_STEALTHVM_HYBRID_PROFILE_H */
