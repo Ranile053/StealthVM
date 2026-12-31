@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # M-16..M-20, M-22, L-03, L-12, H2, M4, M5, M7, L4: 모듈 01 과 02 를 가짜 PCI 트리와 GRUB 파일로 실행한다.
+# mkinitcpio·links·endeavouros: Arch 계열(EndeavourOS)의 initramfs 생성기 설정 (mkinitcpio drop-in, dracut).
+# 모듈은 그룹이 쓸 수 있는 생성기 설정을 거부한다. 시험 host 의 권한이 실행하는 사람의 umask(002 등)에
+# 따라 달라지지 않도록 sandbox.sh 가 host 디렉터리를 만들기 전에 정한다.
+umask 022
 source "$(dirname "$0")/sandbox.sh"
-sections initramfs devices grub base
-install_copy lib/common.sh lib/identity.sh lib/resource-checks.sh modules/01-base-setup.sh modules/02-iommu-vfio.sh \
-    modules/05-performance.sh
+sections initramfs devices grub base mkinitcpio links endeavouros
+install_copy lib/common.sh lib/identity.sh lib/resource-checks.sh lib/file-txn.sh modules/01-base-setup.sh \
+    modules/02-iommu-vfio.sh modules/05-performance.sh
 
 grub="$H/etc/default/grub" pci="$H/sys/bus/pci/devices"
 mkdir -p "$pci" "$H/etc/initramfs-tools" "$H/etc/modprobe.d" "$H/etc/modules-load.d" "$H/lib/modules" "$H/boot" \
@@ -29,6 +33,61 @@ GPU=(GPU_PCI=01:00.0 GPU_VENDOR_ID=10de GPU_DEVICE_ID=2204)
 unchanged() { cmp -s "$grub" "$S/grub.orig" && ! logged '^(update-|mkinitcpio|sudo tee)'; }
 iommu() { run modules/02-iommu-vfio.sh "$@"; }
 fresh_grub; cp "$grub" "$S/grub.orig"
+
+# ── Arch 계열 (EndeavourOS) 의 initramfs 생성기 ─────────────
+# endeavouros 는 mkinitcpio 패키지와 같은 배치로 돌린다: 일반 파일 /etc/mkinitcpio.conf, 빈
+# /etc/mkinitcpio.conf.d, ALL_config 가 없는 preset. 생성기는 대역이라 호출만 기록한다. GRUB 도 처음
+# 상태로 돌리므로, 성공한 실행은 GRUB 을 바꾸고 사전 검사에서 멈춘 실행은 아무것도 바꾸지 않는다.
+mk="$H/etc/mkinitcpio.conf" presets="$H/etc/mkinitcpio.d" factory="$H/usr/share/factory/etc"
+own="$H/etc/mkinitcpio.conf.d/vfio-stealthvm.conf" dracut_own="$H/etc/dracut.conf.d/vfio-stealthvm.conf"
+txns="$H/var/lib/stealthvm/run" REAL_STAT="$(type -P stat)" other_uid=$(( EUID == 4242 ? 4243 : 4242 ))
+endeavouros() {
+    rm -rf -- "$mk" "$mk".* "$H"/etc/mkinitcpio-* "$presets" "$H/etc/dracut.conf.d" "$H/usr" "$H/home" "$H/tmp" \
+        "$S/outside" "$txns" "$H"/lib/modules/* "$H"/boot/* "$S/fake-stat" "$S/bin/stat"
+    mkdir -p "$mk.d" "$presets" "$factory"
+    printf 'ID=endeavouros\nPRETTY_NAME="EndeavourOS"\n' >"$H/etc/os-release"
+    printf '%s\n' '# vim:set ft=sh' 'MODULES=()' 'BINARIES=()' 'FILES=()' \
+        'HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block filesystems fsck)' >"$mk"
+    cp "$mk" "$S/mk.orig"
+    new_preset; fresh_grub; config
+    stub mkinitcpio; unstub dracut dracut-rebuild lsinitrd lsinitcpio
+}
+new_preset() { printf '%s\n' "ALL_kver='/boot/vmlinuz-linux'" "PRESETS=('default')" "default_image='/boot/initramfs-linux.img'" >"$presets/linux.preset"; }
+# 예전 mkinitcpio 가 만든 preset 은 기본 설정을 -c 로 넘겨(ALL_config) drop-in 을 끈다.
+old_preset() {
+    printf '%s\n' "ALL_config='$mk'" "ALL_kver='/boot/vmlinuz-linux'" "PRESETS=('default' 'fallback')" \
+        "default_image='/boot/initramfs-linux.img'" "fallback_image='/boot/initramfs-linux-fallback.img'" >"$presets/linux.preset"
+}
+# Windows 에서도 사본이 아닌 심볼릭 링크를 만든다.
+link() { MSYS=winsymlinks:sys ln -sfn -- "$1" "$2" && [[ -L "$2" ]] || setup_error "심볼릭 링크를 만들 수 없음: $2"; }
+# modules_of / hooks_of FILE...: mkinitcpio 42 처럼 파일을 이어 붙여 한 번에 읽은 값. 문자열 MODULES 는 배열로
+# 바꾼다. 파일이 없거나, 공백이 든 원소("amdgpu nvidia" 하나)가 있으면 mkinitcpio 가 모듈을 찾지 못하므로 실패한다.
+modules_of() {
+    bash -c 'config="$(cat -- "$@")" || exit 1; . <(printf "%s\n" "$config") || exit 1
+        [[ ${MODULES@a} == *a* ]] || IFS=" " read -r -a MODULES <<<"${MODULES-}"
+        for m in "${MODULES[@]}"; do [[ $m != *[[:space:]]* ]] || { echo "one element with blanks: [$m]"; exit 1; }; done
+        echo "${MODULES[*]}"' bash "$@"
+}
+hooks_of() { bash -c 'config="$(cat -- "$@")" || exit 1; . <(printf "%s\n" "$config") || exit 1; echo "${HOOKS[*]}"' bash "$@"; }
+# fake_stat PATH UID MODE: 모듈의 `stat -c '%u %a %F'` 가 PATH 를 UID 소유, 권한 MODE 로 보게 한다. Windows 에서는
+# 소유자와 권한을 바꿀 수 없어 대역으로 흉내 낸다. 다른 호출(lib/file-txn.sh 의 대조 등)은 그대로 넘긴다.
+fake_stat() {
+    printf '%s\t%s %s\n' "$1" "$2" "$3" >>"$S/fake-stat"
+    cat >"$S/bin/stat" <<SH
+#!$REAL_BASH
+if [[ \$# == 4 && "\$1 \$2 \$3" == "-c %u %a %F --" ]]; then
+    while IFS=\$'\\t' read -r path fake; do
+        if [[ "\$path" == "\$4" ]]; then kind="\$("$REAL_STAT" -c %F -- "\$4")" && echo "\$fake \$kind"; exit; fi
+    done <"$S/fake-stat"
+fi
+exec "$REAL_STAT" "\$@"
+SH
+    chmod +x "$S/bin/stat"
+}
+# host 의 etc·boot 아래 모든 항목(종류, 링크 대상, 내용)과 남은 백업 폴더. keep 으로 적어 두고 untouched 로 비교한다.
+state() { (cd "$H" && find etc boot -printf '%p %y %l\n' | sort && find etc boot -type f -exec cksum {} + | sort && ls -A "$txns" 2>/dev/null); }
+keep() { state >"$S/state"; }
+untouched() { [[ "$(state)" == "$(cat "$S/state")" ]] && ! logged '^(sudo tee|mkinitcpio|dracut|grub-mkconfig)'; }
 
 if in_section initramfs; then
 
@@ -73,20 +132,15 @@ iommu
 is "an initramfs with vfio-pci passes" '[[ $rc == 0 ]] && said "OK.*initramfs"'
 rm -rf "${H:?}/lib/modules/6.1.0"
 
-echo 'ID=arch' >"$H/etc/os-release"
-mk="$H/etc/mkinitcpio.conf"
-modules_of() { bash -c 'MODULES=(); for f in "$@"; do . "$f"; done; echo "${MODULES[*]}"' bash "$@"; }
-printf '%s\n' '# MODULES=(vfio_pci vfio vfio_iommu_type1)' 'MODULES=(' '    amdgpu' ')' 'HOOKS=(base udev)' >"$mk"
+# dracut 으로 바꾼 Debian 계열도 dracut drop-in 을 받는다. 링크는 따라가지 않고 GRUB 보다 먼저 거부한다.
+stub dracut
 iommu
-is "mkinitcpio: a comment or a multi-line array does not hide the missing modules" \
-    '[[ $rc == 0 && "$(modules_of "$mk")" == "vfio_pci vfio vfio_iommu_type1 amdgpu" ]] && logged "^mkinitcpio -P"'
-cp "$mk" "$S/mk"
+is "Debian with dracut: the dracut drop-in is written as well" '[[ $rc == 0 && -f "$dracut_own" && ! -L "$dracut_own" ]] && grep -q "force_drivers+=" "$dracut_own"'
+mkdir -p "$H/usr/share"; mv "$dracut_own" "$H/usr/share/dracut.conf"; link "$H/usr/share/dracut.conf" "$dracut_own"
+fresh_grub; keep
 iommu
-is "mkinitcpio: a rerun rebuilds without another edit" '[[ $rc == 0 ]] && cmp -s "$mk" "$S/mk" && logged "^mkinitcpio -P"'
-mkdir -p "$mk.d"; echo 'MODULES=(nvidia)' >"$mk.d/nvidia.conf"
-iommu
-is "mkinitcpio: a drop-in that discards the modules is reported" '[[ $rc != 0 ]] && said "MODULES\+="'
-rm -r "${mk:?}.d"
+is "... a link in its place is not followed, and nothing is written" '[[ $rc != 0 ]] && said "심볼릭 링크가 있어 따라가지 않음" && untouched'
+rm -f "$dracut_own"; unstub dracut
 
 finish
 fi
@@ -257,5 +311,211 @@ is "a failed group change is not reported as done" 'said "WARN.*(libvirt|kvm)" &
 printf 'ID=opensuse-leap\n' >"$H/etc/os-release"
 run modules/01-base-setup.sh
 is "SUSE is refused before packages are installed, as in module 02" '[[ $rc != 0 ]] && ! logged "zypper"'
+finish
+fi
+
+if in_section mkinitcpio; then
+# ── (a) 일반 파일: 배포판의 기본 설정은 그대로 두고 drop-in 에 적는다 (M-18) ──
+endeavouros
+printf '%s\n' '# MODULES=(vfio_pci vfio vfio_iommu_type1)' 'MODULES=(' '    amdgpu' ')' 'HOOKS=(base udev)' >"$mk"; cp "$mk" "$S/mk.orig"
+iommu
+is "mkinitcpio: a comment or a multi-line array does not hide the missing modules, which go first, in a drop-in" \
+    '[[ $rc == 0 && -f "$own" && ! -L "$own" && "$(modules_of "$mk" "$own")" == "vfio_pci vfio vfio_iommu_type1 amdgpu" ]] && logged "^mkinitcpio -P"'
+is "... /etc/mkinitcpio.conf (a pacman backup file) is not changed and nothing is left beside it" \
+    'cmp -s "$mk" "$S/mk.orig" && ! compgen -G "$mk.stealthvm.bak.*" >/dev/null && ! compgen -G "$H/etc/*.candidate.*" >/dev/null && ! compgen -G "$mk.d/*.candidate.*" >/dev/null'
+is "... the drop-in is 0644 and the change is committed" \
+    '[[ "$(stat -c %a "$own")" == 644 ]] && ! compgen -G "$txns/02-iommu-vfio.txn.*" >/dev/null && said "initramfs 생성기: mkinitcpio"'
+cp "$own" "$S/own"
+iommu
+is "mkinitcpio: a rerun rebuilds without another edit" \
+    '[[ $rc == 0 ]] && cmp -s "$own" "$S/own" && cmp -s "$mk" "$S/mk.orig" && said "변경 없음: .*vfio-stealthvm.conf" && logged "^mkinitcpio -P"'
+
+endeavouros
+printf '%s\n%s' 'MODULES="amdgpu nvidia"' 'HOOKS=(base udev)' >"$mk"
+iommu
+is "mkinitcpio: a MODULES string and a last line without a newline still read as mkinitcpio reads them" \
+    '[[ $rc == 0 && "$(modules_of "$mk" "$own")" == "vfio_pci vfio vfio_iommu_type1 amdgpu nvidia" && "$(hooks_of "$mk" "$own")" == "base udev" ]]'
+
+endeavouros
+echo 'MODULES=(nvidia)' >"$mk.d/nvidia.conf"
+iommu
+is "mkinitcpio: a drop-in read earlier may set MODULES, the VFIO modules go in front of it" \
+    '[[ $rc == 0 && "$(modules_of "$mk" "$mk.d/nvidia.conf" "$own")" == "vfio_pci vfio vfio_iommu_type1 nvidia" ]]'
+echo 'MODULES=(nvidia)' >"$mk.d/zz-nvidia.conf"; rm "$own"; fresh_grub; keep
+iommu
+is "mkinitcpio: a drop-in read later that sets MODULES again is named before anything is written" \
+    '[[ $rc != 0 ]] && said "zz-nvidia.conf" && said "MODULES\+=" && untouched'
+echo 'MODULES+=(nvidia)' >"$mk.d/zz-nvidia.conf"; rm "$mk.d/nvidia.conf"
+iommu
+is "... MODULES+=(...) there keeps them" '[[ $rc == 0 && "$(modules_of "$mk" "$own" "$mk.d/zz-nvidia.conf")" == "vfio_pci vfio vfio_iommu_type1 nvidia" ]]'
+
+endeavouros
+printf '\n%s\n%s\n' '# StealthVM — VFIO 모듈을 다른 드라이버보다 먼저 적재' 'MODULES=(vfio_pci vfio vfio_iommu_type1 "${MODULES[@]}")' >>"$mk"
+cp "$mk" "$S/mk.orig"
+iommu
+is "mkinitcpio: a main file that an earlier version edited is left as it is" '[[ $rc == 0 && -f "$own" ]] && cmp -s "$mk" "$S/mk.orig"'
+endeavouros; rm -r "$mk.d"
+iommu
+is "mkinitcpio: a missing drop-in directory is created" '[[ $rc == 0 && -d "$mk.d" && ! -L "$mk.d" && -f "$own" ]]'
+
+# ── preset 이 drop-in 을 끄면 (ALL_config) ─────────────────
+endeavouros; old_preset
+iommu
+is "mkinitcpio: with a preset that passes the main file with -c, the module edits it, keeps a verified backup and says why" \
+    '[[ $rc == 0 && ! -e "$own" && "$(modules_of "$mk")" == "vfio_pci vfio vfio_iommu_type1" ]] && cmp -s "$S/mk.orig" "$mk".stealthvm.bak.* && said "ALL_config" && logged "^mkinitcpio -P"'
+cp "$mk" "$S/mk.edited"
+iommu
+is "... a rerun does not edit it again" '[[ $rc == 0 && $(compgen -G "$mk.stealthvm.bak.*" | wc -l) == 1 ]] && cmp -s "$mk" "$S/mk.edited"'
+endeavouros; echo "default_config='$H/etc/mkinitcpio-custom.conf'" >>"$presets/linux.preset"; cp "$mk" "$H/etc/mkinitcpio-custom.conf"; keep
+iommu
+is "mkinitcpio: a preset that reads another file with -c is refused before anything is written" \
+    '[[ $rc != 0 ]] && said "mkinitcpio-custom.conf" && untouched'
+endeavouros; rm "$presets/linux.preset"; keep
+iommu
+is "mkinitcpio: without a preset nothing is written" '[[ $rc != 0 ]] && said "preset 이 없음" && untouched'
+endeavouros; printf '%s\n' "PRESETS=('default')" "default_image='/boot/initramfs-linux.img'" >"$presets/linux.preset"; keep
+iommu
+is "mkinitcpio: a preset without a kernel builds nothing, so nothing is written" '[[ $rc != 0 ]] && said "만들 이미지가 없음" && untouched'
+
+# ── 실패하면 되돌린다 (lib/file-txn.sh) ─────────────────────
+endeavouros; stub mkinitcpio 'exit 1'
+iommu
+is "mkinitcpio: when the build fails the new drop-in is removed again" \
+    '[[ $rc != 0 && ! -e "$own" ]] && cmp -s "$mk" "$S/mk.orig" && said "이전 파일로 복원했습니다" && ! compgen -G "$txns/02-iommu-vfio.txn.*" >/dev/null'
+printf '%s\n' '# older text' 'MODULES=(vfio_pci vfio vfio_iommu_type1 "${MODULES[@]}")' >"$own"; cp "$own" "$S/own"
+iommu
+is "... a drop-in of an earlier run is put back as it was" '[[ $rc != 0 ]] && cmp -s "$own" "$S/own" && said "이전 파일로 복원했습니다"'
+endeavouros; old_preset; stub mkinitcpio 'exit 1'
+iommu
+is "... and so is the main file that the preset made the module edit" '[[ $rc != 0 ]] && cmp -s "$mk" "$S/mk.orig"'
+endeavouros; mkdir -p "$H/lib/modules/6.18.2-arch1-1/kernel"; echo linux >"$H/lib/modules/6.18.2-arch1-1/pkgbase"
+: >"$H/boot/initramfs-linux.img"
+stub lsinitcpio 'echo usr/lib/modules/6.18.2-arch1-1/kernel/drivers/net/dummy.ko'
+iommu
+is "mkinitcpio: an initramfs without vfio-pci fails the module and the drop-in is removed" \
+    '[[ $rc != 0 && ! -e "$own" ]] && cmp -s "$mk" "$S/mk.orig" && said "initramfs-linux.img" && said "이전 파일로 복원했습니다" && logged "^lsinitcpio "'
+stub lsinitcpio 'echo usr/lib/modules/6.18.2-arch1-1/kernel/drivers/vfio/pci/vfio-pci.ko.zst'
+iommu
+is "... with vfio-pci in it the change stays" '[[ $rc == 0 && -f "$own" ]] && said "OK.*initramfs 확인"'
+finish
+fi
+
+if in_section links; then
+# ── (b) 배포판·관리 도구가 만든 정상 링크: 따라가서 읽고, 링크는 건드리지 않는다 ──
+endeavouros; mv "$mk" "$factory/mkinitcpio.conf"; link "$factory/mkinitcpio.conf" "$mk"
+iommu
+is "a main file that is an absolute link to a root-owned file is read, and the link is left alone" \
+    '[[ $rc == 0 && -L "$mk" && "$(readlink "$mk")" == "$factory/mkinitcpio.conf" && "$(modules_of "$mk" "$own")" == "vfio_pci vfio vfio_iommu_type1" ]] &&
+     cmp -s "$factory/mkinitcpio.conf" "$S/mk.orig" && logged "^mkinitcpio -P" && ! said "일반 파일이 아님"'
+endeavouros; mv "$mk" "$factory/mkinitcpio.conf"; link ../usr/share/factory/etc/mkinitcpio.conf "$mk"
+iommu
+is "... so is a relative link" '[[ $rc == 0 && -L "$mk" && -f "$own" ]] && cmp -s "$factory/mkinitcpio.conf" "$S/mk.orig"'
+endeavouros; mkdir -p "$H/usr/share/factory/mkinitcpio.conf.d"
+echo 'MODULES+=(nvidia)' >"$H/usr/share/factory/mkinitcpio.conf.d/zz-nvidia.conf"
+link "$H/usr/share/factory/mkinitcpio.conf.d/zz-nvidia.conf" "$mk.d/zz-nvidia.conf"
+iommu
+is "a drop-in that links to a root-owned file is read as mkinitcpio reads it" \
+    '[[ $rc == 0 && "$(modules_of "$mk" "$own" "$mk.d/zz-nvidia.conf")" == "vfio_pci vfio vfio_iommu_type1 nvidia" ]]'
+echo 'MODULES=(nvidia)' >"$H/usr/share/factory/mkinitcpio.conf.d/zz-nvidia.conf"; rm "$own"; fresh_grub; keep
+iommu
+is "... and its MODULES=(...) is noticed through the link" '[[ $rc != 0 ]] && said "zz-nvidia.conf" && untouched'
+
+# ── (c) 믿을 수 없는 대상: 아무것도 바꾸기 전에(GRUB 포함) 거부한다 ──
+refused() { [[ $rc != 0 && $rc != 3 ]] && said "$1" && untouched; }
+endeavouros; mkdir -p "$S/outside"; mv "$mk" "$S/outside/mkinitcpio.conf"; link "$S/outside/mkinitcpio.conf" "$mk"; keep
+iommu
+is "a link that leaves the host root is refused" 'refused "host 루트 밖을 가리키는 링크"'
+endeavouros; rm "$mk"; link ../../mkinitcpio.conf "$mk"; keep
+iommu
+is "a relative link that climbs above the host root is refused" 'refused "host 루트 위"'
+endeavouros; mkdir -p "$H/home/user"; mv "$mk" "$H/home/user/mkinitcpio.conf"; link "$H/home/user/mkinitcpio.conf" "$mk"
+fake_stat "$H/home/user" "$other_uid" 755; keep
+iommu
+is "a link into the directory of an ordinary user is refused" 'refused "uid $other_uid"'
+endeavouros; fake_stat "$mk" 0 664; keep
+iommu
+is "a main file that its group can write is refused" 'refused "권한 664"'
+endeavouros; mkdir -p "$H/tmp"; mv "$mk" "$H/tmp/mkinitcpio.conf"; link "$H/tmp/mkinitcpio.conf" "$mk"; fake_stat "$H/tmp" 0 1777; keep
+iommu
+is "a link into a world-writable directory is refused, sticky bit or not" 'refused "권한 1777"'
+endeavouros; rm "$mk"; link "$factory/missing.conf" "$mk"; keep
+iommu
+is "a broken link is refused" 'refused "깨진 링크"'
+endeavouros; rm "$mk"; link "$H/etc/mkinitcpio-loop.conf" "$mk"; link "$mk" "$H/etc/mkinitcpio-loop.conf"; keep
+iommu
+is "a link loop is refused" 'refused "8단계"'
+endeavouros; rm "$mk"; mkdir "$mk"; keep
+iommu
+is "a directory in place of the main file is refused" 'refused "디렉터리임"'
+endeavouros; rm "$mk"; keep
+iommu
+is "a missing main file while mkinitcpio is installed is refused, with how to restore it" 'refused "pacman -S mkinitcpio"'
+endeavouros; mv "$mk.d" "$H/etc/mkinitcpio-dropins"; link mkinitcpio-dropins "$mk.d"; keep
+iommu
+is "a drop-in directory that is a link is refused, mkinitcpio would not look inside" 'refused "drop-in 디렉터리가 심볼릭 링크"'
+endeavouros; fake_stat "$mk.d" 0 777; keep
+iommu
+is "a drop-in directory that anyone can write is refused" 'refused "권한 777"'
+endeavouros; echo 'MODULES=(x)' >"$factory/vfio.conf"; cp "$factory/vfio.conf" "$S/target"; link "$factory/vfio.conf" "$own"; keep
+iommu
+is "a link in place of the drop-in of the module is not followed" 'refused "심볼릭 링크가 있어 따라가지 않음" && cmp -s "$factory/vfio.conf" "$S/target"'
+endeavouros; echo 'MODULES+=(x)' >"$mk.d/50-user.conf"; fake_stat "$mk.d/50-user.conf" "$other_uid" 644; keep
+iommu
+is "a drop-in owned by another user is refused" 'refused "50-user.conf"'
+endeavouros; fake_stat "$presets/linux.preset" "$other_uid" 644; keep
+iommu
+is "a preset owned by another user is refused" 'refused "linux.preset"'
+endeavouros; old_preset; mv "$mk" "$factory/mkinitcpio.conf"; link "$factory/mkinitcpio.conf" "$mk"; keep
+iommu
+is "a main file to be edited because of the preset is not written through a link" 'refused "ALL_config" && [[ -L "$mk" ]]'
+finish
+fi
+
+if in_section endeavouros; then
+# ── EndeavourOS 기본: dracut 과 eos-dracut(dracut-rebuild), mkinitcpio 없음 ──
+kernel="$H/lib/modules/6.18.2-arch1-1"
+dracut_host() {
+    endeavouros
+    unstub mkinitcpio; rm -rf -- "$mk" "$mk".* "$presets"
+    stub dracut; stub dracut-rebuild; mkdir -p "$H/etc/dracut.conf.d" "$kernel/kernel"
+    echo linux >"$kernel/pkgbase"; : >"$H/boot/initramfs-linux.img"
+    stub lsinitrd "echo usr/lib/modules/${kernel##*/}/kernel/drivers/vfio/pci/vfio-pci.ko.zst"
+}
+dracut_host
+iommu
+is "EndeavourOS with dracut needs no /etc/mkinitcpio.conf: the modules go into a dracut drop-in" \
+    '[[ $rc == 0 && ! -e "$mk" ]] && grep -qx "force_drivers+=\" vfio vfio_iommu_type1 vfio_pci \"" "$dracut_own" && ! said "mkinitcpio 설정이 일반 파일이 아님"'
+is "... dracut-rebuild rebuilds the images and mkinitcpio is not called" 'logged "^dracut-rebuild" && ! logged "^mkinitcpio"'
+is "... the image is checked with lsinitrd and the change is committed" \
+    'logged "^lsinitrd .*initramfs-linux.img" && said "OK.*initramfs 확인" && ! compgen -G "$txns/02-iommu-vfio.txn.*" >/dev/null'
+cp "$dracut_own" "$S/dracut"
+iommu
+is "... a rerun rebuilds without rewriting the drop-in" '[[ $rc == 0 ]] && cmp -s "$dracut_own" "$S/dracut" && said "변경 없음" && logged "^dracut-rebuild"'
+dracut_host; stub dracut-rebuild 'exit 1'
+iommu
+is "... a failed dracut-rebuild removes the new drop-in again" '[[ $rc != 0 && ! -e "$dracut_own" ]] && said "이전 파일로 복원했습니다"'
+dracut_host; stub lsinitrd 'echo usr/lib/modules/x/kernel/drivers/net/dummy.ko'
+iommu
+is "... so does an initramfs without vfio-pci" '[[ $rc != 0 && ! -e "$dracut_own" ]] && said "initramfs 에 vfio-pci 가 없음"'
+dracut_host; mkdir -p "$H/usr/share"; echo x >"$H/usr/share/dracut.conf"; link "$H/usr/share/dracut.conf" "$dracut_own"; keep
+iommu
+is "... a link in place of the dracut drop-in is refused before anything is written" '[[ $rc != 0 ]] && said "심볼릭 링크가 있어 따라가지 않음" && untouched'
+dracut_host; unstub dracut-rebuild; keep
+iommu
+is "dracut without dracut-rebuild and without mkinitcpio is refused before anything is written" '[[ $rc != 0 ]] && said "dracut-rebuild" && untouched'
+dracut_host; unstub dracut dracut-rebuild; keep
+iommu
+is "without any initramfs generator nothing is written" '[[ $rc != 0 ]] && said "initramfs 생성기를 찾지 못함" && untouched'
+
+# ── 둘 다 설치된 host ───────────────────────────────────────
+endeavouros; stub dracut; stub dracut-rebuild
+iommu
+is "with mkinitcpio and dracut both installed, both get the modules" '[[ $rc == 0 && -f "$own" && -f "$dracut_own" ]]'
+is "... and they rebuild in the order of their pacman hooks, mkinitcpio last" \
+    '[[ "$(grep -oE "^(dracut-rebuild|mkinitcpio -P)" "$S/log" | tr "\n" " ")" == "dracut-rebuild mkinitcpio -P " ]]'
+endeavouros; stub dracut; stub dracut-rebuild; rm "$mk"
+iommu
+is "... a leftover mkinitcpio without its main file is skipped while dracut is in use" \
+    '[[ $rc == 0 && -f "$dracut_own" && ! -e "$own" ]] && said "건너뜁니다" && ! logged "^mkinitcpio"'
 finish
 fi

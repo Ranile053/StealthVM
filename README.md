@@ -112,7 +112,7 @@ python3 -B probe/x86-state/tests/run_tests.py Sources Runner Validator -v
 - **저장장치**: NVMe SSD ×2 권장 (각각 호스트/게스트 전용)
 
 ### 소프트웨어
-- **OS**: 모듈 02의 initramfs 처리 대상은 Arch Linux(Manjaro·EndeavourOS·Garuda·Artix 포함), Debian 계열, Fedora
+- **OS**: 모듈 02의 initramfs 처리 대상은 Arch Linux(Manjaro·EndeavourOS·Garuda·Artix 포함 — mkinitcpio, 또는 EndeavourOS 기본인 dracut + `dracut-rebuild`), Debian 계열, Fedora
 - **커널**: 패치 대상 Linux 6.6. 배포 전 Python 3, libvirt의 `virt-xml-validate`와 대상 버전 스키마가 필요하다.
 
 ## Project Structure
@@ -188,6 +188,26 @@ GPU·오디오로 한정된 IOMMU 그룹도 확인한다. 그룹을 조회할 �
 다른 설정 파일의 정책, 장치 사용 여부, 실제 연결은 별도 확인 대상이다.
 원본과 백업을 비교한 뒤 GRUB 후보를 교체한다. 갱신 실패 시 원본 복구와 재생성을 시도한다.
 이 롤백에는 후속 initramfs 작업이 포함되지 않는다.
+
+#### initramfs 에 VFIO 모듈 등록
+
+GRUB을 바꾸기 전에 initramfs 생성기와 바꿀 설정 파일을 먼저 확인한다. 쓸 수 없는 상태면 GRUB도 그대로 두고 멈춘다.
+
+| host | 생성기 | 모듈 02가 쓰는 파일 | 다시 만드는 명령 |
+|---|---|---|---|
+| Arch 계열 (mkinitcpio) | `mkinitcpio` | `/etc/mkinitcpio.conf.d/vfio-stealthvm.conf` — 배포판의 `/etc/mkinitcpio.conf`는 고치지 않는다 | `mkinitcpio -P` |
+| EndeavourOS 기본 (dracut + eos-dracut) | `dracut` | `/etc/dracut.conf.d/vfio-stealthvm.conf` — `/etc/mkinitcpio.conf`가 없어도 된다 | `dracut-rebuild` |
+| Debian 계열 | initramfs-tools, dracut | `/etc/initramfs-tools/modules`, `/etc/dracut.conf.d/vfio-stealthvm.conf` | `update-initramfs -u -k all` 또는 `dracut -f --regenerate-all` |
+| Fedora | dracut | `/etc/dracut.conf.d/vfio-stealthvm.conf` | `dracut -f --regenerate-all` |
+
+- Arch 계열에서 mkinitcpio와 dracut(`dracut-rebuild`)이 모두 있으면 둘 다 등록하고, pacman 훅과 같은 순서(`dracut-rebuild` 다음 `mkinitcpio -P`)로 다시 만든다. mkinitcpio 없이 dracut만 있는데 `dracut-rebuild`가 없으면 이미지를 다시 만들 방법을 알 수 없어 멈춘다.
+- mkinitcpio는 기본 설정 뒤에 `/etc/mkinitcpio.conf.d/*.conf`를 이름순(`sort -V`)으로 이어 붙여 읽는다. 모듈 02의 drop-in은 그때까지의 `MODULES` 앞에 `vfio_pci vfio vfio_iommu_type1`을 넣는다. 그보다 뒤에 읽히는 drop-in이 `MODULES=(...)`로 다시 정하면 그 파일을 알리고 멈춘다. 그 파일을 `MODULES+=(...)`로 바꾸면 된다.
+- preset의 `ALL_config`(또는 `<이름>_config`)는 설정을 `-c`로 넘겨 drop-in을 끈다. 그 값이 `/etc/mkinitcpio.conf`이면 예전처럼 그 파일 끝에 줄을 덧붙이고 `/etc/mkinitcpio.conf.stealthvm.bak.*` 백업을 남긴다. 그 줄을 주석 처리하면(지금 mkinitcpio의 preset 기본값) 다음부터 drop-in을 쓴다. 다른 파일이면 멈춘다.
+- 읽거나 쓰는 생성기 설정(기본 설정, drop-in, preset)은 경로의 모든 단계가 root 소유이고 그룹이나 다른 사용자가 쓸 수 없어야 한다. 심볼릭 링크는 그런 디렉터리 안에서만 따라가고(8단계까지), 깨진 링크·순환 링크·디렉터리·host 루트 밖을 가리키는 링크는 거부한다. 모듈 02의 drop-in 자리에 있는 링크는 따라가지 않는다. drop-in 디렉터리가 링크이면 mkinitcpio가 그 안을 읽지 않으므로 거부한다.
+- 설정 파일은 같은 디렉터리의 임시 파일에 쓰고 문법을 확인한 뒤 rename으로 바꾼다. Arch 계열에서는 생성기 실행이나 initramfs 확인(`lsinitcpio`·`lsinitrd` 목록에 `vfio-pci`가 있는지)이 실패하면 바꾼 설정 파일을 원래대로 되돌린다(`lib/file-txn.sh`). 이미 만들어진 initramfs는 다시 만들지 않는다.
+- 이전 버전이 `/etc/mkinitcpio.conf` 끝에 붙인 줄은 그대로 둔다. drop-in과 겹쳐도 mkinitcpio는 같은 모듈을 한 번만 넣는다.
+
+등록을 풀려면 drop-in을 지우고 이미지를 다시 만든다: `sudo rm /etc/mkinitcpio.conf.d/vfio-stealthvm.conf && sudo mkinitcpio -P`, 또는 `sudo rm /etc/dracut.conf.d/vfio-stealthvm.conf && sudo dracut-rebuild`.
 
 ### 03 — Custom OVMF Build
 
