@@ -421,7 +421,10 @@ qemu_type4_fidelity_supported() {
 # interface.  This is used for the tables where QEMU's generated version
 # cannot represent the host faithfully: Type 4 (51-byte layout, Thread
 # Enabled, exact handles), Type 7 cache information, and the Type 16/17/19/20
-# memory inventory.  The static profile values remain the fallback.
+# memory inventory.  The memory inventory is fitted to VM_RAM when possible,
+# because the guest cannot use more RAM than the VM actually has; Type 16's
+# maximum capacity and slot count stay host-exact.  The static profile values
+# remain the fallback.
 prepare_host_smbios_raw() {
     HOST_SMBIOS_RAW_TYPES=""
     HOST_SMBIOS_RAW_FILES=()
@@ -435,8 +438,14 @@ prepare_host_smbios_raw() {
         rm -rf "$tmp"
         return 0
     fi
+    local -a extract_args=("$tmp/DMI" "$tmp" 4 7 16 17 19 20)
+    if [[ "${VM_RAM:-}" =~ ^[1-9][0-9]*$ ]]; then
+        extract_args+=(--ram-gib "$VM_RAM")
+    else
+        log_warn "VM_RAM이 비어 있거나 숫자가 아님 — 호스트 메모리 테이블을 VM RAM에 맞추지 않음"
+    fi
     if ! python3 "$SCRIPT_DIR/scripts/extract_smbios_tables.py" \
-            "$tmp/DMI" "$tmp" 4 7 16 17 19 20 >/dev/null 2>&1; then
+            "${extract_args[@]}" >/dev/null 2>&1; then
         log_warn "호스트 SMBIOS 테이블 추출 실패 — 정적 프로필 값으로 폴백"
         rm -rf "$tmp"
         return 0
@@ -474,7 +483,7 @@ prepare_host_smbios_raw() {
             HOST_SMBIOS_RAW_TYPES+=" $type"
         fi
     done
-    log_info "호스트 SMBIOS 원본 테이블 사용:${HOST_SMBIOS_RAW_TYPES:- 없음}"
+    log_info "호스트 SMBIOS 원본 테이블 사용:${HOST_SMBIOS_RAW_TYPES:- 없음} (메모리 기준: ${VM_RAM:-미설정} GiB)"
     rm -rf "$tmp"
 }
 
