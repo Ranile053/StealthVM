@@ -9,7 +9,30 @@ install_copy lib/common.sh lib/identity.sh modules/03-ovmf-build.sh
 # 패치된 소스를 그대로 산출물에 담아 어떤 값으로 빌드했는지 볼 수 있게 한다.
 edk2="$S/edk2"
 fake_remote https://github.com/tianocore/edk2.git "$edk2"
-mkdir -p "$edk2/OvmfPkg" "$edk2/MdePkg" "$edk2/BaseTools"
+# edk2-stable202405 는 삭제된 Zeex/subhook 를 가리킨다. 그 주소는 네트워크로 나가지
+# 못하게 막고, upstream 이 쓰는 tianocore/edk2-subhook 만 로컬 저장소로 연결한다.
+subhook_src="$S/subhook-src"
+git init -q "$subhook_src"
+mkdir -p "$subhook_src/include"
+echo '/* fake subhook */' >"$subhook_src/include/subhook.h"
+fake_commit "$subhook_src" v1
+cat >"$S/.gitconfig" <<EOF
+[url "file://$subhook_src"]
+    insteadOf = https://github.com/tianocore/edk2-subhook.git
+[url "file://$S/no-such-subhook"]
+    insteadOf = https://github.com/Zeex/subhook.git
+[protocol]
+    file = always
+EOF
+mkdir -p "$edk2/OvmfPkg" "$edk2/MdePkg" "$edk2/BaseTools" \
+    "$edk2/UnitTestFrameworkPkg/Library/SubhookLib"
+cat >"$edk2/.gitmodules" <<'EOF'
+[submodule "UnitTestFrameworkPkg/Library/SubhookLib/subhook"]
+	path = UnitTestFrameworkPkg/Library/SubhookLib/subhook
+	url = https://github.com/Zeex/subhook.git
+EOF
+# 작업트리에 중첩 저장소를 두어 fake_commit 이 gitlink 를 그대로 커밋하게 한다.
+git clone -q "$subhook_src" "$edk2/UnitTestFrameworkPkg/Library/SubhookLib/subhook"
 printf 'OEM "BOCHS " TABLE "BXPC    "\n' >"$edk2/OvmfPkg/Dsdt.asl"
 printf 'char *model = "QEMU Standard PC";\n' >"$edk2/OvmfPkg/Model.c"
 printf 'char *vendor = "EDK II";\n' >"$edk2/OvmfPkg/Smbios.c"
@@ -40,6 +63,8 @@ recorded() { grep -qxF -- "$1" "$manifest"; }
 config $'ACPI_OEM_ID="AAAAAA"\nACPI_OEM_TABLE_ID="TABLE1"\nACPI_CREATOR_ID="CRE1"'
 run modules/03-ovmf-build.sh
 is "a first build works although edksetup.sh reads unset variables" '[[ $rc == 0 && -s "$out/OVMF_CODE.fd" && -s "$out/OVMF_VARS.fd" ]]'
+is "the deleted subhook URL is replaced by the upstream mirror" \
+    '[[ $rc == 0 && -s "$H/opt/stealthvm/build/edk2/UnitTestFrameworkPkg/Library/SubhookLib/subhook/include/subhook.h" ]]'
 is "the firmware has the configured OEM values" 'grep -q "\"AAAAAA\" TABLE \"TABLE1  \"" "$out/OVMF_CODE.fd"'
 is "the manifest records the values and the result" \
     'recorded "acpi_oem_id='"'AAAAAA'"'" && recorded "patched_acpi_files=1" && recorded build=complete'
