@@ -49,6 +49,17 @@ is "the host CPU version and 24-core counts are emitted" \
     'grep -q "^SMBIOS_CPU_VERSION=\"Intel(R) Core(TM) Ultra 9 275HX\"$" "$envf" &&
      grep -q "Core Count: 24" "$H/opt/stealthvm/smbios-dmidecode.txt" &&
      grep -q "Thread Count: 24" "$H/opt/stealthvm/smbios-dmidecode.txt"'
+is "the host processor family, ID and speeds are emitted" \
+    'grep -q "type=4,.*processor-family=8087" "$args" &&
+     grep -q "processor-id=0xBFEBFBFF000C0662" "$args" &&
+     grep -q "max-speed=8500,current-speed=4554" "$args" &&
+     grep -q "Processor ID: 0xBFEBFBFF000C0662" "$H/opt/stealthvm/smbios-dmidecode.txt"'
+is "the host CPU part placeholder is emitted" \
+    'grep -q "part=To Be Filled By O.E.M." "$args" &&
+     grep -q "Part Number: To Be Filled By O.E.M." "$H/opt/stealthvm/smbios-dmidecode.txt"'
+is "the host OEM strings are emitted" \
+    'grep -q "type=11,value=Modern Preload" "$args" &&
+     [[ $(grep -c "type=11,value=" "$args") -eq 1 ]]'
 is "the host RAM speed and part number are emitted" \
     'grep -q "type=17,.*speed=5600" "$args" &&
      grep -q "Part Number: M425R4GA3EB0-CWMOD" "$H/opt/stealthvm/smbios-dmidecode.txt"'

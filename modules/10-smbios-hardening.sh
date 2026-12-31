@@ -57,6 +57,7 @@ apply_profile() {
     PROF_RAM_LOC_A=""; PROF_RAM_LOC_B=""
     PROF_RAM_BANK_A=""; PROF_RAM_BANK_B=""
     PROF_USE_CONFIG_SERIALS=""
+    PROF_CPU_FAMILY=""; PROF_CPU_ID=""
     case "$p" in
     dell_xps_15_9510)
         PROF_OEM="Dell Inc."
@@ -113,6 +114,8 @@ apply_profile() {
         # (system/board/chassis serials, system UUID, CPU socket, OEM strings)
         # are not readable here: the serials/UUID come from SMBIOS_* (or the
         # identity store) and the remaining fields are Legion-style defaults.
+        # Type 4 speed/family/ID and the OEM string were read from the host's
+        # dmidecode; current-speed is a snapshot and moves with the host clock.
         PROF_OEM="LENOVO"
         PROF_BIOS_VENDOR="LENOVO"
         PROF_BIOS_VERSION="RZCN32WW"
@@ -137,13 +140,15 @@ apply_profile() {
         PROF_CPU_SOCKET="U3E1"
         PROF_CPU_MFG="Intel(R) Corporation"
         PROF_CPU_VERSION="Intel(R) Core(TM) Ultra 9 275HX"
-        PROF_CPU_MAX_MHZ="5400"
-        PROF_CPU_CUR_MHZ="2700"
+        PROF_CPU_FAMILY="8087"
+        PROF_CPU_MAX_MHZ="8500"
+        PROF_CPU_CUR_MHZ="4554"
         PROF_CPU_EXT_CLOCK="100"
         PROF_CPU_CORE_COUNT="24"
         PROF_CPU_CORE_EN="24"
         PROF_CPU_THREAD_COUNT="24"
-        PROF_CPU_PART="Core Ultra 9 275HX"
+        PROF_CPU_PART="To Be Filled By O.E.M."
+        PROF_CPU_ID="0xBFEBFBFF000C0662"
         PROF_RAM_MFG="Samsung"
         PROF_RAM_TYPE="34"
         PROF_RAM_FORM="13"
@@ -161,7 +166,7 @@ apply_profile() {
         PROF_BATT_CAP_MWH="99900"
         PROF_BATT_DESIGN_V="15520"
         PROF_BATT_MFG_DATE="Unknown"
-        PROF_OEM_STRINGS=("Legion 9 18IAX10" "83EY" "LENOVO")
+        PROF_OEM_STRINGS=("Modern Preload")
         PROF_SN_PREFIX="PF"
         PROF_DIMM_SN_A="33E54876"
         PROF_DIMM_SN_B="33E54711"
@@ -321,6 +326,7 @@ gen_identity() {
     SN_BOARD="${PROF_SN_PREFIX}$(seed_hex brd 3)"
     SN_CHASSIS="${PROF_SN_PREFIX}$(seed_hex chs 3)"
     PROC_ID="$(seed_hex proc 8)"
+    [[ -n "${PROF_CPU_ID:-}" ]] && PROC_ID="$PROF_CPU_ID"
     DIMM_SN_A="$(seed_hex dimm_a 4)"
     DIMM_SN_B="$(seed_hex dimm_b 4)"
     BATT_SN="$(seed_hex batt 3)"
@@ -389,6 +395,9 @@ write_args() {
     local ram_gib="${VM_RAM:-16}"
     local dimm_count=2 dimm_size=$(( ram_gib / 2 ))
     if [[ "$ram_gib" -le 8 ]]; then dimm_count=1; dimm_size="$ram_gib"; fi
+    local cpu_extra=""
+    [[ -n "${PROF_CPU_FAMILY:-}" ]] && cpu_extra+=",processor-family=${PROF_CPU_FAMILY}"
+    [[ -n "${PROF_CPU_ID:-}" ]] && cpu_extra+=",processor-id=${PROF_CPU_ID}"
 
     local args
     args="$(
@@ -401,7 +410,7 @@ write_args() {
     # Type 3 — Chassis Type enum 반드시 (10=Notebook)
     xml_arg "type=3,manufacturer=$(smbios_esc "${PROF_CHASSIS_MFG}"),version=$(smbios_esc "${PROF_CHASSIS_VERSION}"),serial=$(smbios_esc "${SN_CHASSIS}"),asset=$(smbios_esc "${PROF_CHASSIS_ASSET}"),sku=$(smbios_esc "${PROF_SYS_SKU}")"
     # Type 4 — full population
-    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}"
+    xml_arg "type=4,sock_pfx=$(smbios_esc "${PROF_CPU_SOCKET}"),manufacturer=$(smbios_esc "${PROF_CPU_MFG}"),version=$(smbios_esc "${PROF_CPU_VERSION}"),serial=$(smbios_esc "To Be Filled By O.E.M."),asset=$(smbios_esc "To Be Filled By O.E.M."),part=$(smbios_esc "${PROF_CPU_PART}"),max-speed=${PROF_CPU_MAX_MHZ},current-speed=${PROF_CPU_CUR_MHZ}${cpu_extra}"
     # Type 11 — OEM Strings (value= 하나당 문자열 하나; 콤마는 ',,' 로 이스케이프해 보존)
     local oem_val
     for oem_val in "${PROF_OEM_STRINGS[@]}"; do
