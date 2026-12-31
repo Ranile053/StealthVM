@@ -700,7 +700,7 @@ main() {
                 run_module "32-hv-nested.sh"
                 if [[ "${KVM_PATCH:-false}" == "true" ]]; then
                     log_info "KVM 패치 (kconfig-hv-stealth + hv-nested-fastpath-xmm / hv-evmcs-trace-counter / hv-directhypercall-toggle / hv-enlighten-vmentry-mode / hv-amd-nested-enlightened-tlb) 는 모듈 08 실행 시 적용 (option 9)"
-                    log_info "R12 전제: .config 에 CONFIG_KVM_HYPERV_STEALTH=y (default n). sysfs: /sys/module/kvm/parameters/hv_*"
+                    log_info "R12 전제: CONFIG_KVM_HYPERV_STEALTH=y (Kconfig 기본 n — 모듈 08 빌드가 켭니다). sysfs: /sys/module/kvm/parameters/hv_*"
                 fi
                 bundle_done "R12" "Hyper-V nested enlightenments (D1a..D1e, sysfs=hv_*, UAPI=KVM_GET_HV_*, Kconfig=KVM_HYPERV_STEALTHVM, default all OFF)"
                 ;;

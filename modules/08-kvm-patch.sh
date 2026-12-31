@@ -34,6 +34,14 @@ KERNEL_SRC_OVERRIDE="${STEALTHVM_KERNEL_SRC:-${KVM_SRC_DIR:-}}"
 KVM_MODULES=(kvm.ko kvm-intel.ko kvm-amd.ko)
 KVM_BUILD_RECORD="stealthvm-kvm.sha256"
 
+# extract_kvm_source sets KVM_SRC_UNPACKED=1 for the tree module 08 unpacked
+# itself, whose .config is regenerated for every build. In any other tree
+# KVM_CONFIG_RECORD holds the sha256 of the .config module 08 wrote there.
+# prepare_kvm_tree sets the LOCALVERSION that makes the release exactly `uname -r`.
+KVM_SRC_UNPACKED=0
+KVM_CONFIG_RECORD="stealthvm-config.sha256"
+KVM_LOCALVERSION=""
+
 # Shared by the forward apply and the reverse "already applied" check, so both
 # always match with the same fuzz. No *.orig or *.rej files: a tree that is rolled
 # back has to end up exactly as it was.
@@ -147,10 +155,10 @@ extract_kvm_source() {
         # lives there too and must stay outside the source tree.
         local src_tree="${BUILD_DIR}/${kern_tar%.tar.xz}"
         if has_kvm_source "$src_tree"; then
-            # Rerun: keep the tree with its applied patches, .config and build
-            # output. Unpacking over it would revert the patched files but not
-            # remove the ones the patches created. The archive it came from is
-            # verified again below.
+            # Rerun: keep the tree with its applied patches and build output.
+            # Unpacking over it would revert the patched files but not remove the
+            # ones the patches created. The archive it came from is verified
+            # again below, and a build replaces its .config (prepare_kvm_tree).
             log_info "기존 소스 트리 재사용: $src_tree"
             [[ -f "${BUILD_DIR}/${kern_tar}" ]] \
                 || die "재검증할 원본 아카이브 없음: ${BUILD_DIR}/${kern_tar} — 이 트리를 그대로 쓰려면 STEALTHVM_KERNEL_SRC=$src_tree 로 지정"
@@ -180,6 +188,7 @@ extract_kvm_source() {
         # (missing or unverified) default, so the integrity check covered an
         # archive that was never actually used.
         STEALTHVM_KERNEL_SRC="$src_tree"
+        KVM_SRC_UNPACKED=1
     fi
     log_ok "  패치·빌드 대상 소스 트리: STEALTHVM_KERNEL_SRC=$STEALTHVM_KERNEL_SRC (AR-32)"
 
@@ -645,6 +654,142 @@ apply_antidetect_legacy_sed() {
     log_info "  수정 전 원본 (복구용): $KVM_RUN_BACKUP"
 }
 
+# -----------------------------------------------------------------------------
+# Build configuration
+#
+#   A tree unpacked from kernel.org has no .config, generated headers or
+#   Module.symvers, so "make M=arch/x86/kvm" stops at include/config/auto.conf,
+#   and a bare "make olddefconfig" there starts from a generic defconfig.
+#   prepare_kvm_tree() takes all of it from the running kernel instead and
+#   refuses to build when it cannot.
+# -----------------------------------------------------------------------------
+
+# Write the running kernel's config to $1: the first of /proc/config.gz, the
+# build tree's .config and /boot/config-<release> that is a config of this kernel
+# version. Returns 1 if there is none.
+write_running_config() {
+    local out="$1" tree="/lib/modules/${KERNEL_VERSION}/build"
+    local base="${KERNEL_VERSION%%[!0-9.]*}" src
+    local -a sources=(/proc/config.gz)
+    # The build tree's .config only if that tree was built as this very release.
+    if [[ "$(cat "$tree/include/config/kernel.release" 2>/dev/null)" == "$KERNEL_VERSION" ]]; then
+        sources+=("$tree/.config")
+    fi
+    sources+=("/boot/config-${KERNEL_VERSION}")
+    for src in "${sources[@]}"; do
+        [[ -r "$src" ]] || continue
+        # -f passes a plain file through unchanged.
+        if gzip -cdf -- "$src" >"$out" 2>/dev/null \
+            && grep -qE "^# Linux/x86[^ ]* ${base//./\\.}([^0-9.]|\$)" "$out" \
+            && grep -qx 'CONFIG_MODULES=y' "$out"; then
+            log_info "  실행 커널 설정: $src"
+            return 0
+        fi
+        log_warn "  건너뜀 — 커널 $base 의 설정이 아니거나 읽을 수 없음: $src"
+    done
+    rm -f -- "$out"
+    return 1
+}
+
+# True if $1/.config is the one module 08 wrote: its record matches, or is still
+# empty because the write did not finish.
+module_wrote_config() {
+    [[ -f "$1/$KVM_CONFIG_RECORD" ]] || return 1
+    [[ -s "$1/$KVM_CONFIG_RECORD" ]] || return 0
+    ( cd "$1" && sha256sum --status -c -- "$KVM_CONFIG_RECORD" ) 2>/dev/null
+}
+
+# Make $STEALTHVM_KERNEL_SRC ready for "make M=arch/x86/kvm" for the running
+# kernel: .config with the StealthVM gate on, Module.symvers, modules_prepare.
+# Sets KVM_LOCALVERSION. Every failure dies; nothing here touches the host.
+prepare_kvm_tree() {
+    local src="$STEALTHVM_KERNEL_SRC" gate=KVM_HYPERV_STEALTH has_gate=0 seeded=0 kept="" sym line release
+    local build="/lib/modules/${KERNEL_VERSION}/build"
+    local symvers="$build/Module.symvers"
+    local running="$BUILD_DIR/running-kernel.config"
+    local -a edits=() keep=(DEBUG_INFO_BTF_MODULES)   # struct module: a mismatch cannot load
+
+    log_info "빌드 트리 준비 (실행 커널 $KERNEL_VERSION 기준): $src"
+    if grep -qsx "config $gate" "$src/arch/x86/kvm/Kconfig"; then
+        has_gate=1
+    elif [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" != "1" ]]; then
+        die "패치한 트리에 Kconfig $gate 가 없음: $src/arch/x86/kvm/Kconfig (patches/kvm/kconfig-hv-stealth.patch 확인)"
+    fi
+    [[ -s "$symvers" ]] || die "Module.symvers 없음: $symvers — 실행 커널의 linux-headers 를 설치하고 재실행"
+
+    # Other modules (DKMS) are built against the running kernel's own build tree:
+    # check that it is ready, never reconfigure it.
+    if [[ "$src" -ef "$build" ]]; then
+        [[ "$(cat "$src/include/config/kernel.release" 2>/dev/null)" == "$KERNEL_VERSION" ]] \
+            && grep -qsx 'CONFIG_KVM=m' "$src/include/config/auto.conf" \
+            && { (( ! has_gate )) || grep -qsx "CONFIG_$gate=y" "$src/include/config/auto.conf"; } \
+            || die "실행 커널의 빌드 트리는 설정을 바꾸지 않음 (DKMS 등이 함께 씀): $src — CONFIG_KVM=m·CONFIG_$gate=y 로 준비돼 있지 않음. 소스를 복사해 STEALTHVM_KERNEL_SRC 로 지정"
+        KVM_LOCALVERSION=""
+        return 0
+    fi
+
+    write_running_config "$running" \
+        || die "실행 커널 $KERNEL_VERSION 의 설정이 없음 (/proc/config.gz, $build/.config, /boot/config-$KERNEL_VERSION) — 실행 커널의 linux-headers 를 설치하고 재실행. 범용 defconfig 로는 빌드하지 않음"
+    grep -qx 'CONFIG_KVM=m' "$running" \
+        || die "실행 커널의 KVM 이 모듈(CONFIG_KVM=m)이 아님 — 교체할 kvm.ko 가 없음"
+
+    # Seed .config from the running kernel unless it is the operator's own. The
+    # tree module 08 unpacked is always seeded: what is left in it may be of
+    # another kernel or a generic defconfig.
+    if (( KVM_SRC_UNPACKED )) || [[ ! -f "$src/.config" ]] || module_wrote_config "$src"; then
+        seeded=1
+        : >"$src/$KVM_CONFIG_RECORD" || die "설정 기록 작성 실패: $src/$KVM_CONFIG_RECORD"
+        cp -- "$running" "$src/.config" || die ".config 생성 실패: $src/.config"
+        # No C code depends on Rust, so no Rust toolchain is needed; and a git
+        # suffix of the tree must not reach vermagic.
+        edits=(--disable RUST --disable LOCALVERSION_AUTO)
+        keep+=(KVM_X86 KVM_INTEL KVM_AMD KVM_IOAPIC KVM_HYPERV KVM_SMM KVM_XEN KVM_AMD_SEV KVM_INTEL_TDX)
+        log_info "  .config: 실행 커널 설정에서 생성"
+    else
+        kept=" (트리의 .config 를 그대로 씀 — 지우면 실행 커널 설정에서 다시 만듦)"
+        log_info "  .config: 트리의 기존 설정 유지"
+    fi
+    if (( has_gate )); then edits+=(--enable KVM_HYPERV --enable "$gate"); fi
+    if (( ${#edits[@]} )); then
+        ( cd "$src" && ./scripts/config --file .config "${edits[@]}" ) || die "scripts/config 실패: $src"
+    fi
+    ( cd "$src" && make -s olddefconfig ) || die "make olddefconfig 실패: $src"
+    if (( seeded )); then
+        ( cd "$src" && sha256sum -- .config >"$KVM_CONFIG_RECORD" ) \
+            || die "설정 기록 작성 실패: $src/$KVM_CONFIG_RECORD"
+    fi
+
+    grep -qx 'CONFIG_KVM=m' "$src/.config" || die "빌드 설정의 CONFIG_KVM 이 =m 이 아님: $src/.config$kept"
+    if (( has_gate )) && ! grep -qx "CONFIG_$gate=y" "$src/.config"; then
+        die "CONFIG_$gate 가 켜지지 않음 (KVM_HYPERV 와 KVM_INTEL/KVM_AMD 필요) — 게이트 없이는 빌드하지 않음: $src/.config$kept"
+    fi
+    for sym in "${keep[@]}"; do
+        line="$(grep -x "CONFIG_${sym}=[ym]" "$running")" || continue
+        grep -qx "$line" "$src/.config" \
+            || die "실행 커널의 $line 이 빌드 설정에서 빠짐: $src/.config$kept (비교: $running; DEBUG_INFO_BTF_MODULES 는 pahole 필요)"
+    done
+
+    # modpost resolves the symbols of the kernel that will load the modules.
+    if [[ ! "$symvers" -ef "$src/Module.symvers" ]]; then
+        cp -- "$symvers" "$src/Module.symvers" || die "Module.symvers 복사 실패: $src"
+    fi
+
+    # An M= build takes vermagic from the headers modules_prepare generates, so
+    # LOCALVERSION must be right here. Arch and other distro kernels add a suffix
+    # (7.3.11 + -arch1-2); kernelrelease needs include/config/auto.conf first.
+    ( cd "$src" && make -s syncconfig ) || die "make syncconfig 실패: $src"
+    release="$(cd "$src" && make -s LOCALVERSION= kernelrelease)" || die "make kernelrelease 실패: $src"
+    # Only a suffix may be missing: "7.3.1" is a prefix of 7.3.11, not its source.
+    [[ "$KERNEL_VERSION" == "$release" || "$KERNEL_VERSION" == "$release"[-+]* ]] \
+        || die "빌드 트리의 릴리스(${release:-확인 불가})가 실행 커널 $KERNEL_VERSION 과 다름 (vermagic 불일치) — 소스 버전 확인: $src"
+    KVM_LOCALVERSION="${KERNEL_VERSION#"$release"}"
+    ( cd "$src" && make -j"$(nproc)" LOCALVERSION="$KVM_LOCALVERSION" modules_prepare ) \
+        || die "make modules_prepare 실패: $src"
+    release="$(cat "$src/include/config/kernel.release")" || release=""
+    [[ "$release" == "$KERNEL_VERSION" ]] \
+        || die "빌드 트리의 릴리스(${release:-확인 불가})가 실행 커널 $KERNEL_VERSION 과 다름 (vermagic 불일치) — 소스 버전 확인: $src"
+}
+
 build_kvm_module() {
     log_step "KVM 모듈 빌드"
 
@@ -662,26 +807,19 @@ build_kvm_module() {
     # this tree alone. install_and_reload arms the signals again.
     trap - HUP INT TERM
 
-    # Arch (and other distro) source trees carry the upstream release in
-    # EXTRAVERSION (e.g. 7.3.11-arch1) while the running package adds its own
-    # build suffix (e.g. -2).  Build with that suffix in LOCALVERSION so the
-    # module vermagic matches `uname -r` exactly; without it the patched
-    # tree's dirty state appends an unrelated scm suffix and installation is
-    # rejected by verify_kvm_set().
-    local src_release="" localversion=""
-    src_release="$(cd "$kernel_src" && make -s LOCALVERSION= kernelrelease 2>/dev/null || true)"
-    if [[ -n "$src_release" && "$KERNEL_VERSION" == "$src_release"* ]]; then
-        localversion="${KERNEL_VERSION#"$src_release"}"
-    elif [[ -n "$src_release" ]]; then
-        log_warn "  소스 릴리스($src_release)가 실행 커널($KERNEL_VERSION)과 일치하지 않음 — vermagic 검증에서 거부될 수 있음"
-    fi
+    prepare_kvm_tree   # first: a tree it refuses keeps its objects
+    # An M= build does not recompile when only .config changes: it looks for the
+    # include/config/ dependencies from arch/x86/kvm. So no object or generated
+    # *.s may stay. "make M=arch/x86/kvm clean" would leave those of virt/kvm.
+    ( cd "$kernel_src" && find arch/x86/kvm virt/kvm \( -name '*.o' -o -name '*.s' \) -type f -delete ) \
+        || die "이전 빌드의 오브젝트 제거 실패: $kernel_src"
 
-    log_info "빌드: make -C $kernel_src -j$(nproc) LOCALVERSION=$localversion M=arch/x86/kvm modules"
-    if ( cd "$kernel_src" && make -j"$(nproc)" LOCALVERSION="$localversion" M=arch/x86/kvm modules ); then
+    log_info "빌드: make -C $kernel_src -j$(nproc) LOCALVERSION=$KVM_LOCALVERSION M=arch/x86/kvm modules"
+    if ( cd "$kernel_src" && make -j"$(nproc)" LOCALVERSION="$KVM_LOCALVERSION" M=arch/x86/kvm modules ); then
         log_ok "KVM 모듈 빌드 성공"
     else
-        log_warn "KVM 모듈 빌드 실패 — .config 확인 (CONFIG_KVM / CONFIG_KVM_HYPERV_STEALTH / CONFIG_KVM_INTEL / CONFIG_KVM_AMD)"
-        log_warn "수동 복구: cd $kernel_src && make olddefconfig && make M=arch/x86/kvm modules"
+        log_warn "KVM 모듈 빌드 실패 — 위에서 처음 난 make 오류를 확인"
+        log_warn "해결한 뒤 STEALTHVM_KVM_BUILD=1 로 모듈 08 을 다시 실행 (설정 준비부터 다시 함)"
         return 1
     fi
 
@@ -878,32 +1016,36 @@ install_and_reload() {
 # -----------------------------------------------------------------------------
 # print_config_hint
 #
-#   R13 B6 companion — remind the operator that .config must have
-#   CONFIG_KVM_HYPERV_STEALTH=y before rebuilding. Shipped as a
-#   printf block rather than touching .config automatically, since
-#   kernel .config edits need `make olddefconfig` and are policy.
+#   R13 B6 companion — how the CONFIG_KVM_HYPERV_STEALTH gate gets on, and the
+#   same preparation as prepare_kvm_tree() for a build by hand.
 # -----------------------------------------------------------------------------
 print_config_hint() {
     cat <<CONFIGHINT
 
 ═══════════════════════════════════════════════════════════════
-  R13 B6 — .config hint (manual, one-time)
+  R13 B6 — KVM build configuration
 ═══════════════════════════════════════════════════════════════
 
 The patches/kvm/kconfig-hv-stealth.patch introduces a new
 Kconfig symbol, CONFIG_KVM_HYPERV_STEALTH, that gates every
 R12 D1 tracepoint / module_param / UAPI ioctl. It defaults to
-'n' upstream. Enable it before rebuilding:
-
-    cd ${STEALTHVM_KERNEL_SRC}
-    scripts/config --enable CONFIG_KVM_HYPERV_STEALTH
-    make olddefconfig
+'n' upstream.
 
 kvm.ko and the vendor modules share structs that the patches change, so all of
 them have to come from one build. Rerun this module with STEALTHVM_KVM_BUILD=1:
-it checks that and rolls back on failure. By hand:
+it prepares the tree (running kernel's .config with that gate on, its
+Module.symvers, modules_prepare), checks the set and rolls back on failure.
+By hand:
 
+    cd ${STEALTHVM_KERNEL_SRC}
+    zcat /proc/config.gz >.config    # or /lib/modules/\$(uname -r)/build/.config
+    scripts/config -e KVM_HYPERV -e KVM_HYPERV_STEALTH -d RUST -d LOCALVERSION_AUTO
+    make olddefconfig syncconfig
+    cp /lib/modules/\$(uname -r)/build/Module.symvers .
+    rel=\$(uname -r) base=\$(make -s LOCALVERSION= kernelrelease)
+    make LOCALVERSION="\${rel#"\$base"}" modules_prepare
     rm -f arch/x86/kvm/kvm*.ko      # nothing from an earlier build
+    find arch/x86/kvm virt/kvm -name '*.[os]' -delete   # M= misses .config changes
     make -j\$(nproc) M=arch/x86/kvm modules
     ls arch/x86/kvm/kvm*.ko         # kvm.ko plus kvm-intel.ko or kvm-amd.ko?
     sudo install -D -m 0644 -t /lib/modules/\$(uname -r)/updates \\
@@ -913,8 +1055,8 @@ it checks that and rolls back on failure. By hand:
     sudo modprobe -r kvm_intel kvm_amd kvm
     sudo modprobe kvm_intel   # or kvm_amd
 
-Verify the gate wired up:
-    zgrep -h CONFIG_KVM_HYPERV_STEALTH /proc/config.gz /boot/config-\$(uname -r) 2>/dev/null
+Verify the gate wired up (the second one after the new kvm.ko is loaded):
+    grep CONFIG_KVM_HYPERV_STEALTH ${STEALTHVM_KERNEL_SRC}/.config
     ls /sys/module/kvm/parameters/hv_fastpath_xmm
 
 ═══════════════════════════════════════════════════════════════

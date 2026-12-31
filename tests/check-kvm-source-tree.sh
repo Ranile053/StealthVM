@@ -24,6 +24,13 @@
 #             PMU_LBR_HARDENING=true is refused
 #   install   STEALTHVM_KVM_BUILD=1 replaces modules, depmod index and modprobe.d
 #             fragments together, and drops a vendor module of an older build
+#   prepare   before the build the tree gets the running kernel's .config (gate
+#             on), its Module.symvers and modules_prepare; the download tree is
+#             seeded anew each time, a named tree keeps a .config of the operator
+#             but not one that module 08 wrote; the kernel's own build tree is
+#             never reconfigured; no object of an earlier build is linked
+#   unusable  without a usable config or symbols of the running kernel, or when
+#             the gate, a module option or the release is lost, nothing is built
 #   swap-*    whatever stops such a run, all three are as they were before
 #
 # Usage: check-kvm-source-tree.sh [path/to/08-kvm-patch.sh]
@@ -49,12 +56,34 @@ source "$REPO_ROOT/tests/sandbox-tools.sh"; deny_host_tools "$WORK/denied"   # H
 KVM=arch/x86/kvm
 HDR=include/linux/stealthvm-params.h
 TREE="$WORK/tree"
-mkdir -p "$TREE/$KVM" "$TREE/include/linux" "$WORK/series"
+mkdir -p "$TREE/$KVM" "$TREE/include/linux" "$TREE/virt/kvm" "$WORK/series"
+echo '/* shared KVM code */' >"$TREE/virt/kvm/kvm_main.c"
 seq -f 'x86 line %g' 40 >"$TREE/$KVM/x86.c"
 printf '%s\n' 'bool kvm_pv_enforce_cpuid = false;' 'vcpu->arch.st.steal.steal = now;' >>"$TREE/$KVM/x86.c"
 seq -f 'cpuid line %g' 20 >"$TREE/$KVM/cpuid.c"
 echo 'entry->eax = HYPERV_CPUID_MAX;' >>"$TREE/$KVM/cpuid.c"
 echo '/* kernel header */' >"$TREE/include/linux/kvm.h"
+echo 'config KVM_HYPERV_STEALTH' >"$TREE/$KVM/Kconfig"   # from the gate patch
+# The kernel's scripts/config, as far as module 08 uses it.
+mkdir "$TREE/scripts"
+cat >"$TREE/scripts/config" <<'EOF'
+#!/bin/sh
+[ "$1" = --file ] || exit 2
+f=$2
+shift 2
+while [ $# -ge 2 ]; do
+    case $1 in
+        --enable)  line="CONFIG_$2=y" ;;
+        --disable) line="# CONFIG_$2 is not set" ;;
+        *) exit 2 ;;
+    esac
+    { grep -vxE "CONFIG_$2=.*|# CONFIG_$2 is not set" "$f"; echo "$line"; } >"$f.tmp"
+    mv "$f.tmp" "$f"
+    shift 2
+done
+[ $# -eq 0 ]
+EOF
+chmod +x "$TREE/scripts/config"
 tar cf "$WORK/src.tar" -C "$WORK" tree
 SUM="$(sha256sum "$WORK/src.tar" | awk '{print $1}')"
 
@@ -119,11 +148,35 @@ stub wget <<EOF
 echo x >>"\$SANDBOX/wget.log"
 while [ \$# -gt 0 ]; do [ "\$1" = -O ] && cp "$WORK/src.tar" "\$2"; shift; done
 EOF
-# "Builds" the modules named in $BUILT, by default the full set.
+# Kbuild, as far as module 08 uses it: each target needs what the ones before it
+# leave behind, so modules are only "built" in a prepared tree. olddefconfig loses
+# the symbols named in $DROP; the tree is release $SRC_RELEASE plus LOCALVERSION.
+# $SANDBOX/make.log gets one "target localversion" line per call.
 stub make <<'EOF'
-for ko in ${BUILT-kvm.ko kvm-intel.ko kvm-amd.ko}; do
-    { echo "$ko of the new build"; cat "$SANDBOX/parms"; } >"arch/x86/kvm/$ko" || exit
-done
+lv= given=
+for arg; do case $arg in LOCALVERSION=*) lv=${arg#*=} given=1 ;; esac; done
+echo "$last $lv" >>"$SANDBOX/make.log"
+# Without LOCALVERSION= setlocalversion marks an untagged git tree with "+".
+release=${SRC_RELEASE-6.6.0}
+if [ -n "$given" ]; then release=$release$lv; else release=$release+; fi
+case $last in
+    olddefconfig)
+        [ -f .config ] || { echo "make: no .config, a defconfig would be used" >&2; exit 2; }
+        for sym in ${DROP-}; do grep -v "^$sym=" .config >.config.tmp; mv .config.tmp .config; done ;;
+    syncconfig) mkdir -p include/config && cp .config include/config/auto.conf ;;
+    kernelrelease) [ -f include/config/auto.conf ] && echo "$release" ;;
+    modules_prepare) [ -f include/config/auto.conf ] && echo "$release" >include/config/kernel.release ;;
+    modules)
+        case " $* " in *" M=arch/x86/kvm "*) ;; *) echo "make: not an M= build" >&2; exit 2 ;; esac
+        [ -f include/config/auto.conf ] && [ -f Module.symvers ] \
+            && [ "$(cat include/config/kernel.release)" = "$(uname -r)" ] \
+            || { echo "make: the tree is not prepared" >&2; exit 2; }
+        # "Builds" the modules named in $BUILT, by default the full set.
+        for ko in ${BUILT-kvm.ko kvm-intel.ko kvm-amd.ko}; do
+            { echo "$ko of the new build"; cat "$SANDBOX/parms"; } >"arch/x86/kvm/$ko" || exit
+        done ;;
+    *) echo "make: unexpected target $last" >&2; exit 2 ;;
+esac
 EOF
 # The index says which file a name resolves to, and is only right for its modules.
 stub depmod <<EOF
@@ -143,6 +196,15 @@ EOF
 chmod +x "$BIN/"*
 
 # ── Sandbox ──────────────────────────────────────────────────────────────────
+# config_of VERSION [LINE ...] -- a .config of that kernel version
+config_of() {
+    local version="$1"
+    shift
+    printf '%s\n' '#' '# Automatically generated file; DO NOT EDIT.' \
+        "# Linux/x86 $version-distro1 Kernel Configuration" '#' CONFIG_MODULES=y CONFIG_LOCALVERSION_AUTO=y \
+        CONFIG_RUST=y CONFIG_KVM_X86=m CONFIG_KVM=m CONFIG_KVM_INTEL=m CONFIG_KVM_AMD=m CONFIG_KVM_HYPERV=y \
+        CONFIG_DEBUG_INFO_BTF_MODULES=y "$@"
+}
 # Sets S (root), B (module 08's BUILD_DIR), BT (the kernel's build tree) and MODS.
 sandbox() {
     S="$WORK/$1"; B="$S/opt/stealthvm/build/kvm-patched"
@@ -154,13 +216,18 @@ sandbox() {
     echo '/* shared header */' >"$S/repo/$HDR"
     printf '%s\n' 'KVM_PATCH=true' 'FEATURE_CONTROL_INIT=true' 'detect_distro() { DISTRO=sandbox; }' \
         'detect_cpu() { CPU_TYPE="${HOST_CPU:-intel}"; }' >"$S/repo/stealthvm.conf"
-    tr -d '\r' <"$MOD08" | sed -E "s#/(opt/stealthvm|lib/modules|usr/src|etc/modprobe\.d)/#$S/\1/#g" | awk '
+    # The running kernel's headers: its config, release and exported symbols.
+    mkdir -p "$BT/include/config"
+    config_of 6.6.0 >"$BT/.config"
+    echo "$KVER" >"$BT/include/config/kernel.release"
+    printf '0x00000000\tsym\tvmlinux\tEXPORT_SYMBOL\t\n' >"$BT/Module.symvers"
+    tr -d '\r' <"$MOD08" | sed -E "s#/(opt/stealthvm|lib/modules|usr/src|etc/modprobe\.d|boot)/#$S/\1/#g; s#/proc/config\.gz#$S/proc/config.gz#g" | awk '
         /^    local -a priority=\(/ { print; print "patches/kvm/1-first.patch patches/kvm/2-second.patch"; cut = 1; next }
         cut && /^    \)/ { cut = 0 }
         !cut' >"$mod"
     grep -q '^patches/kvm/1-first.patch' "$mod" || setup_err "priority array not found in $MOD08"
     # Never run a copy that still names a host path.
-    if grep -v '^[[:space:]]*#' "$mod" | sed "s#$S/##g" | grep -E '(^|[^[:alnum:]_.}/-])/(opt|lib|usr|etc|var)/'; then
+    if grep -v '^[[:space:]]*#' "$mod" | sed "s#$S/##g" | grep -E '(^|[^[:alnum:]_.}/-])/(opt|lib|usr|etc|var|boot|proc)/'; then
         setup_err "module 08 uses a host path this sandbox does not rewrite"
     fi
 }
@@ -190,7 +257,7 @@ host() {
 # run [VAR=value ...] -- run the sandboxed module; sets rc, output in $S/log
 run() {
     rc=0
-    rm -f "$S/fired" "$S/overlap"
+    rm -f "$S/fired" "$S/overlap" "$S/make.log"
     # exec keeps the PID that the stubs send their signal to. The braces put the
     # shell's own "Terminated" message into the log as well.
     { env -i HOME="$S" PATH="$BIN:$PATH" SANDBOX="$S" STEALTHVM_KERNEL_SHA256="$SUM" "$@" \
@@ -379,10 +446,174 @@ t_install() {
     expect "install: no fragment for a module without the parameter" test ! -e "$conf/kvm-stealthvm-svm-msr.conf"
 }
 
+t_prepare() {
+    local tree
+    host prepare   # header-only build tree: the source is downloaded
+    tree="$B/linux-6.6.0"
+    config_of 6.6.0 | sed 's/^CONFIG_KVM_HYPERV=y$/# CONFIG_KVM_HYPERV is not set/' >"$BT/.config"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: a fresh download tree is configured, built and installed" passed
+    expect "prepare: the gate is on in .config" grep -qx 'CONFIG_KVM_HYPERV_STEALTH=y' "$tree/.config"
+    expect "prepare: so is Hyper-V emulation, which it needs" grep -qx 'CONFIG_KVM_HYPERV=y' "$tree/.config"
+    expect "prepare: the module options are the running kernel's" grep -qx 'CONFIG_KVM_INTEL=m' "$tree/.config"
+    expect "prepare: no Rust toolchain or git suffix is asked for" \
+        test "$(grep -cxE '# CONFIG_(RUST|LOCALVERSION_AUTO) is not set' "$tree/.config")" = 2
+    expect "prepare: Module.symvers is the running kernel's" cmp "$BT/Module.symvers" "$tree/Module.symvers"
+    expect "prepare: every step, then the build with the kernel's suffix" \
+        test "$(cat "$S/make.log")" = $'olddefconfig \nsyncconfig \nkernelrelease \nmodules_prepare -sandbox\nmodules -sandbox'
+    expect "prepare: the new kvm.ko is installed" cmp "$tree/$KVM/kvm.ko" "$MODS/updates/kvm.ko"
+
+    # What the former "make olddefconfig" retry hint left behind.
+    printf '%s\n' CONFIG_X86=y '# CONFIG_KVM is not set' >"$tree/.config"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: a rerun succeeds on the patched tree" passed
+    expect "prepare: the download tree's .config is seeded anew" \
+        test "$(grep -cxE 'CONFIG_KVM=m|CONFIG_KVM_HYPERV_STEALTH=y|CONFIG_X86=y' "$tree/.config")" = 2
+
+    host prepare-own
+    config_of 6.6.0 CONFIG_OPERATOR_OPTION=y >"$S/mine/.config"
+    echo stale >"$S/mine/Module.symvers"
+    # An M= build would link these as they are, whatever .config says now.
+    local -a old=("$S/mine/$KVM/x86.o" "$S/mine/$KVM/kvm-asm-offsets.s" "$S/mine/virt/kvm/kvm_main.o")
+    touch "${old[@]}"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1
+    expect "prepare: a named tree is built" passed
+    expect "prepare: no object of an earlier build is left" test -z "$(ls "${old[@]}" 2>/dev/null)"
+    expect "prepare: it keeps its .config, gate on" \
+        test "$(grep -cxE 'CONFIG_(OPERATOR_OPTION|RUST|LOCALVERSION_AUTO|KVM_HYPERV_STEALTH)=y' "$S/mine/.config")" = 4
+    expect "prepare: a stale Module.symvers is replaced" cmp "$BT/Module.symvers" "$S/mine/Module.symvers"
+
+    # A .config that module 08 wrote into a named tree follows the running kernel
+    # until the operator changes it, also when the run that wrote it failed.
+    host prepare-renew
+    config_of 6.6.0 CONFIG_SEED=1 >"$BT/.config"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1 FAULT="make olddefconfig"
+    config_of 6.6.0 CONFIG_SEED=2 >"$BT/.config"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1
+    expect "prepare: an unfinished .config is written again" grep -qx CONFIG_SEED=2 "$S/mine/.config"
+    config_of 6.6.0 CONFIG_SEED=3 >"$BT/.config"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1
+    expect "prepare: an unchanged .config of module 08 follows the kernel" grep -qx CONFIG_SEED=3 "$S/mine/.config"
+    echo CONFIG_OPERATOR_OPTION=y >>"$S/mine/.config"
+    config_of 6.6.0 CONFIG_SEED=4 >"$BT/.config"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1
+    expect "prepare: a .config the operator changed is kept" \
+        test "$(grep -cxE 'CONFIG_SEED=3|CONFIG_OPERATOR_OPTION=y' "$S/mine/.config")" = 2
+
+    # A tree that was found, not unpacked, is not module 08's to reconfigure either.
+    host prepare-usrsrc
+    cp -r "$TREE" "$S/usr/src/linux-$KVER"
+    config_of 6.6.0 CONFIG_OPERATOR_OPTION=y >"$S/usr/src/linux-$KVER/.config"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: a tree found in /usr/src is built" passed
+    expect "prepare: with its own .config" grep -qx CONFIG_OPERATOR_OPTION=y "$S/usr/src/linux-$KVER/.config"
+
+    # DKMS builds against the running kernel's own build tree: never reconfigured.
+    host prepare-build
+    cp -r "$TREE/." "$BT/"
+    cp "$BT/.config" "$S/config"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: an unprepared build tree of the kernel is refused before make" before_make
+    expect "prepare: as one that is not reconfigured" grep -qF '빌드 트리는 설정을 바꾸지 않음' "$S/log"
+    echo CONFIG_KVM=m >"$BT/include/config/auto.conf"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: so is one without the gate" before_make
+    printf '%s\n' CONFIG_KVM=y CONFIG_KVM_HYPERV_STEALTH=y >"$BT/include/config/auto.conf"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: or with KVM built in" before_make
+    printf '%s\n' CONFIG_KVM=m CONFIG_KVM_HYPERV_STEALTH=y >"$BT/include/config/auto.conf"
+    echo 6.6.0-other >"$BT/include/config/kernel.release"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: or prepared for another release" before_make
+    echo "$KVER" >"$BT/include/config/kernel.release"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: a prepared one is only built" test "$(cat "$S/make.log")" = 'modules '
+    expect "prepare: and installed" cmp "$BT/$KVM/kvm.ko" "$MODS/updates/kvm.ko"
+    expect "prepare: its .config is untouched" cmp "$S/config" "$BT/.config"
+
+    # /proc/config.gz, then the build tree of this very release, then /boot.
+    host prepare-seed
+    tree="$B/linux-6.6.0"
+    mkdir -p "$S/proc" "$S/boot"
+    config_of 6.6.0 CONFIG_SEED=proc | gzip >"$S/proc/config.gz"
+    config_of 6.6.0 CONFIG_SEED=tree >"$BT/.config"
+    config_of 6.6.0 CONFIG_SEED=boot >"$S/boot/config-$KVER"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: /proc/config.gz comes first" grep -qx CONFIG_SEED=proc "$tree/.config"
+    config_of 6.5.0 CONFIG_SEED=proc | gzip >"$S/proc/config.gz"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: another version's config is skipped for the build tree's" grep -qx CONFIG_SEED=tree "$tree/.config"
+    echo 6.6.0-other >"$BT/include/config/kernel.release"
+    run STEALTHVM_KVM_BUILD=1
+    expect "prepare: a build tree of another release is skipped for /boot" grep -qx CONFIG_SEED=boot "$tree/.config"
+
+    host prepare-legacy
+    rm "$S/mine/$KVM/Kconfig"   # the sed edits add no gate
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1 STEALTHVM_KVM_LEGACY_SED=1
+    expect "prepare: the sed path builds without the gate" passed
+}
+
+not_built() { ! grep -qs '^modules ' "$S/make.log"; }
+before_make() { refused && [[ ! -e "$S/make.log" ]]; }
+# refuses WHAT MESSAGE [VAR=value ...] -- a build of $S/mine that must not start
+refuses() {
+    local what="$1" msg="$2"
+    shift 2
+    # The case may have changed the running kernel's files since host().
+    rm -rf "$S/before"; mkdir "$S/before"; cp -a "$S/etc" "$MODS" "$S/before/"
+    run KVM_SRC_DIR="$S/mine" STEALTHVM_KVM_BUILD=1 "$@"
+    expect "unusable: $what: refused" refused
+    expect "unusable: $what: says why" grep -qF -- "$msg" "$S/log"
+    expect "unusable: $what: nothing is built" not_built
+    expect "unusable: $what: modules, index and fragments are as before" host_same
+    rm -f "$S/mine/.config"
+}
+t_unusable() {
+    host unusable
+    mkdir -p "$S/proc"
+    mv "$BT/.config" "$S/config"
+    refuses "no config of the running kernel" '범용 defconfig 로는 빌드하지 않음'
+    expect "unusable: no .config is made up" test ! -e "$S/mine/.config"
+    config_of 6.5.0 | gzip >"$S/proc/config.gz"
+    refuses "only another version's config" '범용 defconfig 로는 빌드하지 않음'
+    config_of 6.6.01 | gzip >"$S/proc/config.gz"
+    refuses "only another patch version's config" '범용 defconfig 로는 빌드하지 않음'
+    config_of 6.6.0 | grep -v '^CONFIG_MODULES=y$' | gzip >"$S/proc/config.gz"
+    refuses "a config without module support" '범용 defconfig 로는 빌드하지 않음'
+    config_of 6.6.0 | sed 's/^CONFIG_KVM=m$/CONFIG_KVM=y/' | gzip >"$S/proc/config.gz"
+    refuses "KVM is built into the running kernel" '실행 커널의 KVM 이 모듈(CONFIG_KVM=m)이 아님'
+    rm "$S/proc/config.gz"
+    mv "$S/config" "$BT/.config"
+
+    mv "$BT/Module.symvers" "$S/symvers"
+    refuses "no Module.symvers" 'Module.symvers 없음'
+    : >"$BT/Module.symvers"
+    refuses "an empty Module.symvers" 'Module.symvers 없음'
+    mv "$S/symvers" "$BT/Module.symvers"
+
+    echo CONFIG_KVM_SMM=y >>"$BT/.config"
+    refuses "olddefconfig drops another KVM option" 'CONFIG_KVM_SMM=y 이 빌드 설정에서 빠짐' DROP=CONFIG_KVM_SMM
+    refuses "olddefconfig drops the gate" '게이트 없이는 빌드하지 않음' DROP=CONFIG_KVM_HYPERV_STEALTH
+    refuses "olddefconfig drops a vendor module" 'CONFIG_KVM_AMD=m 이 빌드 설정에서 빠짐' DROP=CONFIG_KVM_AMD
+    refuses "olddefconfig drops module BTF" 'CONFIG_DEBUG_INFO_BTF_MODULES=y 이 빌드 설정에서 빠짐' \
+        DROP=CONFIG_DEBUG_INFO_BTF_MODULES
+    refuses "the tree is another version" 'vermagic 불일치' SRC_RELEASE=6.5.0
+    refuses "the tree's release is only a string prefix" 'vermagic 불일치' SRC_RELEASE=6.6
+    config_of 6.6.0 | grep -v DEBUG_INFO_BTF_MODULES >"$S/mine/.config"
+    refuses "the tree's own .config lacks module BTF" 'CONFIG_DEBUG_INFO_BTF_MODULES=y 이 빌드 설정에서 빠짐'
+    config_of 6.6.0 | sed 's/^CONFIG_KVM=m$/CONFIG_KVM=y/' >"$S/mine/.config"
+    refuses "the tree's own .config builds KVM in" '빌드 설정의 CONFIG_KVM 이 =m 이 아님'
+    rm "$S/mine/$KVM/Kconfig"
+    refuses "the tree lacks the gate" 'Kconfig KVM_HYPERV_STEALTH 가 없음'
+}
+
 # The build runs that must not get through, as "name|what stops it|exit status|
 # variables" ("@" is the sandbox root). Each starts from the same older generation.
 SWAPS=(
     "make|the build fails|1|FAULT=make modules"
+    "olddefconfig|olddefconfig fails|1|FAULT=make olddefconfig"
+    "modules-prepare|modules_prepare fails|1|FAULT=make modules_prepare"
+    "term-prepare|SIGTERM during modules_prepare|143|TERM_AT=make modules_prepare"
     "fragment|removing the second fragment fails|1|FAULT=rm */kvm-stealthvm-vmcall.conf"
     "backup-conf|backing up a fragment fails|1|FAULT=cp */host-*/kvm-stealthvm-vmcall.conf"
     "backup-ko|backing up a module fails|1|FAULT=cp */host-*/kvm-intel.ko"
@@ -412,7 +643,7 @@ t_swap() {   # one entry of SWAPS
         expect "swap-${f[0]}: ${f[1]}: refused" test "$rc" = "${f[2]}"
     fi
     # Not for make: a rollback leaves the tree it works in alone.
-    [[ "${f[3]}" != TERM_AT=* || "${f[0]}" == term-make ]] \
+    [[ "${f[3]}" != TERM_AT=* || "${f[3]}" == TERM_AT=make* ]] \
         || expect "swap-${f[0]}: the rollback waits for the running command" test ! -e "$S/overlap"
     expect "swap-${f[0]}: modules, index and fragments are as before" host_same
 }
@@ -420,7 +651,7 @@ t_swap() {   # one entry of SWAPS
 # Each scenario has its own sandbox, so they run side by side.
 echo "module 08 source-tree and host gate: $MOD08"
 declare -A pid=()
-names=(download pin select backup rollback legacy install)
+names=(download pin select backup rollback legacy install prepare unusable)
 fail=0
 for t in "${names[@]}"; do
     "t_$t" >"$WORK/$t.out" 2>&1 &

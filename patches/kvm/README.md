@@ -366,9 +366,28 @@ item 9 or `install.sh --module 08-kvm-patch.sh`. With the shipped settings
 patches the kernel tree, builds the modules and installs them. With
 `STEALTHVM_KVM_BUILD=0` it only patches.
 
+- **The tree is configured from the running kernel** before each build:
+  - `.config` from `/proc/config.gz`, else the build tree's `.config` (same release),
+    else `/boot/config-$(uname -r)`, with `CONFIG_KVM_HYPERV_STEALTH` on and
+    `CONFIG_RUST` and `CONFIG_LOCALVERSION_AUTO` off. The tree that module 08
+    unpacked is seeded anew every time. Another tree keeps its own `.config`. One
+    that module 08 wrote there (recorded in `stealthvm-config.sha256`) and that you
+    have not changed since is seeded anew too.
+  - `Module.symvers` from `/lib/modules/$(uname -r)/build`, then `modules_prepare`
+    with the `LOCALVERSION` that makes the release `uname -r`.
+
+  Nothing is built if the running kernel's config or symbols are missing, if the
+  gate, a KVM module option or module BTF would be dropped, or if the release does
+  not match. There is no fallback to a defconfig.
+
+  The running kernel's own build tree is never reconfigured, since DKMS builds
+  against it. If it holds the KVM sources, it is built only if it is already
+  prepared with `CONFIG_KVM=m` and the gate on. Otherwise copy the sources and name
+  the copy with `STEALTHVM_KERNEL_SRC`.
 - **Only a complete set is installed:** `kvm.ko` and the vendor module of the host
   CPU (`kvm-intel.ko` or `kvm-amd.ko`), all from one build. Module 08 first deletes
-  the modules that earlier builds left in the tree, then records what the build made,
+  the modules and objects that earlier builds left in the tree (an `M=` build does not
+  recompile when only `.config` changed), then records what the build made,
   with hashes, in `arch/x86/kvm/stealthvm-kvm.sha256`. It refuses to install if a
   required module is missing, if one differs from the record, or if one is for
   another kernel.
@@ -381,10 +400,18 @@ patches the kernel tree, builds the modules and installs them. With
 - **A patch that fails leaves the kernel tree as it was,** the shared header
   included.
 
-To build and install by hand, for example after a patch-only run:
+To build and install by hand, for example after a patch-only run (not in the
+running kernel's own build tree):
 ```
 cd ${KVM_SRC_DIR}
+zcat /proc/config.gz >.config   # or /lib/modules/$(uname -r)/build/.config
+scripts/config -e KVM_HYPERV -e KVM_HYPERV_STEALTH -d RUST -d LOCALVERSION_AUTO
+make olddefconfig syncconfig
+cp /lib/modules/$(uname -r)/build/Module.symvers .
+rel=$(uname -r) base=$(make -s LOCALVERSION= kernelrelease)
+make LOCALVERSION="${rel#"$base"}" modules_prepare
 rm -f arch/x86/kvm/kvm*.ko      # nothing from an earlier build
+find arch/x86/kvm virt/kvm -name '*.[os]' -delete   # M= misses .config changes
 make M=arch/x86/kvm modules -j$(nproc)
 ls arch/x86/kvm/kvm*.ko         # kvm.ko and kvm-intel.ko or kvm-amd.ko?
 install -D -m 0644 -t /lib/modules/$(uname -r)/updates arch/x86/kvm/kvm*.ko
@@ -396,5 +423,8 @@ modprobe.d fragments that the patch-only run listed.
 
 `tests/check-kvm-source-tree.sh` and `tests/check-host-rollback.sh` cover the points
 above with stand-ins for make and the module tools. They build and load nothing.
+The preparation and the build were checked once by hand for Linux 7.3.11 on Arch
+`7.3.11-arch1-2` (gcc 16.2.1), up to installing into a scratch directory. Loading
+the modules and running a guest were not.
 
 Reboot required; StealthVM never auto-reboots.
