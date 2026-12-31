@@ -16,7 +16,9 @@ PREFIX="$H/srv/vmc" OLD="$H/opt/stealthvm" PARAMS="$H/sys/module/kvm/parameters"
 mkdir -p "$PREFIX" "$OLD" "$PARAMS" "$H/sys/module/kvm_intel/parameters"
 
 stub gcc 'while (($#)); do [[ "$1" != -o ]] || printf helper >"$2"; shift; done'
-stub rdmsr 'echo 0x7f00000016'
+# msr-tools rdmsr -c -u emits an unsigned decimal C constant with a trailing U;
+# -c alone emits the hexadecimal C constant the parser expects.
+stub rdmsr 'if [[ " $* " == *" -u "* ]]; then echo 545460846614U; else echo 0x7f00000016; fi'
 # 28 은 root 소유 파일만 읽는다.
 stub stat 'case "$2" in %u) echo 0;; %U:%G) echo root:root;; *) exec "$(type -P -a stat | tail -n 1)" "$@";; esac'
 
@@ -49,6 +51,9 @@ RUN_ENV=("${BASE[@]}" STEALTHVM_PREEMPT_TIMER_ENABLE=1 STEALTHVM_PREEMPT_TIMER_R
 is "21: 설치된 스크립트와 유닛이 새 위치를 가리킨다" '(( rc == 0 )) && points_to "$PREFIX/rdtsc-env" "$H/usr/local/sbin/stealthvm-preempt-timer-latency-apply" "$UNITS/stealthvm-preempt-timer-latency.service"'
 RUN_ENV=(); run_installed /usr/local/sbin/stealthvm-preempt-timer-latency-apply
 is "21: 새 파일과 비교하므로 어긋났다고 하지 않는다" '(( rc == 0 )) && ! said WARN'
+RUN_ENV=("${BASE[@]}" STEALTHVM_PREEMPT_TIMER_ENABLE=1 STEALTHVM_PREEMPT_TIMER_REQUIRE=strict); run modules/21-preempt-timer-latency.sh
+is "21: strict 모드에서 실제 rdmsr 16진수 출력을 받아들인다" '(( rc == 0 )) && grep -qF "VMX bit38=1" "$S/out"'
+RUN_ENV=()
 
 # ── 24 ──
 printf 'STEALTHVM_FASTPATH_SHAPE_ENABLED=0\nSTEALTHVM_NESTED_VMX_MASK_PROFILE_INT=1\n' >"$OLD/fastpath-env"
