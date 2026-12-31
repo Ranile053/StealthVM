@@ -8,11 +8,13 @@
 #   SLIT: N x N matrix with normalized distances: 10 (local), 17
 #         (cross-CCD), 28 (cross-socket), 32 (cross-socket+cross-CCD).
 # Gated on STEALTHVM_AMD_HMAT_ENABLE=1 + STEALTHVM_AMD_PROFILE set.
+# No shipped patch calls it yet, so no HMAT/SLIT is emitted from here.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index f226545cf..2dbc4a399 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -270,5 +270,17 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
+@@ -458,6 +458,113 @@ static bool stealthvm_amd_dimm_at(uint32_t which, uint64_t *base_out,
      return found;
  }
  
@@ -28,12 +30,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +#define STEALTHVM_HMAT_MPDA_LEN   44
 +#define STEALTHVM_HMAT_SLLBI_HDR  32
 +
- static void acpi_align_size(GArray *blob, unsigned align)
- {
-@@ -2900,5 +2904,100 @@ static void stealthvm_build_hmat(GArray *table_data, BIOSLinker *linker,
-     acpi_table_end(linker, &table);
- }
- 
 +static void stealthvm_build_amd_hmat_slit(GArray *table_data,
 +                                           BIOSLinker *linker,
 +                                           MachineState *machine)
@@ -129,5 +125,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    acpi_table_end(linker, &slit);
 +}
 +
- static void acpi_build(AcpiBuildTables *tables, MachineState *machine)
- 
+ /*
+  * ACPI spec 1.0b,
+  * 5.2.6 Firmware ACPI Control Structure

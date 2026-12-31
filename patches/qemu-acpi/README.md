@@ -78,22 +78,22 @@ so switching module 09 to `sort -V` is safe.
 
 | Patch                              | Round     | Gate sentinel            | 1-line summary |
 |------------------------------------|-----------|--------------------------|----------------|
-| `v3-delta.patch`                   | R5 D5     | -- (always)              | fw_cfg DMA 8-byte signature hook (symmetric with the PIO override now carried by `autovirt-base.patch`). |
-| `v4-iommu.patch`                   | R6.1 D3   | `iommu-env` (m18)        | DMAR Flags + RMRR + ATSR + AMD IVRS Type-1/4 range coverage from env. |
+| `v3-delta.patch`                   | R5 D5     | -- (always)              | fw_cfg DMA 8-byte signature hook (symmetric with the PIO override now carried by `autovirt-base.patch`); TPM2 stub, single-node SRAT/SLIT (real APIC IDs, memory split like `build_srat()`), BGRT and FPDT tables. |
+| `v4-iommu.patch`                   | R6.1 D3   | `iommu-env` (m18)        | DMAR Flags (INTR_REMAP follows `intremap`) + RMRR + ATSR from env; AMD IVRS Start/End of Range for 0x0000-0xFFFF. |
 | `v5-dsdt-iommu.patch`              | R7 D2     | `iommu-env` (m18)        | DSDT `Device(IOMU/IOMX/PEHP)` nodes with vendor-correct `_CRS` MMIO. |
-| `v6-pcihp-cleanup.patch`           | R8.1 D2b  | `.pcihp-cleanup-apply` (m22) | Strip QEMU's PCNT/_E01/S00..S1F pcihp AML; emit Intel RPxx statics. |
+| `v6-pcihp-cleanup.patch`           | R8.1 D2b  | `.pcihp-cleanup-apply` (m22) | Strip QEMU's PCNT/_E01/S00..S1F pcihp AML; emit Intel RPxx statics. `_OSC` keeps withholding native PCIe hotplug so devices behind root ports stay visible. |
 | `v7-madt-x2apic.patch`             | R10 D4    | `acpi-deep-env` (m31)    | MADT helper only. The wrapper discards its result and calls the upstream builder. |
-| `v8-srat-x2apic-affinity.patch`    | R10 D4    | `acpi-deep-env` (m31)    | SRAT type-2 x2APIC affinity + minimal HMAT stub for multi-die guests. |
-| `v12b-mcfg-base.patch`             | R10 D4 (renamed R24 F6) | `acpi-deep-env` (m31)    | MCFG base per chipset persona (consumer / W580 / Z790 / C621 / C741). Renamed from `v9-mcfg-base.patch` to land after `v12a-env-helpers.patch` in both `sort` and `sort -V` collations. |
+| `v8-srat-x2apic-affinity.patch`    | R10 D4    | `acpi-deep-env` (m31)    | Extra SRAT type-2 affinity for single-socket multi-die guests; optional minimal HMAT stub. |
+| `v12b-mcfg-base.patch`             | R10 D4 (renamed R24 F6) | `acpi-deep-env` (m31)    | MCFG base per chipset persona (consumer / W580 / Z790 / C621 / C741); no caller yet, so it does not change the guest MCFG. Renamed from `v9-mcfg-base.patch` to land after `v12a-env-helpers.patch` in both `sort` and `sort -V` collations. |
 | `v10-oem-uniformity.patch`         | R10 D4    | `acpi-deep-env` (m31)    | Replace per-table `BOCHS ` fallback with uniform host OEM-ID/Table-ID. |
 | `v11-dmar-cap-mask.patch`          | R10 D4    | `acpi-deep-env` (m31)    | VT-d CAP shaped with AND+OR (native FRO/MGAW/SAGAW geometry kept, target bits such as RWBF ORed in); ECAP AND-masked to a real PCH-gen or scalable-server subset. |
-| `v12-bert-pptt.patch`              | R10 D4    | `acpi-deep-env` (m31)    | Emit BERT (48-byte header + GESB; hardware_errors region + linker relocation) + Intel PPTT rev 3 with ACPI 6.4 Cache ID and Processor lengths. Core nodes with thread children are marked leaf. The combined option defaults off. |
-| `v12a-env-helpers.patch`           | R13 D1    | `acpi-deep-env` (m31)    | New TU `hw/acpi/stealthvm.c` with env + HMAT/PPTT helpers used by v13-v17.  (R24 F1 renamed from `v12.5-env-helpers.patch` so the filename sorts before `v9`/`v17` under both glob and `sort -V`.) |
-| `v13-amd-srat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD per-CCD SRAT type-2 + DIMM memory affinity from `STEALTHVM_AMD_PROFILE`. |
-| `v14-amd-hmat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD HMAT (MPDA + 4 SLLBI) + SLIT NxN matrix with Zen4 latency values. |
+| `v12-bert-pptt.patch`              | R10 D4    | `acpi-deep-env` (m31)    | Emit BERT (48-byte header + GESB; hardware_errors region + linker relocation) + Intel PPTT rev 3 with ACPI 6.4 Cache ID and Processor lengths. Cores parent thread leaves numbered like the MADT UIDs; the Intel PPTT is skipped when v15 emits an AMD one. The combined option defaults off. |
+| `v12a-env-helpers.patch`           | R13 D1    | `acpi-deep-env` (m31) or `.amd-acpi-apply` (m35) | New TU `hw/acpi/stealthvm.c` with env + HMAT/PPTT helpers used by v13-v17.  (R24 F1 renamed from `v12.5-env-helpers.patch` so the filename sorts before `v9`/`v17` under both glob and `sort -V`.) |
+| `v13-amd-srat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD per-CCD / DIMM helper scaffolding (no call site yet). |
+| `v14-amd-hmat-ccd.patch`           | R11 D4    | `.amd-acpi-apply` (m35)  | AMD HMAT (MPDA + 4 SLLBI) + SLIT builder (no call site yet). |
 | `v15-amd-pptt.patch`               | R11 D4    | `.amd-acpi-apply` (m35)  | AMD 4-level PPTT (Package -> CCD -> CCX -> Core, no Thread nodes) with L1/L2/L3, 28-byte Cache structures carrying Cache ID + valid flag. |
 | `v16-ivrs-cap-mask.patch`          | R11 N4    | `.amd-acpi-apply` (m35)  | IVHD Type-10h Flags: `0x00` (QEMU tell) -> `0x5E` (real Zen4 silhouette). |
-| `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base + `amd_iommu` BDF pinned to canonical `00:00.2`. |
+| `v17-amd-mcfg-ivrs.patch`          | R11 D4    | `.amd-acpi-apply` (m35)  | SP5/SP6 default MCFG base (no caller yet) + QEMU-created `amd_iommu` pinned to `00:00.2` (marks 00:00.0 multifunction). |
 | `v18-waet-mode.patch`              | R23 F7    | -- (always)              | Make the pristine `build_waet()` emission conditional on `STEALTHVM_ACPI_WAET_MODE` (`omit` drops the WAET table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). Policy resolved by module 09, wired per-domain by module 06 `<qemu:env>`. See "WAET policy" below. |
 | `v19-dmar-mode.patch`              | R23 F8    | -- (always)              | Make the pristine `build_dmar_q35()` (Intel VT-d DMAR) and `build_amd_iommu()` (AMD-Vi IVRS) emission conditional on `STEALTHVM_ACPI_DMAR_MODE` / `STEALTHVM_ACPI_IVRS_MODE` (`omit` drops the table + `acpi_add_table` slot + RSDT ref; unset/`keep`/unknown = upstream emit). Table/device decoupled on purpose. Self-contained static helper in `acpi-build.c` (no `stealthvm.c` dependency). See "DMAR/IVRS policy" below. |
 | `v20-ich9-profile.patch`           | R23 F8    | -- (always)              | Map the q35 ICH9-family PCI `device_id` to a target Intel PCH generation via `STEALTHVM_ICH9_PROFILE` (SMBus controller id only; `vendor_id`/`class_id`/`revision`/prog-if unchanged). Header-only helper `include/hw/stealthvm-ich9-profile.h` (static inline, no new TU/meson change); unset/`off`/unknown = stock id. See "ICH9/PCH profile" below. |
@@ -288,9 +288,16 @@ verifiable against this toolkit's read-only reference, Linux v6.6
 | `adl-p`  | `0x51a3` | Alder Lake-P          | line 232 |
 | `rpl-s`  | `0x7a23` | Raptor Lake-S (Z790)  | line 235 |
 | `mtl-p`  | `0x7e22` | Meteor Lake-P         | line 237 |
+| `arl-hx` | `0x7f23` | Arrow Lake-HX / 800 Series (HM870) | line 238 |
+
+`arl-hx` is explicit-only (the `STEALTHVM_PROFILE` corpus has no Arrow Lake
+row): Linux v6.6 `i2c-i801.c:238` names 0x7f23 `METEOR_LAKE_PCH_S_SMBUS`, and
+the Lenovo Legion 9 / Core Ultra 9 275HX host reports it in `lspci` as
+`8086:7f23` ("800 Series Chipset Family SMBus"). The q35 emulated SMBus stays
+at 00:1f.3.
 
 The modern **LPC** (00:1f.0 eSPI) and **SATA** (00:1f.2) per-generation IDs
-for 500/600/700-series PCHs are absent from that reference, so their rows are
+for 500/600/700/800-series PCHs are absent from that reference, so their rows are
 intentionally omitted and those two call sites fall through to the pristine
 QEMU default (the sites are wired so an operator with the datasheet can add a
 row with no code change). The **MCH** (00:00.0) is enumerated but **not**
@@ -378,13 +385,19 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
 - **Idempotency**: all patches are applied with `patch --forward`, so a
   second module 09 run logs `Reversed (or previously applied)` and
   reports `idempotent` instead of `skipped`.
-- **v1 references in older docs**: the preamble of `v5-dsdt-iommu.patch`
-  still names the historical chain `v1-fadt-oem -> v2-pm-mcfg -> v3-smbios-pass`.
-  This is kept verbatim as part of the committed patch bytes (for audit
-  reproducibility) and is **not** a live file reference. The real apply
-  chain starts at `v2-cumulative.patch`.
-
 ---
+
+## QEMU 11.0.3 port with every gate on (2027-01)
+
+All 27 shipped QEMU patches (`qemu-acpi`, `qemu-smbios`, `qemu-amd-pci`,
+`qemu-memory`) apply to pristine 11.0.3 plus `autovirt-base` with
+`patch --fuzz=0` in module 09 order for each of the 64 sentinel combinations.
+A build with all six sentinels present compiles and links
+(`--target-list=x86_64-softmmu`). Module 09 itself still passes `--fuzz=3`.
+`autovirt-base` names 00:1f.0 `LPCB`, so it also points ICH9's `PIRQ` field
+(`hw/isa/lpc_ich9.c`) at `PCI0.LPCB`; without that the guest fails to evaluate
+the `LNKA`..`LNKH` interrupt links.
+The R23 table below is historical and was not re-measured hunk by hunk.
 
 ## R23 F1..F6 - QEMU 11.0.3 apply status (with AutoVirt base applied)
 

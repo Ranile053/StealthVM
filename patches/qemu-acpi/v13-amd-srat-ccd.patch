@@ -13,7 +13,7 @@
 # so those three hunks moved behind the AutoVirt base patch (see
 # autovirt-requirements.md).  The scaffolding hunks retained here
 # compile cleanly against pristine (dead-code helpers, no call sites);
-# the AutoVirt base adds the call sites that wire them up.
+# no shipped patch calls them yet.
 #
 # Env-var surface (unchanged):
 #   STEALTHVM_AMD_PROFILE          - genoa-9654|genoa-9354|bergamo-9754|
@@ -30,15 +30,25 @@
 # (Pre-R24 F1 the helper was spelled v12.5-env-helpers.patch.)
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index a4c153bdf..f226545cf 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -40,1 +40,5 @@
- #include "hw/acpi/aml-build.h"
+@@ -70,6 +70,7 @@
+ #include "hw/acpi/utils.h"
+ #include "hw/acpi/pci.h"
+ #include "hw/acpi/cxl.h"
 +#include "hw/acpi/stealthvm.h"
+ 
+ #include "qom/qom-qobject.h"
+ #include "hw/i386/amd_iommu.h"
+@@ -386,6 +387,77 @@ static void acpi_align_size(GArray *blob, unsigned align)
+     g_array_set_size(blob, ROUND_UP(acpi_data_len(blob), align));
+ }
+ 
++/* R13 v13: forward decl; v14 defines it later in this file. */
++static void stealthvm_build_amd_hmat_slit(GArray *, BIOSLinker *,
++                                          MachineState *);
 +
-+/* R13 v13: forward decl; v14 defines it as 'static void' later in this TU. */
-+static void stealthvm_build_amd_hmat_slit(GArray *, BIOSLinker *, MachineState *);
-@@ -195,1 +199,68 @@
 +/* R11 D4: AMD CCD helpers -- read from m35-written env. */
 +static bool stealthvm_amd_profile_set(void)
 +{
@@ -106,4 +116,6 @@ diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
 +    return found;
 +}
 +
- static void acpi_align_size(GArray *blob, unsigned align)
+ /*
+  * ACPI spec 1.0b,
+  * 5.2.6 Firmware ACPI Control Structure

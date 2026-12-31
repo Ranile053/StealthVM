@@ -28,11 +28,19 @@
 #     Kroah-Hartman (linux-7.3.11.tar.sign,
 #     647F28654894E3BD457199BE38DBBDC86092693E).
 #
+# Pinned: qemu-11.0.3.tar.xz, the release that the patches/qemu-* series target
+# and the default of QEMU_ACPI_VERSION (module 09). qemu.org publishes a release
+# signature but no SHA-256. The digest is that of the official release tarball
+# (https://download.qemu.org/qemu-11.0.3.tar.xz), checked on 2027-01-01:
+#   - qemu-11.0.3.tar.xz.sig is a good signature for it, made with
+#     CEACC9E15534EBABB82D3FA03353C9CEF108B584 (Michael Roth), the key that
+#     https://www.qemu.org/download/ names for signing release tarballs;
+#   - the signature does not cover the file name, so the VERSION file in the
+#     archive was checked as well (11.0.3).
+#
 # Not pinned, so fail-closed until someone pins them:
 #   - Every other kernel version: it is another archive with its own digest.
-#   - QEMU. Its version is fixed (QEMU_ACPI_VERSION, default 11.0.3), but the
-#     authoritative upstream digest must be supplied by whoever builds against a
-#     specific mirror, not fabricated in this repo.
+#   - Every other QEMU version (QEMU_ACPI_VERSION), for the same reason.
 # Add only digests that were checked against the publisher. A wrong one fails
 # closed on a *legitimate* download.
 #
@@ -42,12 +50,19 @@
 #        # kernel.org publishes detached signatures; or compute after an
 #        # out-of-band-verified download:
 #        sha256sum linux-6.6.tar.xz
-#        sha256sum qemu-11.0.3.tar.xz
+#        sha256sum qemu-11.1.0.tar.xz
 #    and verify it against the publisher's signed SHA256SUMS / GPG signature.
 #    kernel.org signs the *uncompressed* tar:
 #        gpg --locate-keys torvalds@kernel.org gregkh@kernel.org
 #        xz -cd linux-<ver>.tar.xz | gpg --verify linux-<ver>.tar.sign -
 #    Compare the fingerprint it prints with https://www.kernel.org/signature.html.
+#    qemu.org signs the .tar.xz itself and publishes no SHA-256, so for QEMU the
+#    signature is the check. Import the release key that
+#    https://www.qemu.org/download/ names, then verify:
+#        gpg --recv-keys <fingerprint on that page>
+#        gpg --verify qemu-<ver>.tar.xz.sig qemu-<ver>.tar.xz
+#    It must say "Good signature", with that primary key fingerprint. Without
+#    the key gpg names a fingerprint as well, having verified nothing.
 #    The digest that the "no pinned SHA-256" failure prints is that of the file
 #    just downloaded. Compare it with the publisher's; never copy it in unchecked.
 # 2. Append the line(s) below (uncomment and replace the digest):
@@ -55,8 +70,8 @@
 #   # linux-6.6.tar.xz        <-- match your exact uname -r / download name
 #   #0000000000000000000000000000000000000000000000000000000000000000  linux-6.6.tar.xz
 #
-#   # qemu-11.0.3.tar.xz
-#   #0000000000000000000000000000000000000000000000000000000000000000  qemu-11.0.3.tar.xz
+#   # qemu-11.1.0.tar.xz      <-- match QEMU_ACPI_VERSION
+#   #0000000000000000000000000000000000000000000000000000000000000000  qemu-11.1.0.tar.xz
 #
 # Per-source env overrides (take precedence over this file):
 #   STEALTHVM_KERNEL_SHA256=<hex>   (modules/08-kvm-patch.sh)
@@ -68,3 +83,4 @@
 
 # Active entries (provenance: see "WHAT IS PINNED" above)
 8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e  linux-7.3.11.tar.xz
+da5fcffc32762820568b828ed430a728864d34d50b6d2f30358597760cbb0523  qemu-11.0.3.tar.xz

@@ -506,11 +506,13 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
   매니페스트의 `acpi.present.{DMAR,IVRS}`(또는 `acpi.iommu_table_present`)를 읽어
   해석한다. `ICH9_PROFILE`(`off|auto|<profile>`,
   `patches/qemu-acpi/v20-ich9-profile.patch`)은 q35 ICH9 사우스브리지의 SMBus
-  `device_id`만 대상 PCH 세대(cml-h/tgl-lp/tgl-h/adl-s/adl-p/rpl-s/mtl-p)로
+  `device_id`만 대상 PCH 세대(cml-h/tgl-lp/tgl-h/adl-s/adl-p/rpl-s/mtl-p/arl-hx)로
   바꾼다(vendor/class/revision/prog-if 유지). 모두 module 09가 env로 해석하고
   module 06이 도메인별 `<qemu:env>`로 per-VM 주입하며, 패치된
   `QEMU_ACPI_BUILD=true` 빌드에서만 적용된다. 상세:
   `docs/r23-acpi-chipset-coverage-audit.md`.
+  `arl-hx`(0x7f23)는 Core Ultra 9 275HX/HM870 800 Series용이며 현재
+  `STEALTHVM_PROFILE` corpus에 Arrow Lake 행이 없어 명시 지정 전용이다.
 - **호스트 덤프 기반 하드웨어 신원 매니페스트.** `scripts/hardware_profile.py
   dump|validate|env`가 Linux sysfs/tools에서 CPU·SMBIOS·ACPI table presence(WAET·
   DMAR·IVRS 포함)·NIC(MAC/OUI)·TPM·disk·GPU/audio/USB controller를 수집해
@@ -585,7 +587,7 @@ R23 CPUID-TSC 워크스트림(PR #30–#31 기반 위에 R23.5 에서 기본값�
 |---|---|
 | 모듈 27과 이관 | 제거 시 타이머·서비스의 소유 경로와 정지 상태를 확인한다. 대기 자료가 있으면 삭제하지 않는다. SET 응답 오류는 이미 반영됐을 수 있다. `OUTCOME_UNKNOWN`이면 `recv/.<uuid>.set-pending/input` 사본과 대상 상태를 대조할 때까지 자동 재시도를 막는다. `/run` 자료는 재부팅 후 유지되지 않는다. |
 | 시계와 VMX | `STEALTHVM_FASTPATH_SHAPE_ENABLED=0`, `STEALTHVM_PREEMPT_TIMER_ENABLE=0`이 기본이다. 19의 arm/fire 지연도 기본 0이다. 만료 처리, 선행 기한과 즉시 종료 보존, Hyper-V reference TSC의 VM 전체 중지·재개 갱신은 미검증이다. |
-| 토폴로지 | CPU 열거와 XML 시험은 BSP/AP 시작·종료, 실패 정리와 재시작을 확인하지 않는다. Intel PPTT의 자식 보유 코어가 leaf이므로 `STEALTHVM_ACPI_DEEP_BERT_PPTT=0`으로 함께 끈다. MADT v7은 기존 방출 함수를 사용한다. AMD PPTT v15는 Core까지만 생성한다. |
+| 토폴로지 | CPU 열거와 XML 시험은 BSP/AP 시작·종료, 실패 정리와 재시작을 확인하지 않는다. BERT·Intel PPTT는 실게스트에서 검증하지 않았으므로 `STEALTHVM_ACPI_DEEP_BERT_PPTT=0`으로 함께 끈다. MADT v7은 기존 방출 함수를 사용한다. AMD PPTT v15는 Core까지만 생성한다. |
 | 메모리·장치 | 중첩 TLB 기능 표시는 memslot 변경 후 원격 무효화 완료의 증거가 아니다. AMD PSP 표본은 MSI 벡터를 등록하지만 인터럽트를 전달하지 않는다. 초기화 실패 정리는 별도 검증 대상이다. |
 | AMD 전력 관리 | CPPC_ENABLE은 해당 게스트 쓰기를 수락하되 버리고 읽을 때 1을 반환한다. CPPC_REQ의 별도 상태와 구분한다. 전력 제어와 이관을 입증하지 않는다. |
 | 프로브 | 사용자 측정과 마지막 runner 기록이 필요하다. 0건이나 불완전한 수집은 거부한다. 이번 실행이 적재한 모듈의 해제 실패는 종료 코드 4다. |
@@ -967,7 +969,7 @@ Three further external symbols land in `stealthvm_params.c` for the AMD performa
 
 ### SMBIOS Type 4 shaping
 
-`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0xB3` (Zen), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
+`modules/33-amd-smbios.sh` emits a Type 4 Processor Information record matching the chosen SKU: processor manufacturer `"Advanced Micro Devices, Inc."`, processor family `0x6B` (AMD Zen, `patches/qemu-smbios/v1-amd-genoa.patch`), processor ID = CPUID.01H.EAX reencoded to little-endian family/model/stepping, voltage/external-clock/current-speed drawn from the corpus, serial/asset/part numbers tied to the SMBIOS seed. Host-OEM uniformity (R9.1 X in the Intel side) is preserved on AMD here.
 
 ### ACPI deep tables
 

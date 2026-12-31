@@ -74,14 +74,16 @@
 # is pristine and untouched by v8 (HMAT above) / v15 (PPTT below) / v3-delta
 # (after WAET) / v18 (wraps WAET), so it applies under BOTH the `sort` and
 # `sort -V` collations the R24 F4 gate exercises, independent of apply order.
+# v12-bert-pptt inserts its BERT/PPTT block just above that chain, so hunk 2
+# keeps a single line of leading context.
 # Dry-run:
 #   git apply --check patches/qemu-acpi/v19-dmar-mode.patch   # pristine
 #
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index f622b91..8356297 100644
+index d2ad9fdd9..b3b9564e2 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1523,6 +1523,24 @@ insert_scope(PCIBus *bus, PCIDevice *dev, void *opaque)
+@@ -2161,6 +2161,24 @@ insert_scope(PCIBus *bus, PCIDevice *dev, void *opaque)
      build_append_int_noprefix(scope_blob, PCI_FUNC(dev->devfn), 1);
  }
  
@@ -106,9 +108,7 @@ index f622b91..8356297 100644
  /* For a given PCI host bridge, walk and insert DMAR scope */
  static int
  dmar_host_bridges(Object *obj, void *opaque)
-@@ -2051,13 +2069,17 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
-                    x86ms->oem_table_id);
-     }
+@@ -3293,11 +3311,15 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
      if (object_dynamic_cast(OBJECT(iommu), TYPE_AMD_IOMMU_DEVICE)) {
 -        acpi_add_table(table_offsets, tables_blob);
 -        build_amd_iommu(tables_blob, tables->linker, x86ms->oem_id,
@@ -130,4 +130,3 @@ index f622b91..8356297 100644
      } else if (object_dynamic_cast(OBJECT(iommu), TYPE_VIRTIO_IOMMU_PCI)) {
          PCIDevice *pdev = PCI_DEVICE(iommu);
  
-

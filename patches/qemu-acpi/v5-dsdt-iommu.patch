@@ -23,23 +23,15 @@
 # real OEM BIOS output for statically-present system devices and to avoid
 # the Method-invocation path.
 #
-# Apply order (module 09 iterates patches/qemu-acpi/):
-#   v1-fadt-oem -> v2-pm-mcfg -> v3-smbios-pass -> v4-iommu -> v5-dsdt-iommu.
+# The nodes are appended just before the last aml_append(dsdt, sb_scope) in
+# build_dsdt(), so both q35 and i440fx guests get them.
 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index 1c2d3e4..5f6a7b8 100644
+index b75f5cf4c..c4f0c5cf9 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -126,6 +126,7 @@
- #include CONFIG_DEVICES
- #endif
-
-+
- /* These are used to size the ACPI tables for -machine accel=kvm */
- #define ACPI_BUILD_LEGACY_CPU_AML_SIZE    97
- #define ACPI_BUILD_ALLOC_BLOCK            8
-@@ -1500,6 +1502,102 @@ static int build_append_notify_method(Aml *device, const char *name,
-     return 0;
+@@ -952,6 +952,102 @@ static void build_acpi0017(Aml *table)
+     aml_append(table, scope);
  }
  
 +/*
@@ -141,10 +133,10 @@ index 1c2d3e4..5f6a7b8 100644
  static void
  build_dsdt(GArray *table_data, BIOSLinker *linker,
             AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -1620,6 +1716,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
-     }
+@@ -1383,6 +1479,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
  
-     build_pci_bus_ending(sb_scope, pcmc->pci_root_uid == 0);
+         aml_append(sb_scope, dev);
+     }
 +
 +    /*
 +     * StealthVM R7-D2: inject IOMMU + PCIe-hotplug device nodes after
@@ -154,4 +146,4 @@ index 1c2d3e4..5f6a7b8 100644
 +    stealthvm_build_dsdt_iommu(sb_scope);
      aml_append(dsdt, sb_scope);
  
-     /* copy AML table into ACPI tables blob and patch header there */
+     if (pm->pcihp_bridge_en || pm->pcihp_root_en) {

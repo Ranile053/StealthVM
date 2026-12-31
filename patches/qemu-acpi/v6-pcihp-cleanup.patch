@@ -6,70 +6,89 @@
 # whose count comes from module 22's chipset corpus and whose _ADR maps
 # through stealthvm_pcihp_rp_adr() to the real Intel PCH topology
 # (00:1C.0-7 / 00:1D.0-7 / 00:1B.0-7 / 00:1A.0-3).
+#
+# With STEALTHVM_PCIHP_MODE=off|static (or STEALTHVM_DISABLE_PCIHP=1),
+# build_dsdt() clears pm->pcihp_{bridge,root}_en and
+# build_append_pcihp_slots() emits nothing, so the DSDT carries no BSEL,
+# slot, PCEJ or DVNT objects.  The static list is capped at 28 ports and skips
+# root-bus slots that already hold a device.
+#
+# _OSC still withholds native PCIe hotplug: QEMU keeps running ACPI hotplug for
+# bridges, whose slots never report presence, so a guest that took over PCIe
+# hotplug would power off every device behind a root port.
 
+diff --git a/hw/acpi/pcihp.c b/hw/acpi/pcihp.c
+index a5fae8024..9c1213636 100644
+--- a/hw/acpi/pcihp.c
++++ b/hw/acpi/pcihp.c
+@@ -921,6 +921,11 @@ void build_append_pcihp_slots(Aml *parent_scope, PCIBus *bus)
+     uint64_t bsel_val = qnum_get_uint(qobject_to(QNum, bsel));
+     qobject_unref(bsel);
+ 
++    /* StealthVM R8.1 D2b: no BSEL, _EJ0 or DVNT objects once cleaned up */
++    if (stealthvm_pcihp_cleanup_requested()) {
++        return;
++    }
++
+     aml_append(parent_scope, aml_name_decl("BSEL", aml_int(bsel_val)));
+     notify_method = aml_method("DVNT", 2, AML_NOTSERIALIZED);
+ 
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index 5f6a7b8..7a8c9d0 100644
+index c4f0c5cf9..e503dec16 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -1500,6 +1500,83 @@ static int build_append_notify_method(Aml *device, const char *name,
-     return 0;
+@@ -935,6 +935,73 @@ static Aml *build_q35_dram_controller(const AcpiMcfgInfo *mcfg)
+     return dev;
  }
  
-+#define STEALTHVM_PCIHP_MAX_RP      32
++/*
++ * StealthVM R8.1 D2b: Intel-shape root port template for
++ * STEALTHVM_PCIHP_MODE=static.  STEALTHVM_PCIHP_RP_COUNT sets the number of
++ * RPxx devices (at most 28: 00:1c.0-7, 00:1d.0-7, 00:1b.0-7, 00:1a.0-3).
++ */
++#define STEALTHVM_PCIHP_MAX_RP      28
 +#define STEALTHVM_PCIHP_PRW_GPE     0x09
 +#define STEALTHVM_PCIHP_STA_PRESENT 0x0F
-+
-+static bool stealthvm_pcihp_mode_is(const char *want)
-+{
-+    const char *m = g_getenv("STEALTHVM_PCIHP_MODE");
-+    if (!m || m[0] == '\0') {
-+        if (g_strcmp0(want, "off") == 0) {
-+            const char *d = g_getenv("STEALTHVM_DISABLE_PCIHP");
-+            return d && d[0] == '1';
-+        }
-+        return false;
-+    }
-+    return g_strcmp0(m, want) == 0;
-+}
 +
 +static uint64_t stealthvm_pcihp_rp_adr(unsigned idx)
 +{
 +    static const uint8_t dev_tab[4] = { 0x1C, 0x1D, 0x1B, 0x1A };
-+    unsigned grp = idx >> 3;
-+    unsigned fn  = idx & 0x7;
-+    if (grp >= 4) { grp = 3; fn = (fn > 3) ? 3 : fn; }
-+    else if (grp == 3 && fn > 3) fn = 3;
-+    return ((uint64_t)dev_tab[grp] << 16) | (uint64_t)fn;
-+}
 +
-+static void stealthvm_pcihp_cleanup(AcpiPmInfo *pm)
-+{
-+    if (!pm) return;
-+    if (stealthvm_pcihp_mode_is("off") || stealthvm_pcihp_mode_is("static")) {
-+        pm->pcihp_bridge_en = false;
-+        pm->pcihp_root_en = false;
-+    }
++    return ((uint64_t)dev_tab[idx >> 3] << 16) | (idx & 0x7);
 +}
 +
 +static void stealthvm_build_dsdt_pcihp_static(Aml *sb_scope)
 +{
++    Object *pci_host = acpi_get_i386_pci_host();
++    PCIBus *bus = pci_host ? PCI_HOST_BRIDGE(pci_host)->bus : NULL;
 +    const char *cnt_s;
 +    int cnt, i;
 +    Aml *pci0_scope, *dev, *gpe_scope, *method, *prw_pkg;
 +
-+    if (!stealthvm_pcihp_mode_is("static")) return;
++    if (!stealthvm_pcihp_mode_is("static")) {
++        return;
++    }
 +    cnt_s = g_getenv("STEALTHVM_PCIHP_RP_COUNT");
 +    cnt = (cnt_s && cnt_s[0] != '\0') ? atoi(cnt_s) : 1;
-+    if (cnt <= 0) return;
-+    if (cnt > STEALTHVM_PCIHP_MAX_RP) cnt = STEALTHVM_PCIHP_MAX_RP;
++    if (cnt <= 0) {
++        return;
++    }
++    cnt = MIN(cnt, STEALTHVM_PCIHP_MAX_RP);
 +
 +    pci0_scope = aml_scope("PCI0");
++    method = aml_method("_E00", 0, AML_NOTSERIALIZED);
 +    for (i = 0; i < cnt; i++) {
-+        char devname[8];
-+        snprintf(devname, sizeof(devname), "RP%02X", i + 1);
-+        dev = aml_device("%s", devname);
-+        aml_append(dev, aml_name_decl("_ADR",
-+                       aml_int(stealthvm_pcihp_rp_adr((unsigned)i))));
++        uint64_t adr = stealthvm_pcihp_rp_adr(i);
++        char name[8];
++        char path[24];
++
++        /* a real device there already has its own _ADR object */
++        if (bus && bus->devices[PCI_DEVFN(adr >> 16, adr & 0x7)]) {
++            continue;
++        }
++        snprintf(name, sizeof(name), "RP%02X", i + 1);
++        dev = aml_device("%s", name);
++        aml_append(dev, aml_name_decl("_ADR", aml_int(adr)));
 +        aml_append(dev, aml_name_decl("_UID", aml_int(i)));
 +        aml_append(dev, aml_name_decl("_STA",
 +                       aml_int(STEALTHVM_PCIHP_STA_PRESENT)));
@@ -78,35 +97,92 @@ index 5f6a7b8..7a8c9d0 100644
 +        aml_append(prw_pkg, aml_int(4));
 +        aml_append(dev, aml_name_decl("_PRW", prw_pkg));
 +        aml_append(pci0_scope, dev);
++
++        snprintf(path, sizeof(path), "\\_SB.PCI0.RP%02X", i + 1);
++        aml_append(method, aml_notify(aml_name("%s", path), aml_int(0x02)));
 +    }
 +    aml_append(sb_scope, pci0_scope);
 +
 +    gpe_scope = aml_scope("\\_GPE");
-+    method = aml_method("_E00", 0, AML_NOTSERIALIZED);
-+    for (i = 0; i < cnt; i++) {
-+        char path[24];
-+        snprintf(path, sizeof(path), "\\_SB.PCI0.RP%02X", i + 1);
-+        aml_append(method, aml_notify(aml_name("%s", path), aml_int(0x02)));
-+    }
 +    aml_append(gpe_scope, method);
 +    aml_append(sb_scope, gpe_scope);
 +}
 +
- static void
- build_dsdt(GArray *table_data, BIOSLinker *linker,
-            AcpiPmInfo *pm, AcpiMiscInfo *misc,
-@@ -1560,7 +1708,9 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
-     Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg;
-     uint64_t mem_base;
-     AcpiMcfgInfo mcfg;
+ static void build_acpi0017(Aml *table)
+ {
+     Aml *dev, *scope, *method;
+@@ -1075,9 +1142,22 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     VMBusBridge *vmbus_bridge = vmbus_bridge_find();
+     AcpiTable table = { .sig = "DSDT", .rev = 1, .oem_id = x86ms->oem_id,
+                         .oem_table_id = x86ms->oem_table_id };
++    bool acpi_bridge_hp = pm->pcihp_bridge_en;
  
-+    stealthvm_pcihp_cleanup(pm);
+     assert(!!i440fx != !!q35);
+ 
++    /*
++     * StealthVM R8.1 D2b: drop the ACPI PCI hotplug surface when requested.
++     * QEMU itself keeps running ACPI hotplug for bridges, so their PCIe slots
++     * never report presence: _OSC must keep following acpi_bridge_hp, or the
++     * guest takes native PCIe hotplug and powers off every device behind a
++     * root port.
++     */
++    if (stealthvm_pcihp_cleanup_requested()) {
++        pm->pcihp_bridge_en = false;
++        pm->pcihp_root_en = false;
++    }
 +
-     if (!x86ms->fw_cfg) {
-         return;
-     }
-@@ -1718,3 +1868,4 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
-     stealthvm_build_dsdt_iommu(sb_scope);
-+    stealthvm_build_dsdt_pcihp_static(sb_scope);
-     aml_append(dsdt, sb_scope);
+     acpi_table_begin(&table, table_data);
+     dsdt = init_aml_allocator();
  
+@@ -1131,7 +1211,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+         aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0A08")));
+         aml_append(dev, aml_name_decl("_CID", aml_eisaid("PNP0A03")));
+         aml_append(dev, aml_name_decl("_UID", aml_int(pcmc->pci_root_uid)));
+-        aml_append(dev, build_pci_host_bridge_osc_method(!pm->pcihp_bridge_en));
++        aml_append(dev, build_pci_host_bridge_osc_method(!acpi_bridge_hp));
+         aml_append(dev, build_pci_bridge_edsm());
+         aml_append(sb_scope, dev);
+         if (mcfg_valid) {
+@@ -1437,6 +1517,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+         }
+     }
+ 
++    stealthvm_build_dsdt_pcihp_static(sb_scope);
++
+ #ifdef CONFIG_TPM
+     if (TPM_IS_CRB(tpm)) {
+         dev = aml_device("TPM");
+diff --git a/include/hw/acpi/pcihp.h b/include/hw/acpi/pcihp.h
+index efce5fd2e..0d0aedbed 100644
+--- a/include/hw/acpi/pcihp.h
++++ b/include/hw/acpi/pcihp.h
+@@ -89,6 +89,29 @@ void acpi_pcihp_reset(AcpiPciHpState *s);
+ 
+ void build_append_pcihp_slots(Aml *parent_scope, PCIBus *bus);
+ 
++/*
++ * StealthVM R8.1 D2b: STEALTHVM_PCIHP_MODE (set per domain by
++ * modules/22-pcihp-hardening.sh).  With the mode unset,
++ * STEALTHVM_DISABLE_PCIHP=1 means "off".
++ */
++static inline bool stealthvm_pcihp_mode_is(const char *want)
++{
++    const char *mode = g_getenv("STEALTHVM_PCIHP_MODE");
++
++    if (!mode || mode[0] == '\0') {
++        const char *off = g_getenv("STEALTHVM_DISABLE_PCIHP");
++
++        return g_strcmp0(want, "off") == 0 && off && off[0] == '1';
++    }
++    return g_strcmp0(mode, want) == 0;
++}
++
++/* "off" and "static" drop every ACPI PCI hotplug object from the DSDT. */
++static inline bool stealthvm_pcihp_cleanup_requested(void)
++{
++    return stealthvm_pcihp_mode_is("off") || stealthvm_pcihp_mode_is("static");
++}
++
+ extern const VMStateDescription vmstate_acpi_pcihp_pci_status;
+ 
+ #define VMSTATE_PCI_HOTPLUG(pcihp, state, test_pcihp, test_acpi_index) \

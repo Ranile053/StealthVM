@@ -61,7 +61,8 @@ for row in '"cml-h",[[:space:]]+"smbus",[[:space:]]*0x06a3' \
            '"adl-s",[[:space:]]+"smbus",[[:space:]]*0x7aa3' \
            '"adl-p",[[:space:]]+"smbus",[[:space:]]*0x51a3' \
            '"rpl-s",[[:space:]]+"smbus",[[:space:]]*0x7a23' \
-           '"mtl-p",[[:space:]]+"smbus",[[:space:]]*0x7e22'; do
+           '"mtl-p",[[:space:]]+"smbus",[[:space:]]*0x7e22' \
+           '"arl-hx",[[:space:]]+"smbus",[[:space:]]*0x7f23'; do
     grep -Eq "$row" "$PATCH" || err "A: v20 SMBus id table missing row: $row"
 done
 # Three class_init call sites rewrite ONLY device_id.
@@ -86,8 +87,8 @@ grep -Eq '\["v20-ich9-profile\.patch"\]="-"' "$MOD09" \
     || err "B: module 09 gate_for does not register v20 as always-apply (\"-\")"
 grep -q 'resolve_ich9_profile' "$MOD09" \
     || err "B: module 09 has no resolve_ich9_profile"
-grep -Eq 'STEALTHVM_ICH9_PROFILES="cml-h tgl-lp tgl-h adl-s adl-p rpl-s mtl-p"' "$MOD09" \
-    || err "B: module 09 does not publish the shared STEALTHVM_ICH9_PROFILES list (7 profiles)"
+grep -Eq 'STEALTHVM_ICH9_PROFILES="cml-h tgl-lp tgl-h adl-s adl-p rpl-s mtl-p arl-hx"' "$MOD09" \
+    || err "B: module 09 does not publish the shared STEALTHVM_ICH9_PROFILES list (8 profiles)"
 grep -Eq 'STEALTHVM_ICH9_PROFILE:-\$\{ICH9_PROFILE' "$MOD09" \
     || err "B: module 09 does not read STEALTHVM_ICH9_PROFILE / ICH9_PROFILE"
 grep -q 'GenuineIntel' "$MOD09" \
@@ -147,6 +148,7 @@ int main(void) {
         {"adl-p", "smbus", 0x51a3},   /* mapped  */
         {"cml-h", "smbus", 0x06a3},
         {"mtl-p", "smbus", 0x7e22},
+        {"arl-hx", "smbus", 0x7f23},  /* Core Ultra 9 275HX / HM870 800 Series */
         {"rpl-s", "smbus", 0x7a23},
         {"adl-p", "lpc",   DEF},      /* no lpc row  -> default */
         {"adl-p", "sata",  DEF},      /* no sata row -> default */

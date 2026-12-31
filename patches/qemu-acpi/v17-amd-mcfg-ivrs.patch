@@ -7,7 +7,11 @@
 #    Both pass the env-helpers patch's [0x40000000, 0xFC000000] validation.
 #
 # 2. amd_iommu PCI BDF pinned to 00:00.2 at realize time when
-#    STEALTHVM_AMD_PROFILE set -- matches Zen4 lspci canonical output.
+#    STEALTHVM_AMD_PROFILE set -- matches Zen4 lspci canonical output.  The
+#    00:00.0 host bridge is marked multifunction first.  libvirt creates the
+#    AMDVI-PCI function itself (pci-id), so the pin only applies when QEMU
+#    creates it.
+# The MCFG default has no caller yet (see v12b-mcfg-base).
 #
 # R20 F1: original v17 hunk 1 patched hw/i386/acpi-build.c assuming the
 # stealthvm_mcfg_base() helper lived there (pre-R13 private copy).  After
@@ -23,14 +27,18 @@
 # harness is no longer required to work around the old collation.
 
 diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
+index 45ccc5850..2035d89e0 100644
 --- a/hw/acpi/stealthvm.c
 +++ b/hw/acpi/stealthvm.c
-@@ -158,6 +158,20 @@ uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
- {
-     uint64_t base = stealthvm_env_u64("STEALTHVM_MCFG_BASE", upstream_default);
- 
-+    /* R11 D4: when AMD profile is active and MCFG_BASE isn't explicitly
-+     * set, pick the per-socket EPYC default. */
+@@ -145,6 +145,22 @@ uint64_t stealthvm_mcfg_base(uint64_t upstream_default)
+             base = upstream_default;
+         }
+     }
++
++    /*
++     * R11 D4: when AMD profile is active and MCFG_BASE isn't explicitly
++     * set, pick the per-socket EPYC default (both values are in range).
++     */
 +    if (!g_getenv("STEALTHVM_MCFG_BASE") && g_getenv("STEALTHVM_AMD_PROFILE")) {
 +        const char *prof = g_getenv("STEALTHVM_AMD_PROFILE");
 +        if (prof && (!strcmp(prof, "genoa-9654") ||
@@ -42,21 +50,31 @@ diff --git a/hw/acpi/stealthvm.c b/hw/acpi/stealthvm.c
 +            base = 0xC0000000ULL;
 +        }
 +    }
-+
-     if (base != upstream_default) {
-         if (base < 0x40000000ULL || base > 0xFC000000ULL ||
-             (base & 0xFFFFFULL)) {
+     return base;
+ }
+ 
 diff --git a/hw/i386/amd_iommu.c b/hw/i386/amd_iommu.c
+index 99b05b2ab..8762b9c4f 100644
 --- a/hw/i386/amd_iommu.c
 +++ b/hw/i386/amd_iommu.c
-@@ -1400,5 +1400,10 @@ static void amdvi_realize(DeviceState *dev, Error **errp)
-     AMDVIPCIState *pci_dev = AMD_IOMMU_PCI(dev);
-     PCIBus *bus = pcie_host_root_bus(PCIE_HOST_BRIDGE(x86ms->pcie_host));
- 
-+    /* R11 D4: pin amd_iommu BDF to canonical EPYC 00:00.2. */
-+    if (g_getenv("STEALTHVM_AMD_PROFILE")) {
-+        pci_dev->parent_obj.devfn = PCI_DEVFN(0, 2);
-+    }
+@@ -2597,6 +2597,20 @@ static void amdvi_sysbus_realize(DeviceState *dev, Error **errp)
+         dc->vmsd = &vmstate_amdvi_sysbus_migratable;
+     } else {
+         s->pci = AMD_IOMMU_PCI(object_new(TYPE_AMD_IOMMU_PCI));
++        /*
++         * StealthVM R11 D4: EPYC has the IOMMU at 00:00.2.  Function 0 (the
++         * host bridge) must then advertise multifunction.
++         */
++        if (g_getenv("STEALTHVM_AMD_PROFILE") &&
++            !bus->devices[PCI_DEVFN(0, 2)]) {
++            PCIDevice *fn0 = bus->devices[PCI_DEVFN(0, 0)];
 +
-     s->pci = pci_dev;
-     bus = pcie_host_root_bus(PCIE_HOST_BRIDGE(x86ms->pcie_host));
++            if (fn0) {
++                fn0->cap_present |= QEMU_PCI_CAP_MULTIFUNCTION;
++                fn0->config[PCI_HEADER_TYPE] |= PCI_HEADER_TYPE_MULTI_FUNCTION;
++            }
++            qdev_prop_set_int32(DEVICE(s->pci), "addr", PCI_DEVFN(0, 2));
++        }
+         /* This device should take care of IOMMU PCI properties */
+         if (!qdev_realize(DEVICE(s->pci), &bus->qbus, errp)) {
+             return;

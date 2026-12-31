@@ -11,8 +11,11 @@
   - `etc/reserved-memory-end` fw_cfg 서명을 `STEALTHVM_MEMLAYOUT_NO_RESMEM_END` 로 제어 (tri-state)
   - E820 엔트리 크기에 시드 기반 odd-KiB 지터 추가 (1 MiB 경계 깨기)
 - `pci-hole-randomize.patch` — `hw/pci-host/q35.c` + `hw/i386/pc.c`
-  - MCFG ECAM base 하드코딩 (0xB0000000) 제거, env `STEALTHVM_ECAM_BASE` 로 override
-  - pci-hole64 크기도 env `STEALTHVM_PCI_HOLE64_SIZE` (R5.1: power-of-2 {32,64,128} GiB)
+  - env `STEALTHVM_ECAM_BASE`/`STEALTHVM_ECAM_SIZE` 가 PCIEXBAR 의 reset 값을 바꿈 (`mch_reset()`).
+    크기 256/128/64 MiB, base 는 256 MiB 정렬·1 GiB 이상·끝이 0xFEC00000 이하. 어긋나면 경고 후 stock.
+    펌웨어가 PCIEXBAR 를 다시 쓰므로 게스트가 보는 ECAM/MCFG 주소는 바뀌지 않음 (OVMF 0xE0000000, SeaBIOS 0xB0000000)
+  - `STEALTHVM_PCI_HOLE64_SIZE` 는 q35 host bridge 의 `pci-hole64-size` 기본값을 바꿈 (GiB 배수; R5.1: {32,64,128} GiB)
+  - `STEALTHVM_MAX_RAM_BELOW_4G` 는 `pc.c` 의 `max_ram_below_4g` 를 바꿈
 
 ## 적용 순서
 
@@ -50,6 +53,8 @@ R17 에서 QEMU 8.2 소스 트리 (`r17-qemu-tree/`) 를 확보하여 각 hunk �
 | pci-hole-randomize (q35.c) | 2 | `-200,8` | 200 (`q35_host_initfn`) | 불가 (`/* ... stock init ... */` 플레이스홀더) |
 | pci-hole-randomize (pc.c) | 1 | `-45,1` | 25 (`#include "qemu/osdep.h"`) | A 값은 복구 가능, 하지만 `-F0` 불가 (아래 참조) |
 | pci-hole-randomize (pc.c) | 2 | `-1800,7` | 1726 (`pc_machine_initfn`) | 불가 (`/* ... stock body ... */` 플레이스홀더) |
+
+(2027-01-01: `pci-hole-randomize.patch` 는 QEMU 11.0.3 소스에 맞춰 다시 작성되어 `-F0` 로 적용된다. 위 표의 pci-hole 네 행은 이전 판 기준.)
 
 ### 구조적 걸림돌
 

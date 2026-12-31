@@ -36,13 +36,20 @@
 # table.  Each is verifiable in the read-only reference this toolkit builds
 # against -- Linux v6.6 drivers/i2c/busses/i2c-i801.c (file:line in each row).
 # The modern LPC (00:1f.0 eSPI) and SATA (00:1f.2) per-generation IDs for
-# 500/600/700-series PCHs are NOT present in that reference, so their rows are
+# 500/600/700/800-series PCHs are NOT present in that reference, so their rows are
 # intentionally omitted and those two sites fall through to the pristine QEMU
 # default (the call sites are wired so an operator who has the datasheet value
 # can add a row with no code change).  The MCH (00:00.0) is enumerated but not
 # wired here: hw/pci-host/q35.c is also edited by the qemu-amd-pci /
 # qemu-memory patches, and the modern System-Agent host-bridge id is likewise
 # unverifiable in-repo.  See docs/r23-acpi-chipset-coverage-audit.md.
+#
+# Host persona note (R23 F8, 2027-01-01): `arl-hx` = 0x7f23 is the SMBus
+# device ID reported by the Core Ultra 9 275HX / HM870 800-series host
+# (`lspci -nn -s 80:1f.4`: 8086:7f23 "800 Series Chipset Family SMBus").
+# Linux v6.6 i2c-i801.c:238 names the same ID METEOR_LAKE_PCH_S_SMBUS.
+# This token is explicit-only until the STEALTHVM_PROFILE corpus grows an
+# Arrow Lake row; module 09 still validates it against the shared list.
 #
 # Not verified here: no built QEMU / running guest exists in this environment,
 # so the guest-visible lspci output and any driver-binding behaviour are NOT
@@ -61,7 +68,7 @@ new file mode 100644
 index 0000000..958165c
 --- /dev/null
 +++ b/include/hw/stealthvm-ich9-profile.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,78 @@
 +/*
 + * StealthVM R23 (v20-ich9-profile): map QEMU q35 ICH9-family PCI device IDs
 + * to a target Intel PCH profile.
@@ -119,6 +126,7 @@ index 0000000..958165c
 +    { "adl-p",  "smbus", 0x51a3 }, /* Alder Lake-P          i2c-i801.c:232 */
 +    { "rpl-s",  "smbus", 0x7a23 }, /* Raptor Lake-S (Z790)  i2c-i801.c:235 */
 +    { "mtl-p",  "smbus", 0x7e22 }, /* Meteor Lake-P         i2c-i801.c:237 */
++    { "arl-hx", "smbus", 0x7f23 }, /* Arrow Lake-HX HM870 800 Series SMBus i2c-i801.c:238 */
 +};
 +
 +static inline uint16_t stealthvm_ich9_profile_id(const char *role, uint16_t def)

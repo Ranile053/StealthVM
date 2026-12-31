@@ -28,9 +28,9 @@ require(sorted(priority) == sorted(p.relative_to(ROOT).as_posix() for p in ROOT.
         "KVM priority list differs from inventory")
 qemu = list(ROOT.glob("patches/qemu-*/*.patch"))
 hunks = sum(len(re.findall("^@@ ", read(p), re.M)) for p in qemu)
-require((len(priority), len(qemu), hunks) == (43, 25, 92), "update the patch inventory")
-for token in ("검사 20개", "43개", "QEMU 패치 25개", "01, 02, 03, 05, 06, 07"):
+require((len(priority), len(qemu), hunks) == (43, 27, 106), "update the patch inventory")
+for token in ("검사 20개", "43개", "QEMU 패치 27개", "01, 02, 03, 05, 06, 07"):
     require(token in read("README.md"), f"README missing {token}")
-for token in ("20 gates", "43 KVM patches", "25 QEMU patches", "92 QEMU hunks"):
+for token in ("20 gates", "43 KVM patches", "27 QEMU patches", "106 QEMU hunks"):
     require(token in read("docs/kvm-build-validation.md"), f"validation guide missing {token}")
-print("ok: base 01-03/05-07, 20+1 checks, 43 KVM, 25 QEMU / 92 hunks")
+print("ok: base 01-03/05-07, 20+1 checks, 43 KVM, 27 QEMU / 106 hunks")

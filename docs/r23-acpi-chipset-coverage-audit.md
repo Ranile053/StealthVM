@@ -60,7 +60,7 @@ qemu-system-x86_64, 게스트 부팅이 없다.** 따라서 아래 모든 결론
   `revision`/prog-if는 그대로 둔다(게스트 드라이버는 class/prog-if로 바인드).
 - **근거 라인(UltraCode)**: 이 저장소의 읽기전용 레퍼런스(Linux v6.6
   `drivers/i2c/busses/i2c-i801.c`)로 세대별 값을 검증 가능한 것은 **SMBus
-  컨트롤러 ID뿐**이다. 수록(7종):
+  컨트롤러 ID뿐**이다. 수록(8종):
 
   | profile | SMBus `device_id` | 세대 | i2c-i801.c |
   |---------|-------------------|------|------------|
@@ -71,8 +71,15 @@ qemu-system-x86_64, 게스트 부팅이 없다.** 따라서 아래 모든 결론
   | `adl-p`  | `0x51a3` | Alder Lake-P          | :232 |
   | `rpl-s`  | `0x7a23` | Raptor Lake-S (Z790)  | :235 |
   | `mtl-p`  | `0x7e22` | Meteor Lake-P         | :237 |
+  | `arl-hx` | `0x7f23` | Arrow Lake-HX / 800 Series (HM870) | :238 |
 
-- LPC(00:1f.0 eSPI)/SATA(00:1f.2)의 500/600/700 시리즈 PCH 세대별 ID는 그
+  `arl-hx`는 Core Ultra 9 275HX/HM870(800 Series) 호스트의 `8086:7f23`을
+  매핑한다. Linux v6.6 `i2c-i801.c:238`은 같은 ID를
+  `METEOR_LAKE_PCH_S_SMBUS`로 부르며, 호스트 `lspci`는 800 Series SMBus로
+  표시한다. 현재 `STEALTHVM_PROFILE` corpus에 Arrow Lake 행이 없어
+  explicit-only로 둔다.
+
+- LPC(00:1f.0 eSPI)/SATA(00:1f.2)의 500/600/700/800 시리즈 PCH 세대별 ID는 그
   레퍼런스에 없다 → **행을 싣지 않고** 두 호출 지점만 배선(`"lpc"`/`"sata"`
   역할로 호출, 테이블에 행이 없으면 pristine 기본값 통과). 데이터시트 값을 가진
   운영자는 **코드 변경 없이 행만 추가**하면 된다(확장 지점). 상세: §3, §4.
@@ -121,7 +128,7 @@ qemu-system-x86_64, 게스트 부팅이 없다.** 따라서 아래 모든 결론
 | 2 | ACPI IVRS(AMD-Vi) 방출 | ✅ 이번 | v19 + m09:266 + m06:335 | `acpi-build.c:2053-2056`, v19 hunk2 | omit 시 게스트 AMD-Vi 바인드 |
 | 3 | ACPI WAET 방출 | ✅ 이번(수정) | v18 + m09:132 + m06 | `acpi-build.c:2078-2079` | omit 시 Windows PM타이머 재교정 |
 | 4 | DMAR/IVRS/WAET native 해석 | ✅ 이번(수정) | m09:74/112/220 | `hardware_profile.py:79/632/633` | — (스키마 일치 정적 확인) |
-| 5 | 칩셋 SMBus device_id (ICH9) | ✅ 이번 | v20 헤더 + m09:335 + m06:352 | `smbus_ich9.c:122`, `i2c-i801.c:209/229/232/235/236/237/249` | `lspci` 실열거 |
+| 5 | 칩셋 SMBus device_id (ICH9) | ✅ 이번 | v20 헤더 + m09:335 + m06:352 | `smbus_ich9.c:122`, `i2c-i801.c:209/229/232/235/236/237/238/249` | `lspci` 실열거 |
 | 6 | 칩셋 LPC device_id | 🟡 확장지점 | v20 호출지점 배선, 행 없음 | `lpc_ich9.c:898` | 현대 eSPI ID in-repo 검증불가 |
 | 7 | 칩셋 SATA device_id | 🟡 확장지점 | v20 호출지점 배선, 행 없음 | `ich.c:187` | 현대 AHCI ID in-repo 검증불가 |
 | 8 | 칩셋 MCH/System-Agent | ⬜ 갭 | 열거만(미배선) | `q35.c:687` | q35.c를 amd-pci/memory가 편집; SA ID 검증불가 |
