@@ -10,6 +10,12 @@
 #  `sed` edits on x86.c / cpuid.c and never invoked any of the
 #  shipped .patch files, so install.sh:348 advertised an apply step
 #  that was in fact a no-op. This module now closes that gap.
+#
+#  44개 필수 패치를 priority 순서로 적용한다. 마지막 host-MMIO 패치는
+#  기본 비활성이고 HOST_MMIO_EMULATION=true 빌드에서만 설정을 켠다.
+#
+#    08-kvm-patch.sh                패치하고, STEALTHVM_KVM_BUILD=1 이면 빌드·설치한다
+#    08-kvm-patch.sh check [TREE]   트리가 이 번들로 패치되어 그 빌드가 설치되어 있는지 확인만 한다
 # ═══════════════════════════════════════════════════════════════
 set -Eeuo pipefail
 
@@ -33,6 +39,9 @@ KERNEL_SRC_OVERRIDE="${STEALTHVM_KERNEL_SRC:-${KVM_SRC_DIR:-}}"
 # ones it did (`sha256sum -c` format).
 KVM_MODULES=(kvm.ko kvm-intel.ko kvm-amd.ko)
 KVM_BUILD_RECORD="stealthvm-kvm.sha256"
+
+# Names the tree that was patched last. lib/kvm-patch.sh looks for this file too.
+KVM_PATCH_MANIFEST="/opt/stealthvm/build/kvm-patch-manifest.txt"
 
 # extract_kvm_source sets KVM_SRC_UNPACKED=1 for the tree module 08 unpacked
 # itself, whose .config is regenerated for every build. In any other tree
@@ -255,7 +264,12 @@ restore_tree() {
     local f failed=0
     log_warn "  fail-closed 롤백 수행 (트리를 적용 전 상태로 복원)"
     for f in "${KVM_TREE_SAVED[@]}"; do
-        cmp -s "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f" && continue
+        # olddefconfig can drop a requested option and leave identical bytes
+        # with a new mtime. Kbuild uses that mtime to invalidate auto.conf.
+        if [[ ! "$KVM_TREE_ROOT/$f" -nt "$KVM_RUN_BACKUP/$f" && ! "$KVM_TREE_ROOT/$f" -ot "$KVM_RUN_BACKUP/$f" ]] \
+            && cmp -s "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f"; then
+            continue
+        fi
         if mkdir -p "$KVM_TREE_ROOT/${f%/*}" \
             && cp -a --remove-destination "$KVM_RUN_BACKUP/$f" "$KVM_TREE_ROOT/$f"; then
             log_info "    restored: $f"
@@ -346,6 +360,9 @@ _kvm_applied_patches() {
 #   Patches the tree already has (see _kvm_applied_patches) are reported
 #   as "already applied" rather than an error, so the function is
 #   idempotent across re-runs (and such a re-run does not trigger rollback).
+#
+#   With the argument "check" it changes nothing in the tree, and dies unless the
+#   tree is a source without StealthVM code plus the patches of this bundle.
 # -----------------------------------------------------------------------------
 apply_r1_r12_patches() {
     log_step "KVM 패치 적용 (patches/kvm/*.patch → $STEALTHVM_KERNEL_SRC)"
@@ -357,7 +374,7 @@ apply_r1_r12_patches() {
     local patch_dir="$SCRIPT_DIR/patches/kvm"
     [[ -d "$patch_dir" ]] || die "patches/kvm 디렉토리 없음: $patch_dir"
 
-    [[ -w "$kernel_src" ]] \
+    [[ "${1:-}" == check || -w "$kernel_src" ]] \
         || die "커널 소스 트리 쓰기 불가: $kernel_src — plain patch(1) 적용 불가 (쓰기 권한/소유권 확인)"
 
     # ── SV-011: the shared header ───────────────────────────────────────
@@ -445,6 +462,7 @@ apply_r1_r12_patches() {
         patches/kvm/svm-msr-fidelity.patch
         patches/kvm/intel-debugctl-fidelity.patch
         patches/kvm/7.3.11-kvm-port-fixes.patch
+        patches/kvm/host-mmio-read-emulation.patch
     )
 
     local -a applied=() already=() skipped=() missing=()
@@ -498,7 +516,7 @@ apply_r1_r12_patches() {
     while IFS= read -r base; do
         in_tree["$base"]=1
     done < <(_kvm_applied_patches "$scratch" "${series[@]}")
-    rm -rf "$scratch"
+    [[ "${1:-}" == check ]] || rm -rf "$scratch"
 
     # pmu-lbr.patch was extended in place (fixed counter 3). On a tree that has an
     # earlier revision the probe above does not find it, and the forward check
@@ -507,6 +525,31 @@ apply_r1_r12_patches() {
     if [[ -z "${in_tree[pmu-lbr.patch]:-}" ]] \
         && grep -qs 'stealthvm_pmu_version' "$kernel_src/arch/x86/kvm/x86.c"; then
         die "이전 버전의 pmu-lbr.patch 가 적용된 트리라 덧적용할 수 없음 — 원본 커널 소스를 다시 풀고 재실행: $kernel_src"
+    fi
+
+    if [[ "${1:-}" == check ]]; then
+        local redo="원본 커널 소스부터 모듈 08 을 다시 실행해야 함 (08 이 받아 온 트리이면 이 폴더를 옮긴 뒤): $kernel_src"
+        for rel in "${priority[@]}"; do
+            if [[ ! -e "$SCRIPT_DIR/$rel" ]]; then missing+=("${rel##*/}(번들에 없음)"); fi
+        done
+        for p in "${series[@]}"; do
+            if [[ -z "${in_tree[${p##*/}]:-}" ]]; then missing+=("${p##*/}"); fi
+        done
+        if ! cmp -s "$SCRIPT_DIR/$hdr" "$kernel_src/$hdr"; then missing+=("${hdr##*/}"); fi
+        (( ${#missing[@]} == 0 )) \
+            || die "이 번들의 패치 그대로 적용된 트리가 아님 (확인되지 않은 항목 ${#missing[@]}개: ${missing[*]}) — $redo"
+        # $scratch is now the source before the series. StealthVM code in it is from a
+        # patch, or from a revision of a patch, that this bundle does not have.
+        [[ -z "$(grep -rli --exclude="${hdr##*/}" stealthvm "$scratch" 2>&1)" ]] \
+            || die "이 번들에 없는 StealthVM 코드가 남아 있는 트리임 — $redo"
+        # At -F3 the reverse check also finds lines that this bundle puts at another
+        # place. Applying the series to that source again has to give the same tree.
+        for p in "${series[@]}"; do
+            patch -d "$scratch" "${KVM_PATCH_FLAGS[@]}" -N <"$p" >/dev/null 2>&1 || break
+        done
+        diff -r "$KVM_RUN_BACKUP" "$scratch" >/dev/null \
+            || die "이 번들의 패치를 적용한 결과와 다른 트리임 — $redo"
+        return 0
     fi
 
     # The first change to the tree. From here on every way out restores it.
@@ -524,7 +567,7 @@ apply_r1_r12_patches() {
 
     pushd "$kernel_src" >/dev/null
 
-    # ── priority pass: R13 G4 Kconfig+params-def + R12 D1a..D1e ──────
+    # ── priority pass: full required series in dependency order ──────
     for rel in "${priority[@]}"; do
         p="$SCRIPT_DIR/$rel"
         base="$(basename "$p")"
@@ -708,6 +751,7 @@ prepare_kvm_tree() {
     local symvers="$build/Module.symvers"
     local running="$BUILD_DIR/running-kernel.config"
     local -a edits=() keep=(DEBUG_INFO_BTF_MODULES)   # struct module: a mismatch cannot load
+    local host_mmio="${HOST_MMIO_EMULATION:-false}"
 
     log_info "빌드 트리 준비 (실행 커널 $KERNEL_VERSION 기준): $src"
     if grep -qsx "config $gate" "$src/arch/x86/kvm/Kconfig"; then
@@ -724,6 +768,13 @@ prepare_kvm_tree() {
             && grep -qsx 'CONFIG_KVM=m' "$src/include/config/auto.conf" \
             && { (( ! has_gate )) || grep -qsx "CONFIG_$gate=y" "$src/include/config/auto.conf"; } \
             || die "실행 커널의 빌드 트리는 설정을 바꾸지 않음 (DKMS 등이 함께 씀): $src — CONFIG_KVM=m·CONFIG_$gate=y 로 준비돼 있지 않음. 소스를 복사해 STEALTHVM_KERNEL_SRC 로 지정"
+        if [[ "$host_mmio" == true ]]; then
+            grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+                || die "HOST_MMIO_EMULATION=true 이지만 실행 커널 빌드 트리의 auto.conf 에 CONFIG_KVM_VFIO_MMIO_EMU=y 없음: $src — 소스를 복사해 STEALTHVM_KERNEL_SRC 로 지정"
+        else
+            ! grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+                || die "HOST_MMIO_EMULATION=false 이지만 실행 커널 빌드 트리에 CONFIG_KVM_VFIO_MMIO_EMU=y 활성: $src"
+        fi
         KVM_LOCALVERSION=""
         return 0
     fi
@@ -750,6 +801,7 @@ prepare_kvm_tree() {
         log_info "  .config: 트리의 기존 설정 유지"
     fi
     if (( has_gate )); then edits+=(--enable KVM_HYPERV --enable "$gate"); fi
+    if [[ "$host_mmio" == true ]]; then edits+=(--enable KVM_VFIO_MMIO_EMU); fi
     if (( ${#edits[@]} )); then
         ( cd "$src" && ./scripts/config --file .config "${edits[@]}" ) || die "scripts/config 실패: $src"
     fi
@@ -760,6 +812,12 @@ prepare_kvm_tree() {
     fi
 
     grep -qx 'CONFIG_KVM=m' "$src/.config" || die "빌드 설정의 CONFIG_KVM 이 =m 이 아님: $src/.config$kept"
+    if [[ "$host_mmio" == true ]]; then
+        grep -qx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/.config" \
+            || die "CONFIG_KVM_VFIO_MMIO_EMU 가 켜지지 않음 (KVM_MMIO/KVM 의존성 확인) — 게이트 없이는 빌드하지 않음: $src/.config$kept"
+    elif grep -qsx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/.config"; then
+        die "HOST_MMIO_EMULATION=false 이지만 CONFIG_KVM_VFIO_MMIO_EMU=y 가 활성: $src/.config — 비활성화 후 다시 실행"
+    fi
     if (( has_gate )) && ! grep -qx "CONFIG_$gate=y" "$src/.config"; then
         die "CONFIG_$gate 가 켜지지 않음 (KVM_HYPERV 와 KVM_INTEL/KVM_AMD 필요) — 게이트 없이는 빌드하지 않음: $src/.config$kept"
     fi
@@ -778,6 +836,11 @@ prepare_kvm_tree() {
     # LOCALVERSION must be right here. Arch and other distro kernels add a suffix
     # (7.3.11 + -arch1-2); kernelrelease needs include/config/auto.conf first.
     ( cd "$src" && make -s syncconfig ) || die "make syncconfig 실패: $src"
+    if [[ "$host_mmio" == true ]]; then
+        grep -qx 'CONFIG_KVM_VFIO_MMIO_EMU=y' "$src/include/config/auto.conf" \
+            && grep -qx '#define CONFIG_KVM_VFIO_MMIO_EMU 1' "$src/include/generated/autoconf.h" \
+            || die "CONFIG_KVM_VFIO_MMIO_EMU=y 가 생성된 빌드 설정에 반영되지 않음: $src"
+    fi
     release="$(cd "$src" && make -s LOCALVERSION= kernelrelease)" || die "make kernelrelease 실패: $src"
     # Only a suffix may be missing: "7.3.1" is a prefix of 7.3.11, not its source.
     [[ "$KERNEL_VERSION" == "$release" || "$KERNEL_VERSION" == "$release"[-+]* ]] \
@@ -1017,9 +1080,17 @@ install_and_reload() {
 # print_config_hint
 #
 #   R13 B6 companion — how the CONFIG_KVM_HYPERV_STEALTH gate gets on, and the
-#   same preparation as prepare_kvm_tree() for a build by hand.
+#   same preparation as prepare_kvm_tree() for a build by hand. An explicit
+#   HOST_MMIO_EMULATION=true build adds CONFIG_KVM_VFIO_MMIO_EMU to that
+#   preparation.
 # -----------------------------------------------------------------------------
 print_config_hint() {
+    if [[ "${HOST_MMIO_EMULATION:-false}" == true && "${STEALTHVM_KVM_BUILD:-0}" != 1 ]]; then
+        log_info "HOST_MMIO_EMULATION=true — 검토 전용 실행은 .config 를 바꾸지 않습니다."
+        log_info "  STEALTHVM_KVM_BUILD=1 로 재실행하거나, 수동 빌드 전에 소스 트리에서 실행:"
+        log_info "  scripts/config --enable CONFIG_KVM_VFIO_MMIO_EMU && make olddefconfig && make syncconfig"
+        log_info "  .config 와 include/config/auto.conf 에 CONFIG_KVM_VFIO_MMIO_EMU=y 가 있는지 확인하세요."
+    fi
     cat <<CONFIGHINT
 
 ═══════════════════════════════════════════════════════════════
@@ -1065,7 +1136,7 @@ CONFIGHINT
 
 generate_patch_manifest() {
     log_step "패치 매니페스트 생성"
-    local manifest="/opt/stealthvm/build/kvm-patch-manifest.txt"
+    local manifest="$KVM_PATCH_MANIFEST"
     sudo mkdir -p "$(dirname "$manifest")"
     {
         echo "# StealthVM KVM patch manifest (generated $(date -Iseconds))"
@@ -1460,6 +1531,61 @@ MODPROBE
     log_info "  끄기: STEALTHVM_INTEL_DEBUGCTL_FIDELITY=false 로 재실행, 또는 echo 0 > /sys/module/kvm_intel/parameters/debugctl_fidelity"
 }
 
+# -----------------------------------------------------------------------------
+# check_patched_kvm [TREE]   (08-kvm-patch.sh check [TREE])
+#
+#   For the modules that need a patch of this series in the KVM of this host.
+#   Prints the patched tree and returns 0 only if all of this holds:
+#
+#     * the manifest is for the running kernel, and its tree is the one the
+#       configuration (STEALTHVM_KERNEL_SRC / KVM_SRC_DIR) and TREE name, if any
+#     * the tree is a source without StealthVM code plus the patches of this bundle
+#     * its modules are one complete build, and no patched file changed since
+#     * those modules are installed, and modprobe picks them
+#
+#   The modprobe.d fragments of a normal run are not looked at. The manifest is
+#   only a pointer: a patch-only or a STEALTHVM_KVM_LEGACY_SED=1 run writes the
+#   same one, and its list is the inventory of the bundle.
+# -----------------------------------------------------------------------------
+check_patched_kvm() {
+    local dst="/lib/modules/${KERNEL_VERSION}/updates" kernel tree record f ko found
+    # The steps shared with a normal run only read here: no privilege, no log of a backup.
+    sudo() { "$@"; }
+    log_step() { :; }
+    log_info() { :; }
+
+    [[ -r "$KVM_PATCH_MANIFEST" ]] || die "패치 매니페스트 없음: $KVM_PATCH_MANIFEST"
+    kernel="$(sed -n 's/^# KERNEL_VERSION=//p' "$KVM_PATCH_MANIFEST")"
+    tree="$(sed -n 's/^# STEALTHVM_KERNEL_SRC=//p' "$KVM_PATCH_MANIFEST")"
+    [[ "$kernel" == "$KERNEL_VERSION" ]] \
+        || die "마지막으로 패치한 것은 커널 ${kernel:-(확인 불가)} 용이고 실행 커널은 $KERNEL_VERSION 임: $KVM_PATCH_MANIFEST"
+    has_kvm_source "$tree" || die "패치한 커널 트리가 없음: ${tree:-(확인 불가)} (매니페스트: $KVM_PATCH_MANIFEST)"
+    for f in "$KERNEL_SRC_OVERRIDE" "$@"; do
+        [[ -z "$f" || "$f" -ef "$tree" ]] \
+            || die "지정한 트리는 모듈 08 이 패치한 트리가 아님: $f (패치한 트리: $tree) — STEALTHVM_KERNEL_SRC·KVM_SRC_DIR 지정을 지우거나, 그 트리로 모듈 08 을 다시 실행"
+    done
+
+    KVM_CHECK_DIR="$(mktemp -d)" || die "임시 디렉토리 생성 실패"
+    trap 'rm -rf -- "$KVM_CHECK_DIR"' EXIT
+    STEALTHVM_KERNEL_SRC="$tree"
+    STEALTHVM_KVM_BACKUP_DIR="$KVM_CHECK_DIR"
+    apply_r1_r12_patches check
+
+    verify_kvm_set
+    record="$tree/arch/x86/kvm/$KVM_BUILD_RECORD"
+    for f in "${KVM_TREE_SAVED[@]}"; do
+        [[ ! "$tree/$f" -nt "$record" ]] || die "모듈을 빌드한 뒤에 바뀐 소스가 있음: $tree/$f"
+    done
+
+    ( cd "$dst" && sha256sum -c --strict --status ) <"$record" 2>/dev/null \
+        || die "설치된 모듈이 이 트리에서 빌드한 것과 다르거나 없음: $dst"
+    for ko in "${KVM_SET[@]}"; do
+        found="$(modinfo -k "$KERNEL_VERSION" -F filename "${ko%.ko}" 2>/dev/null)" || found=""
+        [[ "$found" -ef "$dst/$ko" ]] || die "modprobe 가 $dst/$ko 대신 다른 파일을 고름: ${found:-(확인 불가)} — 그 파일을 옮기거나 depmod.d 의 search/override 를 고친 뒤 depmod -a"
+    done
+    printf '%s\n' "$tree"
+}
+
 main() {
     # Before the KVM_PATCH gate and before anything that can die, so that a
     # switched-off or stale cpuid16 / vmcall-ud / svm-msr fragment is gone however
@@ -1471,6 +1597,8 @@ main() {
     prune_intel_debugctl_modprobe
 
     if [[ "${KVM_PATCH:-false}" != "true" ]]; then
+        [[ "${HOST_MMIO_EMULATION:-false}" != true ]] \
+            || die "모듈 08 에서 HOST_MMIO_EMULATION=true 를 사용하려면 KVM_PATCH=true 가 필요합니다"
         log_info "KVM 소스 패치 비활성 (KVM_PATCH=false 로 설정됨; 표준 프로필 기본값은 true)"
         log_info "비활성 시 kvm=off + hv_vendor_id + ignore_msrs 만으로는 R23 커널측 충실도(0x15/0x16·RDTSC·INVD/WBINVD)가 적용되지 않음"
         return 0
@@ -1483,9 +1611,23 @@ main() {
     if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == "1" && "${PMU_LBR_HARDENING:-false}" == "true" ]]; then
         die "STEALTHVM_KVM_LEGACY_SED=1 은 PMU_LBR_HARDENING=true 와 함께 쓸 수 없음 — R5 패치는 기본 경로(patches/kvm 시리즈)로만 적용됨. 둘 중 하나를 해제"
     fi
+    if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == 1 && "${HOST_MMIO_EMULATION:-false}" == true ]]; then
+        die "STEALTHVM_KVM_LEGACY_SED=1 은 HOST_MMIO_EMULATION=true 에 필요한 KVM 패치를 적용하지 않습니다"
+    fi
 
     check_prerequisites
     extract_kvm_source
+
+    # A reused tree can still carry an earlier opt-in. Never rewrite the
+    # operator's config on the default path or silently build with MMIO on.
+    if [[ "${STEALTHVM_KVM_BUILD:-0}" == 1 && "${HOST_MMIO_EMULATION:-false}" != true ]]; then
+        local cfg
+        for cfg in .config include/config/auto.conf include/generated/autoconf.h; do
+            if grep -qsEx 'CONFIG_KVM_VFIO_MMIO_EMU=y|#define CONFIG_KVM_VFIO_MMIO_EMU 1' "$STEALTHVM_KERNEL_SRC/$cfg"; then
+                die "HOST_MMIO_EMULATION=false 이지만 $cfg 에서 CONFIG_KVM_VFIO_MMIO_EMU 활성 — 비활성화 후 make olddefconfig && make syncconfig 필요"
+            fi
+        done
+    fi
 
     if [[ "${STEALTHVM_KVM_LEGACY_SED:-0}" == "1" ]]; then
         apply_antidetect_legacy_sed
@@ -1548,5 +1690,10 @@ main() {
     log_warn "KVM 모듈 교체 후 반드시 재부팅 또는 modprobe 재장전"
     log_warn "커널 업데이트 시 재빌드 필요"
 }
+
+if [[ "${1:-}" == check ]]; then
+    check_patched_kvm "${@:2}"
+    exit
+fi
 
 main "$@"

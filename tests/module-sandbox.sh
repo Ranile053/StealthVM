@@ -32,6 +32,17 @@ install_module() {
     done
 }
 
+# The MMIO tools run as the test user. Start the copy's absolute path walk
+# at the synthetic host root so TMPDIR's ancestors are never trusted inputs.
+install_mmio_tools() {
+    local dir="$R/scripts/host"
+    mkdir -p "$dir"
+    source_of scripts/host/mmio_emulation_ctl.py >"$dir/mmio_emulation_ctl.py" || setup_error "missing MMIO ctl"
+    source_of scripts/host/mmio_emulation_applier.py |
+        sed "s#^PATH_ROOT = \"/\"#PATH_ROOT = \"$H\"#" >"$dir/mmio_emulation_applier.py" || setup_error "missing MMIO applier"
+    grep -qF "PATH_ROOT = \"$H\"" "$dir/mmio_emulation_applier.py" || setup_error "MMIO applier root was not redirected"
+}
+
 run_installed() {
     local copy="installed/${1##*/}"
     mkdir -p "$R/installed"

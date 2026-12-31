@@ -562,10 +562,9 @@ LOOKING_GLASS="false"
 LG_SHMEM_SIZE="128M"
 
 # ── KVM 소스 패치 (kernel-side R23 fidelity) — 표준 프로필 기본 활성 ───
-# R23 CPUID-TSC 는 kernel-side 충실도 패치 3개를 설치 경로에 완전히 배선된 채
-# (08-kvm-patch.sh `priority` 배열 + modprobe.d writer; module 19 param plumbing)
-# 배포하며 회귀 테스트를 거쳤다. 전체 39-patch KVM 시리즈는 module 08 순서대로
-# pristine linux-6.6 트리에 깔끔하게 적용된다(patch -p1 -F3 -N):
+# 모듈 08은 Linux 7.3.11용 KVM 패치 44개를 priority 순서로 적용한다.
+# 마지막 host-MMIO 패치도 포함하며 이 기능은 아래에서 별도로 켠다.
+# R23 CPUID-TSC 관련 패치 3개는 모듈 08 및 19에서 설정한다.
 #   • cpuid-timing-passthrough.patch  — host CPUID 0x15/0x16 forwarding.
 #   • rdtsc-flatten.patch             — RDTSC/VMEXIT host-gap 보정 + exit-class.
 #   • invd-wbinvd-fidelity.patch      — host 전역 flush 근사, 기본 비활성.
@@ -723,10 +722,17 @@ STEALTHVM_INTEL_DEBUGCTL_FIDELITY="true"
 
 # ── 호스트 MMIO 판독 에뮬레이션 (opt-in, QA 전용; R23 ws2b) ──
 # VFIO 로 할당한 테스트 디바이스의 게스트 MMIO 판독을 결정적으로 재현하기
-# 위한 in-kernel 규칙(patches/host-mmio/, CONFIG_KVM_VFIO_MMIO_EMU). 등록된
+# 위한 in-kernel 규칙(patches/kvm/host-mmio-read-emulation.patch). 등록된
 # 게스트 물리 구간의 판독은 등록 blob 바이트를 반환하고, 미등록 구간은 기존
 # passthrough 를 그대로 유지한다. 다른 KVM 하드닝 플래그와 달리 기본값 OFF —
 # 하드웨어 호환성 테스트 픽스처 전용이며 표준 프로필에서는 쓰지 않는다.
+#   true  → KVM_PATCH=true 및 STEALTHVM_KVM_BUILD=1 로 모듈 08 별도 실행 시
+#     준비된 트리의 .config 에서 CONFIG_KVM_VFIO_MMIO_EMU=y 를 요청한다(기본 n).
+#     make olddefconfig 와 make syncconfig 후 설정을 확인하고, 실패하면 빌드 전에
+#     소스와 설정을 복원한다. 레거시 sed 경로는 거부하며 검토 전용 실행은 설정을 바꾸지 않는다.
+#   false → 자동 설정 없음. 이전 활성 설정이 남아 있으면 모듈 08은 빌드를 거부한다.
+#     빌드 트리에서 scripts/config --disable CONFIG_KVM_VFIO_MMIO_EMU 실행 후
+#     make olddefconfig && make syncconfig 로 초기화한다.
 #   HOST_MMIO_EMULATION=true 이면 modules/39-host-mmio-emulation.sh 가
 #   HOST_MMIO_EMULATION_RULES 를 커널과 동일하게 검증(fail-closed)해 interface
 #   디렉터리에 스테이징하고 JSON 매니페스트를 만든다. 실제 커널 등록

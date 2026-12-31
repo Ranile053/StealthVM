@@ -299,6 +299,13 @@ before its base `-mask.patch`) against pristine Linux 7.3.11.
 42. intel-debugctl-fidelity     (R23; Intel VMX IA32_DEBUGCTL 0x1D9 read-back shadow, pristine vmx/* regions; independent of svm-msr-fidelity)
 43. 7.3.11-kvm-port-fixes       (Linux 7.3.11 compile/API fixes: msrs.c/perf/tracepoint exports, HV call-block placement, initcall wiring, KVM helper renames, exported-helper prototypes)
 
+44. host-mmio-read-emulation    (opt-in MMIO read fixtures for VFIO test devices)
+
+The [host-MMIO patch](host-mmio-read-emulation.patch) follows the port fixes
+to keep the first 43 entries in place. Its UAPI block precedes
+`KVM_PRE_FAULT_MEMORY` so the earlier Hyper-V additions at the end of
+`linux/kvm.h` leave its context intact. Module 39 stages rules separately.
+
 ## Module parameters: single source of truth, naming policy, static gates (F1/F2)
 
 `include/linux/stealthvm-params.h` + `arch/x86/kvm/stealthvm_params.c`

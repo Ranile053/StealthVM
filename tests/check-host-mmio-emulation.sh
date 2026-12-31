@@ -2,8 +2,8 @@
 # tests/check-host-mmio-emulation.sh -- StealthVM R23 ws2b
 #
 # Regression gate for the opt-in in-kernel MMIO read-emulation facility
-# (patches/host-mmio/, scripts/host/mmio_emulation_ctl.py, module 39). It
-# verifies everything that is checkable WITHOUT a kernel build or /dev/kvm:
+# (module 08's patches/kvm/host-mmio-read-emulation.patch, the control tool
+# and module 39). These checks need no kernel build or /dev/kvm.
 #
 #   A) the behavioural model self-test (tests/mmio_emulation_model.py):
 #      1/2/4/8-byte reads, boundary-crossing fall-through, zero-fill/REPEAT
@@ -21,7 +21,8 @@
 #      the patch relies on exist in pristine AND the patch applies cleanly
 #      with `git apply --check -p1`. Point at a tree with STEALTHVM_PRISTINE_LINUX
 #      (or drop one at reference/linux); otherwise this portion self-skips. A tree
-#      whose Makefile is not 6.6, or that is patched or modified, does not count.
+#      whose Makefile is not 7.3.11 (including -arch1), or that is patched or
+#      modified in the relevant paths, does not count.
 #
 # Exit codes:  0 all verifiable checks passed
 #              1 a hard failure
@@ -36,7 +37,7 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 MODEL="${REPO_ROOT}/tests/mmio_emulation_model.py"
 TOOL="${REPO_ROOT}/scripts/host/mmio_emulation_ctl.py"
-PATCH="${REPO_ROOT}/patches/host-mmio/0001-kvm-vfio-mmio-read-emulation.patch"
+PATCH="${REPO_ROOT}/patches/kvm/host-mmio-read-emulation.patch"
 
 info() { printf 'info: %s\n' "$*"; }
 ok()   { printf 'ok  : %s\n' "$*"; }
@@ -134,7 +135,7 @@ run_pos "handle 2 still present" --interface-dir "$ID" get --handle 2
 echo ""
 echo "== C. blob-transform fidelity (tool bytes == fixture == model) =="
 "$PY" -I "$TOOL" --interface-dir "$ID" get --handle 2 --show-blob >"$WORK/r2.json"
-if "$PY" -I - "$WORK/r2.json" "$WORK/b8.bin" "$MODEL" <<'PYEOF'
+if "$PY" -I -B - "$WORK/r2.json" "$WORK/b8.bin" "$MODEL" <<'PYEOF'
 import json, sys
 sys.path.insert(0, __import__("os").path.dirname(sys.argv[3]))
 import mmio_emulation_model as m
@@ -165,6 +166,18 @@ for line in open(sys.argv[1], encoding="utf-8"):
 print(re.sub(r"/\*.*?\*/|//[^\n]*", " ", "".join(added[True]), flags=re.S))
 print("".join(line for line in added[False] if not line.lstrip().startswith("#")))
 PYEOF
+if awk '
+    /^config KVM_VFIO_MMIO_EMU$/ { option=1; next }
+    option && /^[^[:space:]]/ { option=0 }
+    option && $1 == "bool" { boolean=1 }
+    option && $1 == "depends" && $2 == "on" && $3 == "KVM_MMIO" { dep=1 }
+    option && $1 == "default" && $2 != "n" { enabled=1 }
+    END { exit !(boolean && dep && !enabled) }
+' "$WORK/added.txt" && grep -Fxq 'HOST_MMIO_EMULATION="false"' "$REPO_ROOT/stealthvm.conf.example"; then
+    ok "Kconfig and the example host config default to MMIO off"
+else
+    err "MMIO must be an opt-in bool depending on KVM_MMIO, off in the example"
+fi
 for sym in \
     'CONFIG_KVM_VFIO_MMIO_EMU' \
     'struct kvm_mmio_read_emu' \
@@ -175,20 +188,48 @@ for sym in \
     'kvm_io_bus_unregister_dev' \
     'KVM_MMIO_BUS' \
     'kvm_vm_ioctl_register_mmio_read_emu' \
+    'kvm_vm_ioctl_unregister_mmio_read_emu' \
+    'kvm_vm_ioctl_get_mmio_read_emu' \
+    'kvm_mmio_emu_init(kvm)' \
+    'CLASS(fd, f)(e->vfio_fd)' \
+    'fd_empty(f)' \
+    'KVM_MMIO_READ_EMU_REPEAT' \
+    'KVM_MMIO_READ_EMU_WRITE_PASSTHROUGH' \
+    'config KVM_VFIO_MMIO_EMU' \
+    '$(KVM)/mmio_emu.o' \
     'mmio_emu_read' ; do
     if grep -qF -- "$sym" "$WORK/added.txt"; then ok "patch code uses: $sym"; else err "patch code does not use: $sym"; fi
 done
+for spec in 'REGISTER _IOWR 0xf0' 'UNREGISTER _IOW 0xf1' 'GET _IOWR 0xf2'; do
+    read -r op direction nr <<<"$spec"
+    name="KVM_${op}_MMIO_READ_EMU"
+    if grep -Eq "^#define[[:space:]]+$name[[:space:]]+$direction\\(KVMIO,[[:space:]]*$nr,[[:space:]]*struct kvm_mmio_read_emu\\)$" "$WORK/added.txt" &&
+       grep -Eq "^[[:space:]]*case $name:" "$WORK/added.txt"; then
+        ok "$name uses $direction $nr and has a VM ioctl case"
+    else
+        err "missing or incorrect 7.3.11 ioctl: $name ($direction $nr)"
+    fi
+done
 
 echo ""
-echo "== E. pristine v6.6 anchor + git-apply =="
-# Prints why TREE is not a pristine v6.6 tree; prints nothing if it is.
+echo "== E. pristine Linux 7.3.11 anchor + git-apply =="
+# Only read the reference. In particular, never refresh its git index.
 not_pristine() {
     local tree="$1" version changes
-    version="$(sed -nE 's/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *= *(.*)$/\2/p' "$tree/Makefile" 2>/dev/null | tr -d '\r' | head -n 4 | tr '\n' '.')"
-    [[ "$version" == "6.6.0.." ]] || { echo "its Makefile says '${version%.}', not 6.6.0"; return; }
+    version="$(awk -F= '/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)[ \t]*=/ {
+        gsub(/[[:space:]]/, ""); v[$1]=$2
+    } END {print v["VERSION"] "." v["PATCHLEVEL"] "." v["SUBLEVEL"] v["EXTRAVERSION"]}' "$tree/Makefile")" \
+        || { echo "cannot read its Makefile"; return; }
+    case "$version" in
+        7.3.11|7.3.11-arch1) ;;
+        *) echo "its Makefile says '$version', expected 7.3.11 or 7.3.11-arch1"; return ;;
+    esac
     if grep -qs KVM_VFIO_MMIO_EMU "$tree/virt/kvm/Kconfig"; then echo "the patch is already applied"; return; fi
+    if [[ -e "$tree/virt/kvm/mmio_emu.c" || -e "$tree/virt/kvm/mmio_emu.h" ]]; then echo "MMIO emulation files already exist"; return; fi
     if [[ -e "$tree/.git" ]]; then
-        changes="$(git -C "$tree" status --porcelain --untracked-files=no -- virt/kvm include/linux/kvm_host.h include/uapi/linux/kvm.h 2>&1)" \
+        changes="$(git --no-optional-locks -C "$tree" status --porcelain --untracked-files=no -- \
+            virt/kvm include/linux/kvm_host.h include/uapi/linux/kvm.h include/linux/file.h \
+            include/kvm/iodev.h arch/x86/kvm/x86.c Makefile 2>&1)" \
             || { echo "git status failed"; return; }
         [[ -z "$changes" ]] || echo "it has local changes: $(head -n 1 <<<"$changes")"
     fi
@@ -198,7 +239,7 @@ for cand in "${STEALTHVM_PRISTINE_LINUX:-}" "${REPO_ROOT}/reference/linux"; do
     [[ -n "$cand" && -f "$cand/virt/kvm/kvm_main.c" && -f "$cand/include/linux/kvm_host.h" ]] || continue
     why="$(not_pristine "$cand")"
     if [[ -z "$why" ]]; then LINUX="$cand"; break; fi
-    info "not used, $cand is no pristine v6.6 tree: $why"
+    info "skipping $cand as a pristine 7.3.11 tree: $why"
 done
 if [[ -z "$LINUX" ]]; then
     info "no pristine Linux 7.3.11 tree (set STEALTHVM_PRISTINE_LINUX=<path> or drop one at reference/linux)"
@@ -215,10 +256,17 @@ else
         "include/linux/kvm_host.h=KVM_MMIO_BUS"
         "include/linux/kvm_host.h=kvm_io_bus_register_dev"
         "include/linux/kvm_host.h=kvm_io_bus_unregister_dev"
+        "include/linux/file.h=DEFINE_CLASS(fd,"
+        "include/linux/file.h=fd_empty(struct fd"
+        "include/uapi/linux/kvm.h=struct kvm_pre_fault_memory"
         "virt/kvm/kvm_main.c=kvm_coalesced_mmio_init"
         "virt/kvm/kvm_main.c=KVM_UNREGISTER_COALESCED_MMIO"
+        "virt/kvm/kvm_main.c=kvm_vm_ioctl(struct file"
+        "virt/kvm/kvm_main.c=kvm->mm != current->mm || kvm->vm_dead"
+        'virt/kvm/kvm_main.c=anon_inode_getfile("kvm-vm"'
         "virt/kvm/coalesced_mmio.c=coalesced_mmio_destructor"
-        "arch/x86/kvm/x86.c=kvm_io_bus_read"
+        "arch/x86/kvm/x86.c=vcpu_mmio_read("
+        "arch/x86/kvm/x86.c=kvm_io_bus_read(vcpu, KVM_MMIO_BUS"
     )
     for a in "${anchors[@]}"; do
         f="${a%%=*}"; s="${a#*=}"
@@ -228,6 +276,11 @@ else
             err "anchor MISSING in pristine: $s ($f)"
         fi
     done
+    if grep -Ei '[_]IO(WR|R|W)?\(KVMIO,[[:space:]]*0xf[012]\b' "$LINUX/include/uapi/linux/kvm.h"; then
+        err "0xf0/0xf1/0xf2 already in use in the pristine KVM header"
+    else
+        ok "0xf0/0xf1/0xf2 free in the pristine KVM header"
+    fi
     # git apply --check against a fresh copy of just the modified files.
     AT="$WORK/applytree"
     mkdir -p "$AT/virt/kvm" "$AT/include/linux" "$AT/include/uapi/linux"
@@ -239,7 +292,7 @@ else
     if (( copied == 1 )); then
         ( cd "$AT" && git init -q . && git config core.autocrlf false && git add -A ) >/dev/null 2>&1
         if ( cd "$AT" && git apply -p1 --check "$PATCH" ) 2>"$WORK/ga.err"; then
-            ok "git apply --check -p1 applies against pristine v6.6"
+            ok "git apply --check -p1 applies against pristine 7.3.11"
         else
             sed 's/^/    /' "$WORK/ga.err" >&2
             err "git apply --check failed against pristine"
@@ -253,7 +306,7 @@ if (( fail > 0 )); then
     exit 1
 fi
 if (( anchor_skipped == 1 )); then
-    printf 'SKIP: model+tool+patch-symbol checks PASSED, but the pristine v6.6 anchor/apply portion could NOT be verified (no tree/git). exit 77 = prerequisite unavailable, NOT a full pass.\n' >&2
+    printf 'SKIP: model+tool+patch-symbol checks PASSED, but the pristine 7.3.11 anchor/apply portion could NOT be verified (no tree/git). exit 77 = prerequisite unavailable, NOT a full pass.\n' >&2
     exit 77
 fi
 ok "host-mmio-emulation gate PASS (model + tool + patch anchors + git-apply; kernel build/boot NOT exercised)"

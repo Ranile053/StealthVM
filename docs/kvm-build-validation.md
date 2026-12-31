@@ -7,9 +7,38 @@ outcomes. None compiles or links the Linux 7.3.11 kernel modules or QEMU
 11.0.3. ASL compilation, boot and guest behavior remain **UNVERIFIABLE**
 in the Windows review environment.
 
-The current inventory covers 43 KVM patches and 27 QEMU patches (20 ACPI,
-two AMD PCI, two memory, three SMBIOS) with 106 QEMU hunks. The host-MMIO
-patch is separate. Earlier audit counts below are historical.
+The current inventory covers 44 KVM patches and 27 QEMU patches (20 ACPI,
+two AMD PCI, two memory, three SMBIOS) with 106 QEMU hunks. Earlier audit
+counts below are historical.
+
+## Module 08 and host-MMIO
+
+[Module 08](../modules/08-kvm-patch.sh) applies
+[`host-mmio-read-emulation.patch`](../patches/kvm/host-mmio-read-emulation.patch)
+last in the [KVM series](../patches/kvm/README.md#apply-order). The source
+patch is required even when `CONFIG_KVM_VFIO_MMIO_EMU` takes its default `n`.
+An explicit `HOST_MMIO_EMULATION=true` build uses `scripts/config`,
+`make olddefconfig` and `make syncconfig`. It must find the setting enabled
+in `.config`, `include/config/auto.conf` and `include/generated/autoconf.h`
+before building. The external module build reads the generated files.
+See the [host-MMIO guide](../patches/host-mmio/README.md#build-and-apply)
+for review-only runs and reused trees.
+
+Run these gates with `linux_tree` pointing to pristine Linux 7.3.11.
+
+```sh
+python3 -B tests/check-release-inventory.py
+STEALTHVM_PRISTINE_LINUX="$linux_tree" bash tests/check-kvm-source-tree.sh
+STEALTHVM_PRISTINE_LINUX="$linux_tree" bash tests/check-host-mmio-emulation.sh
+```
+
+The inventory compares every numbered entry with `priority`. The source-tree
+gate uses scratch copies, tests the complete forward apply and unchanged
+rerun, and checks the MMIO patch in reverse with zero fuzz. Its configuration
+and host tests use stand-ins. The MMIO gate checks the standalone patch on
+pristine files. Passing these gates or installer preflight supplies no
+evidence that a kernel module was compiled, installed or loaded.
+
 
 ## How self-check reports coverage
 
