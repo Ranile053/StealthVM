@@ -285,9 +285,18 @@ echo "$1" >> "$PVG_SB/virsh.log"
 case "$1" in
     dominfo) [[ -f "$PVG_SB/defined.xml" ]] || exit 1
              if [[ -f "$PVG_SB/running" ]]; then
+                 # First report paused after start: virsh start can return before
+                 # a VFIO/GPU-backed domain reaches running. The module must poll.
+                 if [[ -f "$PVG_SB/starting" ]]; then
+                     rm -f "$PVG_SB/starting"
+                     if [[ "${LC_ALL:-}" == C ]]; then echo "State: paused"; else echo "상태: 일시 중지"; fi
                  # A localized state line must still be usable after `sudo env
                  # LC_ALL=C`; a bare `LC_ALL=C sudo` is not enough.
-                 if [[ "${LC_ALL:-}" == C ]]; then echo "State: running"; else echo "상태: 실행 중"; fi
+                 elif [[ "${LC_ALL:-}" == C ]]; then
+                     echo "State: running"
+                 else
+                     echo "상태: 실행 중"
+                 fi
              else
                  if [[ "${LC_ALL:-}" == C ]]; then echo "State: shut off"; else echo "상태: 종료"; fi
              fi ;;
@@ -298,7 +307,7 @@ case "$1" in
     dumpxml) cat "$PVG_SB/defined.xml" ;;
     managedsave-dumpxml) cat "$PVG_SB/saved.xml" ;;
     define)  cp -- "${!#}" "$PVG_SB/defined.xml" ;;
-    start)   : > "$PVG_SB/running" ;;
+    start)   : > "$PVG_SB/running"; : > "$PVG_SB/starting" ;;
     *)       echo "virsh stub: unexpected: $*" >&2; exit 98 ;;
 esac
 EOF
@@ -396,7 +405,7 @@ section_module06() {
 # ── module 07 ────────────────────────────────────────────────────────────────
 # $1=XML file for module 07 ("" = none) $2=stored definition $3=managed save image
 state07() {
-    rm -f "$XML" "$SB/defined.xml" "$SB/saved.xml" "$SB/running" "$SB/list-fails"
+    rm -f "$XML" "$SB/defined.xml" "$SB/saved.xml" "$SB/running" "$SB/starting" "$SB/list-fails"
     : > "$SB/virsh.log"
     : > "$SB/side.log"
     [[ -z "${1:-}" ]] || cp -- "$SB/$1" "$XML"
