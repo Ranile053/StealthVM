@@ -20,7 +20,7 @@ chmod 755 "$qemu" "$stock_qemu"
 config() {
     printf '%s\n' \
         'VM_NAME=vm' \
-        'VM_RAM=16' \
+        "VM_RAM=${3:-16}" \
         "SMBIOS_PROFILE=${1:-lenovo_legion_9_18iax10}" \
         "STEALTHVM_QEMU_BIN=${2:-$qemu}" \
         'SMBIOS_SEED=test-seed' \
@@ -109,41 +109,184 @@ import pathlib
 import struct
 import sys
 
-def table(typ, handle, length):
-    raw = bytes([typ, length]) + struct.pack("<H", handle)
-    raw += bytes(length - len(raw))
-    return raw + b"\0\0"
+def table(typ, handle, length, fields=(), strings=()):
+    raw = bytearray(length)
+    raw[0] = typ
+    raw[1] = length
+    struct.pack_into("<H", raw, 2, handle)
+    for offset, fmt, value in fields:
+        struct.pack_into(fmt, raw, offset, value)
+    body = b"\0".join(s.encode() for s in strings) + b"\0\0"
+    return bytes(raw) + body
+
+def empty_type17(handle, locator, bank):
+    return table(17, handle, 0x5C, fields=(
+        (0x04, "H", 0x0028),
+        (0x06, "H", 0xFFFE),
+        (0x0E, "B", 2),
+        (0x10, "B", 1),
+        (0x11, "B", 2),
+        (0x12, "B", 2),
+    ), strings=(locator, bank))
+
+def dimm(handle, locator, bank, serial):
+    return table(17, handle, 0x5C, fields=(
+        (0x04, "H", 0x0028),
+        (0x06, "H", 0xFFFE),
+        (0x08, "H", 0x0040),
+        (0x0A, "H", 0x0040),
+        (0x0C, "H", 0x7FFF),
+        (0x0E, "B", 0x0D),
+        (0x10, "B", 1),
+        (0x11, "B", 2),
+        (0x12, "B", 0x22),
+        (0x13, "H", 0x0080),
+        (0x15, "H", 5600),
+        (0x17, "B", 3),
+        (0x18, "B", 4),
+        (0x19, "B", 5),
+        (0x1A, "B", 6),
+        (0x1B, "B", 2),
+        (0x1C, "I", 32768),
+        (0x20, "H", 5200),
+        (0x26, "H", 1100),
+        (0x28, "B", 3),
+        (0x29, "H", 8),
+        (0x2C, "H", 0xCE80),
+        (0x3C, "Q", 32 * 1024 * 1024 * 1024),
+    ), strings=(locator, bank, "Samsung", serial, "9876543210",
+                "M425R4GA3EB0-CWMOD  "))
+
+def mapped(handle, device, position):
+    return table(20, handle, 0x23, fields=(
+        (0x04, "I", 0),
+        (0x08, "I", 0x01FFFFFF),
+        (0x0C, "H", device),
+        (0x0E, "H", 0x002D),
+        (0x10, "B", 0xFF),
+        (0x11, "B", position),
+        (0x12, "B", 1),
+    ))
 
 blob = b"".join((
     table(4, 0x0004, 0x33),
     table(7, 0x000A, 0x1B),
-    table(16, 0x0010, 0x17),
-    table(17, 0x0011, 0x28),
-    table(19, 0x0014, 0x1F),
-    table(20, 0x0015, 0x23),
+    table(16, 0x0028, 0x17, fields=(
+        (0x04, "B", 3),
+        (0x05, "B", 3),
+        (0x06, "B", 3),
+        (0x07, "I", 64 * 1024 * 1024),
+        (0x0B, "H", 0xFFFE),
+        (0x0D, "H", 4),
+    )),
+    empty_type17(0x0029, "Controller0-ChannelA-DIMM0", "BANK 0"),
+    dimm(0x002A, "Controller0-ChannelA-DIMM1", "BANK 0", "33E54876"),
+    empty_type17(0x002B, "Controller0-ChannelB-DIMM0", "BANK 1"),
+    dimm(0x002C, "Controller0-ChannelB-DIMM1", "BANK 1", "33E54711"),
+    table(19, 0x002D, 0x1F, fields=(
+        (0x04, "I", 0),
+        (0x08, "I", 0x03FFFFFF),
+        (0x0C, "H", 0x0028),
+        (0x0E, "B", 2),
+    )),
+    mapped(0x002E, 0x002A, 1),
+    mapped(0x002F, 0x002C, 2),
 ))
 pathlib.Path(sys.argv[1]).write_bytes(blob)
 PY
 
-config lenovo_legion_9_18iax10 "$stock_qemu"
+cat >"$H/check-memory-fit.py" <<'PY'
+import struct
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+expected_gib = int(sys.argv[2])
+gib = 1024 ** 3
+
+def u16(raw, offset):
+    return struct.unpack_from("<H", raw, offset)[0]
+
+def u32(raw, offset):
+    return struct.unpack_from("<I", raw, offset)[0]
+
+def u64(raw, offset):
+    return struct.unpack_from("<Q", raw, offset)[0]
+
+def blob(name):
+    return (root / name).read_bytes()
+
+# Type 16 describes the host array and must stay host-exact.
+t16 = blob("type16-0028.bin")
+assert u32(t16, 0x07) == 64 * 1024 * 1024
+assert u16(t16, 0x0D) == 4
+
+devices = sorted(root.glob("type17-*.bin"))
+assert len(devices) == 4
+total = 0
+populated = 0
+for path in devices:
+    raw = path.read_bytes()
+    size = u16(raw, 0x0C)
+    if size == 0:
+        assert u64(raw, 0x3C) == 0
+        assert b"Samsung" not in raw
+        assert b"33E5" not in raw
+        continue
+    if size == 0x7FFF:
+        size_bytes = u32(raw, 0x1C) * 1024 * 1024
+    else:
+        size_bytes = size * 1024 * 1024
+    assert u64(raw, 0x3C) == size_bytes
+    total += size_bytes
+    populated += 1
+assert total == expected_gib * gib
+
+t19 = blob("type19-002d.bin")
+assert u32(t19, 0x04) == 0
+assert u32(t19, 0x08) == expected_gib * 1024 * 1024 - 1
+assert t19[0x0E] == populated
+
+mappings = sorted(root.glob("type20-*.bin"))
+assert len(mappings) == populated
+mapped = 0
+for path in mappings:
+    raw = path.read_bytes()
+    mapped += u32(raw, 0x08) - u32(raw, 0x04) + 1
+    if populated == 1:
+        assert raw[0x11] == 0
+        assert raw[0x12] == 0
+assert mapped == expected_gib * 1024 * 1024
+PY
+
+config lenovo_legion_9_18iax10 "$stock_qemu" 32
 run modules/10-smbios-hardening.sh
 is "the host raw Type 4 replaces the generated Type 4" \
     '[[ $rc == 0 ]] &&
      grep -q "file=.*type4-0004.bin" "$args" &&
      ! grep -q "type=4," "$args"'
-is "the host raw Type 7 and memory tables are passed through" \
+is "the host raw Type 7 and fitted memory tables are passed through" \
     'grep -q "file=.*type7-000a.bin" "$args" &&
-     grep -q "file=.*type16-0010.bin" "$args" &&
-     grep -q "file=.*type17-0011.bin" "$args" &&
-     grep -q "file=.*type19-0014.bin" "$args" &&
-     grep -q "file=.*type20-0015.bin" "$args" &&
+     grep -q "file=.*type16-0028.bin" "$args" &&
+     grep -q "file=.*type17-002a.bin" "$args" &&
+     grep -q "file=.*type19-002d.bin" "$args" &&
+     grep -q "file=.*type20-002e.bin" "$args" &&
+     ! grep -q "type20-002f.bin" "$args" &&
      ! grep -q "type=17," "$args"'
 is "the host blobs are installed under /opt/stealthvm/smbios-host" \
     '[[ -s "$H/opt/stealthvm/smbios-host/type4-0004.bin" ]] &&
      [[ -s "$H/opt/stealthvm/smbios-host/type7-000a.bin" ]] &&
-     [[ -s "$H/opt/stealthvm/smbios-host/type17-0011.bin" ]]'
+     [[ -s "$H/opt/stealthvm/smbios-host/type16-0028.bin" ]]'
 is "the host raw mode is recorded in the overrides environment" \
     'grep -q "^SMBIOS_HOST_RAW_TYPES=\" 4 7 16 17 19 20\"$" "$envf"'
+is "the memory inventory is fitted to the configured 32 GiB" \
+    'python3 "$H/check-memory-fit.py" "$H/opt/stealthvm/smbios-host" 32'
+
+config lenovo_legion_9_18iax10 "$stock_qemu" 16
+run modules/10-smbios-hardening.sh
+is "the same host inventory follows a different VM_RAM" \
+    '[[ $rc == 0 ]] &&
+     python3 "$H/check-memory-fit.py" "$H/opt/stealthvm/smbios-host" 16'
 
 config dell_xps_15_9510
 run modules/10-smbios-hardening.sh

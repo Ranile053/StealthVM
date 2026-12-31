@@ -65,7 +65,8 @@ Legion 9 profile does), modules/10:
 
 1. reads `/sys/firmware/dmi/tables/DMI` with `sudo`;
 2. extracts the host's Type 4, 7, 16, 17, 19 and 20 structures via
-   `scripts/extract_smbios_tables.py` into `/opt/stealthvm/smbios-host/`;
+   `scripts/extract_smbios_tables.py` into `/opt/stealthvm/smbios-host/`,
+   fitting the Type 16/17/19/20 memory inventory to `VM_RAM`;
 3. passes each structure as `-smbios file=<path>`;
 4. omits its generated Type 4 and Type 17 arguments, because QEMU
    rejects fields for a type whose binary blob is already loaded.
@@ -77,8 +78,18 @@ This is what makes the remaining details exact rather than approximated:
 - the host's Type 7 tables are present at the handles referenced by
   Type 4 (including split L1 instruction/data entries and any hybrid
   per-core tables present in firmware);
-- the host's Type 16/17/19/20 memory inventory is used verbatim, so the
-  QEMU Type 17 global singleton no longer matters.
+- the host's Type 16/17/19/20 memory inventory keeps the host's
+  manufacturer, serial, part number, locator and slot layout.  Installed
+  memory follows `VM_RAM`: populated devices stay in host order, the last
+  kept device is trimmed to the remaining budget, and the rest are marked
+  "No Module Installed".  Type 19's mapped range, Type 19's partition
+  width, and the surviving Type 20 device ranges are updated; a Type 20
+  entry is dropped when its Type 17 device becomes empty.
+
+For the 64 GiB host used here with `VM_RAM=32`, the first populated
+32 GiB device stays populated, the second becomes "No Module Installed",
+Type 19 maps 32 GiB with partition width 1, and only the first Type 20
+device mapping remains.
 
 QEMU's built-in Type 4/16/17/19 builders skip those types when the
 corresponding blob is present.  The static profile values and the v2
@@ -93,8 +104,12 @@ read (for example a non-root run or a non-x86 host).
 - The host's raw tables still must be copied before the domain starts;
   module 10 installs the files with mode 0644 under
   `/opt/stealthvm/smbios-host/`.
-- The guest's OS-visible RAM is still controlled by the VM memory
-  configuration (16 GiB in the target setup); the raw Type 16/17/19/20
-  tables describe the host's installed memory, not the memory backing
-  the guest.  The Type 4/7 identity and memory inventory match the host,
-  but actual usable RAM does not.
+- The memory fit assumes one populated memory array, exactly one Type 19
+  range starting at address 0, and devices without non-volatile, cache or
+  logical sizing.  A host with a more complex layout keeps the raw
+  Type 16/17/19/20 tables exactly as reported.  Type 16 is never changed:
+  its maximum capacity and slot count describe the host array, not the
+  installed total.
+- `VM_RAM` larger than the host's installed memory cannot be represented
+  with host-original Type 17 entries.  In that case the memory tables stay
+  host-original and the guest's configured RAM remains larger.
