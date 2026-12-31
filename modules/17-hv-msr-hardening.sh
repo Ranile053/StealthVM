@@ -129,7 +129,10 @@ hv_preflight() {
     [[ "${ignore}" == "N" || "${ignore}" == "0" ]] \
         || warn "ignore_msrs is '${ignore}', expected 0/N (architecture #GP default)"
 
-    modprobe -n crc32c_generic >/dev/null 2>&1 || modprobe -n crc32c-intel >/dev/null 2>&1 \
+    # "crc32c" is the alias every provider carries, built in or loadable. Newer
+    # kernels have neither of the old driver names (the provider is crc32c-cryptoapi).
+    modprobe -n crc32c >/dev/null 2>&1 \
+        || modprobe -n crc32c_generic >/dev/null 2>&1 || modprobe -n crc32c-intel >/dev/null 2>&1 \
         || die "crc32c kernel module not available; VP_INDEX shaping requires it"
 
     # Cross-check against module 16 authority.
