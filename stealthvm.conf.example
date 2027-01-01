@@ -113,6 +113,9 @@ STEALTHVM_SEED=""
 # vfio-pci.ids를 생성하지 않는다. GRUB에 이미 있으면 수동 검토 전 변경을 거부한다.
 # M3: 모듈 40(EDID)은 GPU_PCI 가 설정되면 nvidia-smi 시리얼 조회를 이 BDF 로
 # 한정(--id)한다 — 다중 GPU 호스트에서 호스트 GPU 시리얼을 잘못 집지 않도록.
+# vIOMMU(모듈 18)가 있고 GPU 와 오디오가 같은 IOMMU 그룹이면 모듈 06 은 둘을 게스트의 DMI-to-PCI 브리지
+# 뒤에 둔다. 거기서 게스트의 GPU 드라이버가 동작하지 않으면 GPU_AUDIO_PCI 와 GPU_AUDIO_DEVICE_ID 를 비워 GPU 만
+# 넘기고, 오디오는 모듈 02·07 을 실행하기 전에 vfio-pci 에 묶는다(virsh nodedev-detach). 게스트는 GPU 의 소리를 잃는다.
 GPU_PCI=""
 GPU_AUDIO_PCI=""
 GPU_VBIOS=""

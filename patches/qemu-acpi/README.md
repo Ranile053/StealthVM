@@ -346,6 +346,7 @@ are replaced with values derived from the running host's FACP/SMBIOS.
 
 ```sh
 # Module 09 does this automatically; this block is for manual reproduction.
+# Only for newly unpacked sources: a second pass inserts some hunks twice.
 cd /opt/stealthvm/build/qemu-acpi/qemu-11.0.3
 
 # 1. AutoVirt base (R21 F1 ships this repo-local; module 09 applies it strict).
@@ -384,9 +385,16 @@ export STEALTHVM_QEMU_BIN=/opt/stealthvm/qemu-acpi/bin/qemu-system-x86_64
   v7/v8/v9/v10/v11/v12 are Intel-persona-focused but no-op on AMD when
   the relevant env vars are unset; v13-v17 are AMD-only (gated on
   `STEALTHVM_AMD_PROFILE` presence).
-- **Idempotency**: all patches are applied with `patch --forward`, so a
-  second module 09 run logs `Reversed (or previously applied)` and
-  reports `idempotent` instead of `skipped`.
+- **Re-runs**: module 09 patches a source tree only once. `.autovirt-applied` in
+  the tree lists the SHA-256 of the patches in it, of `spoof_acpi.sh` and of the
+  files that the patches change. If all of them still match, a run builds from that
+  tree as it is. Otherwise (a gate, a patch or `spoof_acpi.sh` changed, a run was
+  interrupted while patching, one of those files was edited or unpacked again) a
+  new tree is unpacked and the old one is moved to `qemu-<version>.old-<time>`.
+  Old trees are never deleted; remove them by hand.
+  `patch --forward` alone does not make a second pass safe: `spoof_acpi` rewrites
+  a line that `v3-delta` adds to `fw_cfg.c`, so the hunk is no longer recognised
+  and, with the usual fuzz, goes in again. `v15` does so even on an unedited tree.
 ---
 
 ## QEMU 11.0.3 port with every gate on (2027-01)
@@ -518,6 +526,8 @@ These are not part of the self-check, so run them by hand:
 - `tests/check-qemu-waet-mode.sh`, `tests/check-qemu-dmar-mode.sh` and
   `tests/check-qemu-ich9-profile.sh`. Without a C compiler they check the wiring
   only and exit 77.
+- `tests/check-qemu-patch-rerun.sh`, for module 09 runs on a tree that is already
+  patched.
 - `tests/check-qemu-memory-rebuild.sh`, for the record below.
 
 ### Record of the installed binary

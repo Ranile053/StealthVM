@@ -70,7 +70,7 @@ redirect() {
         -e 's#/usr/share/\(OVMF\|edk2\)#${T_ROOT}/usr/share/\1#g' \
         -e 's#/usr/bin/qemu-system#${T_ROOT}/usr/bin/qemu-system#g' \
         -e 's#\([ "]\)/proc/cpuinfo#\1${T_ROOT}/proc/cpuinfo#g' \
-        -e 's#/sys/devices/system/cpu/online#${T_ROOT}/online#g'
+        -e 's#/sys/devices/system/cpu/online#${T_ROOT}/online#g' -e 's#/sys/firmware/acpi#${T_ROOT}/acpi#g'
 }
 # load_module FILE NAME: put a module into the sandbox as modules/NAME
 load_module() {
