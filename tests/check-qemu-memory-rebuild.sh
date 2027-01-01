@@ -396,7 +396,7 @@ t_module09() {
     # see a marker, not even that of an earlier run; the build must.
     { printf '%s\n' 'set -euo pipefail' "QEMU_DIR='$SRC'" "OUTPUT_DIR='$OUT'" QEMU_ACPI_BUILD=true
       printf '%s() { :; }\n' log_step log_ok log_info log_warn resolve_waet_policy \
-          resolve_iommu_acpi_policy resolve_ich9_profile install_build_deps fetch_qemu_source
+          resolve_iommu_acpi_policy resolve_ich9_profile install_build_deps select_qemu_patches fetch_qemu_source
       printf '%s() { [[ ! -e "$QEMU_DIR/.stealthvm-ready" && "${STOP:-}" != "$FUNCNAME" ]]; }\n' \
           apply_autovirt_base apply_stealthvm_acpi run_spoof_acpi
       echo 'build_qemu() { [[ -e "$QEMU_DIR/.stealthvm-ready" ]]; }'

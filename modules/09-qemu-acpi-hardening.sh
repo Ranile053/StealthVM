@@ -420,14 +420,20 @@ fetch_qemu_source() {
     log_step "QEMU ${QEMU_VERSION} 소스 받기"
     sudo mkdir -p "$BUILD_DIR"
     sudo chown "$(id -u):$(id -g)" "$BUILD_DIR"
+    # One run at a time, because each may replace the tree. The lock is held until this
+    # run and all that it started have ended.
+    exec 9<"$BUILD_DIR"
+    flock -n 9 || die "다른 모듈 09 실행(또는 그 실행이 남긴 프로세스)이 아직 끝나지 않음: $BUILD_DIR"
 
-    # SV-061: the sentinel is created with `touch` (a regular file, see the
-    # `touch "$qemu_src/.autovirt-applied"` below), so the old `-d` test never
-    # matched and this reuse short-circuit was dead code. Use `-e`.
-    if [[ -e "$QEMU_DIR/.autovirt-applied" ]]; then
+    # A patched tree is used again only if it holds the patches of this run and the files
+    # they change are as the last run left them. The record is a regular file (SV-061).
+    if [[ -e "$QEMU_DIR/.autovirt-applied" \
+          && "$(<"$QEMU_DIR/.autovirt-applied")" == "$(qemu_tree_record "$QEMU_DIR")" ]]; then
         log_info "기존 소스 재사용: $QEMU_DIR"
         return 0
     fi
+    # With STEALTHVM_QEMU_SRC the series and the record go into that tree, not into this one.
+    [[ -z "${STEALTHVM_QEMU_SRC:-}" || ! -d "$QEMU_DIR" ]] || return 0
 
     local tarball="qemu-${QEMU_VERSION}.tar.xz"
     local url="https://download.qemu.org/${tarball}"
@@ -448,9 +454,27 @@ fetch_qemu_source() {
     qemu_pin=$(resolve_pinned_sha256 "$tarball" STEALTHVM_QEMU_SHA256)
     verify_source_sha256 "$BUILD_DIR/$tarball" "$qemu_pin" "$tarball"
 
-    if [[ ! -d "$QEMU_DIR" ]]; then
-        tar xf "$tarball" || die "압축 해제 실패"
+    # What is in any other tree is unknown: another series, an interrupted run, sources
+    # unpacked over it. patch(1) cannot tell (see apply_stealthvm_acpi), so it is moved
+    # aside, never patched further and never deleted. That is done last: until the new
+    # tree is complete (full disk, Ctrl-C), the old one stays in place.
+    local new="$QEMU_DIR.new" old="$QEMU_DIR.old-$(date +%Y%m%d-%H%M%S)"
+    rm -rf -- "$new"
+    mkdir -- "$new"
+    tar xf "$tarball" -C "$new" --strip-components=1 \
+        || { rm -rf -- "$new"; die "압축 해제 실패"; }
+    if [[ -e "$QEMU_DIR" || -L "$QEMU_DIR" ]]; then
+        # The AML seed outlives the tree. The stamp next to it must not: it vouches for
+        # edits that spoof_acpi made to the old sources.
+        if [[ -f "$QEMU_DIR/.spoof_acpi.state/aml_seed" ]]; then
+            mkdir "$new/.spoof_acpi.state"
+            cp "$QEMU_DIR/.spoof_acpi.state/aml_seed" "$new/.spoof_acpi.state/"
+        fi
+        # Before the two moves, not between them: a run whose output is gone stops here.
+        log_warn "기존 소스가 이번 패치 시리즈와 일치하지 않아 새로 푼 소스로 바꿉니다. 이전 소스: $old (필요 없으면 삭제)"
+        mv -T -- "$QEMU_DIR" "$old"
     fi
+    mv -T -- "$new" "$QEMU_DIR"
 
     log_ok "QEMU 소스 준비: $QEMU_DIR"
 }
@@ -518,7 +542,22 @@ apply_autovirt_base() {
     fi
 }
 
-apply_stealthvm_acpi() {
+# The patches of this run in the order they are applied; the SHA-256 of these, the base
+# and spoof_acpi.sh, which edits the same files; the files that the patches change.
+# Set by select_qemu_patches without a tree.
+QEMU_PATCHES=()
+QEMU_SERIES=""
+QEMU_FILES=()
+
+# What .autovirt-applied holds for a finished tree: the series, and the state in which
+# patches and spoof_acpi left each file of it. An operator's base may name files that
+# this QEMU does not have; they are left out.
+qemu_tree_record() (   # TREE
+    printf '%s\n' "$QEMU_SERIES"
+    cd "$1" && for f in "${QEMU_FILES[@]}"; do [[ ! -f "$f" ]] || sha256sum -- "$f"; done
+)
+
+select_qemu_patches() {
     # R13 B6 fix: sentinel-driven loop over every shipped QEMU patch
     # across patches/qemu-acpi/ + qemu-smbios/ + qemu-amd-pci/ + qemu-memory/.
     # Pre-R13 this function only applied v2-cumulative + v3-delta, orphaning
@@ -532,13 +571,9 @@ apply_stealthvm_acpi() {
     # payload (fw_cfg_set_pio_signature hook, FADT/DSDT/SMBIOS OEMID plumbing,
     # PDRC rename, _OSI/OSYS block, get_mimic_pci_name helper) is now carried
     # wholesale by patches/qemu-acpi/autovirt-base.patch (shipped R21 F1 and
-    # applied by apply_autovirt_base() before this loop).  v3-delta is the
+    # applied by apply_autovirt_base() before the series). v3-delta is the
     # first qemu-acpi patch to land on top of the base.
-    log_step "StealthVM QEMU 패치 적용 (sentinel-driven loop: qemu-acpi / smbios / amd-pci / memory)"
-
-    local qemu_src="${STEALTHVM_QEMU_SRC:-$QEMU_DIR}"
-    [[ -d "$qemu_src" ]] || die "QEMU 소스 트리 없음: $qemu_src"
-    cd "$qemu_src"
+    log_step "StealthVM QEMU 패치 선택 (sentinel-driven loop: qemu-acpi / smbios / amd-pci / memory)"
 
     # Sentinel/env file prefix (m18/m22/m31/m35/m36 all write under this).
     local prefix="${STEALTHVM_PREFIX:-/opt/stealthvm}"
@@ -553,7 +588,7 @@ apply_stealthvm_acpi() {
     #   .amd-platform-apply     : modules/36-amd-platform.sh:193 (ap_sentinel)
     declare -A gate_for=(
         # AR-61: autovirt-base.patch is applied by apply_autovirt_base() BEFORE
-        # this loop. It is in the qemu-acpi/ glob, so it must be mapped -- but to
+        # the series. It is in the qemu-acpi/ glob, so it must be mapped -- but to
         # the sentinel "@base", which tells the loop to SKIP it (re-applying the
         # base here would double-apply / reject). Previously it fell through to
         # the warn-and-try "unknown patch" path.
@@ -655,9 +690,9 @@ apply_stealthvm_acpi() {
         ["pci-hole-randomize.patch"]="-"
     )
 
-    local -a applied=() idempotent=() gated=() skipped=()
+    local -a gated=() inputs=()
     local -a dirs=(qemu-acpi qemu-smbios qemu-amd-pci qemu-memory)
-    local d pdir p base gate patch_out patch_rc gate_ok _sent
+    local d pdir p base gate gate_ok _sent
     local -a _sentinels=()
 
     for d in "${dirs[@]}"; do
@@ -690,9 +725,10 @@ apply_stealthvm_acpi() {
             gate="${gate_for[$base]:-}"
 
             # AR-61: a patch handled OUTSIDE this loop (the autovirt base) is
-            # skipped here -- it is already applied by apply_autovirt_base().
+            # skipped here -- apply_autovirt_base() applies it.
             if [[ "$gate" == "@base" ]]; then
                 log_info "  base:   $d/$base (applied by apply_autovirt_base; skip in loop)"
+                inputs+=("$d/$base")
                 continue
             fi
             # AR-61: reject UNREGISTERED inputs (fail closed). The curated
@@ -726,41 +762,85 @@ apply_stealthvm_acpi() {
                 fi
             fi
 
-            log_info "  적용: $d/$base"
-            patch_out=$(patch -p1 --forward --fuzz=3 -r - --no-backup-if-mismatch \
-                              < "$p" 2>&1) && patch_rc=0 || patch_rc=$?
-
-            if (( patch_rc == 0 )); then
-                applied+=("$d/$base")
-            elif grep -qiE "can't find file to patch|No file to patch" <<<"$patch_out"; then
-                # SV-032: a MISSING target file (renamed/dropped upstream or a
-                # truncated tree) makes patch(1) emit "... Skipping patch." with
-                # rc!=0 — the hardening silently did nothing. That is a failure,
-                # not idempotency. The old regex matched bare "Skipping patch",
-                # which patch also prints on the legitimate already-applied path,
-                # so a dropped target was reported as success. Classify the
-                # missing-file case as skipped so the hard-fail below fires.
-                skipped+=("$d/$base")
-                log_warn "    실패 (대상 파일 없음, rc=$patch_rc): $d/$base"
-                local miss_err
-                miss_err=$(printf '%s\n' "$patch_out" \
-                           | grep -m1 -iE "can't find file to patch|No file to patch" || true)
-                [[ -n "$miss_err" ]] && log_warn "    → $miss_err"
-            elif grep -qiE 'Reversed \(or previously applied\)|already applied' \
-                    <<<"$patch_out"; then
-                idempotent+=("$d/$base")
-                log_info "    (이미 적용됨 — idempotent)"
-            else
-                skipped+=("$d/$base")
-                log_warn "    실패 (rc=$patch_rc): $d/$base"
-                # Emit first non-empty failure line for operator triage.
-                local first_err
-                first_err=$(printf '%s\n' "$patch_out" \
-                            | grep -m1 -E 'FAILED|rejected|No such file|patch:' \
-                            || true)
-                [[ -n "$first_err" ]] && log_warn "    → $first_err"
-            fi
+            QEMU_PATCHES+=("$d/$base")
+            inputs+=("$d/$base")
         done
+    done
+
+    if [[ -n "${ACPI_AUTOVIRT_BASE_PATCH:-}" ]]; then
+        # Absolute, because apply_autovirt_base reads it from another directory.
+        [[ -f "$ACPI_AUTOVIRT_BASE_PATCH" && -r "$ACPI_AUTOVIRT_BASE_PATCH" ]] \
+            || die "ACPI_AUTOVIRT_BASE_PATCH 로 지정한 파일을 읽을 수 없음: $ACPI_AUTOVIRT_BASE_PATCH"
+        ACPI_AUTOVIRT_BASE_PATCH="$(realpath -- "$ACPI_AUTOVIRT_BASE_PATCH")"
+        inputs+=("$ACPI_AUTOVIRT_BASE_PATCH")
+    fi
+    if (( ${#inputs[@]} > 0 )); then
+        QEMU_SERIES="$(cd "$SCRIPT_DIR/patches" \
+            && sha256sum -- "${inputs[@]}" ../scripts/acpi/spoof_acpi.sh)"
+        mapfile -t QEMU_FILES < <(cd "$SCRIPT_DIR/patches" \
+            && sed -nE 's|^\+\+\+ b/([^[:space:]]+).*|\1|p' "${inputs[@]}" | LC_ALL=C sort -u)
+    fi
+    log_ok "QEMU 패치 선택: ${#QEMU_PATCHES[@]}개, gated=${#gated[@]}"
+}
+
+apply_stealthvm_acpi() {
+    log_step "StealthVM QEMU 패치 적용"
+
+    local qemu_src="${STEALTHVM_QEMU_SRC:-$QEMU_DIR}"
+    [[ -d "$qemu_src" ]] || die "QEMU 소스 트리 없음: $qemu_src"
+    cd "$qemu_src"
+
+    # A tree is patched once; `patch --forward` does not make a second pass safe.
+    # spoof_acpi rewrites a line that v3-delta adds, so patch(1) no longer recognises
+    # that hunk and, with its usual fuzz, inserts it again (fw_cfg_dma_signature was
+    # defined twice). v15 goes in again even if nothing has touched the tree.
+    if [[ -e "$qemu_src/.autovirt-applied" ]]; then
+        [[ "$(<"$qemu_src/.autovirt-applied")" == "$(qemu_tree_record "$qemu_src")" ]] \
+            || die "이번 시리즈로 끝까지 패치된 상태가 아닌 소스: $qemu_src — 베이스 패치만 적용된 소스로 바꾸십시오"
+        log_info "이미 이번 시리즈로 패치된 소스 — 다시 적용하지 않음"
+        QEMU_PATCHES=()
+    else
+        : >"$qemu_src/.autovirt-applied"   # patched from here on, but not finished
+    fi
+
+    local -a applied=() idempotent=() skipped=()
+    local p patch_out patch_rc
+    for p in "${QEMU_PATCHES[@]}"; do
+        log_info "  적용: $p"
+        patch_out=$(patch -p1 --forward --fuzz=3 -r - --no-backup-if-mismatch \
+                          < "$SCRIPT_DIR/patches/$p" 2>&1) && patch_rc=0 || patch_rc=$?
+
+        if (( patch_rc == 0 )); then
+            applied+=("$p")
+        elif grep -qiE "can't find file to patch|No file to patch" <<<"$patch_out"; then
+            # SV-032: a MISSING target file (renamed/dropped upstream or a
+            # truncated tree) makes patch(1) emit "... Skipping patch." with
+            # rc!=0 — the hardening silently did nothing. That is a failure,
+            # not idempotency. The old regex matched bare "Skipping patch",
+            # which patch also prints on the legitimate already-applied path,
+            # so a dropped target was reported as success. Classify the
+            # missing-file case as skipped so the hard-fail below fires.
+            skipped+=("$p")
+            log_warn "    실패 (대상 파일 없음, rc=$patch_rc): $p"
+            local miss_err
+            miss_err=$(printf '%s\n' "$patch_out" \
+                       | grep -m1 -iE "can't find file to patch|No file to patch" || true)
+            [[ -n "$miss_err" ]] && log_warn "    → $miss_err"
+        elif grep -qiE 'Reversed \(or previously applied\)|already applied' \
+                <<<"$patch_out" && ! grep -q 'FAILED' <<<"$patch_out"; then
+            # AR-53: a reject in one file wins over "already applied" in another.
+            idempotent+=("$p")
+            log_info "    (이미 적용됨 — idempotent)"
+        else
+            skipped+=("$p")
+            log_warn "    실패 (rc=$patch_rc): $p"
+            # Emit first non-empty failure line for operator triage.
+            local first_err
+            first_err=$(printf '%s\n' "$patch_out" \
+                        | grep -m1 -E 'FAILED|rejected|No such file|patch:' \
+                        || true)
+            [[ -n "$first_err" ]] && log_warn "    → $first_err"
+        fi
     done
 
     # AR-33: judge failures BEFORE emitting any completion marker or staging
@@ -768,9 +848,8 @@ apply_stealthvm_acpi() {
     # DSL templates copied) ABOVE this hard-fail check, so a run with failed
     # patches still left a "complete" sentinel that a later run -- and
     # fetch_qemu_source's `-e .autovirt-applied` reuse short-circuit -- then
-    # accepted as success. The marker is now the LAST thing written, only on a
-    # fully-verified apply.
-    log_ok "QEMU applied=${#applied[@]} idempotent=${#idempotent[@]} gated=${#gated[@]} skipped=${#skipped[@]}"
+    # accepted as success. The record is now written LAST, by run_spoof_acpi.
+    log_ok "QEMU applied=${#applied[@]} idempotent=${#idempotent[@]} skipped=${#skipped[@]}"
     local s
     for s in "${skipped[@]}"; do log_warn "  skipped: $s"; done
     # Hard-fail when a known/un-gated patch failed to apply — a gated skip is
@@ -791,9 +870,6 @@ apply_stealthvm_acpi() {
     sudo mkdir -p "$qemu_src/patches/QEMU"
     cp "$PATCH_DIR/fake_battery.dsl.tmpl"    "$qemu_src/patches/QEMU/fake_battery.dsl.tmpl"
     cp "$PATCH_DIR/spoofed_devices.dsl.tmpl" "$qemu_src/patches/QEMU/spoofed_devices.dsl.tmpl"
-
-    # Completion marker LAST — only after a fully-verified apply + staged inputs.
-    touch "$qemu_src/.autovirt-applied"
 }
 
 run_spoof_acpi() {
@@ -854,6 +930,10 @@ run_spoof_acpi() {
         [[ -s "$aml" ]] && (( $(stat -c %Y "$aml") >= started )) \
             || die "spoof_acpi 산출물 없음 또는 이번 실행에서 생성되지 않음: $aml — QEMU 빌드 중단"
     done
+
+    # Completion marker LAST: the sources are final now.
+    qemu_tree_record "$qemu_src" >"$qemu_src/.autovirt-applied" \
+        || die "패치된 소스의 기록을 쓰지 못함: $qemu_src/.autovirt-applied"
 
     log_ok "spoof_acpi 완료"
 }
@@ -960,6 +1040,7 @@ main() {
     fi
 
     install_build_deps
+    select_qemu_patches
     fetch_qemu_source
     # Module 14 rebuilds this tree and records the result as valid, so it takes only
     # one that got through every step below. The marker of an earlier run must not
