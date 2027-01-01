@@ -54,6 +54,32 @@ run gpu GPU_PCI=01:00.0
 fixture iommu
 printf 'STEALTHVM_IOMMU_VENDOR=intel\nSTEALTHVM_IOMMU_MODEL=intel\n' > "$R/opt/iommu-env"
 run iommu HV_POLICY=features
+# A virtual IOMMU gives every PCIe function an address space of its own, VFIO allows one for
+# each host IOMMU group. viommu NAME MODEL GROUP...: a host group is a list of PCI addresses.
+viommu() {
+    local group addr n=0
+    fixture "$1"
+    printf 'STEALTHVM_IOMMU_VENDOR=%s\nSTEALTHVM_IOMMU_MODEL=%s\n' "$2" "$2" > "$R/opt/iommu-env"
+    for group in "${@:3}"; do
+        mkdir -p "$R/host/sys/kernel/iommu_groups/$n"
+        for addr in $group; do
+            mkdir -p "$R/host/sys/bus/pci/devices/$addr"
+            MSYS=winsymlinks:sys ln -s "../../../../kernel/iommu_groups/$n" \
+                "$R/host/sys/bus/pci/devices/$addr/iommu_group"
+        done
+        n=$((n + 1))
+    done
+}
+gpu_audio=(GPU_PCI=01:00.0 GPU_AUDIO_PCI=0000:01:00.1 NVME_PCI=02:00.0)
+for m in intel amd; do
+    viommu "gpu-shared-$m" "$m" "0000:01:00.0 0000:01:00.1" 0000:02:00.0; run "gpu-shared-$m" "${gpu_audio[@]}"
+done
+viommu gpu-apart intel 0000:01:00.0 0000:01:00.1 0000:02:00.0; run gpu-apart "${gpu_audio[@]}"
+viommu gpu-unknown intel 0000:01:00.1; mkdir "$R/host/sys/bus/pci/devices/0000:01:00.0"
+run gpu-unknown "${gpu_audio[@]}"
+viommu audio-unknown intel 0000:01:00.0; run audio-unknown "${gpu_audio[@]}"
+viommu gpu-alone intel; run gpu-alone GPU_PCI=01:00.0
+viommu bad-audio intel; run bad-audio GPU_PCI=01:00.0 GPU_AUDIO_PCI=01:00
 run usb "USB_DEVICES=('vendorid=0x046d,productid=0xc08b' 'productid=C339,vendorid=46d')"
 run glass LOOKING_GLASS=true
 run glass-number LOOKING_GLASS=true LG_SHMEM_SIZE=64
@@ -223,6 +249,11 @@ accept features "HV_POLICY=features"
 accept passthrough "GPU with VBIOS, NVMe, NIC and USB controller passthrough"
 accept gpu "GPU without VBIOS"
 accept iommu "virtual IOMMU"
+accept gpu-shared-intel "virtual IOMMU, GPU and audio in one IOMMU group"
+accept gpu-apart "virtual IOMMU, GPU and audio in different IOMMU groups"
+accept gpu-unknown "virtual IOMMU, GPU has no IOMMU group"
+accept audio-unknown "virtual IOMMU, audio function not found"
+accept gpu-alone "virtual IOMMU, GPU without audio"
 accept usb "USB_DEVICES"
 accept glass "Looking Glass with the default size"
 accept glass-number "Looking Glass, plain number"
@@ -303,6 +334,22 @@ fi
 if (( failed == 0 )); then
     value gpu devices/hostdev/rom@file ""
     value iommu devices/iommu@model intel
+    for f in passthrough gpu-apart; do
+        value "$f" devices/hostdev/address@bus "0x00 0x00"
+        value "$f" devices/hostdev/address@slot "0x05 0x05"
+        value "$f" "devices/controller[@type='pci']@index" "0 1"
+    done
+    value gpu-alone devices/hostdev/address@bus 0x00
+    value gpu-alone "devices/controller[@type='pci']@index" "0 1"
+    # Not through accept: the schema of libvirt before 11.5 does not know <iommu model='amd'>.
+    cp "$SB/run/gpu-shared-amd/opt/qa-xml.xml" "$SB/xml/gpu-shared-amd.xml"
+    value gpu-shared-amd devices/iommu@model amd
+    for f in gpu-shared-intel gpu-shared-amd gpu-unknown audio-unknown; do
+        value "$f" "devices/controller[@model='dmi-to-pci-bridge']@index" 4
+        value "$f" devices/hostdev/address@bus "0x04 0x04"
+        value "$f" devices/hostdev/address@slot "0x01 0x01"
+        value "$f" devices/hostdev/address@function "0x0 0x1"
+    done
     value usb devices/hostdev/source/vendor@id "0x046d 0x046d"
     value usb devices/hostdev/source/product@id "0xc08b 0xc339"
     value glass devices/shmem/size 128
@@ -342,6 +389,7 @@ fi
 
 echo "── refused settings ───────────────────────────────────────────"
 refused bad-vbios "GPU_VBIOS='card.rom'"
+refused bad-audio "GPU_AUDIO_PCI 주소 오류: 01:00"
 refused bad-usb "USB_DEVICES[1]='046d:c08b'"
 refused bad-usb-id "USB_DEVICES[0]="
 refused bad-glass "LG_SHMEM_SIZE='100M'"

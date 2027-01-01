@@ -255,6 +255,18 @@ _parse_pci_bdf() {
     printf '0x%04x 0x%02x 0x%02x 0x%x' "$((16#$dom))" "$((16#$bus))" "$((16#$slot))" "$((16#$func))"
 }
 
+# 두 장치가 host 의 같은 IOMMU 그룹에 있으면 성공한다. 한쪽이라도 그룹을 확인할 수 없으면(IOMMU 가 꺼져
+# 있거나 장치가 없음) 같은 그룹으로 본다. STEALTHVM_HOST_ROOT 는 시험용이다.
+share_iommu_group() {
+    local addr dom bus slot func group=()
+    for addr in "$1" "$2"; do
+        read -r dom bus slot func <<< "$(_parse_pci_bdf "$addr" 2>/dev/null)"
+        addr="${dom#0x}:${bus#0x}:${slot#0x}.${func#0x}"
+        group+=("$(readlink -e "${STEALTHVM_HOST_ROOT:-}/sys/bus/pci/devices/$addr/iommu_group" || :)")
+    done
+    [[ -z "${group[0]}" || -z "${group[1]}" || "${group[0]}" == "${group[1]}" ]]
+}
+
 # Print the effective HV_POLICY, or report an error and fail.
 # Unset/empty means "features" for backward compatibility.
 resolve_hv_policy() {
@@ -715,6 +727,22 @@ generate_xml() {
     # ── Passthrough 디바이스 XML ─────────────────────────────
     local devices_xml=""
 
+    # vIOMMU 는 게스트의 PCIe 장치마다 주소 공간을 따로 두지만 VFIO 는 host IOMMU 그룹 하나를 한 주소
+    # 공간에만 붙인다. 그룹을 공유하는 GPU 와 오디오가 루트 버스에 있으면 QEMU 는 "group N used in
+    # multiple address spaces" 로 끝난다. 일반 PCI 버스의 장치는 브리지의 요청자 ID 하나로 묶이므로(QEMU
+    # 커밋 77ef8f8db2b2) 둘을 DMI-to-PCI 브리지 뒤에 함께 둔다. libvirt 는 이 브리지를 실제 ICH9 의 자리인
+    # 00:1e.0 에 둔다. 대신 게스트에는 둘의 PCIe capability 와 확장 설정 공간이 보이지 않는다. 인덱스 4 는
+    # NIC, xHCI, NVMe 가 쓸 버스 1~3 을 비워 둔다. 그룹을 공유하는 다른 장치까지 넘기는 구성은 다루지
+    # 않는다(같은 오류로 끝난다).
+    local gpu_slot_xml="bus='0x00' slot='0x05'" gpu_bridge_xml=""
+    if [[ -n "$STEALTHVM_IOMMU_MODEL" && -n "${GPU_PCI:-}" && -n "${GPU_AUDIO_PCI:-}" ]] \
+        && share_iommu_group "$GPU_PCI" "$GPU_AUDIO_PCI"; then
+        gpu_slot_xml="bus='0x04' slot='0x01'"
+        gpu_bridge_xml="
+    <controller type='pci' index='4' model='dmi-to-pci-bridge'/>"
+        log_info "vIOMMU: IOMMU 그룹이 같거나 확인되지 않은 GPU 와 오디오를 DMI-to-PCI 브리지 뒤에 둡니다"
+    fi
+
     # GPU
     if [[ -n "${GPU_PCI:-}" ]]; then
         local gpu_dom gpu_bus gpu_slot gpu_func _bdf
@@ -732,7 +760,7 @@ generate_xml() {
         <address domain='${gpu_dom}' bus='${gpu_bus}' slot='${gpu_slot}' function='${gpu_func}'/>
       </source>
       <rom ${rom_file}bar='on'/>
-      <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x0'/>
+      <address type='pci' domain='0x0000' ${gpu_slot_xml} function='0x0'/>
     </hostdev>"
 
         if [[ -n "${GPU_AUDIO_PCI:-}" ]]; then
@@ -744,7 +772,7 @@ generate_xml() {
       <source>
         <address domain='${gpua_dom}' bus='${gpua_bus}' slot='${gpua_slot}' function='${gpua_func}'/>
       </source>
-      <address type='pci' domain='0x0000' bus='0x00' slot='0x05' function='0x1'/>
+      <address type='pci' domain='0x0000' ${gpu_slot_xml} function='0x1'/>
     </hostdev>"
         fi
     fi
@@ -1125,7 +1153,7 @@ ${devices_xml}${sgx_memdev_xml}
     <controller type='pci' index='1' model='pcie-root-port'>
       <model name='pcie-root-port'/>
       <target chassis='1' port='0x10'/>
-    </controller>
+    </controller>${gpu_bridge_xml}
 
     <input type='mouse' bus='ps2'/>
     <input type='keyboard' bus='ps2'/>

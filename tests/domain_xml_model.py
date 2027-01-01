@@ -156,7 +156,8 @@ GRAMMAR = {
     "domain/devices/controller@usb/address": PCI,
     "domain/devices/controller@sata": ({"type": "sata", "index": INT}, "address?", None),
     "domain/devices/controller@sata/address": PCI,
-    "domain/devices/controller@pci": ({"type": "pci", "index": INT, "model": "pcie-root|pcie-root-port"},
+    "domain/devices/controller@pci": ({"type": "pci", "index": INT,
+                                       "model": "pcie-root|pcie-root-port|dmi-to-pci-bridge"},
                                       "model? target? address?", None),
     "domain/devices/controller@pci/model": ({"name": "pcie-root-port|ioh3420"}, "", None),
     "domain/devices/controller@pci/target": ({"chassis?": INT, "port?": r"0x[0-9a-fA-F]{1,2}"}, "", None),
@@ -405,6 +406,10 @@ def rule_errors(root):
 
     # ── PCI addresses (a device without one gets it from libvirt) ──
     taken = {(0, 0, 0, 0): "host bridge", (0, 0, 0x1f, 0): "ISA bridge", (0, 0, 0x1f, 3): "SMBus"}
+    # A bus that no controller provides becomes a root port for a PCIe device.
+    buses = {0: "pcie-root"}
+    buses.update((int(c.get("index")), c.get("model")) for c in devices.findall("controller[@type='pci']"))
+    bus_slots = {"pcie-root": range(1, 32), "pcie-root-port": range(1), "dmi-to-pci-bridge": range(32)}
     for device in devices:
         address = device.find("address")
         if address is None:
@@ -413,6 +418,12 @@ def rule_errors(root):
         if place in taken:
             refuse("virDomainPCIAddressReserveAddrInternal", f"{label} and {taken[place]} share a PCI address")
         taken[place] = label
+        if place[0]:
+            refuse("virDomainPCIAddressValidate", f"{label} is in PCI domain {place[0]}, only 0 exists")
+        slots = bus_slots[buses.get(place[1], "pcie-root-port")]
+        if place[2] not in slots:
+            refuse("virDomainPCIAddressValidate",
+                   f"{label} is in slot {place[2]}, bus {place[1]} has slots {slots[0]} to {slots[-1]}")
         if device.get("type") == "sata" and device.get("index") == "0" and place != (0, 0, 0x1f, 2):
             refuse("qemuDomainValidateDevicePCISlotsQ35", "the first SATA controller must be at 00:1f.2")
     for place, label in taken.items():
@@ -508,6 +519,8 @@ DEFECTS = [
     ("shmem-100M", "rule", "power of two", [(">128<", ">100<")]),
     ("pci-conflict", "rule", "share a PCI address", [("slot='0x14'", "slot='0x05'")]),
     ("pci-function", "rule", "without function 0", [("slot='0x14' function='0x0'", "slot='0x14' function='0x1'")]),
+    ("pci-domain", "rule", "only 0 exists", [("domain='0x0000' bus='0x00' slot='0x14'", "domain='0x0001' bus='0x00' slot='0x14'")]),
+    ("pci-bus-missing", "rule", "bus 4 has slots 0 to 0", [("bus='0x00' slot='0x05'", "bus='0x04' slot='0x05'")]),
 ]
 
 
