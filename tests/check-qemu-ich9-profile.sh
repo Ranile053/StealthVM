@@ -3,13 +3,15 @@
 #
 # Dedicated static gate for the ICH9/PCH PCI-profile mapping (v20-ich9-profile)
 # and its bash wiring.  Mirrors check-qemu-waet-mode.sh / check-qemu-dmar-mode.sh.
-# Three tiers:
+# Four tiers:
 #
 #   A. Patch structure (always): v20 creates include/hw/stealthvm-ich9-profile.h
 #      with the static-inline helper stealthvm_ich9_profile_id(role, def) and the
 #      SMBus id table (sourced from Linux v6.6 i2c-i801.c), and rewrites ONLY the
 #      device_id in the three q35 ICH9 class_init sites (smbus/sata/lpc) --
-#      vendor_id / class_id / revision are NOT touched.
+#      vendor_id / class_id / revision are NOT touched.  v21 leaves the
+#      subsystem IDs of the root port class at 0: QEMU asserts that for every
+#      device with a type 1 header.  They go in the SSVID capability.
 #   B. Wiring coherence (always): module 09 registers v20 (gate "-"),
 #      resolve_ich9_profile() validates ICH9_PROFILE (auto|off|<profile>) with
 #      a fail-closed unknown path + Intel-only auto rule, publishes the shared
@@ -21,8 +23,12 @@
 #      (-Wall -Wextra -Werror) with stubs, and assert unset/off/unknown ->
 #      default id, a mapped (profile,smbus) -> its device id, and an unmapped
 #      role (lpc/sata) -> default.  Skipped (reported, not failed) with no CC.
+#   D. Built QEMU (only if its path is given): it must start with the two
+#      bridges that module 06 uses (pcie-root-port, dmi-to-pci-bridge) and show
+#      the root port ID of the profile.  Runs without KVM.
 #
-# Exit: 0 all three tiers pass; 1 a check failed; 2 setup error; 77 no C
+# Usage: tests/check-qemu-ich9-profile.sh [patched qemu-system-x86_64]
+# Exit: 0 all tiers that ran pass; 1 a check failed; 2 setup error; 77 no C
 # compiler, so tier C did not run (NOT a pass, even if A and B are clean).
 
 set -Eeuo pipefail
@@ -30,16 +36,18 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PATCH="${REPO_ROOT}/patches/qemu-acpi/v20-ich9-profile.patch"
+PATCH21="${REPO_ROOT}/patches/qemu-acpi/v21-pci-id-profile.patch"
 MOD09="${REPO_ROOT}/modules/09-qemu-acpi-hardening.sh"
 MOD06="${REPO_ROOT}/modules/06-xml-generate.sh"
 CONF="${REPO_ROOT}/stealthvm.conf.example"
+qemu_bin="${1:+$(realpath -m -- "$1")}"
 
 fail=0
 err() { printf 'FAIL: %s\n' "$*" >&2; fail=$(( fail + 1 )); }
 ok()  { printf 'ok  : %s\n' "$*"; }
 note(){ printf 'note: %s\n' "$*"; }
 
-for f in "$PATCH" "$MOD09" "$MOD06" "$CONF"; do
+for f in "$PATCH" "$PATCH21" "$MOD09" "$MOD06" "$CONF" ${qemu_bin:+"$qemu_bin"}; do
     [[ -r "$f" ]] || { echo "FAIL: missing required file: $f" >&2; exit 2; }
 done
 
@@ -81,6 +89,17 @@ for field in vendor_id class_id revision; do
     fi
 done
 (( fail == 0 )) && ok "A: v20 adds the header + rewrites only device_id at smbus/sata/lpc"
+# A root port has a type 1 header: hw/pci/pci.c aborts unless subsystem_* is 0 in its class.
+rootport="$(awk '/^diff --git /{ on = /hw\/pci-bridge\// } on && /^\+/' "$PATCH21")"
+if grep -Eq 'subsystem_(vendor_)?id +=' <<<"$rootport"; then
+    err "A: v21 sets subsystem IDs in the class of pcie-root-port (QEMU aborts in do_pci_register_device)"
+elif ! grep -Eq 'rpc->ssvid += id->subsystem_vendor_id;' <<<"$rootport" \
+    || ! grep -Eq 'rpc->ssid += id->subsystem_id;' <<<"$rootport" \
+    || ! grep -Eq '^\+ +rpc->ssvid \? rpc->ssvid : dc->vendor_id,' "$PATCH21"; then
+    err "A: v21 does not report the subsystem IDs of pcie-root-port through the SSVID capability"
+else
+    ok "A: v21 reports the subsystem IDs of pcie-root-port through the SSVID capability"
+fi
 
 # ── B. Wiring coherence ────────────────────────────────────────────────────
 grep -Eq '\["v20-ich9-profile\.patch"\]="-"' "$MOD09" \
@@ -177,6 +196,25 @@ EOF
             sed 's/^/      /' "$WORK/cc.log" >&2 || true
         fi
     fi
+fi
+
+# ── D. A built QEMU starts with the profile (only if a path is given) ──────
+if [[ -z "${qemu_bin:-}" ]]; then
+    note "D: no QEMU binary given -- not checked whether a build starts with the profile"
+else
+    for profile in "" off arl-hx; do
+        want=1b36:000c
+        [[ "$profile" != arl-hx ]] || want=8086:7ecc
+        rc=0
+        out="$(ulimit -c 0; printf 'info pci\nquit\n' | STEALTHVM_ICH9_PROFILE="$profile" timeout 30 "$qemu_bin" -accel qtest \
+            -machine q35 -nodefaults -display none -monitor stdio \
+            -device pcie-root-port -device i82801b11-bridge 2>&1)" || rc=$?
+        if (( rc == 0 )) && grep -q "PCI bridge: PCI device $want" <<<"$out"; then
+            ok "D: profile '${profile:-(unset)}': QEMU starts, pcie-root-port is $want"
+        else
+            err "D: profile '${profile:-(unset)}': QEMU exit $rc, want pcie-root-port $want: $(grep -m1 -i 'assert\|error' <<<"$out" || tail -n 1 <<<"$out")"
+        fi
+    done
 fi
 
 echo
