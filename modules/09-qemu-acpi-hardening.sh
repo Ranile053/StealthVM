@@ -836,7 +836,24 @@ run_spoof_acpi() {
         export SPOOF_ACPI_AML_SEED="$ACPI_AML_SEED"
     fi
 
-    spoof_acpi || die "spoof_acpi 실패"
+    # D3: never test this call directly. In `spoof_acpi || die` bash ignores
+    # `set -e` for everything inside it, including the function's own `set -e`, so a
+    # failed step still came back as 0. `local -` restores our options on return.
+    local rc started aml
+    started="$(date +%s)"
+    local -
+    set +e
+    spoof_acpi
+    rc=$?
+    (( rc == 0 )) || die "spoof_acpi 실패 (rc=$rc) — 로그: $LOG_FILE"
+
+    # spoof_acpi skips a table whose template is missing, and an earlier run may
+    # have left an .aml in place, so each one must also be from this call.
+    for aml in fake_battery spoofed_devices; do
+        aml="$OUT_DIR/firmware/$aml.aml"
+        [[ -s "$aml" ]] && (( $(stat -c %Y "$aml") >= started )) \
+            || die "spoof_acpi 산출물 없음 또는 이번 실행에서 생성되지 않음: $aml — QEMU 빌드 중단"
+    done
 
     log_ok "spoof_acpi 완료"
 }

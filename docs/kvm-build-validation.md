@@ -8,7 +8,7 @@ outcomes. None compiles or links the Linux 7.3.11 kernel modules or QEMU
 in the Windows review environment.
 
 The current inventory covers 44 KVM patches and 29 QEMU patches (22 ACPI,
-two AMD PCI, two memory, three SMBIOS) with 125 QEMU hunks. Earlier audit
+two AMD PCI, two memory, three SMBIOS) with 127 QEMU hunks. Earlier audit
 counts below are historical.
 
 ## Module 08 and host-MMIO
