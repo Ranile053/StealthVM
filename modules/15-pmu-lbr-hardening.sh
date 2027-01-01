@@ -56,6 +56,10 @@ r5_sku_lookup() {
         *"i9-12900"*) echo "32 52 8 8" ;;
         *"i9-13900K"*) echo "30 58 8 8" ;;
         *"i9-14900K"*) echo "32 60 8 8" ;;
+        # Arrow Lake-HX: 실기 MSR 0xCE = 0x0804083cf1811f00 → base ratio 31,
+        # max_eff 8, min_op 4. CPUID 0x16 base 3100 MHz 와 일치한다.
+        # (공칭 P-core base 2.7 GHz 는 MSR 0x648 의 값이다.)
+        *"Ultra 9 275HX"*) echo "31 54 8 4" ;;
         *"Ryzen"*|*"AuthenticAMD"*) echo "0 0 0 0" ;;
         *) echo "" ;;
     esac
@@ -96,6 +100,9 @@ r5_perf_caps_for_brand() {
             echo "0x6C70485" ;;
         *"12th"*|*"13th"*|*"14th"*|*"-12"[0-9][0-9][0-9]*|*"-13"[0-9][0-9][0-9]*|*"-14"[0-9][0-9][0-9]*)
             echo "0x6870517" ;;
+        # Core Ultra (MTL/ARL): ADL/RPL 과 같은 값을 쓰는 표 관례이며 ARL 실측값이 아니다.
+        *"Core(TM) Ultra"*|*"Core Ultra"*)
+            echo "0x6870517" ;;
         *) echo "0x6C70405" ;;
     esac
 }
@@ -133,6 +140,8 @@ r5_turbo_bins_for_brand() {
         *"i9-12900"*)  echo "52 52 51 50 49 49 49 49" ;;
         *"i9-13900K"*) echo "56 56 54 52 52 49 49 49" ;;
         *"i9-14900K"*) echo "60 60 58 56 54 54 54 54" ;;
+        # 실기 MSR 0x1AD = 0x3434343434343636 (공개 275HX 덤프): P-core 1-2개 54, 3-8개 52.
+        *"Ultra 9 275HX"*) echo "54 54 52 52 52 52 52 52" ;;
         *"Ryzen"*|*"EPYC"*|*"AuthenticAMD"*) echo "" ;;
         *) echo "" ;;
     esac
